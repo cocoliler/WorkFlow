@@ -115,6 +115,51 @@ class RoleContractTests(unittest.TestCase):
                     with self.assertRaisesRegex(RoleRuleError, required):
                         self.check(req, {**base, "source_seqs": [7], required: [dict(items[0], source_seqs=[999])] + items[1:]})
 
+    def test_statement_routes_validated_objections_from_structured_fields(self):
+        req = task("architect", kind="statement")
+        fact = dict(description="核实并发写入", owner_role="architect", source_seqs=[7],
+                    verification="检查同一时段只落一条记录", user_decision_scope="product_scope")
+        base = dict(text="预约冲突需要验证。", basis="evidence")
+        result = self.check(req, dict(base, disposition="needs_clarification", objections=[fact]))
+        self.assertEqual(result.disposition, "objection")
+        self.assertEqual(result.source_seqs, [7])
+        self.assertIsNone(result.objections[0].user_decision_scope)
+
+        value = dict(fact, divergence="value", user_question="体育馆是否向校外人员开放？")
+        self.assertEqual(self.check(req, dict(base, objections=[value])).disposition, "needs_clarification")
+        with self.assertRaisesRegex(RoleRuleError, "user_question"):
+            self.check(req, dict(base, objections=[dict(fact, user_question=value["user_question"])]))
+        with self.assertRaisesRegex(RoleRuleError, "source_seqs"):
+            self.check(req, dict(base, source_seqs=[7], objections=[dict(fact, source_seqs=[999])]))
+        with self.assertRaisesRegex(RoleRuleError, "no_new_input"):
+            self.check(req, dict(base, disposition="no_new_input", objections=[fact]))
+        with self.assertRaisesRegex(RoleRuleError, "structured objections"):
+            self.check(req, dict(base, source_seqs=[7], disposition="needs_clarification"))
+
+    def test_draft_suggestions_cannot_be_silently_discarded_without_a_working_task(self):
+        req = task("architect", kind="statement")
+        base = dict(text="建议补充冲突提示。", basis="assumption", source_seqs=[])
+        with self.assertRaisesRegex(RoleRuleError, "assigned working draft"):
+            self.check(req, dict(base, draft_suggestions=[{"target_id": "module-1"}]))
+        self.assertNotIn("draft_suggestions", self.check(req, dict(base, draft_suggestions=[])).model_dump())
+
+    def test_working_suggestions_require_a_visible_target_and_linked_severity(self):
+        req = task("architect", kind="statement", working_review={
+            "draft_id": "draft-1", "revision": 1, "product_name": "预约", "goals": [], "topic_refs": ["module-1"],
+            "entries": [{"target_id": "module-1", "section": "modules", "content": {}}],
+            "constraints": [], "assumptions": [],
+        })
+        suggestion = dict(target_id="module-1", operation="update", proposed_change="加上冲突提示。",
+                          rationale="用户才能识别失败原因。", severity="blocking", source_seqs=[7])
+        payload = dict(text="需要处理冲突。", basis="evidence", draft_suggestions=[suggestion])
+        with self.assertRaisesRegex(RoleRuleError, "draft_suggestions/0/severity"):
+            self.check(req, payload)
+        with self.assertRaisesRegex(RoleRuleError, "draft_suggestions/0/target_id"):
+            self.check(req, dict(payload, draft_suggestions=[dict(suggestion, target_id="outside-snapshot")]))
+        objection = dict(description="冲突结果不明确。", owner_role="architect", source_seqs=[7], severity="blocking",
+                         verification="第二次预约显示冲突提示。", draft_refs=["module-1"])
+        self.assertEqual(self.check(req, dict(payload, objections=[objection])).disposition, "objection")
+
     def test_request_rejects_cross_session_future_or_ambiguous_sources(self):
         for messages in ([message(session_id="other")], [message(input_version=3)], [message(), message()]):
             with self.subTest(messages=messages), self.assertRaises(ValueError):
@@ -303,7 +348,10 @@ class RoleContractTests(unittest.TestCase):
         self.assertEqual(output.findings[1].owner_role, issue()["owner_role"])
         schema = json.loads(build_messages(req)[0]["content"].splitlines()[-1])
         self.assertNotIn("status", schema["$defs"]["NewFinding"]["properties"])
-        self.assertEqual(schema["$defs"]["Reassessment"]["properties"]["issue_id"]["enum"], ["I-2"])
+        changed = task("reviewer", kind="review", draft=frozen(), issues=[dict(issue(), issue_id="I-9")])
+        self.assertNotIn("enum", schema["$defs"]["Reassessment"]["properties"]["issue_id"])
+        self.assertEqual(build_messages(req)[0], build_messages(changed)[0])
+        self.assertEqual(json.loads(build_messages(changed)[1]["content"])["issues"][0]["issue_id"], "I-9")
         with self.assertRaisesRegex(RoleRuleError, "must match a tracked issue"):
             self.check(req, dict(result, new_findings=[new], reassessments=[dict(prior, issue_id="unknown")]))
         with self.assertRaisesRegex(RoleRuleError, "already tracked"):
@@ -346,7 +394,8 @@ class RoleContractTests(unittest.TestCase):
         self.assertEqual(self.check(task("scribe", kind="draft", draft=frozen()), with_parent).requirement_changes, [])
         rebuilt = task("scribe", kind="draft", previous_requirement_ids=["FR-01", "FR-02"])
         self.assertIsNone(rebuilt.draft)
-        self.assertIn('["FR-01", "FR-02"]', build_messages(rebuilt)[0]["content"])
+        self.assertEqual(json.loads(build_messages(rebuilt)[1]["content"])["previous_requirement_ids"],
+                         ["FR-01", "FR-02"])
         trimmed = {**with_parent, "content": dict(SPEC, requirements=SPEC["requirements"][:1]), "source_map": {"FR-01": [7]}}
         self.assertEqual(self.check(task("scribe", kind="integration"), trimmed).model_dump(exclude_none=True), base)
         with self.assertRaisesRegex(RoleRuleError, "Missing previous IDs .*FR-02"):

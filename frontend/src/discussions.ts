@@ -1,13 +1,48 @@
 export type ClarificationAnswer = { question: string; answer: string; options: string[] };
 export type InitialQuestionDetail = { reason: string; affected_modules: string[] };
 
+export type DirectedType = 'ask_agent' | 'focused_analysis' | 'compare_options' | 'request_second_opinion' | 'team_delegation';
+export type UserInteractionType = 'question' | 'directed_analysis' | 'requirement_change' | DirectedType;
+export type DirectedRole = { role: string; name: string; description: string; status: string };
+export type DirectedTask = {
+  interaction_id: string;
+  task_id: string;
+  interaction_type: DirectedType;
+  target_role: string;
+  focus_seq: number;
+  execution_status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELED' | 'CANCELING' | 'STALE';
+  result_message_seq: number | null;
+  submitted_message_seq: number | null;
+  can_retry: boolean;
+  error_code: string | null;
+};
+export type ChangeScope = 'local' | 'global';
+export type UserInteraction = {
+  interaction_type: UserInteractionType;
+  content: string;
+  target_role?: string;
+  target_topic_id?: string;
+  target_message_seq?: number;
+  target_draft_id?: string;
+  base_revision?: number;
+  issue_id?: string;
+  draft_item_id?: string;
+  options?: string[];
+  expected_input_version: number;
+  change_scope?: ChangeScope;
+};
+
 export type Message = {
   seq: number;
   role: string;
   kind: string;
   substantive?: boolean;
+  interaction_type?: UserInteractionType | null;
+  interaction_id?: string | null;
+  change_scope?: ChangeScope | null;
   text: string;
   plain_summary?: string | null;
+  topic_id?: string | null;
   reply_to_seq: number | null;
   source_seqs: number[];
   item_refs: string[];
@@ -33,6 +68,31 @@ export type DraftVersion = {
   open_issue_ids: string[];
 };
 
+export type DraftEntry = { id: string; text: string; status: 'confirmed' | 'proposed' | 'assumed' | 'open'; source_seqs: number[] };
+export type WorkingDraftContent = {
+  positioning: DraftEntry | null;
+  goals: DraftEntry[];
+  actors: DraftEntry[];
+  scenarios: (DraftEntry & { trigger: string; outcome: string })[];
+  modules: (DraftEntry & { name: string; parent_id: string | null; depends_on: string[] })[];
+  business_flows: (DraftEntry & { steps: (DraftEntry & { module_id: string; actor_id: string; outcome: string })[] })[];
+  scope_in: DraftEntry[];
+  scope_out: DraftEntry[];
+  boundaries: DraftEntry[];
+  external_dependencies: DraftEntry[];
+  constraints: { id: string; text: string; origin: 'user' | 'enterprise'; rule_ref: string | null; source_seqs: number[] }[];
+  assumptions: DraftEntry[];
+  risks: DraftEntry[];
+  suggestions: DraftEntry[];
+  open_questions: { question_id: string; question: string; category: 'blocking' | 'important' | 'deferred';
+    reason: string; affected_modules: string[]; source_seqs: number[] }[];
+  custom_sections: Record<string, string | string[]>;
+};
+
+export type WorkingDraftHistoryItem = {
+  draft_id: string; input_version: number; revision: number; product_name: string; current: boolean;
+};
+
 export type InitialDraft = {
   draft_id: string;
   input_version: number;
@@ -42,6 +102,9 @@ export type InitialDraft = {
   policy_ref?: string | null;
   quality_gate_result?: { findings: { rule_id: string; path: string; message: string }[] } | null;
   discussion_seq?: number | null;
+  working_draft?: { created_at: string; content: WorkingDraftContent } | null;
+  professional_reviewed?: boolean;
+  formal_review?: 'pending' | 'pass' | 'revise' | 'needs_input' | null;
   working_changes?: {
     base_revision: number;
     edits: {
@@ -149,6 +212,8 @@ export type ActivityAttempt = {
 export type ActivityPage = { items: ActivityAttempt[]; next_cursor: number | null };
 
 export type Session = {
+  directed_tasks?: DirectedTask[];
+  directed_roles?: DirectedRole[];
   export_url?: string | null;
   id: string;
   project_id: string;
@@ -170,10 +235,11 @@ export type Session = {
   agent_mode?: 'simulation' | 'real' | 'off';
   active_draft: Draft | null;
   initial_draft?: InitialDraft | null;
+  has_working_draft_history?: boolean;
   scorecard?: Scorecard | null;
   drafts: (DraftVersion & { current: boolean })[];
   reviews: { review_id: string; draft_id: string; verdict: string; findings: Finding[] }[];
-  open_issues: { issue_id: string; summary: string; severity: string; kind?: string; status: string; source_seqs: number[] }[];
+  open_issues: { issue_id: string; summary: string; severity: string; kind?: string; status: string; input_version?: number; topic_id?: string; source_seqs: number[] }[];
 };
 
 export type Task = {
@@ -192,6 +258,7 @@ export type Task = {
 };
 
 export type Action = 'pause' | 'resume' | 'cancel' | 'retry' | 'run_agents' | 'abandon_task' | 'request_analysis' |
+  'cancel_directed' | 'retry_directed' | 'submit_directed_to_host' |
   'require_changes' | 'submit_output' | 'submit_review' | 'submit_agenda' | 'propose';
 
 export type Handoff = { draft_id: string; confirmed_at: string; content_hash: string | null; export_url: string | null };

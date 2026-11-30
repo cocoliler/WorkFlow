@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import httpx
+
+from .telemetry import USAGE_FIELDS
 
 
 _CHAT_URL = "https://api.deepseek.com/chat/completions"
@@ -44,6 +47,11 @@ def _reported_usage(value: object) -> Usage | None:
     for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
         count = value.get(field)
         counts[field] = count if type(count) is int and count >= 0 else None
+    details = value.get("completion_tokens_details")
+    for field in USAGE_FIELDS[3:]:
+        if field in value or (field == "reasoning_tokens" and isinstance(details, dict) and field in details):
+            count = value[field] if field in value else details[field]
+            counts[field] = count if type(count) is int and count >= 0 else None
     return counts
 
 
@@ -57,6 +65,36 @@ def _http_error(status: int) -> ProviderError:
     if 500 <= status < 600:
         return ProviderError("server", retryable=True)
     return ProviderError("http_error")
+
+
+async def _response_bytes(response: httpx.Response) -> bytearray:
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise ProviderError("invalid_response")
+    data = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
+            raise ProviderError("response_too_large")
+        data.extend(chunk)
+    return data
+
+
+def _response_object(data):
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+async def _reported_error_usage(response):
+    if "application/json" not in response.headers.get("content-type", "").lower():
+        return None
+    try:
+        async with asyncio.timeout(0.25):
+            envelope = _response_object(await _response_bytes(response))
+    except (ProviderError, httpx.RequestError, TimeoutError):
+        return None
+    return _reported_usage(envelope.get("usage")) if envelope is not None else None
 
 
 def _echoes_key(text: str, key: str) -> bool:
@@ -94,11 +132,16 @@ class DeepSeekProvider:
     async def complete(self, request: object, messages: Sequence[Mapping[str, str]]) -> Completion:
         """提交角色提示词并增量读取响应；请求上下文只供上层构建提示词使用。"""
         initial_task = getattr(request, "initial_task", None)
+        directed = getattr(request, "directed", None)
+        budget = self.max_tokens
+        if initial_task:
+            budget = min(budget, initial_task.policy.output_token_budget)
+        if directed:
+            budget = min(budget, 768 if directed.kind == "ask_agent" else 2048)
         payload = {
             "model": self.model,
             "messages": list(messages),
-            "max_tokens": min(self.max_tokens, initial_task.policy.output_token_budget)
-            if initial_task else self.max_tokens,
+            "max_tokens": budget,
             "response_format": {"type": "json_object"},
             "thinking": {"type": "disabled"},
             "stream": False,
@@ -110,15 +153,10 @@ class DeepSeekProvider:
             ) as client:
                 async with client.stream("POST", _CHAT_URL, json=payload, headers=headers) as response:
                     if not response.is_success:
-                        raise _http_error(response.status_code)
-                    # 禁止解压缩放大内存开销；即使缺少长度头也按实际读取量限流。
-                    if response.headers.get("content-encoding", "identity").lower() != "identity":
-                        raise ProviderError("invalid_response")
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
-                            raise ProviderError("response_too_large")
-                        data.extend(chunk)
+                        failure = _http_error(response.status_code)
+                        failure.usage = await _reported_error_usage(response)
+                        raise failure
+                    data = await _response_bytes(response)
         except httpx.TimeoutException:
             error = ProviderError("timeout", retryable=True)
         except httpx.RequestError:
@@ -129,11 +167,8 @@ class DeepSeekProvider:
         raise error
 
     def _parse_response(self, data: bytearray) -> Completion:
-        try:
-            envelope = json.loads(data.decode("utf-8"))
-        except (ValueError, RecursionError):
-            envelope = None
-        if not isinstance(envelope, dict):
+        envelope = _response_object(data)
+        if envelope is None:
             raise ProviderError("invalid_response")
         usage = _reported_usage(envelope.get("usage"))
         choices = envelope.get("choices")

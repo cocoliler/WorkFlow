@@ -18,6 +18,8 @@ from pathlib import Path
 from time import time
 from typing import Any, Iterator, Mapping, Sequence
 
+from backend.roles.telemetry import USAGE_FIELDS, summarize_usage
+
 from .codec import dump_message_row, dump_session, encode, load_session
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -38,6 +40,10 @@ def utcnow() -> str:
 
 class NotFound(LookupError):
     """会话不存在。"""
+
+
+class ReviewIdentityConflict(RuntimeError):
+    """A review ID is already bound to another session or candidate."""
 
 
 class VersionConflict(RuntimeError):
@@ -121,8 +127,12 @@ class DiscussionRepository:
     #: 已发布表结构上新增的列（CREATE TABLE IF NOT EXISTS 不会补列）。
     COLUMN_ADDITIONS: dict[str, dict[str, str]] = {
         "discussion_sessions": {"deleted_at": "TEXT"},
-        "role_attempts": {"elapsed_seconds": "REAL"},
+        "role_attempts": {"elapsed_seconds": "REAL", "call_metrics": "TEXT"},
         "discussion_messages": {"analysis": "TEXT NOT NULL DEFAULT '{}'"},
+        "review_results": {
+            "verified_findings": "TEXT NOT NULL DEFAULT '[]'",
+            "source_seqs": "TEXT NOT NULL DEFAULT '[]'",
+        },
         "spec_handoffs": {
             "spec_expected_revision": "INTEGER NOT NULL DEFAULT 0",
             "content_hash": "TEXT",
@@ -472,8 +482,8 @@ class DiscussionRepository:
                 (session_id,),
             ).fetchall()
             rows = conn.execute(
-                "SELECT id, logical_task_id, task_kind, attempt_no, input_version, status,"
-                " started_at, finished_at, elapsed_seconds, usage, error FROM role_attempts"
+                "SELECT id, session_id, logical_task_id, role, task_kind, attempt_no, input_version, status,"
+                " started_at, finished_at, elapsed_seconds, usage, error, call_metrics FROM role_attempts"
                 " WHERE session_id = ? ORDER BY id",
                 (session_id,),
             ).fetchall()
@@ -489,9 +499,14 @@ class DiscussionRepository:
             usage = json.loads(raw_usage) if raw_usage else {}
             raw_error = attempt.pop("error")
             error = json.loads(raw_error) if raw_error else {}
-            attempts.append({**attempt, "error_code": error.get("code"), "diagnostic": error.get("diagnostic"),
-                             **{key: usage.get(key) for key in
-                                           ("prompt_tokens", "completion_tokens", "total_tokens")}})
+            raw_metrics = attempt.pop("call_metrics")
+            metrics = json.loads(raw_metrics) if raw_metrics else {}
+            prompt = metrics.get("prompt")
+            actual = usage.get("prompt_tokens")
+            attempts.append({**attempt, **metrics, "error_code": error.get("code"), "diagnostic": error.get("diagnostic"),
+                             "prompt_estimate_delta": actual - prompt["estimated_prompt_tokens"]
+                             if metrics.get("mode") == "real" and prompt and actual is not None else None,
+                             **{key: usage.get(key) for key in USAGE_FIELDS}})
         clarification_metrics = []
         for row in clarifications:
             payload = json.loads(row["payload"])
@@ -500,7 +515,7 @@ class DiscussionRepository:
                 "pause_reason": payload["initial_pause_reason"], "created_at": row["created_at"],
             })
         return {"milestones": [dict(row) for row in milestones], "attempts": attempts,
-                "initial_clarifications": clarification_metrics}
+                "initial_clarifications": clarification_metrics, "cost_usage": summarize_usage(attempts)}
 
     @staticmethod
     def _high_water(conn: sqlite3.Connection, session_id: str) -> int:
@@ -559,22 +574,26 @@ class DiscussionRepository:
                 ),
             )
         for review in getattr(session, "reviews", ()) or ():
-            verdict = getattr(review.verdict, "value", review.verdict)
-            findings = [encode(item) for item in getattr(review, "findings", ()) or ()]
-            conn.execute(
-                "INSERT INTO review_results(id, session_id, draft_id, input_version, verdict, findings, created_at)"
-                " VALUES (?,?,?,?,?,?,?)"
-                " ON CONFLICT(id) DO UPDATE SET verdict = excluded.verdict, findings = excluded.findings",
-                (
-                    review.review_id,
-                    session.session_id,
-                    review.draft_id,
-                    review.input_version,
-                    verdict,
-                    json.dumps(findings, ensure_ascii=False),
-                    now,
-                ),
+            self._write_review(
+                conn, review.review_id, session.session_id, review.draft_id, review.input_version,
+                getattr(review.verdict, "value", review.verdict), encode(getattr(review, "findings", ())),
+                encode(getattr(review, "verified_findings", ())), encode(getattr(review, "source_seqs", ())), now,
             )
+
+    @staticmethod
+    def _write_review(conn, review_id, session_id, draft_id, input_version, verdict, findings, verified, sources, now):
+        updated = conn.execute(
+            "INSERT INTO review_results(id, session_id, draft_id, input_version, verdict, findings,"
+            " verified_findings, source_seqs, created_at) VALUES (?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(id) DO UPDATE SET verdict = excluded.verdict, findings = excluded.findings,"
+            " verified_findings = excluded.verified_findings, source_seqs = excluded.source_seqs"
+            " WHERE review_results.session_id = excluded.session_id AND review_results.draft_id = excluded.draft_id"
+            " AND review_results.input_version = excluded.input_version",
+            (review_id, session_id, draft_id, input_version, verdict, json.dumps(findings, ensure_ascii=False),
+             json.dumps(verified, ensure_ascii=False), json.dumps(sources), now),
+        )
+        if not updated.rowcount:
+            raise ReviewIdentityConflict("review ID belongs to a different session or draft")
 
     # ------------------------------------------------------------------ 消息
 
@@ -721,13 +740,15 @@ class DiscussionRepository:
         elapsed_seconds: float | None = None,
         started_at: datetime | None = None,
         finished_at: datetime | None = None,
+        call_metrics: Mapping[str, Any] | None = None,
         lease_owner: str | None = None,
     ) -> None:
         with self._write() as conn:
             self._check_lease(conn, session_id, lease_owner)
             conn.execute(
                 "UPDATE role_attempts SET status = ?, usage = ?, error = ?, output = ?,"
-                " started_at = COALESCE(?, started_at), finished_at = COALESCE(?, finished_at, ?), elapsed_seconds = ?"
+                " started_at = COALESCE(?, started_at), finished_at = COALESCE(?, finished_at, ?), elapsed_seconds = ?,"
+                " call_metrics = COALESCE(?, call_metrics)"
                 " WHERE session_id = ? AND logical_task_id = ? AND attempt_no = ?",
                 (
                     status,
@@ -738,6 +759,7 @@ class DiscussionRepository:
                     _utc_timestamp(finished_at) if finished_at else None,
                     utcnow(),
                     elapsed_seconds,
+                    json.dumps(dict(call_metrics), ensure_ascii=False) if call_metrics else None,
                     session_id,
                     logical_task_id,
                     attempt_no,
@@ -747,7 +769,7 @@ class DiscussionRepository:
     def latest_attempt(self, session_id: str, logical_task_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT attempt_no, input_version, snapshot_ref, error FROM role_attempts"
+                "SELECT attempt_no, input_version, snapshot_ref, status, error FROM role_attempts"
                 " WHERE session_id = ? AND logical_task_id = ? ORDER BY attempt_no DESC LIMIT 1",
                 (session_id, logical_task_id),
             ).fetchone()
@@ -828,19 +850,8 @@ class DiscussionRepository:
         findings: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         with self._write() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO review_results(id, session_id, draft_id, input_version, verdict,"
-                " findings, created_at) VALUES (?,?,?,?,?,?,?)",
-                (
-                    review_id,
-                    session_id,
-                    draft_id,
-                    input_version,
-                    verdict,
-                    json.dumps([dict(f) for f in findings], ensure_ascii=False),
-                    utcnow(),
-                ),
-            )
+            self._write_review(conn, review_id, session_id, draft_id, input_version, verdict,
+                               [dict(finding) for finding in findings], [], [], utcnow())
 
     def record_handoff(
         self,
@@ -921,7 +932,7 @@ class DiscussionRepository:
                 (session_id,),
             ).fetchall()
             reviews = conn.execute(
-                "SELECT id, draft_id, input_version, verdict, findings, created_at FROM review_results"
+                "SELECT id, draft_id, input_version, verdict, findings, verified_findings, source_seqs, created_at FROM review_results"
                 " WHERE session_id = ? ORDER BY created_at",
                 (session_id,),
             ).fetchall()
@@ -939,6 +950,8 @@ class DiscussionRepository:
                 {
                     **{k: row[k] for k in ("id", "draft_id", "input_version", "verdict", "created_at")},
                     "findings": json.loads(row["findings"]),
+                    "verified_findings": json.loads(row["verified_findings"]),
+                    "source_seqs": json.loads(row["source_seqs"]),
                 }
                 for row in reviews
             ],

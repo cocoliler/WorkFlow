@@ -25,8 +25,10 @@ from backend.initial_drafts.collaboration import revise_working_draft
 from backend.initial_drafts.generation import outline_preview
 
 from .codec import CodecError, decode, encode
+from . import directed
 from .errors import ApiError, decision_error_code, decision_status
-from .repository import IdempotencyRecorded, DiscussionRepository, NotFound, VersionConflict, utcnow
+from .repository import IdempotencyRecorded, DiscussionRepository, NotFound, ReviewIdentityConflict, VersionConflict, utcnow
+from .schemas import UserInteraction
 
 
 def _configured_limit(name: str, default: int | None) -> int | None:
@@ -47,9 +49,11 @@ class DiscussionService:
         models: Any | None = None,
         *,
         export_enabled: bool = False,
+        directed_authorizer=None,
     ) -> None:
         self.repo = repository
         self.agent_mode = "off"
+        self.directed_authorizer = directed_authorizer
         #: 导出路由是否开启（决定 confirm 是否返回 export_url）
         self.export_enabled = export_enabled
         if engine is None or models is None:
@@ -150,7 +154,18 @@ class DiscussionService:
         return self._render(session, meta)
 
     @staticmethod
-    def _outline_view(draft: Any) -> dict[str, Any]:
+    def _outline_view(draft: Any, session: Any) -> dict[str, Any]:
+        candidate = next((item for item in reversed(session.drafts)
+                          if item.based_on_working_draft_id == draft.draft_id), None)
+        review = next((item for item in reversed(session.reviews)
+                       if candidate and item.draft_id == candidate.draft_id), None)
+        review_state = {
+            "professional_reviewed": bool(draft.working_changes or draft.publication_seq and any(
+                message.kind.value == "integration" and message.input_version == draft.input_version
+                and message.seq >= draft.publication_seq for message in session.messages
+            )),
+            "formal_review": review.verdict.value if review else "pending" if candidate else None,
+        }
         schema_version = draft.working_schema_version or 0
         if schema_version == 2:
             working = WorkingDraft.model_validate(draft.content)
@@ -164,6 +179,7 @@ class DiscussionService:
                 "quality_gate_result": draft.quality_gate_result,
                 "discussion_seq": draft.publication_seq,
                 "working_changes": draft.working_changes,
+                **review_state,
             }
         return {
             "draft_id": draft.draft_id,
@@ -174,13 +190,31 @@ class DiscussionService:
             "policy_ref": "outline-first@1" if schema_version == 1 else None,
             "content": dict(draft.content),
             "source_seqs": list(draft.source_seqs),
+            **review_state,
         }
+
+    def working_draft_history(self, session_id: str) -> dict[str, Any]:
+        session, _ = self._load(session_id)
+        revisions = [*session.previous_outlines]
+        if session.initial_draft:
+            revisions.append(session.initial_draft)
+        items = []
+        for draft in reversed(revisions):
+            structured = draft.working_schema_version == 2
+            content = draft.content["content"] if structured else draft.content
+            items.append({
+                "draft_id": draft.draft_id, "input_version": draft.input_version,
+                "revision": draft.content["revision"] if structured else 1,
+                "product_name": content["product_name"],
+                "current": draft is session.initial_draft,
+            })
+        return {"items": items}
 
     def working_draft(self, session_id: str, draft_id: str) -> dict[str, Any]:
         session, _ = self._load(session_id)
         for draft in (session.initial_draft, *session.previous_outlines):
             if draft is not None and draft.draft_id == draft_id:
-                return self._outline_view(draft)
+                return self._outline_view(draft, session)
         raise ApiError("NOT_FOUND", "找不到工作草稿", status=404)
 
     def draft_metrics(self, session_id: str) -> dict[str, Any]:
@@ -295,6 +329,8 @@ class DiscussionService:
         input_version: int | None = None,
         clarification_answers: tuple[dict[str, Any], ...] = (),
         replaces_answer_seq: int | None = None,
+        interaction_id: str | None = None,
+        change_scope: str | None = None,
         idempotency_key: str | None,
         request_hash: str,
         scope: str,
@@ -331,15 +367,52 @@ class DiscussionService:
         if replaces_answer_seq is not None:
             self._assert_local_reference(session_id, [replaces_answer_seq], meta)
             clarification["replaces_answer_seq"] = replaces_answer_seq
+        if interaction_id is not None:
+            clarification["interaction_id"] = interaction_id
+            clarification["change_scope"] = change_scope
         decision = self.engine.note_user_input(session, text, reply_to_seq=reply_to_seq, substantive=substantive, **clarification)
+        audit = {"text_len": len(text), "reply_to_seq": reply_to_seq, "substantive": substantive}
+        if interaction_id is not None:
+            audit.update(interaction_id=interaction_id, interaction_type="requirement_change", change_scope=change_scope)
         return self._commit(
             session,
             meta,
             decision,
             action="post_message",
-            payload={"text_len": len(text), "reply_to_seq": reply_to_seq, "substantive": substantive},
+            payload=audit,
             request_id=request_id,
             idempotency=(scope, idempotency_key, request_hash) if idempotency_key else None,
+        )
+
+    def interact(self, session_id: str, interaction: UserInteraction, *, key: str, request_hash: str,
+                 scope: str, request_id: str) -> tuple[int, dict[str, Any]]:
+        content = interaction.content.strip()
+        if not content:
+            raise ApiError("VALIDATION_FAILED", "请输入内容", status=422)
+        common = dict(expected_state_version=interaction.expected_state_version, idempotency_key=key,
+                      request_hash=request_hash, scope=scope, request_id=request_id)
+        if interaction.interaction_type in directed.DIRECTED_TYPES:
+            return self.act(session_id, action="enqueue_directed", expected_input_version=interaction.expected_input_version,
+                            payload={"interaction_id": key, "request": interaction}, **common)
+        if any((interaction.issue_id, interaction.draft_item_id, interaction.base_revision, interaction.options)):
+            raise ApiError("VALIDATION_FAILED", "请选择专项任务类型来关联设计对象或比较方案", status=422)
+        if interaction.interaction_type == "requirement_change":
+            if any((interaction.target_role, interaction.target_topic_id, interaction.target_draft_id)):
+                raise ApiError("VALIDATION_FAILED", "需求变更应用于整个输入版本，只支持引用一条讨论消息", status=422)
+            return self.post_message(session_id, text=content, reply_to_seq=interaction.target_message_seq,
+                                     substantive=True, input_version=interaction.expected_input_version,
+                                     interaction_id=key, change_scope=interaction.change_scope or "global", **common)
+        question = interaction.interaction_type == "question"
+        if interaction.change_scope or (question and interaction.target_role is not None):
+            raise ApiError("VALIDATION_FAILED", "范围仅用于修改需求，指定角色请使用专业分析", status=422)
+        if not question and not interaction.target_role:
+            raise ApiError("VALIDATION_FAILED", "请选择专业角色", status=422)
+        return self.act(
+            session_id, action="request_analysis", expected_input_version=interaction.expected_input_version,
+            payload={"role": interaction.target_role or "product", "focus": content,
+                     "reply_to_seq": interaction.target_message_seq, "topic_id": interaction.target_topic_id,
+                     "draft_id": interaction.target_draft_id, "interaction_id": key, "question": question},
+            **common,
         )
 
     def act(
@@ -354,7 +427,9 @@ class DiscussionService:
         scope: str,
         request_id: str = "",
         lease_owner: str | None = None,
+        expected_input_version: int | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        self._authorize_directed_action(session_id, action)
         if idempotency_key:
             replayed = self._replay(scope, idempotency_key, request_hash)
             if replayed is not None:
@@ -367,20 +442,34 @@ class DiscussionService:
         )
         if replayed is not None:
             return replayed
+        if expected_input_version is not None and expected_input_version != session.input_version:
+            raise ApiError("REVISION_CONFLICT", "当前需求已经更新，请刷新后再提交", status=409,
+                           detail={"input_version": session.input_version, "expected_input_version": expected_input_version})
         if action == "submit_agenda" and lease_owner is None and any(payload.get(key) for key in (
                 "working_draft", "initial_questions", "asked_initial_ids", "initial_pause_reason",
                 "resolved_initial_questions")):
             raise ApiError("VALIDATION_FAILED", "新版初始草稿和澄清只能由当前 Host 任务提交", status=422)
         if action == "submit_output" and lease_owner is None and any(payload.get(key) for key in ("draft_suggestions", "draft_decisions")):
             raise ApiError("VALIDATION_FAILED", "草稿修改建议与处理结论必须来自当前 Agent 任务", status=422)
-        decision = self._dispatch(session, action, dict(payload))
+        if action == "complete_directed" and lease_owner is None:
+            raise ApiError("VALIDATION_FAILED", "专项结果只能由执行器提交", status=422)
+        if action in {"enqueue_directed", "retry_directed"} and self.agent_mode == "off":
+            raise ApiError("INVALID_STATUS", "当前会话未启用自动 Agent", status=409)
+        typed_interaction = action == "request_analysis" and expected_input_version is not None
+        if typed_interaction:
+            if self.agent_mode == "off":
+                raise ApiError("VALIDATION_FAILED", "当前会话未启用自动 Agent，无法生成问答或分析", status=409)
+            if payload.get("reply_to_seq") is not None:
+                self._assert_local_reference(session_id, [payload["reply_to_seq"]], meta)
+        decision = self._dispatch(session, action, dict(payload), typed_interaction=typed_interaction)
         return self._commit(
             session,
             meta,
             decision,
             action=action,
             lease_owner=lease_owner,
-            payload=payload,
+            payload={key: value for key, value in payload.items()
+                     if key not in {"request", "output"} and (key != "focus" or not typed_interaction)},
             request_id=request_id,
             idempotency=(scope, idempotency_key, request_hash) if idempotency_key else None,
         )
@@ -518,7 +607,12 @@ class DiscussionService:
                 issues=[{"path": "/reply_to_seq", "message": f"无效序号 {seq}"} for seq in invalid],
             )
 
-    def _dispatch(self, session: Any, action: str, payload: dict[str, Any]) -> Any:
+    def _authorize_directed_action(self, session_id: str, action: str) -> None:
+        if action in {"enqueue_directed", "cancel_directed", "retry_directed", "submit_directed_to_host"}:
+            if self.directed_authorizer is not None and not self.directed_authorizer(session_id, action):
+                raise ApiError("FORBIDDEN", "当前调用方无权操作该专项任务", status=403)
+
+    def _dispatch(self, session: Any, action: str, payload: dict[str, Any], *, typed_interaction: bool = False) -> Any:
         engine = self.engine
 
         def decode_payload(model: str) -> Any:
@@ -538,6 +632,10 @@ class DiscussionService:
                 raise ApiError("VALIDATION_FAILED", "请填写要分析的问题", status=422)
             if reply is not None and (type(reply) is not int or reply < 1):
                 raise ApiError("VALIDATION_FAILED", "引用消息序号无效", status=422)
+            if typed_interaction:
+                return engine.request_analysis(session, role, focus, reply, topic_id=payload["topic_id"],
+                                               draft_id=payload["draft_id"], interaction_id=payload["interaction_id"],
+                                               question=payload["question"])
             return engine.request_analysis(session, role, focus, reply)
 
         def submit_output():
@@ -562,6 +660,27 @@ class DiscussionService:
                         rejected_working_revision=rejected,
                     )
             return result
+
+        def directed_action():
+            interaction_id = payload.get("interaction_id")
+            if action == "enqueue_directed":
+                request = payload["request"]
+                if request.change_scope:
+                    raise ApiError("VALIDATION_FAILED", "专项任务不会修改需求范围", status=422)
+                if request.target_message_seq is not None:
+                    self._assert_local_reference(session.session_id, [request.target_message_seq],
+                                                 {"last_seq": session.last_seq})
+                return directed.enqueue(engine, session, request, interaction_id, self.repo.list_attempts(session.session_id))
+            entry = session.directed_tasks.get(interaction_id) if isinstance(interaction_id, str) else None
+            if entry is None:
+                raise ApiError("NOT_FOUND", "未找到该专项任务", status=404)
+            if action == "complete_directed":
+                return directed.complete(engine, session, entry, payload["output"])
+            attempt = self.repo.latest_attempt(session.session_id, entry.task.task_id)
+            return directed.control(engine, session, entry, action, attempt, payload.get("expected_input_version"))
+
+        if action in {"enqueue_directed", "cancel_directed", "retry_directed", "submit_directed_to_host", "complete_directed"}:
+            return directed_action()
 
         handler = {
             "request_analysis": request_analysis,
@@ -622,7 +741,7 @@ class DiscussionService:
             key_tuple = (scope, key, request_hash, 200, json.dumps(body, ensure_ascii=False))
         schedule = lease_owner is None and (
             action in {"run_agents", "submit_agenda", "submit_output", "submit_review", "propose", "require_changes",
-                       "resume", "request_analysis"}
+                       "resume", "request_analysis", "enqueue_directed", "retry_directed"}
             or (action == "abandon_task" and session.status.value == "discussing")
             or (action == "post_message" and payload["substantive"])
         )
@@ -642,6 +761,8 @@ class DiscussionService:
     def _save_with_replay(self, session, version: int, *, idempotency, **fields):
         try:
             self.repo.save_after_decision(session, version, idempotency=idempotency, **fields)
+        except ReviewIdentityConflict as exc:
+            raise ApiError("REVIEW_ID_CONFLICT", "此评审编号已用于另一会话或草稿", status=409) from exc
         except IdempotencyRecorded:
             if idempotency is not None:
                 scope, key, request_hash, _, _ = idempotency
@@ -800,6 +921,8 @@ class DiscussionService:
             signed_drafts.add(signed_draft)
         draft = getattr(session, "current_draft", None)
         initial_draft = getattr(session, "initial_draft", None)
+        participants = self._participants(session, attempts)
+        directed_tasks = directed.views(session, attempts)
         return {
             "id": session.session_id,
             "project_id": session.project_id,
@@ -817,12 +940,15 @@ class DiscussionService:
                                       for message in session.messages if getattr(message, "clarification_answers", ())},
             "superseded_answer_seqs": [message.replaces_answer_seq for message in session.messages
                                        if getattr(message, "replaces_answer_seq", None) is not None],
-            "participants": self._participants(session, attempts),
+            "participants": participants,
             "usage": self._usage(attempts),
             "pending_tasks": [self._task_view(task) for task in getattr(session, "tasks", {}).values()],
+            "directed_tasks": directed_tasks,
+            "directed_roles": directed.role_choices(session, participants, directed_tasks, self.agent_mode != "off"),
             "agent_mode": self.agent_mode,
             "active_draft": self._draft_view(session, draft) if draft else None,
-            "initial_draft": self._outline_view(initial_draft) if initial_draft else None,
+            "initial_draft": self._outline_view(initial_draft, session) if initial_draft else None,
+            "has_working_draft_history": bool(getattr(session, "previous_outlines", ())),
             "scorecard": self._scorecard_view(session),
             # §6 要求返回"草稿、评审"：历史以版本摘要呈现，正文在 active_draft
             "drafts": [

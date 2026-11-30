@@ -27,6 +27,20 @@ class Fake:
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_reports_exact_nested_objection_field_without_echoing_model_value(self):
+        source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
+        objection = dict(description="核实预约边界", owner_role="architect", source_seqs=[1],
+                         verification="提交并发请求查看记录数", divergence="provider-supplied-value")
+        payload = dict(text="需要核实并发冲突。", basis="evidence", objections=[objection])
+        bad = Completion(json.dumps(payload))
+        objection["divergence"] = "fact"
+        provider = Fake(bad, Completion(json.dumps(payload)))
+        result = await RoleRunner("s", provider, mode="simulation").run(request(kind="statement", messages=[source]))
+        self.assertIsNone(result.error)
+        self.assertEqual(result.attempts[0].diagnostic, "literal_error at objections/0/divergence")
+        self.assertEqual(result.output["disposition"], "objection")
+        self.assertEqual(provider.calls, 2)
+
     async def test_scoring_retries_missing_dimensions_before_submission(self):
         scores = dict(user_value=4, feasibility=3, cost=3, differentiation=2, risk=4)
         card = dict(text="比较方案", source_seqs=[], action="SCORE", topic_id="scope", scorecard={"options": [

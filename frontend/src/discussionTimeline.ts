@@ -26,8 +26,10 @@ function isProgress(message: Message) {
 export function visibleMessages(messages: Message[], mode: DisplayMode, reveal: number | null) {
   if (mode !== 'compact') return messages;
   return messages.filter((message) => message.seq === reveal || message.role === 'user' ||
-    message.task_id?.includes(':analysis:') || (message.kind === 'statement' && !!message.issue_ids?.length) ||
-    (!isProgress(message) && ['decision', 'draft', 'review', 'integration', 'clarification', 'challenge'].includes(message.kind)));
+    message.interaction_type === 'question' || message.interaction_type === 'directed_analysis' ||
+    message.task_id?.includes(':analysis:') || message.task_id?.includes(':directed:') ||
+    (message.kind === 'statement' && !!message.issue_ids?.length) ||
+    (!isProgress(message) && ['agenda', 'decision', 'draft', 'review', 'integration', 'clarification', 'challenge'].includes(message.kind)));
 }
 
 export function timelineEntries(messages: Message[]): TimelineEntry[] {
@@ -56,4 +58,26 @@ export function discussionArtifact(session: Session | null): Extract<DiscussionE
   if (!draft) return null;
   const signed = session.drafts.some((version) => version.draft_id === draft.draft_id && version.signed) || session.status === 'completed';
   return { type: 'Artifact', draft, signed };
+}
+
+export function workingDraftStatus(session: Session) {
+  const draft = session.initial_draft;
+  if (session.status === 'paused') return '讨论已暂停';
+  if (session.status === 'canceled') return '讨论已取消';
+  if (draft && session.status === 'awaiting_confirmation') return '等待用户确认';
+  if (session.waiting_for === 'user_input') return '等待用户补充';
+  if (!draft && session.waiting_for === 'host_agenda') {
+    const host = session.participants.find((participant) => participant.role === 'host');
+    if (host?.status === 'failed') return '生成失败';
+    if (host?.status === 'running') return '正在生成';
+    return session.agent_mode === 'off' ? '等待主持人' : '等待生成';
+  }
+  if (!draft) return '当前需求暂无草稿';
+  if (session.status === 'reviewing') return '候选稿正接受独立评审';
+  if (session.status === 'discussing') {
+    const failed = session.participants.some((person) => person.role !== 'user' && person.status === 'failed');
+    if (failed) return '后续讨论有执行失败，草稿已保留';
+    if (['statements', 'challenge', 'responses', 'stances', 'integration'].includes(session.phase ?? '')) return '专业审查中';
+  }
+  return '已生成';
 }

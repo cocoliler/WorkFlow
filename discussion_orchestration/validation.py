@@ -27,17 +27,19 @@ def normalize_issue_text(value: str | None) -> str:
 
 def issue_fingerprint(issue: Issue) -> tuple:
     return (issue.topic_id, issue.kind, normalize_issue_text(issue.summary),
-            normalize_issue_text(issue.closure_condition))
+            normalize_issue_text(issue.closure_condition), tuple(sorted(set(issue.draft_refs))))
 
 
 def has_new_user_evidence(messages: Mapping[int, Message], sources: Iterable[int], after: int) -> bool:
+    replaced = {message.replaces_answer_seq for message in messages.values() if message.replaces_answer_seq is not None}
+
     def is_new_user_input(seq: int) -> bool:
         message = messages.get(seq)
-        return bool(message and seq > after and message.substantive and message.role == Role.USER)
+        return bool(message and seq > after and seq not in replaced and message.substantive and message.role == Role.USER)
 
     for seq in sources:
         message = messages.get(seq)
-        if message is None or not message.substantive or seq <= after:
+        if message is None or seq in replaced or not message.substantive or seq <= after:
             continue
         if is_new_user_input(seq) or (message.basis == "evidence" and any(map(is_new_user_input, message.source_seqs))):
             return True
@@ -184,7 +186,7 @@ def validate_assignments(
                     ReasonCode.STALE_INPUT_VERSION,
                     f"问题 {issue_id} 属于旧输入版本，请在当前版本重新提出",
                 )
-            if issue.assignee is not None and issue.assignee != role:
+            if issue.assignee in item.role_scope and issue.assignee != role:
                 return (
                     ReasonCode.ISSUE_ALREADY_ASSIGNED,
                     f"问题 {issue_id} 已指派给 {issue.assignee.value}",

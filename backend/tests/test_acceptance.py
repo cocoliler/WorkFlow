@@ -45,11 +45,13 @@ EXPECTED_ROUTES = {
     ("GET", "/api/v1/discussions/{session_id}/activity"),
     ("GET", "/api/v1/discussions/{session_id}/events"),
     ("GET", "/api/v1/discussions/{session_id}/issues/{issue_id}"),
+    ("GET", "/api/v1/discussions/{session_id}/working-drafts"),
     ("GET", "/api/v1/discussions/{session_id}/working-drafts/{draft_id}"),
     ("POST", "/api/v1/discussions/{session_id}/working-drafts/{draft_id}/visible"),
     ("GET", "/api/v1/discussions/{session_id}/draft-metrics"),
     ("GET", "/api/v1/discussions/{session_id}/messages"),
     ("POST", "/api/v1/discussions/{session_id}/messages"),
+    ("POST", "/api/v1/discussions/{session_id}/interactions"),
     ("POST", "/api/v1/discussions/{session_id}/actions"),
     ("POST", "/api/v1/discussions/{session_id}/confirm"),
 }
@@ -406,6 +408,10 @@ class AcceptanceTest(unittest.TestCase):
                 draft_id="d-1",
                 input_version=1,
                 verdict=Verdict.REVISE,
+                source_seqs=(1,),
+                verified_findings=(
+                    ReviewFinding("verified-1", Severity.MAJOR, "FR-01", "已验证写入结果", "核对写入数", source_seqs=(1,)),
+                ),
                 findings=(
                     ReviewFinding(
                         finding_id="f-1",
@@ -425,6 +431,8 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(history["drafts"][0]["content"]["product_name"], "会议室预约")
         self.assertEqual([r["verdict"] for r in history["reviews"]], ["revise"])
         self.assertEqual(history["reviews"][0]["findings"][0]["finding_id"], "f-1")
+        self.assertEqual(history["reviews"][0]["verified_findings"][0]["finding_id"], "verified-1")
+        self.assertEqual(history["reviews"][0]["source_seqs"], [1])
 
         # 重启后历史仍可查看（读表而非内存）
         _, meta2 = self._build()[1].repo.load_state(sid)

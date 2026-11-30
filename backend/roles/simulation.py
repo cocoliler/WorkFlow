@@ -153,6 +153,17 @@ def _initial_working_draft(req):
 
 
 def _specialist(req):
+    if req.focus:
+        reference = next((message for message in req.messages if message.seq == req.focus_reference_seq), None)
+        if reference:
+            return dict(text=f"这条发言的主要内容是「{reference.text[:240]}」。可以先以这条为依据核对草稿。",
+                        basis="evidence", source_seqs=[reference.seq])
+        if req.draft_excerpt:
+            return dict(text=f"当前候选稿写明「{req.draft_excerpt[0]}」。进一步的细节需要核对完整稿。",
+                        basis="assumption", source_seqs=[])
+        goal = _goal(req)
+        return dict(text=f"当前设计围绕「{goal}」。现有材料还不足以确认问题中的具体细节。",
+                    basis="assumption", source_seqs=[])
     goal = _goal(req)
     message = _latest(req, {"user", "critic", "reviewer"})
     text, basis = ADVICE[req.role].format(goal), "assumption"
@@ -402,6 +413,17 @@ def _review(req):
 
 class SimulationProvider:
     async def complete(self, request: RoleRequest, messages: list[dict]) -> Completion:
+        if request.directed:
+            reference = next((message for message in request.messages if message.seq == request.focus_reference_seq), None)
+            evidence = reference or next((message for message in request.messages if message.role == "user"), None)
+            if request.directed.options:
+                text = "模拟比较待验证的方案：" + "、".join(request.directed.options) + "。需要针对同一验收条件核对。"
+            elif evidence:
+                text = f"当前可核对的依据为「{evidence.text[:240]}」。其余细节需结合约束进一步验证。"
+            else:
+                text = "当前提供的资料不足以确定结论。"
+            return Completion(json.dumps({"text": text, "source_seqs": [evidence.seq] if evidence else []},
+                                         ensure_ascii=False), usage={"total_tokens": 0})
         if request.kind == "initial_outline":
             return Completion(json.dumps(_initial_working_draft(request), ensure_ascii=False), usage={"total_tokens": 0})
         handler = {"host": _host, "critic": _critic, "scribe": _scribe, "reviewer": _review}.get(request.role, _specialist)

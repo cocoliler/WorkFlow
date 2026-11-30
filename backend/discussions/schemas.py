@@ -14,6 +14,9 @@ from discussion_orchestration.models import InitialOutline
 
 ActionType = Literal[
     "request_analysis",
+    "cancel_directed",
+    "retry_directed",
+    "submit_directed_to_host",
     "pause",
     "resume",
     "cancel",
@@ -53,6 +56,26 @@ class PostMessageRequest(_Strict):
     expected_state_version: int = Field(ge=1)
 
 
+class UserInteraction(_Strict):
+    """Identity and session use the existing Idempotency-Key and URL."""
+
+    interaction_type: Literal["question", "directed_analysis", "requirement_change", "ask_agent",
+                              "focused_analysis", "compare_options", "request_second_opinion", "team_delegation"]
+    content: str = Field(min_length=1, max_length=8000)
+    target_role: str | None = Field(default=None, max_length=40)
+    target_topic_id: str | None = Field(default=None, min_length=1, max_length=200)
+    target_message_seq: int | None = Field(default=None, ge=1, strict=True)
+    target_draft_id: str | None = Field(default=None, min_length=1, max_length=200)
+    issue_id: str | None = Field(default=None, min_length=1, max_length=200)
+    draft_item_id: str | None = Field(default=None, min_length=1, max_length=200)
+    base_revision: int | None = Field(default=None, ge=1, strict=True)
+    options: list[str] = Field(default_factory=list, max_length=8)
+    expected_input_version: int = Field(ge=1, strict=True)
+    expected_state_version: int = Field(ge=1, strict=True)
+    change_scope: Literal["local", "global"] | None = None
+    actor_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+
 class ActionRequest(_Strict):
     type: ActionType
     expected_state_version: int = Field(ge=1)
@@ -83,6 +106,9 @@ class MessageView(_Strict):
     clarification_answers: list[ClarificationAnswerModel] = Field(default_factory=list)
     replaces_answer_seq: int | None = None
     substantive: bool = True
+    interaction_type: str | None = None
+    interaction_id: str | None = None
+    change_scope: Literal["local", "global"] | None = None
     basis: str | None = None
     verification: str | None = None
     agreements: list[str] = Field(default_factory=list)
@@ -233,6 +259,20 @@ class InitialDraftView(_Strict):
     quality_gate_result: dict[str, Any] | None = None
     discussion_seq: int | None = None
     working_changes: dict[str, Any] | None = None
+    professional_reviewed: bool = False
+    formal_review: Literal["pending", "pass", "revise", "needs_input"] | None = None
+
+
+class WorkingDraftHistoryItem(_Strict):
+    draft_id: str
+    input_version: int
+    revision: int
+    product_name: str
+    current: bool
+
+
+class WorkingDraftHistory(_Strict):
+    items: list[WorkingDraftHistoryItem]
 
 
 class DraftMilestone(_Strict):
@@ -246,7 +286,9 @@ class DraftMilestone(_Strict):
 
 class DraftMetricAttempt(_Strict):
     id: int
+    session_id: str
     logical_task_id: str
+    role: str
     task_kind: str
     attempt_no: int
     input_version: int
@@ -257,6 +299,15 @@ class DraftMetricAttempt(_Strict):
     prompt_tokens: int | None
     completion_tokens: int | None
     total_tokens: int | None
+    prompt_cache_hit_tokens: int | None = None
+    prompt_cache_miss_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    mode: Literal["simulation", "real"] | None = None
+    model: str | None = None
+    price_version: str | None = None
+    estimated_cost_usd: str | None = None
+    prompt: dict[str, Any] | None = None
+    prompt_estimate_delta: int | None = None
     error_code: str | None = None
     diagnostic: str | None = None
 
@@ -272,6 +323,7 @@ class DraftMetricsView(_Strict):
     milestones: list[DraftMilestone]
     attempts: list[DraftMetricAttempt]
     initial_clarifications: list[InitialClarificationMetric] = Field(default_factory=list)
+    cost_usage: dict[str, Any] = Field(default_factory=dict)
 
 
 class SessionView(_Strict):
@@ -292,10 +344,13 @@ class SessionView(_Strict):
     superseded_answer_seqs: list[int] = Field(default_factory=list)
     participants: list[ParticipantView] = Field(default_factory=list)
     pending_tasks: list[dict[str, Any]] = Field(default_factory=list)
+    directed_tasks: list[dict[str, Any]] = Field(default_factory=list)
+    directed_roles: list[dict[str, str]] = Field(default_factory=list)
     agent_mode: str = "simulation"
     usage: SessionUsage = Field(default_factory=SessionUsage)
     active_draft: DraftDetail | None = None
     initial_draft: InitialDraftView | None = None
+    has_working_draft_history: bool = False
     scorecard: ScorecardView | None = None
     drafts: list[DraftHistoryItem] = Field(default_factory=list)
     reviews: list[ReviewSummary] = Field(default_factory=list)

@@ -48,6 +48,7 @@ from .models import (
     SpeakerOutput,
     SpeakerTask,
 )
+from .review_validation import finding_key, review_problem
 from .scoring import normalize_weights, rank_options
 from .scoring import validate as scorecard_problem
 from .state_machine import assert_transition, can_pause, can_resume, is_terminal
@@ -98,6 +99,8 @@ class DiscussionEngine:
         substantive: bool = True,
         clarification_answers: tuple[ClarificationAnswer, ...] = (),
         replaces_answer_seq: int | None = None,
+        interaction_id: str | None = None,
+        change_scope: str | None = None,
     ) -> Decision:
         """记录用户输入。实质补充升级输入版本并作废在途结果。"""
 
@@ -134,6 +137,9 @@ class DiscussionEngine:
             clarification_answers=clarification_answers,
             replaces_answer_seq=replaces_answer_seq,
             substantive=substantive,
+            interaction_type="requirement_change" if interaction_id else None,
+            interaction_id=interaction_id,
+            change_scope=change_scope,
         )
         if not substantive:
             return self._result(
@@ -175,6 +181,7 @@ class DiscussionEngine:
         return self._result(
             session,
             ReasonCode.OK,
+            message="需求已更新。在途任务已失效，主持人将按新需求重建讨论快照。" if interaction_id else "",
             detail={
                 "input_version": session.input_version,
                 "substantive": True,
@@ -520,13 +527,18 @@ class DiscussionEngine:
 
     # ------------------------------------------------------------ 角色结果
     def request_analysis(self, session: DiscussionSession, role: Role, focus: str,
-                         reply_to_seq: int | None = None) -> Decision:
+                         reply_to_seq: int | None = None, *, topic_id: str | None = None,
+                         draft_id: str | None = None, interaction_id: str | None = None,
+                         question: bool = False) -> Decision:
         available = session.status == SessionStatus.AWAITING_CONFIRMATION or (
             session.status == SessionStatus.DISCUSSING and session.waiting_for == WaitingFor.HOST_DECISION)
-        if not available or session.tasks:
-            return self._reject(session, ReasonCode.INVALID_STATUS, "请在本轮任务完成后指定专业分析")
-        if role not in NAMABLE_ROLES or not focus.strip():
-            return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "请指定专业角色和分析问题")
+        active_question_window = question and session.status == SessionStatus.DISCUSSING and (
+            session.waiting_for == WaitingFor.ROLE_RESULTS and
+            session.phase in {Phase.STATEMENTS, Phase.CHALLENGE, Phase.RESPONSES})
+        if not (available or active_question_window) or (
+            any(task.focus_seq is not None for task in session.tasks.values()) if question else bool(session.tasks)
+        ):
+            return self._reject(session, ReasonCode.INVALID_STATUS, "当前阶段暂不能提交提问或分析，请等待正在处理的任务完成")
         item = session.current_item()
         if item is None or session.phase is None or session.round_kind is None:
             return self._reject(session, ReasonCode.INVALID_TOPIC, "当前没有可分析的议题")
@@ -534,11 +546,26 @@ class DiscussionEngine:
         if problem:
             return self._reject(session, problem[0], problem[1])
         reference = next((entry for entry in session.messages if entry.seq == reply_to_seq), None)
-        if reference and session.agenda:
-            item = next((candidate for candidate in session.agenda.items if candidate.topic_id == reference.topic_id), item)
+        requested_topic = topic_id or (reference.topic_id if reference else None)
+        if requested_topic:
+            selected = next((candidate for candidate in session.agenda.items if candidate.topic_id == requested_topic), None)
+            if topic_id and (selected is None or (reference and reference.topic_id not in (None, topic_id))):
+                return self._reject(session, ReasonCode.INVALID_TOPIC, "指定议题无效或与引用消息不一致")
+            item = selected or item
+        if question:
+            role = reference.role if reference and reference.role in NAMABLE_ROLES else Role.PRODUCT
+        if role not in NAMABLE_ROLES or not focus.strip():
+            return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "请指定专业角色和分析问题")
+        frozen = session.current_draft
+        working_id = self._working_draft_id(session)
+        if draft_id and draft_id not in {working_id, frozen.draft_id if frozen else None}:
+            return self._reject(session, ReasonCode.STALE_DRAFT, "请基于当前有效的草稿提问或分析")
+        interaction_type = "question" if question else "directed_analysis"
         message = self._append(session, Role.USER, MessageKind.USER_INPUT, focus.strip(),
-                               topic_id=item.topic_id, reply_to_seq=reply_to_seq, substantive=False)
+                               topic_id=item.topic_id, reply_to_seq=reply_to_seq, substantive=False,
+                               interaction_type=interaction_type, interaction_id=interaction_id)
         sources = set(self._context_seqs(session))
+        sources.add(message.seq)
         if reply_to_seq is not None:
             sources.add(reply_to_seq)
         task = SpeakerTask(
@@ -547,7 +574,8 @@ class DiscussionEngine:
             round_kind=session.round_kind, round_no=session.round_no, topic_id=item.topic_id,
             snapshot_ref=session.snapshot_ref, input_version=session.input_version,
             message_seqs=tuple(sorted(sources)), focus_seq=message.seq,
-            working_draft_id=self._working_draft_id(session),
+            working_draft_id=working_id,
+            focus_draft_id=draft_id or (frozen.draft_id if frozen else working_id),
         )
         session.tasks[task.task_id] = task
         session.dispatch_units += 1
@@ -576,7 +604,8 @@ class DiscussionEngine:
         focused = task.focus_seq is not None
         if focused:
             valid_status = session.status == SessionStatus.AWAITING_CONFIRMATION or (
-                session.status == SessionStatus.DISCUSSING and session.waiting_for == WaitingFor.HOST_DECISION)
+                session.status == SessionStatus.DISCUSSING and session.waiting_for in {
+                    WaitingFor.HOST_DECISION, WaitingFor.ROLE_RESULTS})
         else:
             valid_status = session.status == SessionStatus.DISCUSSING and session.waiting_for == WaitingFor.ROLE_RESULTS
         if not valid_status:
@@ -619,6 +648,7 @@ class DiscussionEngine:
             return self._advance_or_wait(session, task.phase)
 
         text = f"不适用：{output.not_applicable}" if output.not_applicable else output.text
+        focus = next((message for message in session.messages if message.seq == task.focus_seq), None) if focused else None
         seq = self._append(
             session,
             output.role,
@@ -632,11 +662,15 @@ class DiscussionEngine:
             or tuple(issue.issue_id for issue in output.raised_issues),
             task_id=task.task_id,
             substantive=not focused,
+            interaction_type=focus.interaction_type if focus else None,
+            interaction_id=focus.interaction_id if focus else None,
             plain_summary=output.plain_summary,
             output=output,
         ).seq
         session.tasks.pop(task.task_id, None)
         if focused:
+            if session.waiting_for == WaitingFor.ROLE_RESULTS:
+                return replace(self._advance_or_wait(session, task.phase), seq=seq)
             return self._result(session, ReasonCode.OK, seq=seq)
         session.round_results[task.task_id] = output
         self._bookkeep(session, task, output, seq)
@@ -688,7 +722,7 @@ class DiscussionEngine:
     def submit_review(self, session: DiscussionSession, review: ReviewResult) -> Decision:
         """评审结论绑定草稿版本与输入版本。"""
 
-        if session.status != SessionStatus.REVIEWING:
+        if session.status != SessionStatus.REVIEWING or session.waiting_for != WaitingFor.REVIEW:
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前阶段不接受评审结论")
         draft = session.current_draft
         if draft is None or review.draft_id != draft.draft_id:
@@ -699,57 +733,10 @@ class DiscussionEngine:
             return self._reject(
                 session, ReasonCode.STALE_INPUT_VERSION, "评审针对的输入版本已过期"
             )
-        if any(existing.review_id == review.review_id for existing in session.reviews):
-            return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "评审 ID 重复")
-        for finding in (*review.findings, *review.verified_findings):
-            problem = citation_problem(session, finding.source_seqs, None)
-            if problem:
-                return self._reject(session, *problem)
-
-        pending_verification = {
-            issue.issue_id for issue in session.issues.values()
-            if issue.input_version == session.input_version and issue.status == IssueStatus.ANSWERED
-            and issue.response is not None and issue.severity == Severity.BLOCKING
-        }
-        verified = {
-            finding.issue_id or finding.finding_id for finding in review.verified_findings
-            if finding.source_seqs and finding.summary.strip()
-        }
-        reported = {finding.issue_id or finding.finding_id for finding in review.findings}
-        if (pending_verification - (verified | reported)) or (verified & reported):
-            return self._reject(
-                session, ReasonCode.REVIEW_PASS_WITH_BLOCKING,
-                "评审必须逐条复核待验证的阻断问题，明确通过或保留为未解决",
-            )
-
-        if review.verdict == Verdict.PASS:
-            blocking_findings = [
-                finding for finding in review.findings if finding.severity == Severity.BLOCKING
-            ]
-            if blocking_findings or blocking_issue_ids(session):
-                return self._reject(
-                    session,
-                    ReasonCode.REVIEW_PASS_WITH_BLOCKING,
-                    "仍有关键问题未关闭，不能给出通过结论",
-                    detail={"blocking_findings": [f.finding_id for f in blocking_findings]},
-                )
-            self._record_review(session, review)
-            draft.review_id = review.review_id
-            self._append(
-                session,
-                Role.REVIEWER,
-                MessageKind.REVIEW,
-                self._review_text(review, draft),
-                plain_summary=review.plain_summary,
-                item_refs=tuple(f.target_item for f in review.findings),
-            )
-            self._transition(session, SessionStatus.AWAITING_CONFIRMATION)
-            session.waiting_for = WaitingFor.USER_INPUT
-            return self._result(
-                session,
-                ReasonCode.OK,
-                detail={"verdict": "pass", "draft_id": draft.draft_id},
-            )
+        if draft.working_schema_version is not None:
+            return self._reject(session, ReasonCode.STALE_DRAFT, "工作草稿须形成冻结候选稿后才能独立评审")
+        if problem := review_problem(session, draft, review):
+            return self._reject(session, *problem)
 
         stalled = review.verdict == Verdict.REVISE and self._revision_stalled(session, draft, review)
         limit_reached = (
@@ -757,16 +744,9 @@ class DiscussionEngine:
             and session.max_revision_rounds is not None
             and session.revision_rounds >= session.max_revision_rounds
         )
-        if review.verdict == Verdict.NEEDS_INPUT or stalled or limit_reached:
-            self._record_review(session, review)
-            self._append(
-                session,
-                Role.REVIEWER,
-                MessageKind.REVIEW,
-                self._review_text(review, draft),
-                plain_summary=review.plain_summary,
-                item_refs=tuple(f.target_item for f in review.findings),
-            )
+        needs_input = review.verdict == Verdict.NEEDS_INPUT or stalled or limit_reached
+        self._publish_review(session, draft, review)
+        if needs_input:
             self._transition(session, SessionStatus.CLARIFYING)
             session.waiting_for = WaitingFor.USER_INPUT
             session.round_kind = None
@@ -801,37 +781,25 @@ class DiscussionEngine:
                 )
             return self._result(session, ReasonCode.AWAITING_USER_INPUT, detail=detail)
 
-        if not review.findings or any(finding.responsible_role not in session.review_roles() for finding in review.findings):
-            return self._reject(
-                session,
-                ReasonCode.REVISE_WITHOUT_RESPONSIBLE_ROLE,
-                "退回修订必须为每个问题指定负责角色",
-            )
-
-        self._record_review(session, review)
-        draft.review_id = review.review_id
-        self._append(
-            session,
-            Role.REVIEWER,
-            MessageKind.REVIEW,
-            self._review_text(review, draft),
-            plain_summary=review.plain_summary,
-            item_refs=tuple(f.target_item for f in review.findings),
-        )
         self._transition(session, SessionStatus.AWAITING_CONFIRMATION)
         session.waiting_for = WaitingFor.USER_INPUT
-        return self._result(session, ReasonCode.OK, detail={"verdict": "revise", "draft_id": draft.draft_id})
+        return self._result(session, ReasonCode.OK, detail={"verdict": review.verdict.value, "draft_id": draft.draft_id})
 
-    @staticmethod
-    def _record_review(session: DiscussionSession, review: ReviewResult) -> None:
+    def _publish_review(self, session: DiscussionSession, draft: DraftRevision, review: ReviewResult) -> None:
+        findings = (*review.findings, *review.verified_findings)
+        message = self._append(
+            session, Role.REVIEWER, MessageKind.REVIEW, self._review_text(review, draft),
+            plain_summary=review.plain_summary,
+            source_seqs=tuple(dict.fromkeys((*review.source_seqs, *(seq for item in findings for seq in item.source_seqs)))),
+            item_refs=tuple(dict.fromkeys(item.target_item for item in findings)),
+        )
         session.reviews.append(review)
+        draft.review_id = review.review_id
         for finding in review.verified_findings:
-            if not finding.source_seqs or not finding.summary.strip():
-                continue
-            issue = session.issues.get(finding.issue_id or finding.finding_id)
+            issue = session.issues.get(finding_key(finding))
             if issue and issue.input_version == session.input_version and issue.status == IssueStatus.ANSWERED:
                 issue.status = IssueStatus.CLOSED
-                issue.closed_by_seq = session.next_seq()
+                issue.closed_by_seq = message.seq
 
     def confirm(
         self, session: DiscussionSession, *, draft_id: str, input_version: int
@@ -949,9 +917,13 @@ class DiscussionEngine:
         if task is None:
             return self._reject(session, ReasonCode.UNKNOWN_TASK, f"未知任务 {task_id}")
         if task.focus_seq is not None:
+            if session.status == SessionStatus.PAUSED:
+                return self._reject(session, ReasonCode.INVALID_STATUS, "请先恢复讨论，再取消问答或分析")
             session.tasks.pop(task_id)
-            self._append(session, Role.USER, MessageKind.DECISION, "已取消本次指定分析",
+            self._append(session, Role.USER, MessageKind.DECISION, "已取消本次问答或分析",
                          topic_id=task.topic_id, reply_to_seq=task.focus_seq, substantive=False)
+            if session.status == SessionStatus.DISCUSSING and session.waiting_for == WaitingFor.ROLE_RESULTS:
+                return self._advance_or_wait(session, task.phase)
             return self._result(session, ReasonCode.OK, detail={"task_id": task_id})
         self._pause(session, reason or "角色任务失败，讨论暂停")
         return self._result(session, ReasonCode.OK, detail={"task_id": task_id})
@@ -1104,7 +1076,7 @@ class DiscussionEngine:
             if message.kind == MessageKind.AGENDA
             and message.input_version == session.input_version
         }
-        return tuple(sorted(seqs))
+        return tuple(message.seq for message in session.messages if message.seq in seqs and message.substantive)
 
     def _advance_or_wait(self, session: DiscussionSession, phase: Phase) -> Decision:
         pending = [task for task in session.tasks.values() if task.phase == phase]
@@ -1661,11 +1633,11 @@ class DiscussionEngine:
         if topic_id is None and session.agenda is not None:
             topic_id = session.agenda.items[0].topic_id
         grouped: dict[Role, list[str]] = {}
-        for index, finding in enumerate(review.findings, start=1):
+        for finding in responsible:
             role = finding.responsible_role
             if role is None or role not in NAMABLE_ROLES:
                 continue
-            issue_id = finding.issue_id or f"{review.review_id}-F{index}"
+            issue_id = finding_key(finding)
             existing = session.issues.get(issue_id)
             if existing is None:
                 session.issues[issue_id] = Issue(
@@ -1677,6 +1649,7 @@ class DiscussionEngine:
                     source_seqs=finding.source_seqs,
                     assignee=role,
                     input_version=session.input_version,
+                    closure_condition=finding.close_condition,
                 )
             else:
                 existing.summary = finding.summary
@@ -1689,6 +1662,7 @@ class DiscussionEngine:
                 existing.response = None
                 existing.response_seq = None
                 existing.input_version = session.input_version
+                existing.closure_condition = finding.close_condition
             grouped.setdefault(role, []).append(issue_id)
         return {role: tuple(ids) for role, ids in grouped.items()}
 
@@ -1737,6 +1711,9 @@ class DiscussionEngine:
         clarification_answers: tuple[ClarificationAnswer, ...] = (),
         replaces_answer_seq: int | None = None,
         substantive: bool = True,
+        interaction_type: str | None = None,
+        interaction_id: str | None = None,
+        change_scope: str | None = None,
         plain_summary: str | None = None,
         output: SpeakerOutput | None = None,
     ) -> Message:
@@ -1757,6 +1734,9 @@ class DiscussionEngine:
             clarification_answers=clarification_answers,
             replaces_answer_seq=replaces_answer_seq,
             substantive=substantive,
+            interaction_type=interaction_type,
+            interaction_id=interaction_id,
+            change_scope=change_scope,
             plain_summary=plain_summary,
             **({key: getattr(output, key) for key in (
                 "basis", "verification", "agreements", "alternatives", "disagreements", "assumptions", "risks",

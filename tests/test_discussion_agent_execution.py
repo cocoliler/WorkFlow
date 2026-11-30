@@ -150,8 +150,8 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(client.get(path).json()["waiting_for"], "user_input")
                 self.assertEqual(len(prompts), 3)
                 for prompt in prompts[1:]:
-                    self.assertEqual(prompt[-1], prompts[0][-1])
-                    self.assertEqual(json.loads(prompt[1]["content"]), {"previous_validation_error": diagnostic})
+                    self.assertEqual(prompt[:2], prompts[0])
+                    self.assertEqual(json.loads(prompt[-1]["content"]), {"previous_validation_error": diagnostic})
                 attempts = [r for r in service.repo.list_attempts(session_id) if r["task_kind"] == "integration"]
                 self.assertEqual([a["status"] for a in attempts], ["FAILED", "FAILED", "SUCCEEDED"])
 
@@ -501,9 +501,9 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             if request.kind == "agenda":
                 output["target_roles"] = ["architect"]
             elif request.kind == "statement":
-                output.update(disposition="objection", objections=[{
+                output.update(disposition="suggestion", objections=[{
                     "description": "预约冲突时需要明确用户反馈。", "owner_role": "designer",
-                    "severity": "blocking", "source_seqs": [source],
+                    "severity": "blocking", "source_seqs": [source], "user_decision_scope": "product_scope",
                     "verification": "当两个请求互斥时，第二个请求显示冲突提示。",
                 }])
             elif request.kind == "challenge":
@@ -1001,11 +1001,23 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             self.assertEqual(request.headers["Authorization"], "Bearer test-key")
             body = json.loads(request.content)
             self.assertEqual(body["model"], "deepseek-flash")
-            role_request = RoleRequest.model_validate_json(body["messages"][-1]["content"])
+            task = json.loads(body["messages"][1]["content"])
+            task.pop("_task_constraints", None)
+            role_request = RoleRequest.model_validate_json(json.dumps(task))
             calls.append(role_request.role)
             output = await SimulationProvider().complete(role_request, body["messages"])
             content = output.content
-            if role_request.role == "reviewer" and calls.count("reviewer") == 1:
+            if role_request.directed:
+                self.assertEqual(role_request.directed.kind, "ask_agent")
+                self.assertEqual(body["max_tokens"], 768)
+                content = json.dumps({"text": "专项模型答复来自模拟 HTTP 传输。", "source_seqs": [1]})
+            elif role_request.focus:
+                self.assertEqual(role_request.focus, "候选稿对预约范围有什么约束？")
+                self.assertEqual(role_request.focus_reference_seq, 1)
+                self.assertTrue(role_request.draft_excerpt)
+                content = json.dumps({"text": "当前候选稿覆盖会议室预约，原需求没有授权外部访客使用。",
+                                      "source_seqs": [1], "basis": "evidence"})
+            elif role_request.role == "reviewer" and calls.count("reviewer") == 1:
                 invalid = json.loads(content)
                 invalid["draft_id"] = "different-draft"
                 content = json.dumps(invalid)
@@ -1016,12 +1028,15 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 revised["findings"][0].update(target_item="unknown", severity="advisory", closure_condition="Rewritten by the model")
                 content = json.dumps(revised)
             return httpx.Response(200, json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}],
-                                            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}})
+                                            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10,
+                                                      "prompt_cache_hit_tokens": 2, "prompt_cache_miss_tokens": 5}})
 
         def provider(**kwargs):
             return DeepSeekProvider(**kwargs, transport=httpx.MockTransport(model))
 
-        env = {"DISCUSSION_AGENT_MODE": "real", "DEEPSEEK_API_KEY": "test-key", "DISCUSSION_MODEL": "deepseek-flash"}
+        env = {"DISCUSSION_AGENT_MODE": "real", "DEEPSEEK_API_KEY": "test-key", "DISCUSSION_MODEL": "deepseek-flash",
+               "DISCUSSION_PRICE_BOOK_JSON": json.dumps({"version": "test-price",
+                   "models": {"deepseek-flash": {"cache_hit": 1, "cache_miss": 2, "output": 3}}})}
         with TemporaryDirectory() as directory, patch.dict(os.environ, env), \
                 patch("backend.discussions.agent_execution.DeepSeekProvider", provider):
             service = build_service(Path(directory) / "discussion.sqlite3")
@@ -1042,12 +1057,41 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 })
                 self.assertEqual(stale.status_code, 409, stale.text)
                 self.assertEqual(client.get(path).json()["state_version"], initial["state_version"])
+                question = client.post(f"{path}/interactions", headers=headers(), json={
+                    "interaction_type": "question", "content": "候选稿对预约范围有什么约束？",
+                    "target_message_seq": 1, "target_draft_id": initial["active_draft"]["draft_id"],
+                    "expected_input_version": initial["input_version"], "expected_state_version": initial["state_version"],
+                })
+                question.raise_for_status()
+                answer = client.get(f"{path}/messages").json()["items"][-1]
+                self.assertEqual(answer["interaction_type"], "question")
+                self.assertIn("没有授权外部访客使用", answer["text"])
+                current = client.get(path).json()
+                self.assertEqual(current["input_version"], initial["input_version"])
+                direct = client.post(f"{path}/interactions", headers=headers(), json={
+                    "interaction_type": "ask_agent", "content": "基于候选稿说明预约边界",
+                    "target_role": "architect", "target_message_seq": 1,
+                    "expected_input_version": current["input_version"], "expected_state_version": current["state_version"],
+                })
+                direct.raise_for_status()
+                self.assertEqual(client.get(path).json()["directed_tasks"][0]["execution_status"], "COMPLETED")
+                self.assertIn("专项模型答复", client.get(f"{path}/messages").json()["items"][-1]["text"])
                 state = self.advance_reviewed_revisions(client, path)
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
                 self.assertEqual([review["verdict"] for review in state["reviews"]], ["revise", "pass"])
                 self.assertEqual(calls.count("reviewer"), 3)
                 self.assertGreater(calls.count("critic"), 1)
                 self.assertTrue(all(attempt["usage"]["total_tokens"] == 10 for attempt in service.repo.list_attempts(state["id"])))
+                metrics = client.get(f"{path}/draft-metrics").json()
+                total = metrics["cost_usage"]["total"]
+                self.assertEqual(total["real_calls"], len(calls))
+                self.assertEqual(total["priced_calls"], len(calls))
+                self.assertEqual(metrics["cost_usage"]["by_task"]["ask_agent"]["real_calls"], 1)
+                self.assertEqual(total["invalid_output_calls"], 1)
+                self.assertEqual(total["estimated_failed_cost_usd"], "0.000021")
+                self.assertEqual(total["estimated_retry_cost_usd"], "0.000021")
+                self.assertTrue(all(item["price_version"] == "test-price" for item in metrics["attempts"]))
+                self.assertNotIn("test-key", json.dumps(metrics))
                 confirmation = client.post(f"{path}/confirm", headers=headers(), json={
                     "draft_id": state["active_draft"]["draft_id"], "input_version": state["input_version"],
                     "expected_state_version": state["state_version"],

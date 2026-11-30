@@ -29,6 +29,15 @@ def provider(handler):
 
 
 class DeepSeekTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reports_explicit_cache_and_reasoning_usage_on_success_and_http_failure(self):
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "prompt_cache_hit_tokens": 4,
+                 "prompt_cache_miss_tokens": 6, "completion_tokens_details": {"reasoning_tokens": 2}}
+        expected = {**{key: value for key, value in usage.items() if key != "completion_tokens_details"}, "reasoning_tokens": 2}
+        completed = await provider(lambda _: httpx.Response(200, json=reply(usage=usage))).complete({}, MESSAGES)
+        self.assertEqual(completed.usage, expected)
+        with self.assertRaises(ProviderError) as error:
+            await provider(lambda _: httpx.Response(429, json={"usage": usage})).complete({}, MESSAGES)
+        self.assertEqual((error.exception.code, error.exception.usage), ("rate_limit", expected))
     async def test_initial_outline_applies_policy_token_budget(self):
         def respond(request):
             self.assertEqual(json.loads(request.content)["max_tokens"], 180)

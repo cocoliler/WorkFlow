@@ -44,9 +44,11 @@ from .schemas import (
     InitialDraftView,
     DecisionEnvelope,
     IssueDetail,
+    WorkingDraftHistory,
     MessagePage,
     PostMessageRequest,
     SessionView,
+    UserInteraction,
 )
 
 #: 约束：单个请求最大 1 MiB
@@ -231,6 +233,10 @@ def create_router(
     def get_draft(session_id: str, draft_id: str, service: DiscussionService = service_dep) -> Any:
         return service.draft(_uuid(session_id, "session_id"), draft_id)
 
+    @router.get("/discussions/{session_id}/working-drafts", response_model=WorkingDraftHistory)
+    def get_working_draft_history(session_id: str, service: DiscussionService = service_dep) -> Any:
+        return service.working_draft_history(_uuid(session_id, "session_id"))
+
     @router.get("/discussions/{session_id}/working-drafts/{draft_id}", response_model=InitialDraftView)
     def get_working_draft(session_id: str, draft_id: str, service: DiscussionService = service_dep) -> Any:
         return service.working_draft(_uuid(session_id, "session_id"), draft_id)
@@ -291,8 +297,10 @@ def create_router(
         async def events():
             marker = initial_marker
             yield "event: change\ndata: {}\n\n"
-            for tick in range(1, 31):
-                await asyncio.sleep(1)
+            for tick in range(1, 34):
+                # A newly opened workbench can receive a persisted outline before its message history.
+                # Use a brief faster window and keep the steady-state polling rate unchanged.
+                await asyncio.sleep(0.25 if tick <= 4 else 1)
                 if await request.is_disconnected():
                     return
                 try:
@@ -344,6 +352,25 @@ def create_router(
             background_tasks.add_task(agents.run, service, sid)
         return JSONResponse(payload, status_code=status)
 
+    @router.post("/discussions/{session_id}/interactions", response_model=DecisionEnvelope,
+                 operation_id="postDiscussionInteraction")
+    def post_interaction(
+        session_id: str,
+        body: UserInteraction,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid = _uuid(session_id, "session_id")
+        status, payload = service.interact(
+            sid, body, key=_require_key(idempotency_key), request_hash=_canonical_hash(body),
+            scope=f"POST /api/v1/discussions/{sid}/interactions", request_id=_request_id(request),
+        )
+        if agents is not None and payload["decision"]["ok"]:
+            background_tasks.add_task(agents.run, service, sid)
+        return JSONResponse(payload, status_code=status)
+
     @router.post(
         "/discussions/{session_id}/actions",
         response_model=DecisionEnvelope,
@@ -370,7 +397,7 @@ def create_router(
             request_id=_request_id(request),
         )
         if agents is not None and payload["decision"]["ok"] and body.type in {"run_agents", "submit_agenda", "submit_output", "submit_review", "propose",
-                                                      "require_changes", "resume", "request_analysis", "abandon_task"}:
+                                                      "require_changes", "resume", "request_analysis", "abandon_task", "retry_directed"}:
             background_tasks.add_task(agents.run, service, sid)
         return JSONResponse(payload, status_code=status)
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { discussionArtifact, timelineEntries, visibleMessages } from '../src/discussionTimeline.ts';
+import { discussionArtifact, timelineEntries, visibleMessages, workingDraftStatus } from '../src/discussionTimeline.ts';
 
 const message = (seq, role, kind, text = '', round_no = 1) => ({ seq, role, kind, text, round_no });
 
@@ -35,6 +35,33 @@ test('compact mode shows specialist findings and requested analysis', () => {
     { ...message(3, 'designer', 'statement'), task_id: 's:analysis:9' },
   ];
   assert.deepEqual(visibleMessages(messages, 'compact', null).map(({ seq }) => seq), [2, 3]);
+});
+
+test('compact mode preserves the Host agenda that anchors the working draft', () => {
+  const agenda = message(2, 'host', 'agenda', '已生成工作草稿', 0);
+  assert.deepEqual(visibleMessages([agenda, message(3, 'product', 'statement')], 'compact', null), [agenda]);
+});
+
+test('working draft lifecycle is derived from backend task and session state', () => {
+  const starting = { status: 'clarifying', waiting_for: 'host_agenda', participants: [{ role: 'host', status: 'running' }] };
+  assert.equal(workingDraftStatus(starting), '正在生成');
+  assert.equal(workingDraftStatus({ ...starting, participants: [{ role: 'host', status: 'failed' }] }), '生成失败');
+  const draft = { initial_draft: { revision: 1 }, status: 'discussing', waiting_for: 'role_results', phase: 'statements' };
+  assert.equal(workingDraftStatus({ ...draft, participants: [] }), '专业审查中');
+  assert.equal(workingDraftStatus({ ...draft, participants: [{ role: 'architect', status: 'failed' }] }), '后续讨论有执行失败，草稿已保留');
+  assert.equal(workingDraftStatus({ ...draft, status: 'reviewing' }), '候选稿正接受独立评审');
+  assert.equal(workingDraftStatus({ ...draft, status: 'paused' }), '讨论已暂停');
+  assert.equal(workingDraftStatus({ ...draft, status: 'awaiting_confirmation', waiting_for: 'user_input' }), '等待用户确认');
+  assert.equal(workingDraftStatus({ ...draft, status: 'clarifying', waiting_for: 'user_input' }), '等待用户补充');
+});
+
+test('ordinary answers remain visible in compact mode without relying on a task ID pattern', () => {
+  const entries = [
+    { seq: 1, role: 'user', kind: 'user_input', substantive: false, interaction_type: 'question' },
+    { seq: 2, role: 'architect', kind: 'statement', substantive: false, interaction_type: 'question', reply_to_seq: 1 },
+    { seq: 3, role: 'architect', kind: 'statement' },
+  ];
+  assert.deepEqual(visibleMessages(entries, 'compact', null).map((message) => message.seq), [1, 2]);
 });
 
 test('a pending draft stays separate from a signed artifact', () => {

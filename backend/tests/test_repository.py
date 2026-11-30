@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from discussions import codec  # noqa: E402
-from discussions.repository import DiscussionRepository, NotFound, VersionConflict  # noqa: E402
+from discussions.repository import DiscussionRepository, NotFound, ReviewIdentityConflict, VersionConflict  # noqa: E402
 
 
 class Status(str, Enum):
@@ -280,6 +280,8 @@ class RepositoryTest(unittest.TestCase):
             review_id="r-1", session_id="s-1", draft_id="d-2", input_version=1,
             verdict="pass", findings=[],
         )
+        with self.assertRaises(ReviewIdentityConflict):
+            self.repo.save_review(review_id="r-1", session_id="s-1", draft_id="d-1", input_version=1, verdict="revise")
         handoff = self.repo.record_handoff(
             session_id="s-1",
             draft_id="d-2",
@@ -297,6 +299,8 @@ class RepositoryTest(unittest.TestCase):
         history = self.repo.history("s-1")
         self.assertEqual([d["id"] for d in history["drafts"]], ["d-1", "d-2"])
         self.assertEqual([d["is_current"] for d in history["drafts"]], [0, 1])
+        self.assertEqual(history["reviews"][0]["verdict"], "pass")
+        self.assertEqual(history["reviews"][0]["draft_id"], "d-2")
         self.assertEqual(history["handoff"]["review_id"], "r-1")
 
         self.repo.mark_handoff_delivered("s-1", "spec-1")

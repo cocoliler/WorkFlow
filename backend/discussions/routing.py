@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 
-from discussion_orchestration.enums import DivergenceKind, IssueStatus, Role
+from discussion_orchestration.enums import DivergenceKind, IssueStatus, MessageKind, Role
 from discussion_orchestration.validation import has_new_user_evidence, issue_fingerprint, normalize_issue_text
 
 
@@ -14,6 +14,17 @@ CAPABILITIES = {
     Role.RESEARCH: ("访谈", "用户样本", "样本量", "interview", "sample"),
     Role.BUSINESS: ("市场", "竞品", "定价", "pricing", "market"),
 }
+
+
+def directed_role(eligible, text, issue=None, reference=None):
+    if issue and issue.assignee in eligible:
+        return issue.assignee
+    if reference and reference.role in eligible:
+        return reference.role
+    context = f"{text} {issue.summary if issue else ''}".casefold()
+    return max(eligible, key=lambda role: (
+        sum(tag in context for tag in CAPABILITIES.get(role, ())), role == Role.PRODUCT, role.value,
+    ))
 
 
 def fact_routes(issues, scope, messages, *, active):
@@ -51,26 +62,28 @@ def _response_signature(response):
 
 def stalled_facts(session, issues):
     """Two matching completed responses without a changed treatment or independent new evidence."""
-    history = defaultdict(list)
-    for issue in session.issues.values():
-        if (issue.input_version == session.input_version and issue.kind == DivergenceKind.FACT
-                and issue.status in (IssueStatus.ANSWERED, IssueStatus.CLOSED) and issue.response):
-            history[issue_fingerprint(issue)].append(issue)
     messages = {message.seq: message for message in session.messages}
+    history = defaultdict(lambda: defaultdict(list))
+    for issue in session.issues.values():
+        message = messages.get(issue.response_seq)
+        if (issue.input_version == session.input_version and issue.kind == DivergenceKind.FACT
+                and issue.status in (IssueStatus.ANSWERED, IssueStatus.CLOSED) and issue.response
+                and message and message.kind == MessageKind.RESPONSE and message.input_version == session.input_version):
+            history[issue_fingerprint(issue)][message.seq].append(issue)
     stalled = []
     for issue in issues:
         if issue.kind != DivergenceKind.FACT or issue.needs_user:
             continue
-        previous = sorted(history[issue_fingerprint(issue)], key=lambda item: item.response_seq or 0)[-2:]
-        if len(previous) < 2:
+        previous = history.get(issue_fingerprint(issue), {})
+        sequences = sorted(previous)[-2:]
+        if len(sequences) < 2:
             continue
-        first, latest = previous
-        if _response_signature(first.response) != _response_signature(latest.response):
+        first, latest = (previous[seq] for seq in sequences)
+        if len({_response_signature(item.response) for item in (*first, *latest)}) != 1:
             continue
-        earlier_sources = set(first.source_seqs) | set(first.response.source_seqs)
-        later_sources = set(latest.source_seqs) | set(latest.response.source_seqs) | set(issue.source_seqs)
-        after = first.response_seq or 0
-        if has_new_user_evidence(messages, later_sources - earlier_sources, after):
+        earlier_sources = {seq for item in first for seq in (*item.source_seqs, *item.response.source_seqs)}
+        later_sources = {seq for item in latest for seq in (*item.source_seqs, *item.response.source_seqs)} | set(issue.source_seqs)
+        if has_new_user_evidence(messages, later_sources - earlier_sources, sequences[0]):
             continue
         stalled.append(issue)
     return stalled

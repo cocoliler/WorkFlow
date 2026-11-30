@@ -88,6 +88,10 @@ class HostWorkingDraftTests(unittest.TestCase):
         calls = [item for item in metrics["attempts"] if item["id"] <= boundary["attempt_high_water"]]
         self.assertEqual([item["task_kind"] for item in calls], ["initial_outline"])
         self.assertIsNone(calls[0]["prompt_tokens"])
+        self.assertEqual((calls[0]["session_id"], calls[0]["role"], calls[0]["mode"]), (sid, "host", "simulation"))
+        self.assertGreater(calls[0]["prompt"]["components"]["json_schema"]["bytes"], 0)
+        self.assertIsNone(calls[0]["estimated_cost_usd"])
+        self.assertIsNone(metrics["cost_usage"]["total"]["cache_hit_rate"])
         reread = build_service(self.db).working_draft(sid, draft["draft_id"])
         self.assertEqual(reread["working_draft"], body)
         self.assertEqual(self.client.get(f"{path}/drafts/{draft['draft_id']}").status_code, 404)
@@ -165,6 +169,8 @@ class HostWorkingDraftTests(unittest.TestCase):
         self.assertEqual(state["status"], "awaiting_confirmation", state)
         current = state["initial_draft"]
         self.assertEqual(current["revision"], 2)
+        self.assertTrue(current["professional_reviewed"])
+        self.assertIn(current["formal_review"], {"pass", "revise", "needs_input"})
         self.assertGreaterEqual(peak, 2)
         self.assertEqual(len(requests), 3)
         self.assertTrue(all(request.initial_outline is None and request.draft is None for request in requests.values()))
@@ -172,6 +178,10 @@ class HostWorkingDraftTests(unittest.TestCase):
         audit = current["working_changes"]
         old = build_service(self.db).working_draft(sid, audit["base_draft_id"])
         self.assertEqual(old["revision"], 1)
+        history = self.client.get(f"{path}/working-drafts").json()["items"]
+        self.assertTrue(state["has_working_draft_history"])
+        self.assertEqual([(item["revision"], item["current"]) for item in history], [(2, True), (1, False)])
+        self.assertIsNone(self.client.get(f"{path}/working-drafts/{old['draft_id']}").json()["formal_review"])
         self.assertEqual({request.working_review.draft_id for request in requests.values()}, {old["draft_id"]})
         self.assertEqual(requests["product"].working_review.topic_refs,
                          (old["working_draft"]["content"]["modules"][0]["id"], "flow", "boundary"))
@@ -370,7 +380,7 @@ class HostWorkingDraftTests(unittest.TestCase):
                     output = json.loads(result.content)
                     output["content"]["modules"][1]["depends_on"] = ["missing"]
                     return Completion(json.dumps(output), result.usage)
-                self.assertIn("reference.unknown_id", messages[1]["content"])
+                self.assertIn("reference.unknown_id", json.loads(messages[2]["content"])["previous_validation_error"])
             return result
 
         with patch.object(SimulationProvider, "complete", break_first_graph):

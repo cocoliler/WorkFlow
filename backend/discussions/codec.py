@@ -283,6 +283,7 @@ def dump_message_row(message: Any, session_id: str, created_at: str) -> tuple:
         json.dumps({
             key: value for key in (
                 "basis", "verification", "agreements", "alternatives", "disagreements", "assumptions", "risks", "plain_summary",
+                "interaction_type", "interaction_id", "change_scope",
             ) if (value := getattr(message, key, None))
         } | ({"substantive": False} if getattr(message, "substantive", True) is False else {}), ensure_ascii=False),
     )

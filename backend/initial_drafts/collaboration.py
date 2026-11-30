@@ -109,7 +109,7 @@ def pending_suggestions(draft, messages, topic_id, round_no=None):
     )
 
 
-def build_review(draft, role, refs, pending=(), *, for_candidate=False):
+def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit=False):
     index = target_index(draft.content, strict=False)
     refs = tuple(ref for ref in refs if ref in index)
     sections = ROLE_SECTIONS.get(role, ())
@@ -118,7 +118,7 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False):
         requested.update(index)
     for ref in refs:
         section, item = index[ref]
-        if section in sections or role in {"host", "critic", "scribe"}:
+        if explicit or section in sections or role in {"host", "critic", "scribe"}:
             requested.add(ref)
             if section == "modules":
                 requested.update((*item.depends_on, item.parent_id))
@@ -131,7 +131,8 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False):
         section, item = index[key]
         return DraftEntry(target_id=key, section=section, content=item.model_dump(mode="json"))
 
-    secondary = tuple(key for key, (section, _) in index.items() if section in sections and key not in requested)
+    secondary = () if explicit else tuple(
+        key for key, (section, _) in index.items() if section in sections and key not in requested)
     entries = tuple(entry(key) for key in index if key in requested)
     return WorkingDraftReview(
         draft_id=draft.draft_id, revision=draft.revision, product_name=draft.content.product_name, topic_refs=refs,

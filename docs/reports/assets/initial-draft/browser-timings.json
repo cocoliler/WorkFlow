@@ -1,0 +1,82 @@
+[
+  {
+    "scenario": "internal",
+    "workflow": "discussion_first",
+    "first_visible_ms": 885
+  },
+  {
+    "scenario": "internal",
+    "workflow": "draft_first",
+    "first_visible_ms": 757
+  },
+  {
+    "scenario": "campus",
+    "workflow": "discussion_first",
+    "first_visible_ms": 1037
+  },
+  {
+    "scenario": "campus",
+    "workflow": "draft_first",
+    "first_visible_ms": 737
+  },
+  {
+    "scenario": "approval",
+    "workflow": "discussion_first",
+    "first_visible_ms": 761
+  },
+  {
+    "scenario": "approval",
+    "workflow": "draft_first",
+    "first_visible_ms": 719
+  },
+  {
+    "scenario": "knowledge",
+    "workflow": "discussion_first",
+    "first_visible_ms": 863
+  },
+  {
+    "scenario": "knowledge",
+    "workflow": "draft_first",
+    "first_visible_ms": 729
+  },
+  {
+    "scenario": "enterprise",
+    "workflow": "discussion_first",
+    "first_visible_ms": 965
+  },
+  {
+    "scenario": "enterprise",
+    "workflow": "draft_first",
+    "first_visible_ms": 852
+  },
+  {
+    "scenario": "ambiguous",
+    "workflow": "discussion_first",
+    "first_visible_ms": 930
+  },
+  {
+    "scenario": "ambiguous",
+    "workflow": "draft_first",
+    "first_visible_ms": 1103
+  },
+  {
+    "scenario": "data",
+    "workflow": "discussion_first",
+    "first_visible_ms": 988
+  },
+  {
+    "scenario": "data",
+    "workflow": "draft_first",
+    "first_visible_ms": 885
+  },
+  {
+    "scenario": "revisions",
+    "workflow": "discussion_first",
+    "first_visible_ms": 887
+  },
+  {
+    "scenario": "revisions",
+    "workflow": "draft_first",
+    "first_visible_ms": 939
+  }
+]

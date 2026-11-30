@@ -52,7 +52,7 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
   const [historyError, setHistoryError] = useState(false);
   const readsActivity = expanded || mode !== 'compact';
   const current = session.participants.filter((person) => person.role !== 'user');
-  const roles = mode === 'compact' ? current.filter((person) => activeStates.has(person.status) || attentionStates.has(person.status)) : current;
+  const roles = current.filter((person) => activeStates.has(person.status) || attentionStates.has(person.status));
   const running = current.filter((person) => person.status === 'running').length;
   const failures = current.filter((person) => attentionStates.has(person.status)).length;
   const status = [
@@ -87,7 +87,6 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
   }, [before, session.id]);
 
   const next = older ? older.next_cursor : latest?.next_cursor;
-  const lastAttempt = latest?.items[0];
   return <section className="discussion-activity" aria-label="Agent 执行活动">
     <div className="activity-heading">
       <strong>执行活动</strong>
@@ -100,10 +99,6 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
         <strong data-activity-status={person.status}>{labels.status[person.status] ?? person.status}</strong>
       </button>
     </li>)}</ul>}
-    {mode === 'standard' && !expanded && !error && lastAttempt && <ul className="activity-preview" aria-label="最近一次执行">
-      <ToolCallRow event={{ type: 'ToolCall', attempt: lastAttempt }} labels={labels}
-        result={results.get(lastAttempt.logical_task_id)} locate={locate} />
-    </ul>}
     <details open={mode === 'detailed' || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>查看执行记录</summary>
       {error ? <p role="alert">{error} <button type="button" onClick={() => setRetry((value) => value + 1)}>重试</button></p>

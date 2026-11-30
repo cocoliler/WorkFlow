@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -19,9 +20,10 @@ from discussion_orchestration import (
     WaitingFor,
 )
 from discussion_orchestration.enums import NAMABLE_ROLES
+from discussion_orchestration.review_validation import answered_blockers, review_parent
 from spec_handoff.draft import DraftSpec
 
-from backend.roles.contracts import CandidateOption, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
+from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
 from backend.initial_drafts.contracts import HardConstraint, WorkingDraft
 from backend.initial_drafts.collaboration import agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, prepare_working_draft
@@ -31,7 +33,9 @@ from backend.initial_drafts.validation import EvidenceContext
 from backend.roles.provider import DeepSeekProvider
 from backend.roles.runner import RoleRunner
 from backend.roles.simulation import SimulationProvider
+from backend.roles.telemetry import PriceBook, PromptMeter
 from .codec import encode
+from . import directed
 from .errors import ApiError
 from .repository import LeaseLost, VersionConflict
 from .routing import fact_routes, stalled_facts
@@ -64,6 +68,12 @@ class AgentExecution:
         self.mode = os.environ.get("DISCUSSION_AGENT_MODE", "simulation").strip().lower()
         if self.mode not in ("simulation", "real", "off"):
             raise ValueError("DISCUSSION_AGENT_MODE must be simulation, real, or off")
+        self._prompt_meters: OrderedDict[str, PromptMeter] = OrderedDict()
+        try:
+            self.price_book = PriceBook(json.loads(os.getenv("DISCUSSION_PRICE_BOOK_JSON") or "{}"))
+        except ValueError:
+            logger.warning("Invalid DISCUSSION_PRICE_BOOK_JSON; cost estimates are unavailable")
+            self.price_book = PriceBook()
         self.initial_mode = os.environ.get("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first").strip().lower()
         if self.initial_mode not in ("draft_first", "discussion_first", "legacy_outline"):
             raise ValueError("unknown DISCUSSION_INITIAL_DRAFT_MODE")
@@ -137,23 +147,28 @@ class AgentExecution:
                 self._finish(service, job, owner, number, "FAILED", error={"code": "PROVIDER_CONFIG"})
             return
 
-        runner = RoleRunner(session_id, provider, mode=self.mode)
+        meter = self._prompt_meters.pop(session_id, None) or PromptMeter()
+        self._prompt_meters[session_id] = meter
+        if len(self._prompt_meters) > 2 * self.MAX_ACTIVE_SESSIONS:
+            self._prompt_meters.popitem(last=False)
+        runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
         while jobs:
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)
             # Keep each task and its retry in one batch. Recompute pending jobs from
             # committed state so rolling over cannot replay successful tasks.
             if runner.call_limit - runner.calls_used < runner.MAX_ATTEMPTS:
-                runner = RoleRunner(session_id, provider, mode=self.mode)
+                runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
             slots = (runner.call_limit - runner.calls_used) // runner.MAX_ATTEMPTS
             jobs = jobs[:min(slots, self.MAX_PARALLEL_ROLES)]
             starts = [self._start(service, job, owner) for job in jobs]
-            results = await asyncio.gather(*(runner.run(job.request, validation_diagnostic=diagnostic)
+            results = await asyncio.gather(*(runner.run(job.request, validation_diagnostic=diagnostic,
+                                                       **self._directed_run_options(service, job))
                                              for job, (_, diagnostic) in zip(jobs, starts)), return_exceptions=True)
             failed = False
             for job, (number, _), result in zip(jobs, starts, results):
                 if isinstance(result, BaseException):
                     self._finish(service, job, owner, number, "FAILED", error={"code": "AGENT_EXECUTION_FAILED"})
-                    failed = True
+                    failed |= job.request.directed is None
                     continue
                 applied = False
                 error = result.error
@@ -174,16 +189,17 @@ class AgentExecution:
                         failure["diagnostic"] = attempt.diagnostic
                     self._finish(service, job, owner, number + index, status, usage=attempt.usage,
                                  error=failure, elapsed_seconds=attempt.elapsed_seconds,
-                                 started_at=attempt.started_at, finished_at=attempt.finished_at)
+                                 started_at=attempt.started_at, finished_at=attempt.finished_at,
+                                 call_metrics=self._call_metrics(result, attempt))
                 if not result.attempts:
                     self._finish(service, job, owner, number, "FAILED", error={"code": error or "NO_OUTPUT"})
-                failed |= bool(error)
+                failed |= bool(error) and job.request.directed is None
             if failed:
                 return
             session, _ = service._load(session_id)
             if session.input_version != jobs[0].request.input_version:
                 return  # A substantive message schedules execution for the new input.
-            next_jobs = self._next_jobs(service, session, owner)
+            next_jobs = self._next_jobs(service, session, owner, after_directed=jobs[0].request.directed is not None)
             still_pending = {job.request.logical_task_id for job in next_jobs}
             repeated = [
                 (job, number, result) for job, (number, _), result in zip(jobs, starts, results)
@@ -200,7 +216,14 @@ class AgentExecution:
                 return
             jobs = next_jobs
 
-    def _next_jobs(self, service, session, owner) -> list[Job]:
+    def _next_jobs(self, service, session, owner, *, after_directed=False) -> list[Job]:
+        if session.status not in {SessionStatus.PAUSED, SessionStatus.CANCELED, SessionStatus.COMPLETED}:
+            for entry in sorted(session.directed_tasks.values(), key=lambda item: item.task.focus_seq):
+                if not directed.current(session, entry) or entry.canceled or entry.result_message_seq is not None:
+                    continue
+                attempt = service.repo.latest_attempt(session.session_id, entry.task.task_id)
+                if directed.state(session, entry, attempt) == "QUEUED":
+                    return [self._directed_job(session, entry)]
         if (session.status == SessionStatus.DISCUSSING and session.waiting_for == WaitingFor.HOST_DECISION
                 and not session.tasks and session.current_item() is not None):
             item = session.current_item()
@@ -257,7 +280,66 @@ class AgentExecution:
                 session, _ = service._load(session.session_id)
                 if proposal["action"] in ("decide_routine", "defer_issues"):
                     return self._next_jobs(service, session, owner)
-        return self._jobs(session)
+        jobs = self._jobs(session)
+        if after_directed and any(
+            (attempt := service.repo.latest_attempt(session.session_id, job.request.logical_task_id))
+            and attempt["status"] == "FAILED" and attempt["snapshot_ref"] == job.snapshot_ref
+            for job in jobs
+        ):
+            # A new question is not a retry command for an unrelated failed batch.
+            return []
+        return jobs
+
+    def _directed_job(self, session, entry):
+        task = entry.task
+        scoped = set(task.message_seqs)
+        messages = [message for message in session.messages if message.seq in scoped]
+        focus = next(message for message in messages if message.seq == task.focus_seq)
+        reference = next((message for message in messages if message.seq == focus.reply_to_seq), None)
+        agenda_item = next((item for item in session.agenda.items if item.topic_id == task.topic_id), None) if session.agenda else None
+        draft = directed.bound_draft(session, entry.draft_id)
+        review = None
+        excerpt = ()
+        constraints = tuple(item.text for item in self.initial_constraints)
+        role = ROLE_ALIASES.get(task.role.value, task.role.value)
+        if draft and draft.working_schema_version == 2:
+            working = WorkingDraft.model_validate(draft.content)
+            refs = (entry.draft_item_id,) if entry.draft_item_id else agenda_item.draft_refs if agenda_item else ()
+            review = build_review(working, role, refs, explicit=True)
+            # The projection must not introduce evidence newer than the pinned source set.
+            review = review.model_copy(update={key: tuple(
+                item.model_copy(update={"content": {**item.content, "source_seqs": [
+                    seq for seq in item.content.get("source_seqs", ()) if seq in scoped
+                ]}}) for item in getattr(review, key)
+            ) for key in ("goals", "entries", "constraints", "assumptions")})
+        elif draft and not draft.working_schema_version:
+            spec = DraftSpec.parse(draft.content)
+            constraints = (*constraints, *spec.technical_constraints, *spec.development_constraints)
+            excerpt = self._draft_excerpt(draft, reference, entry.draft_item_id or focus.text)
+        issue_summary = entry.issue_summary
+        job = self._job(
+            session, messages, "有效项目目标及用户需求见 messages 中的用户输入。", task.role.value, "statement", task.topic_id,
+            task=task, topic=f"{agenda_item.title}｜{agenda_item.question}" if agenda_item else None,
+            focus=focus.text, focus_reference_seq=focus.reply_to_seq, draft_excerpt=excerpt, working_projection=review,
+            directed_prompt=DirectedPrompt(kind=entry.interaction_type, issue_id=entry.issue_id,
+                                           issue_summary=issue_summary, draft_item_id=entry.draft_item_id,
+                                           options=entry.options, constraints=tuple(dict.fromkeys(constraints))),
+        )
+        return job
+
+    @staticmethod
+    def _directed_run_options(service, job):
+        if job.request.directed is None:
+            return {}
+        interaction_id = job.task.task_id.rsplit(":", 1)[-1]
+
+        def may_start():
+            session, _ = service._load(job.request.session_id)
+            entry = session.directed_tasks.get(interaction_id)
+            return bool(entry and not entry.canceled and directed.current(session, entry)
+                        and session.status not in {SessionStatus.CANCELED, SessionStatus.COMPLETED})
+
+        return {"may_start": may_start}
 
     def _jobs(self, session) -> list[Job]:
         replaced = {m.replaces_answer_seq for m in session.messages if m.replaces_answer_seq is not None}
@@ -294,12 +376,10 @@ class AgentExecution:
         topic = f"{item.title}｜{item.question}" if item else None
         draft = session.current_draft
         if session.status == SessionStatus.REVIEWING and session.waiting_for == WaitingFor.REVIEW and draft:
-            parent_id = draft.parent_id
-            if parent_id is None and draft.version > 1:
-                # 兼容已冻结的旧会话，只读取本会话紧邻的上一版本，无需回写历史。
-                parent_id = next((d.draft_id for d in session.drafts if d.version == draft.version - 1), None)
+            prior = review_parent(session, draft)
             return [self._job(session, history, idea, "reviewer", "review", session.topic_id or "T1",
-                              topic=topic, allowed_roles=session.review_roles(), draft=draft, issues=self._pending_review_issues(session, parent_id, history))]
+                              topic=topic, allowed_roles=session.review_roles(), draft=draft,
+                              issues=self._pending_review_issues(session, prior.draft_id if prior else None, history))]
         if session.status not in (SessionStatus.DISCUSSING, SessionStatus.AWAITING_CONFIRMATION):
             return []
         jobs = []
@@ -308,9 +388,12 @@ class AgentExecution:
                 focus = next(m for m in session.messages if m.seq == task.focus_seq)
                 messages = [m for m in session.messages if m.seq in task.message_seqs and m.seq not in replaced]
                 focused_item = session.agenda.item(task.topic_id)
+                focused_draft = draft if draft and task.focus_draft_id in (None, draft.draft_id) else None
+                target = next((m for m in messages if m.seq == focus.reply_to_seq), None)
                 jobs.append(self._job(session, messages, idea, task.role.value, task.kind.value, task.topic_id,
                                       task=task, topic=f"{focused_item.title}｜{focused_item.question}", focus=focus.text,
-                                      draft_excerpt=self._draft_excerpt(draft)))
+                                      focus_reference_seq=focus.reply_to_seq,
+                                      draft_excerpt=self._draft_excerpt(focused_draft, target, focus.text)))
                 continue
             if session.status != SessionStatus.DISCUSSING or session.waiting_for != WaitingFor.ROLE_RESULTS:
                 continue
@@ -378,10 +461,17 @@ class AgentExecution:
         return jobs
 
     @staticmethod
-    def _draft_excerpt(draft) -> list[str]:
+    def _draft_excerpt(draft, reference=None, question=None) -> list[str]:
         if draft is None:
             return []
         spec = DraftSpec.parse(draft.content)
+        if question:
+            referenced = set(reference.item_refs if reference else ())
+            requested = [item for item in spec.requirements
+                         if item.requirement_id in referenced or item.requirement_id in question]
+            if requested:
+                return [f"{item.requirement_id} {item.text}\n验收：{'；'.join(item.acceptance_criteria)}"
+                        for item in requested[:12]]
         return [f"{req.requirement_id} {req.text}" for req in spec.requirements[:12]]
 
     @staticmethod
@@ -410,9 +500,8 @@ class AgentExecution:
         issues = self._review_issues(session, parent_id, history)
         known = {issue.issue_id for issue in issues}
         visible = {m.seq: m for m in history}
-        for issue in session.issues.values():
-            if (issue.issue_id not in known and issue.input_version == session.input_version
-                    and issue.status.value == "answered" and issue.response and issue.severity.value == "blocking"):
+        for issue in answered_blockers(session).values():
+            if issue.issue_id not in known:
                 issues.append(self._prior_issue(visible, issue, issue.assignee.value if issue.assignee else "recorder"))
         return issues
 
@@ -426,13 +515,14 @@ class AgentExecution:
             # NEEDS_INPUT 的发现存在评审记录中，只有 REVISE 会创建定向整改任务。
             key = finding.issue_id or finding.finding_id
             issue = session.issues.get(key)
-            closure = (issue.closed_by_seq or issue.response_seq) if issue and issue.input_version == review.input_version else None
+            related = issue if issue and issue.input_version in (review.input_version, session.input_version) else None
+            closure = (related.closed_by_seq or related.response_seq) if related else None
             message = visible.get(closure)
             owner = finding.responsible_role.value if finding.responsible_role else "recorder"
             refs = list(finding.source_seqs)
-            response = issue.response if issue and issue.input_version == review.input_version and issue.response_seq in visible else None
+            response = related.response if related and related.response_seq in visible else None
             if response:
-                refs.extend((*response.source_seqs, issue.response_seq))
+                refs.extend((*response.source_seqs, related.response_seq))
             if message:
                 refs.append(message.seq)
             result.append(PriorIssue(issue_id=key, target_item=finding.target_item, description=finding.summary,
@@ -445,7 +535,8 @@ class AgentExecution:
 
     @staticmethod
     def _job(session, messages, idea, role, kind, topic_id, *, task=None, topic=None, allowed_roles=None, draft=None,
-             issues=(), candidates=(), previous_ids=(), focus=None, draft_excerpt=(), initial_task=None, agenda_only=False) -> Job:
+             issues=(), candidates=(), previous_ids=(), focus=None, focus_reference_seq=None, draft_excerpt=(),
+             initial_task=None, agenda_only=False, directed_prompt=None, working_projection=None) -> Job:
         task_id = (task.task_id if task else f"{draft.draft_id}:agent:review" if kind == "review"
                    else f"{session.session_id}:agent:{kind}:v{session.input_version}")
         snapshot = None
@@ -456,10 +547,12 @@ class AgentExecution:
                                      source_map={req.requirement_id: list(req.source_seqs) for req in spec.requirements},
                                      analysis=AgentExecution._message_analysis(draft))
         initial = getattr(session, "initial_draft", None)
-        if kind in {"agenda", "initial_outline", "review"} or (initial and initial.input_version != session.input_version):
+        targets_frozen = focus and task and task.focus_draft_id and task.focus_draft_id != task.working_draft_id
+        if (kind in {"agenda", "initial_outline", "review"} or targets_frozen or directed_prompt
+                or (initial and initial.input_version != session.input_version)):
             initial = None
         working = WorkingDraft.model_validate(initial.content) if initial and initial.working_schema_version == 2 else None
-        review = None
+        review = working_projection
         pending = ()
         if working and task and task.working_draft_id == working.draft_id:
             item = session.agenda.item(topic_id)
@@ -469,6 +562,10 @@ class AgentExecution:
             review = build_review(working, ROLE_ALIASES.get(role, role), refs, pending, for_candidate=kind == "draft")
         if kind not in {"agenda", "initial_outline"}:
             cited = {seq for issue in issues for seq in issue.source_seqs}
+            feedback, feedback_sources = directed.host_feedback(session, task, messages) if task else ((), set())
+            cited.update(feedback_sources)
+            if directed_prompt:
+                cited.update(task.message_seqs)
             if task and task.focus_seq is not None:
                 cited.add(task.focus_seq)
                 cited.update(m.reply_to_seq for m in messages if m.seq == task.focus_seq and m.reply_to_seq is not None)
@@ -483,6 +580,8 @@ class AgentExecution:
             elif initial:
                 cited.update(initial.source_seqs)
             messages = AgentExecution._select_context(session, messages, kind, topic_id, task, cited, scoped=bool(review))
+        else:
+            feedback = ()
         visible = {m.seq for m in messages}
         request = RoleRequest(
             role=ROLE_ALIASES.get(role, role), kind=kind,
@@ -502,7 +601,10 @@ class AgentExecution:
             initial_outline=encode(initial.content) if initial and not working else None,
             working_review=review,
             initial_task=initial_task, agenda_only=agenda_only,
-            focus=focus, draft_excerpt=list(draft_excerpt),
+            focus=focus, focus_reference_seq=focus_reference_seq if focus_reference_seq in visible else None,
+            directed=directed_prompt,
+            host_feedback=feedback,
+            draft_excerpt=list(draft_excerpt),
             issues=[issue.model_copy(update={"source_seqs": [seq for seq in issue.source_seqs if seq in visible]}) for issue in issues],
             **({"allowed_roles": [ROLE_ALIASES.get(r.value, r.value) for r in allowed_roles]}
                if allowed_roles is not None else {}),
@@ -555,13 +657,26 @@ class AgentExecution:
     def _apply(service, job: Job, output: dict, owner: str) -> bool:
         request = job.request
         task = job.task
+        if request.directed:
+            interaction_id = task.task_id.rsplit(":", 1)[-1]
+
+            def is_directed_current(session):
+                entry = session.directed_tasks.get(interaction_id)
+                return (entry is not None and not entry.canceled and entry.result_message_seq is None
+                        and directed.current(session, entry)
+                        and session.status not in {SessionStatus.COMPLETED, SessionStatus.CANCELED})
+
+            return AgentExecution._commit(service, request.session_id, "complete_directed",
+                                          {"interaction_id": interaction_id, "output": output},
+                                          is_directed_current, owner=owner)
         if job.kind == "review":
             findings = {"open": [], "closed": []}
             for finding in output["findings"]:
                 role = finding["owner_role"]
                 # 澄清后重开议题可能承接九角色旧稿。保持原问题 ID 和依据，仅转交新的整改负责人。
-                if role not in request.allowed_roles:
-                    role = {"research": "designer", "market": "product", "scribe": "product"}.get(role, role)
+                if finding["status"] == "open" and role not in request.allowed_roles and request.allowed_roles:
+                    fallback = {"research": "designer", "market": "product", "scribe": "product"}.get(role)
+                    role = fallback if fallback in request.allowed_roles else request.allowed_roles[0]
                 findings[finding["status"]].append({
                     "finding_id": finding["issue_id"], "issue_id": finding["issue_id"],
                     "source_seqs": finding["source_seqs"],
@@ -573,6 +688,7 @@ class AgentExecution:
             payload = {"review_id": request.logical_task_id, "session_id": request.session_id,
                        "draft_id": output["draft_id"], "input_version": request.input_version,
                        "verdict": output["verdict"].lower(), "questions": output["questions"],
+                       "source_seqs": output["source_seqs"],
                        "plain_summary": output.get("plain_summary"),
                        "question_options": output.get("question_options", {}),
                        "findings": findings["open"], "verified_findings": findings["closed"]}
@@ -795,8 +911,19 @@ class AgentExecution:
     @staticmethod
     def _record(service, job: Job, owner: str, number: int) -> None:
         service.repo.record_attempt(session_id=job.request.session_id, logical_task_id=job.request.logical_task_id,
-                                    attempt_no=number, role=job.role, task_kind=job.kind,
+                                    attempt_no=number, role=job.role,
+                                    task_kind=job.request.directed.kind if job.request.directed else job.kind,
                                     snapshot_ref=job.snapshot_ref, input_version=job.request.input_version, status="RUNNING", lease_owner=owner)
+
+    def _call_metrics(self, result, attempt) -> dict:
+        real = result.mode == "real"
+        return {
+            "mode": result.mode,
+            "model": result.model,
+            "price_version": self.price_book.version if real else None,
+            "estimated_cost_usd": self.price_book.estimate(result.model, attempt.usage) if real else None,
+            "prompt": attempt.prompt_metrics,
+        }
 
     @staticmethod
     def _finish(service, job: Job, owner: str, number: int, status: str, **fields) -> None:

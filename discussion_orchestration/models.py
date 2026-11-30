@@ -122,6 +122,9 @@ class Message:
     clarification_answers: tuple[ClarificationAnswer, ...] = ()
     replaces_answer_seq: int | None = None
     substantive: bool = True
+    interaction_type: str | None = None
+    interaction_id: str | None = None
+    change_scope: str | None = None
     basis: str | None = None
     verification: str | None = None
     agreements: tuple[str, ...] = ()
@@ -221,6 +224,47 @@ class SpeakerTask:
     issue_ids: tuple[str, ...] = ()
     focus_seq: int | None = None
     working_draft_id: str | None = None
+    focus_draft_id: str | None = None
+
+
+@dataclass(frozen=True)
+class DirectedTask:
+    """A user-requested analysis with a pinned basis, outside the round task set."""
+
+    task: SpeakerTask
+    interaction_id: str
+    interaction_type: str
+    queued_at: str
+    draft_id: str | None = None
+    base_revision: int | None = None
+    draft_item_id: str | None = None
+    issue_id: str | None = None
+    issue_summary: str | None = None
+    options: tuple[str, ...] = ()
+    canceled: bool = False
+    retry_floor: int = 0
+    result_message_seq: int | None = None
+    submitted_message_seq: int | None = None
+
+
+@dataclass(frozen=True)
+class DirectedTask:
+    """A user-requested analysis with a pinned basis, outside the round task set."""
+
+    task: SpeakerTask
+    interaction_id: str
+    interaction_type: str
+    queued_at: str
+    draft_id: str | None = None
+    base_revision: int | None = None
+    draft_item_id: str | None = None
+    issue_id: str | None = None
+    issue_summary: str | None = None
+    options: tuple[str, ...] = ()
+    canceled: bool = False
+    retry_floor: int = 0
+    result_message_seq: int | None = None
+    submitted_message_seq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +335,7 @@ class ReviewResult:
     question_options: dict[str, tuple[str, ...]] = field(default_factory=dict)
     verified_findings: tuple[ReviewFinding, ...] = ()
     plain_summary: str | None = None
+    source_seqs: tuple[int, ...] = ()
 
 
 @dataclass
@@ -378,6 +423,8 @@ class DiscussionSession:
     issues: dict[str, Issue] = field(default_factory=dict)
     named_responses: dict[Role, tuple[str, ...]] = field(default_factory=dict)
     tasks: dict[str, SpeakerTask] = field(default_factory=dict)
+    directed_tasks: dict[str, DirectedTask] = field(default_factory=dict)
+    directed_tasks: dict[str, DirectedTask] = field(default_factory=dict)
     stale_tasks: dict[str, SpeakerTask] = field(default_factory=dict)
     round_results: dict[str, SpeakerOutput] = field(default_factory=dict)
     covered_statements: dict[str, set[Role]] = field(default_factory=dict)

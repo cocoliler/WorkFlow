@@ -268,7 +268,9 @@ class InitialOutlineTest(unittest.TestCase):
                 path = f"/api/v1/discussions/{created.json()['id']}"
                 state = client.get(path).json()
                 self.assertEqual(len(agendas), 2)
-                self.assertIn("add a complete initial_outline", agendas[1][1]["content"])
+                self.assertEqual(agendas[1][:2], agendas[0])
+                self.assertIn("add a complete initial_outline",
+                              json.loads(agendas[1][2]["content"])["previous_validation_error"])
                 self.assertIsNone(state["initial_draft"])
                 self.assertIsNotNone(state["active_draft"])
                 messages = client.get(f"{path}/messages").json()["items"]

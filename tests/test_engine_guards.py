@@ -112,6 +112,18 @@ class RoundLimitTest(unittest.TestCase):
         self.assertEqual(self.engine._remove_repeated_objections(session, replace(output, raised_issues=(with_evidence,)))
                          .raised_issues, (with_evidence,))
 
+    def test_same_objection_text_on_a_different_module_is_independent(self) -> None:
+        session = build_session(self.engine)
+        original = Issue("old", "T1", Role.CHALLENGER, "缺少并发校验", Severity.MAJOR,
+                         source_seqs=(1,), draft_refs=("module-a", "flow-1"))
+        session.issues[original.issue_id] = original
+        equivalent = replace(original, issue_id="repeated", draft_refs=("flow-1", "module-a"))
+        separate = replace(original, issue_id="separate", draft_refs=("flow-1", "module-b"))
+        output = SpeakerOutput("task", session.session_id, Role.CHALLENGER, TaskKind.CHALLENGE,
+                               session.input_version, session.snapshot_ref, session.round_no, "T1", text="复核模块",
+                               raised_issues=(equivalent, separate))
+        self.assertEqual(self.engine._remove_repeated_objections(session, output).raised_issues, (separate,))
+
     def test_directed_round_stops_at_limit(self) -> None:
         session = build_session(self.engine)
         session.tasks.clear()
@@ -199,8 +211,34 @@ class RoundLimitTest(unittest.TestCase):
                           Role.PRODUCT, issue_id=issue_id, source_seqs=(1,))
             for issue_id in session.issues
         )
+        unrelated = (replace(findings[0], source_seqs=(2,)), findings[1])
+        rejected = self.engine.submit_review(session, replace(review, verified_findings=unrelated))
+        self.assertEqual(rejected.code, ReasonCode.CROSS_SESSION_REFERENCE)
+        self.assertFalse(session.reviews)
+        self.assertTrue(all(issue.status.value == "answered" for issue in session.issues.values()))
         self.assertTrue(self.engine.submit_review(session, replace(review, verified_findings=findings)).ok)
         self.assertTrue(all(issue.status.value == "closed" for issue in session.issues.values()))
+        self.assertEqual(session.messages[-1].source_seqs, (1,))
+        self.assertTrue(all(issue.closed_by_seq == session.messages[-1].seq for issue in session.issues.values()))
+
+    def test_reassessment_cannot_omit_or_downgrade_a_finding_from_the_parent_candidate(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        session.status = SessionStatus.REVIEWING
+        session.waiting_for = WaitingFor.REVIEW
+        parent = DraftRevision("parent", 1, session.input_version, {}, current=False)
+        draft = DraftRevision("candidate", 2, session.input_version, {}, parent_id=parent.draft_id)
+        session.drafts.extend((parent, draft))
+        finding = ReviewFinding("F1", Severity.BLOCKING, "FR-1", "冲突处理缺失", "验证重复提交", Role.ARCHITECT,
+                                source_seqs=(1,))
+        session.reviews.append(ReviewResult("first-review", session.session_id, parent.draft_id, session.input_version,
+                                            Verdict.NEEDS_INPUT, (finding,)))
+        review = ReviewResult("second-review", session.session_id, draft.draft_id, session.input_version, Verdict.PASS)
+        self.assertFalse(self.engine.submit_review(session, review).ok)
+        lowered = replace(finding, severity=Severity.MAJOR)
+        self.assertFalse(self.engine.submit_review(session, replace(review, verified_findings=(lowered,))).ok)
+        self.assertEqual(draft.review_id, None)
+        self.assertTrue(self.engine.submit_review(session, replace(review, verified_findings=(finding,))).ok)
 
 
     def test_returning_a_passed_draft_creates_a_targeted_user_revision(self):
@@ -243,6 +281,7 @@ class RoundLimitTest(unittest.TestCase):
                     for task in returned.tasks}
         self.assertEqual(assigned, {Role.ARCHITECT: [finding.summary], Role.PRODUCT: [feedback]})
         self.assertIn(feedback, session.messages[-1].text)
+        self.assertEqual(session.issues["F1"].closure_condition, finding.close_condition)
 
     def test_cosmetic_changes_stall_but_new_acceptance_rules_do_not(self):
         session = build_session(self.engine)

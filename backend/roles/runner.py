@@ -6,16 +6,47 @@ import json
 import math
 from datetime import datetime, timezone
 from time import perf_counter
-from typing import Literal, Protocol
+from typing import Callable, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
 
-from .contracts import Finding, NewFinding, OptionScoreInput, OptionScores, Reassessment, RoleRequest, RoleRuleError, build_messages, output_model, validate_output
+from .contracts import ReviewOutput, RoleRequest, RoleRuleError, build_messages, output_model, validate_output
+from .prompt_builder import retry_messages
 from .provider import Completion, ProviderError
+from .telemetry import PromptMeter
 
 
 class Provider(Protocol):
     async def complete(self, request: RoleRequest, messages: list[dict]) -> Completion: ...
+
+
+def _validation_diagnostic(request: RoleRequest, error: ValidationError) -> str:
+    first = error.errors(include_input=False, include_context=False)[0]
+    location = first["loc"]
+    model = ReviewOutput if request.role == "reviewer" and location[:1] == ("findings",) else output_model(request)
+    schema = model.model_json_schema()
+
+    def known_path(node, remaining):
+        if not remaining:
+            return ()
+        if ref := node.get("$ref"):
+            return known_path(schema.get("$defs", {}).get(ref.rsplit("/", 1)[-1], {}), remaining)
+        if variants := node.get("anyOf", node.get("oneOf")):
+            return max((known_path(variant, remaining) for variant in variants), key=len)
+        segment, *tail = remaining
+        if type(segment) is int and "items" in node:
+            return (str(segment), *known_path(node["items"], tail))
+        if segment in node.get("properties", {}):
+            return (segment, *known_path(node["properties"][segment], tail))
+        return ()
+
+    # Expose declared fields and array positions. Unknown keys and model text stay out of diagnostics.
+    path = "/".join(known_path(schema, location))
+    if path:
+        return f"{first['type']} at {path}"
+    if first["type"] == "extra_forbidden":
+        return "extra_forbidden at <root>: omit fields not declared for this task"
+    return first["type"]
 
 
 class Attempt(BaseModel):
@@ -27,6 +58,7 @@ class Attempt(BaseModel):
     diagnostic: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    prompt_metrics: dict | None = None
 
 
 class RoleResult(BaseModel):
@@ -48,7 +80,7 @@ class RoleRunner:
     MAX_ATTEMPTS = 2
 
     def __init__(self, session_id: str, provider: Provider, *, mode: Literal["simulation", "real"],
-                 call_limit: int = 32, timeout_seconds: float = 45):
+                 call_limit: int = 32, timeout_seconds: float = 45, prompt_meter: PromptMeter | None = None):
         if type(call_limit) is not int or call_limit < 1:
             raise ValueError("call_limit must be a positive integer")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -61,6 +93,7 @@ class RoleRunner:
         self.call_limit = call_limit
         self.timeout_seconds = timeout_seconds
         self.calls_used = 0
+        self._prompt_meter = prompt_meter or PromptMeter()
         self._completed: dict[str, RoleResult] = {}
         self._active: set[str] = set()
 
@@ -70,7 +103,8 @@ class RoleRunner:
             raise ValueError("extra_calls must be a positive integer")
         self.call_limit += extra_calls
 
-    async def run(self, request: RoleRequest, *, validation_diagnostic: str | None = None) -> RoleResult:
+    async def run(self, request: RoleRequest, *, validation_diagnostic: str | None = None,
+                  may_start: Callable[[], bool] | None = None) -> RoleResult:
         if request.session_id != self.session_id:
             raise ValueError("request belongs to a different discussion")
         request = request.model_copy(deep=True)
@@ -94,10 +128,14 @@ class RoleRunner:
             if previous.attempts and previous.attempts[-1].error == "invalid_output":
                 validation_diagnostic = previous.attempts[-1].diagnostic
 
-        messages = build_messages(request)
+        system_sizes = {}
+        messages = build_messages(request, system_sizes=system_sizes)
         self._active.add(task_id)
         try:
             for number in range(len(result.attempts) + 1, self.MAX_ATTEMPTS + 1):
+                if may_start is not None and not may_start():
+                    result.error = "directed_inactive"
+                    break
                 # 在第一次 await 之前预留；并行角色和传输重试共享会话额度。
                 if self.calls_used >= self.call_limit:
                     result.error = "call_limit"
@@ -109,14 +147,14 @@ class RoleRunner:
                 error = None
                 diagnostic = None
                 retryable = False
+                prompt_metrics = None
                 try:
                     async with asyncio.timeout(self.timeout_seconds):
                         prompt = messages
                         if validation_diagnostic:
                             # 反馈仅包含服务端校验诊断，原任务快照和冻结稿保持一致。
-                            feedback = {"role": "user", "content": json.dumps(
-                                {"previous_validation_error": validation_diagnostic}, ensure_ascii=False)}
-                            prompt = [messages[0], feedback, messages[1]]
+                            prompt = retry_messages(messages, validation_diagnostic)
+                        prompt_metrics = self._prompt_meter.measure(request, result.model, prompt, system_sizes)
                         response = await self.provider.complete(request, prompt)
                     usage = response.usage
                     try:
@@ -126,25 +164,7 @@ class RoleRunner:
                         result.output = output.model_dump(mode="json")
                     except ValidationError as exc:
                         error = "invalid_output"
-                        first = exc.errors(include_input=False, include_context=False)[0]
-                        diagnostic = first["type"]
-                        location = first["loc"]
-                        legacy_finding = request.role == "reviewer" and location and location[0] == "findings"
-                        if location and (location[0] in output_model(request).model_fields or legacy_finding):
-                            diagnostic += " at " + location[0]
-                            review_fields = {"findings": Finding, "new_findings": NewFinding, "reassessments": Reassessment}
-                            if request.role == "reviewer" and location[0] in review_fields and len(location) >= 3:
-                                index, field = location[1:3]
-                                if isinstance(index, int) and field in review_fields[location[0]].model_fields:
-                                    diagnostic += f"/{index}/{field}"
-                            if request.kind == "scoring" and location[:2] == ("scorecard", "options"):
-                                diagnostic += "/options"
-                                if len(location) > 2 and isinstance(location[2], int):
-                                    diagnostic += f"/{location[2]}"
-                                    if len(location) > 3 and location[3] in OptionScoreInput.model_fields:
-                                        diagnostic += f"/{location[3]}"
-                                        if location[3] == "scores" and len(location) > 4 and location[4] in OptionScores.model_fields:
-                                            diagnostic += f"/{location[4]}"
+                        diagnostic = _validation_diagnostic(request, exc)
                     except RoleRuleError as exc:
                         error, diagnostic = "invalid_output", str(exc)
                     except json.JSONDecodeError as exc:
@@ -170,6 +190,7 @@ class RoleRunner:
                         attempt_no=number, status=status, elapsed_seconds=perf_counter() - start,
                         usage=usage, error=error, diagnostic=diagnostic,
                         started_at=started_at, finished_at=datetime.now(timezone.utc),
+                        prompt_metrics=prompt_metrics,
                     ))
                     result.error = error
                 if error == "invalid_output":
