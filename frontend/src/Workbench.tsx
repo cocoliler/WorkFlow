@@ -4,8 +4,11 @@ import type { Action, ChangeScope, ClarificationAnswer, Decision, DirectedType, 
   UserInteraction, UserInteractionType } from './discussions';
 import { DiscussionSpec, type SpecReference } from './DiscussionSpec';
 import { ClarificationForm } from './ClarificationForm';
-import { AgentMessageText, DiscussionMessageText, IssueLinkContext, MessageReferenceContext } from './DiscussionMessageText';
-import { IssueReferenceDialog, issueStatuses } from './IssueReferenceDialog';
+import { AgentMessageText, DiscussionMessageText, IssueLinkContext, MessageOriginal, MessageReferenceContext } from './DiscussionMessageText';
+import { IssueReferenceDialog } from './IssueReferenceDialog';
+import { ChallengeIssues, useChallengeIssues } from './ChallengeIssues';
+import { ClarificationRecord } from './ClarificationRecord';
+import { legacyClarificationAnswers, legacyClarificationQuestions } from './clarificationReading';
 import { DiscussionSidebar } from './DiscussionSidebar';
 import { DiscussionAvatar } from './DiscussionAvatar';
 import { SidebarIcon } from './SidebarIcon';
@@ -109,14 +112,6 @@ function describeAgentDiagnostic(role: string, diagnostic: string) {
   return `输出校验失败：${diagnostic}`;
 }
 
-function previousAnswers(text: string): ClarificationAnswer[] {
-  const parts = text.trim().split(/\n\n(?=\d+\. )/);
-  const parsed = parts.map((part) => /^\d+\. (.+?)\n回答：([\s\S]+)$/s.exec(part));
-  return parsed.every((part) => part?.[1].trim() && part[2].trim())
-    ? parsed.map((part) => ({ question: part![1].trim(), answer: part![2].trim(), options: [] }))
-    : [{ question: '你想补充什么？', answer: text, options: [] }];
-}
-
 function isAtThreadBottom(list: HTMLDivElement) {
   // scrollTop can be fractional, while scrollHeight and clientHeight are rounded.
   return list.scrollHeight - list.scrollTop - list.clientHeight < 2;
@@ -185,7 +180,9 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const primaryMessages = useMemo(() => new Set(visibleMessages(messages, 'compact', null).map(message => message.seq)), [messages]);
   const rounds = useMemo(() => groupDiscussionMessages(messages).map(group => ({ ...group, entries: timelineEntries(group.messages) })), [messages]);
   const [expandedRounds, setExpandedRounds] = useState<Set<number>>(() => new Set());
-  const messageSeqs = useMemo(() => new Set(messages.map(message => message.seq)), [messages]);
+  const messageAuthors = useMemo(() => new Map(messages.map(message =>
+    [message.seq, roleLabels[message.role] ?? message.role])), [messages]);
+  const readChallengeIssue = useChallengeIssues(session?.id, session?.state_version);
   const taskResults = useMemo(() => new Map(messages.flatMap((message) => message.task_id ? [[message.task_id, message.seq] as const] : [])), [messages]);
   const roundStarts = useMemo(() => discussionRoundStarts(messages), [messages]);
   const reviews = session?.reviews;
@@ -564,14 +561,19 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     }
   }
 
-  function messageReferences(message: Message, exclude?: number) {
+  function sourceLabel(seq: number) {
+    const author = messageAuthors.get(seq);
+    return author ? `${author} #${seq}` : `#${seq}`;
+  }
+
+  function messageReferences(message: Message, exclude?: number, includeIssues = true) {
     const sources = [...new Set([...(message.source_seqs ?? []), ...(message.reply_to_seq ? [message.reply_to_seq] : [])])]
       .filter((seq) => seq !== exclude);
-    if (!sources.length && !message.item_refs?.length && !message.issue_ids?.length) return null;
+    if (!sources.length && !message.item_refs?.length && !(includeIssues && message.issue_ids?.length)) return null;
     return <div className="references message-source-links">
-      {sources.map((seq) => <button key={seq} onClick={() => locate(seq)} aria-label={`定位消息 ${seq}`}>#{seq}</button>)}
+      {sources.map((seq) => <button key={seq} onClick={() => locate(seq)} aria-label={`定位消息 ${seq} · ${sourceLabel(seq)}`}>{sourceLabel(seq)}</button>)}
       {message.item_refs?.map((item) => <button key={item} onClick={() => showMessageRequirement(item, message)}>{item}</button>)}
-      {message.issue_ids?.map((issue) => <button key={issue} type="button" onClick={() => setSelectedIssue(issue)}>{issue}</button>)}
+      {includeIssues && message.issue_ids?.map((issue) => <button key={issue} type="button" onClick={() => setSelectedIssue(issue)}>{issue}</button>)}
     </div>;
   }
 
@@ -621,7 +623,8 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     <button type="button" disabled={busy} onClick={() => beginReply(seq)}>回复 #{seq}</button>
     : null, [!!session, terminal, paused, busy, beginReply]);
   const supersededAnswers = new Set(session?.superseded_answer_seqs ?? []);
-  const promptsBySeq = new Set(messages.filter((message) => message.kind === 'clarification').map((message) => message.seq));
+  const promptsBySeq = useMemo(() => new Set(messages.filter(message => message.kind === 'clarification')
+    .map(message => message.seq)), [messages]);
   const latestAnswers = new Map<number, Message>();
   for (const message of messages) {
     if (message.role === 'user' && message.kind === 'user_input' && message.substantive !== false && message.reply_to_seq !== null
@@ -630,7 +633,19 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const editableAnswers = session?.superseded_answer_seqs && !terminal && !paused
     ? [...latestAnswers.values()].filter((message) => !supersededAnswers.has(message.seq)) : [];
   const editMessage = editableAnswers.find((message) => message.seq === answerToEdit);
-  const editAnswers = editMessage ? session?.clarification_answers?.[editMessage.seq] ?? previousAnswers(editMessage.text) : [];
+  const clarificationAnswers = useMemo(() => {
+    const records = new Map<number, ClarificationAnswer[]>();
+    for (const message of messages) {
+      if (message.role !== 'user') continue;
+      const saved = message.clarification_answers?.length ? message.clarification_answers : session?.clarification_answers?.[message.seq];
+      const answers = saved?.length ? saved : message.reply_to_seq != null && promptsBySeq.has(message.reply_to_seq)
+        ? legacyClarificationAnswers(message.text) : [];
+      if (answers.length) records.set(message.seq, answers);
+    }
+    return records;
+  }, [messages, session?.clarification_answers, promptsBySeq]);
+  const editAnswers = editMessage ? clarificationAnswers.get(editMessage.seq) ??
+    [{ question: '你想补充什么？', answer: editMessage.text, options: [] }] : [];
 
   function reanswer(seq: number) {
     setError('');
@@ -1035,7 +1050,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             {!hasDraftAnchor && workingDraftCard}
             {id ? <MessageReferenceContext.Provider value={{
               locate, requirement: showReference, requirements: new Set(activeDraft?.content.requirements?.map(item => item.id)),
-              messages: messageSeqs,
+              messages: messageAuthors,
             }}>{rounds.map(round => {
               const hiddenCount = round.entries.filter(entry => entry.type !== 'Progress' && !primaryMessages.has(entry.message.seq)
                 && entry.message.seq !== workingDraftSeq).length;
@@ -1061,10 +1076,16 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               const review = reviewsByMessage.get(message.seq);
               const directedTask = message.interaction_id ? directedById.get(message.interaction_id) : undefined;
               const directedResult = directedTask?.result_message_seq === message.seq;
-              const challengeIssues = message.kind === 'challenge' ? session?.open_issues.filter(issue =>
-                issue.input_version === message.input_version && (message.issue_ids?.includes(issue.issue_id) ||
-                  issue.source_seqs.includes(message.seq))) : undefined;
-              const linkedSources = messageReferences(message, directedResult ? directedTask?.focus_seq : undefined);
+              const challengeIds = message.kind === 'challenge' && session ? [...new Set([
+                ...(message.issue_ids ?? []),
+                ...session.open_issues.filter(issue => issue.input_version === message.input_version && issue.source_seqs.includes(message.seq))
+                  .map(issue => issue.issue_id),
+              ])] : [];
+              const linkedSources = messageReferences(message, directedResult ? directedTask?.focus_seq : undefined, !challengeIds.length);
+              const answers = clarificationAnswers.get(message.seq);
+              const questions = message.kind === 'clarification' ? (message.clarification_questions?.length ? message.clarification_questions
+                : session?.clarification?.message_seq === message.seq && session.clarification.questions.length ? session.clarification.questions
+                  : legacyClarificationQuestions(message.text)) : [];
               return <div className="discussion-entry" key={message.seq} hidden={mode === 'compact' && !showAll &&
                 !primaryMessages.has(message.seq) && message.seq !== highlight && message.seq !== workingDraftSeq}><SpeechCard type={entry.type} id={`message-${message.seq}`}
                 kind={message.kind} directedResult={directedResult} highlight={highlight === message.seq}>
@@ -1072,7 +1093,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               <MessageReferenceContext.Provider value={{
                 locate, requirement: id => showMessageRequirement(id, message),
                 requirements: new Set([...(message.item_refs ?? []), ...(activeDraft?.content.requirements?.map(item => item.id) ?? [])]),
-                messages: messageSeqs,
+                messages: messageAuthors,
               }}><header>
                 {directedRoles.some((role) => role.role === message.role) && !paused
                   ? <button type="button" className="directed-author" disabled={busy} onClick={() => beginDirected('ask_agent', message)}>
@@ -1100,27 +1121,28 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                     text, reply_to_seq: message.reply_to_seq, replaces_answer_seq: message.seq,
                     clarification_answers: answers, substantive: true, input_version: session.input_version,
                   }, () => { setAnswerToEdit(null); shouldScroll.current = true; })} />
-                : <>{message.role === 'user' && !!session?.clarification_answers?.[message.seq]?.length
-                  ? <div className="clarification-replies">{session.clarification_answers[message.seq].map((entry, index) => <div key={index}>
-                      <DiscussionMessageText text={entry.question} formatted />
-                      <p><strong>回答</strong> {entry.answer}</p>
-                    </div>)}</div>
+                : <>{answers || questions.length
+                  ? <ClarificationRecord message={message} questions={questions.length ? questions : undefined} answers={answers} mode={mode} />
                   : review ? <>
                     <ReviewConclusion review={review} version={session?.drafts.find(d => d.draft_id === review.draft_id)?.version}
                       summary={message.plain_summary} />
                     {!!review.findings.length && <ReviewFindings findings={review.findings} locate={locate}
                       requirements={activeDraft?.draft_id === review.draft_id ? activeDraft.content.requirements : undefined}
-                      openRequirement={id => showReference(id, review.draft_id)} />}
-                    <details className="review-original" open={!review.findings.length && !message.plain_summary || undefined}><summary>查看完整评审原文与引用</summary>
-                      {message.plain_summary && message.plain_summary !== message.text && <DiscussionMessageText text={message.plain_summary} />}
-                      <DiscussionMessageText text={message.text} />{linkedSources}
-                    </details>
-                  </> : usesAgentPreview(message) ? <AgentMessageText text={message.text} plainSummary={message.plain_summary} mode={mode} important={isCriticalMessage(message)}
-                      references={linkedSources} />
-                    : <DiscussionMessageText text={message.text} formatted={message.kind === 'clarification'} />}
-                  {!!challengeIssues?.length && <div className="challenge-issues">{challengeIssues.map(issue =>
-                    <button type="button" key={issue.issue_id} onClick={() => setSelectedIssue(issue.issue_id)}>
-                      {issue.summary} · {issueStatuses[issue.status] ?? issue.status}</button>)}</div>}
+                      openRequirement={id => showReference(id, review.draft_id)} sourceLabel={sourceLabel} detailed={mode === 'detailed'} />}
+                    {message.plain_summary && <MessageOriginal text={message.plain_summary}
+                      label="查看完整评审摘要" detailed={mode === 'detailed'} />}
+                    <MessageOriginal text={message.text} label="查看完整评审原文"
+                      detailed={mode === 'detailed' || (!review.findings.length && !message.plain_summary)} />
+                    {linkedSources && <details className="agent-message-details" open={mode === 'detailed' || undefined}>
+                      <summary>查看引用与依据</summary>{linkedSources}
+                    </details>}
+                  </> : challengeIds.length ? <ChallengeIssues ids={challengeIds} active={session?.open_issues}
+                    read={readChallengeIssue} openIssue={setSelectedIssue} locate={locate} label={sourceLabel}
+                    roleLabels={roleLabels} detailed={mode === 'detailed'}>
+                    {complete => <AgentMessageText message={message} mode={mode} important structured={complete} references={linkedSources} />}
+                  </ChallengeIssues> : usesAgentPreview(message) ? <AgentMessageText message={message} mode={mode} important={isCriticalMessage(message)}
+                    references={linkedSources} />
+                    : <DiscussionMessageText text={message.text} />}
                   {!review && !usesAgentPreview(message) && linkedSources}
                   {review && <div className="references">
                     <button type="button" onClick={() => showReference(null, review.draft_id, 'reviews')}>查看该版本评审</button>
@@ -1398,6 +1420,6 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     {session && selectedIssue && <IssueReferenceDialog key={`${session.id}:${selectedIssue}`} sessionId={session.id}
       issueId={selectedIssue} related={[...new Set(messages.filter((message) => message.issue_ids?.includes(selectedIssue))
         .flatMap((message) => [message.seq, ...message.source_seqs]))]}
-      locate={locate} onClose={() => setSelectedIssue(null)} />}
+      locate={locate} label={sourceLabel} onClose={() => setSelectedIssue(null)} />}
   </div></IssueLinkContext.Provider>;
 }

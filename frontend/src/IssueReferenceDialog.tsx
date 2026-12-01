@@ -4,11 +4,33 @@ import type { IssueDetail } from './discussions';
 
 export const issueStatuses: Record<string, string> = { open: '待处理', answered: '已回应', user_decided: '用户已裁决', closed: '已关闭', deferred: '暂缓 · 待验证' };
 
-export function IssueReferenceDialog({ sessionId, issueId, related, onClose, locate }: {
+export function IssueEvidence({ issue, locate, label }: {
+  issue: Pick<IssueDetail, 'status' | 'source_seqs'> & Partial<IssueDetail>;
+  locate: (seq: number) => void;
+  label?: (seq: number) => string;
+}) {
+  const sourceLabel = (seq: number) => label?.(seq) ?? `#${seq}`;
+  return <div className="issue-evidence">
+    {issue.closure_condition && <div><strong>关闭条件</strong><p>{issue.closure_condition}</p></div>}
+    {!!issue.draft_refs?.length && <div className="references"><span>关联条目</span>{issue.draft_refs.map(id =>
+      <code key={id}>{id}</code>)}</div>}
+    {!!issue.source_seqs.length && <div className="references"><span>来源消息</span>{issue.source_seqs.map(seq =>
+      <button key={seq} type="button" onClick={() => locate(seq)}>{sourceLabel(seq)}</button>)}</div>}
+    {(issue.response_seq != null || issue.closed_by_seq != null) && <div className="references">
+      {issue.response_seq != null && <button type="button" onClick={() => locate(issue.response_seq!)}>回应 {sourceLabel(issue.response_seq)}</button>}
+      {issue.closed_by_seq != null && <button type="button" onClick={() => locate(issue.closed_by_seq!)}>
+        {issue.status === 'deferred' ? '暂缓依据' : '关闭记录'} {sourceLabel(issue.closed_by_seq)}
+      </button>}
+    </div>}
+  </div>;
+}
+
+export function IssueReferenceDialog({ sessionId, issueId, related, onClose, locate, label }: {
   sessionId: string;
   issueId: string;
   related: number[];
   onClose: () => void;
+  label: (seq: number) => string;
   locate: (seq: number) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -39,15 +61,7 @@ export function IssueReferenceDialog({ sessionId, issueId, related, onClose, loc
     </header>
     {issue ? <>
       <p className="issue-summary">{issue.summary}</p>
-      {issue.closure_condition && <><h3>关闭条件</h3><p>{issue.closure_condition}</p></>}
-      {!!issue.source_seqs.length && <><h3>来源消息</h3><div className="references">{issue.source_seqs.map((seq) =>
-        <button key={seq} type="button" onClick={() => jump(seq)}>来源 #{seq}</button>)}</div></>}
-      <div className="references">
-        {issue.response_seq !== null && <button type="button" onClick={() => jump(issue.response_seq!)}>查看回应 #{issue.response_seq}</button>}
-        {issue.closed_by_seq !== null && <button type="button" onClick={() => jump(issue.closed_by_seq!)}>
-          {issue.status === 'deferred' ? '查看暂缓依据' : '查看关闭记录'} #{issue.closed_by_seq}
-        </button>}
-      </div>
+      <IssueEvidence issue={issue} locate={jump} label={label} />
     </> : error ? <p className="issue-summary" role="alert">{error}</p> : <p className="issue-summary" role="status">正在读取问题…</p>}
     {error && !!related.length && <><h3>关联消息</h3><div className="references">{related.map((seq) =>
       <button key={seq} type="button" onClick={() => jump(seq)}>消息 #{seq}</button>)}</div></>}

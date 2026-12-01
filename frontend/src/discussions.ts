@@ -48,6 +48,16 @@ export type Message = {
   change_scope?: ChangeScope | null;
   text: string;
   plain_summary?: string | null;
+  clarification_questions?: string[];
+  clarification_answers?: ClarificationAnswer[];
+  replaces_answer_seq?: number | null;
+  basis?: string | null;
+  verification?: string | null;
+  agreements?: string[];
+  alternatives?: string[];
+  disagreements?: string[];
+  assumptions?: string[];
+  risks?: string[];
   topic_id?: string | null;
   reply_to_seq: number | null;
   source_seqs: number[];
@@ -191,6 +201,7 @@ export type IssueDetail = {
   closure_condition: string | null;
   response_seq: number | null;
   closed_by_seq: number | null;
+  draft_refs?: string[];
 };
 
 export type LocalDiscussion = {
@@ -248,7 +259,9 @@ export type Session = {
   scorecard?: Scorecard | null;
   drafts: (DraftVersion & { current: boolean })[];
   reviews: { review_id: string; draft_id: string; verdict: string; findings: Finding[]; verified_findings?: Finding[] }[];
-  open_issues: { issue_id: string; summary: string; severity: string; kind?: string; status: string; input_version?: number; topic_id?: string; source_seqs: number[] }[];
+  open_issues: (Omit<IssueDetail, 'input_version' | 'closure_condition' | 'response_seq' | 'closed_by_seq'> &
+    Partial<Pick<IssueDetail, 'input_version' | 'closure_condition' | 'response_seq' | 'closed_by_seq'>> &
+    { severity: string; kind?: string; topic_id?: string; assignee?: string | null })[];
 };
 
 export type Task = {

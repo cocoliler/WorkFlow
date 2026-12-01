@@ -19,24 +19,26 @@ export function ReviewConclusion({ review, version, summary }: {
   return <div className="review-conclusion" data-verdict={review.verdict}>
     <small>独立评审结论{version !== undefined && ` · 候选规格 v${version}`}</small>
     <h3>{verdictLabels[review.verdict] ?? review.verdict}</h3>
-    {summary && <DiscussionMessageText text={messagePreview(summary)} />}
+    {summary && <DiscussionMessageText text={messagePreview(summary, 300)} agentProse />}
     {!!counts.size && <div className="finding-counts">{[...counts].map(([severity, n]) =>
       <span key={severity} data-severity={severity}>{n} 项{severityLabels[severity] ?? severity}</span>)}</div>}
   </div>;
 }
 
-export function ReviewFindings({ findings, requirements, openRequirement, locate }: {
+export function ReviewFindings({ findings, requirements, openRequirement, locate, sourceLabel, detailed }: {
   findings: Finding[];
   requirements?: Requirement[];
   openRequirement?: (id: string) => void;
   locate?: (seq: number) => void;
+  sourceLabel?: (seq: number) => string;
+  detailed?: boolean;
 }) {
   return <ol className="review-findings">{findings.map((finding, index) => {
     const target = finding.target_item;
     const id = requirements && (requirementTarget(target ?? '', requirements) ?? requirementTarget(finding.path ?? '', requirements));
     const body = (finding.summary || finding.message || '').trim();
     // Findings are plain text. Preview only at a sentence boundary, keeping the original in details.
-    const lead = body.length > 180
+    const lead = !detailed && body.length > 180
       ? body.match(/^[^。！？]*[。！？][」”】]?[^。！？]*[。！？][」”】]?/u)?.[0] ?? body
       : body;
     const condition = finding.close_condition?.trim();
@@ -44,19 +46,19 @@ export function ReviewFindings({ findings, requirements, openRequirement, locate
     return <li className="review-finding" key={finding.finding_id ?? index}>
       <div className="finding-meta"><strong data-severity={finding.severity}>{severityLabels[finding.severity ?? ''] ?? finding.severity ?? '评审意见'}</strong>
         {finding.finding_id && <small>{finding.finding_id}</small>}</div>
-      {body && <p className="finding-lead">{lead}</p>}
+      {body && <div className="finding-lead"><DiscussionMessageText text={lead} agentProse={!detailed} /></div>}
       {id && openRequirement ? <button type="button" onClick={() => openRequirement(id)}>关联需求 {id}</button>
         : target && !target.startsWith('/') && <small>关联条目 {target}</small>}
       {(condition || body !== lead || technical.length > 0 || finding.source_seqs?.length || (finding.message && finding.message !== body)) ?
-        <details className="finding-details"><summary>查看完整意见与依据</summary>
+        <details className="finding-details" open={detailed || undefined}><summary>查看完整意见与依据</summary>
           {body !== lead && <p>{body}</p>}
           {finding.message && finding.message !== body && <p>{finding.message}</p>}
           {condition && <div className="finding-condition"><strong>关闭条件</strong><p>{condition}</p></div>}
           {!!finding.source_seqs?.length && <div className="finding-sources">来源 {finding.source_seqs.map(seq => locate
-            ? <button key={seq} onClick={() => locate(seq)}>#{seq}</button> : <span key={seq}> #{seq}</span>)}</div>}
+            ? <button key={seq} onClick={() => locate(seq)}>{sourceLabel?.(seq) ?? `#${seq}`}</button> : <span key={seq}> #{seq}</span>)}</div>}
           {!!technical.length && <dl className="finding-fields">{([
             ['目标', target], ['路径', finding.path], ['代码', finding.code], ['关联问题', finding.issue_id], ['负责角色', finding.responsible_role],
-          ] as const).filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
+          ] as const).filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd><code>{value}</code></dd></div>)}</dl>}
         </details> : null}
     </li>;
   })}</ol>;
