@@ -4,7 +4,7 @@ from functools import lru_cache
 import json
 
 
-PROMPT_VERSION = "role-prompt/v5"
+PROMPT_VERSION = "role-prompt/v6"
 SCHEMA_VERSION = "role-output/v2"
 
 
