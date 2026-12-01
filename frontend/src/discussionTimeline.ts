@@ -23,21 +23,49 @@ function isProgress(message: Message) {
   ));
 }
 
+function isExecutionFailure(message: Message) {
+  return /失败|超时|阻断|\b(?:error|failed|timeout|blocked)\b/i.test(message.text ?? '');
+}
+
+export function isCriticalMessage(message: Message) {
+  return !!message.issue_ids?.length || ['challenge', 'decision', 'review', 'clarification', 'integration'].includes(message.kind)
+    || isExecutionFailure(message) || /重要风险|关键风险|重大风险|高风险|必须确认|需要你确认|critical risk/i.test(message.text ?? '');
+}
+
+export function groupDiscussionMessages(messages: Message[]) {
+  const groups: { key: number; round: number; topic?: string | null; messages: Message[] }[] = [];
+  for (const message of messages) {
+    const round = message.round_no ?? 0;
+    const topic = message.topic_id || null;
+    const last = groups.at(-1);
+    // Older records and user replies can omit the topic. Keep their chronological position.
+    if (last && last.round === round && (!topic || !last.topic || last.topic === topic)) {
+      last.topic ??= topic;
+      last.messages.push(message);
+    } else groups.push({ key: message.seq, round, topic, messages: [message] });
+  }
+  return groups;
+}
+
 export function visibleMessages(messages: Message[], mode: DisplayMode, reveal: number | null) {
   if (mode !== 'compact') return messages;
   return messages.filter((message) => message.seq === reveal || message.role === 'user' ||
     message.interaction_type === 'question' || message.interaction_type === 'directed_analysis' ||
     message.task_id?.includes(':analysis:') || message.task_id?.includes(':directed:') ||
-    (message.kind === 'statement' && !!message.issue_ids?.length) ||
+    (isCriticalMessage(message) && (!isProgress(message) || isExecutionFailure(message))) ||
     (!isProgress(message) && ['agenda', 'decision', 'draft', 'review', 'integration', 'clarification', 'challenge'].includes(message.kind)));
 }
 
 export function timelineEntries(messages: Message[]): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
   for (const message of messages) {
-    if (isProgress(message)) {
+    if (isProgress(message) && !isExecutionFailure(message)) {
       const last = entries.at(-1);
-      if (last?.type === 'Progress' && last.messages[0].role === message.role && last.messages[0].round_no === message.round_no) {
+      if (last?.type === 'Progress' && last.messages[0].role === message.role && last.messages[0].round_no === message.round_no
+        && last.messages[0].topic_id === message.topic_id && last.messages[0].task_id === message.task_id
+        && last.messages[0].input_version === message.input_version && last.messages[0].kind === message.kind
+        && (!!message.task_id || last.messages[0].text === message.text)
+        && (message.kind !== 'decision' || last.messages[0].text.split('：')[0] === message.text.split('：')[0])) {
         last.messages.push(message);
       } else {
         entries.push({ type: 'Progress', messages: [message] });

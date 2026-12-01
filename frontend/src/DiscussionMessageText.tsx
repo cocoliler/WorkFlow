@@ -1,129 +1,97 @@
-import { createContext, Fragment, memo, useContext } from 'react';
+import { createContext, Fragment, memo, useContext, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { DiscussionEvent } from './discussionTimeline';
-
-const headings = [
-  '首版架构建议', '架构建议', '首版范围', '核心建议', '主要建议', '建议', '结论', '优先级',
-  '成本假设', '成本估算', '技术约束', '主要约束', '关键约束', '依赖', '故障场景', '失败场景',
-  '风险与取舍', '关键风险', '主要风险', '风险', '取舍', '边界', '处理方式', '降级方案',
-  '目标用户', '用户场景', '使用场景', '用户痛点', '研究发现', '研究建议', '依据', '假设',
-  '用户旅程', '交互建议', '设计建议', '核心交互', '空状态', '下一步', '验证方法', '验收条件',
-  '商业建议', '商业分析', '验证计划', '待确认', '待补充',
-];
-
-const sectionPattern = new RegExp(
-  String.raw`(?:^|(?<=[。！？；;]))[ \t]*(?:\*\*(?<boldLabel>[^*\r\n]{1,24})\*\*[：:]|(?:#{2,4}[ \t]+)?(?<plainLabel>${headings.join('|')})[：:])`
-    + String.raw`|^[ \t]*(?:\*\*(?<boldLine>[^*\r\n]+)\*\*[ \t]*[：:]?|#{1,6}[ \t]+(?<markdownHeading>[^\r\n]+?))[ \t]*(?=\r?$)`,
-  'gm',
-);
-
-function sections(text: string) {
-  const matches = [...text.matchAll(sectionPattern)];
-  return [
-    { heading: '', text: text.slice(0, matches[0]?.index ?? text.length) },
-    ...matches.map((match, index) => {
-      const { boldLabel, plainLabel, boldLine, markdownHeading } = match.groups!;
-      return {
-        heading: (boldLabel ?? plainLabel ?? boldLine ?? markdownHeading).trim(),
-        text: text.slice(match.index! + match[0].length, matches[index + 1]?.index ?? text.length),
-      };
-    }),
-  ].filter((section) => section.heading || section.text.trim());
-}
-
-function paragraphs(text: string) {
-  const sentences = text.match(/(?:\*\*[^*\n]+\*\*|[^。！？；])+[。！？；]*|[。！？；]+/g) ?? [];
-  const result: string[] = [];
-  let line = '';
-  for (const sentence of sentences) {
-    if (line.trim().length >= 95 && (line + sentence).trim().length > 155) {
-      result.push(line.trim());
-      line = '';
-    }
-    line += sentence;
-  }
-  if (line.trim()) result.push(line.trim());
-  return result;
-}
-
-function blocks(text: string) {
-  const result: { kind: 'paragraph' | 'ul' | 'ol'; lines: { text: string; number?: number }[] }[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const content = line.trim();
-    if (!content) continue;
-    const bullet = /^[-*•]\s+(.+)$/.exec(content);
-    const numbered = /^(\d+)(?:[.)]\s+|、\s*)(.+)$/.exec(content);
-    const kind = bullet ? 'ul' : numbered ? 'ol' : 'paragraph';
-    const lines = bullet ? [{ text: bullet[1] }]
-      : numbered ? [{ text: numbered[2], number: Number(numbered[1]) }]
-      : paragraphs(content).map((text) => ({ text }));
-    const previous = result.at(-1);
-    if (kind !== 'paragraph' && previous?.kind === kind) previous.lines.push(...lines);
-    else result.push({ kind, lines });
-  }
-  return result;
-}
+import Markdown from 'react-markdown';
+import type { Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { messagePreview } from './messagePreview';
 
 type OpenIssue = (id: string) => void;
 export const IssueLinkContext = createContext<OpenIssue | null>(null);
+export const MessageReferenceContext = createContext<{
+  locate: (seq: number) => void;
+  requirement: (id: string) => void;
+  requirements: ReadonlySet<string>;
+  messages: ReadonlySet<number>;
+} | null>(null);
 
-function issueLinks(text: string, openIssue: OpenIssue | null) {
-  if (!openIssue) return text;
-  return text.split(/(?<![A-Za-z0-9_-])(I-\d+-\d+-\d+)(?![A-Za-z0-9_-])/g).map((part, index) =>
-    index % 2 === 0 ? part : <button key={index} type="button" className="inline-issue-reference"
-      aria-label={`查看问题 ${part}`} onClick={() => openIssue(part)}>{part}</button>);
+function References({ children }: { children: ReactNode }) {
+  const issue = useContext(IssueLinkContext);
+  const refs = useContext(MessageReferenceContext);
+  const parts = Array.isArray(children) ? children : [children];
+  return <>{parts.map((child, index) => <Fragment key={index}>{typeof child === 'string' ?
+    child.split(/(?<![\w-])(I-\d+-\d+-\d+|#\d+|[A-Za-z][A-Za-z0-9]*-\d+)(?![\w-])/g).map((part, i) => {
+      if (i % 2 === 0) return part;
+      const seq = part.startsWith('#') ? Number(part.slice(1)) : NaN;
+      const action = part.startsWith('I-') && issue ? () => issue(part)
+        : refs?.messages.has(seq) ? () => refs.locate(seq)
+          : refs?.requirements.has(part) ? () => refs.requirement(part) : null;
+      return action ? <button key={i} type="button" className="inline-issue-reference" onClick={action}>{part}</button> : part;
+    }) : child}</Fragment>)}</>;
 }
 
-export function formatInlineText(text: string, openIssue: OpenIssue | null = null) {
+// Clarification form legends support inline emphasis without block markup.
+export function formatInlineText(text: string) {
   return text.split(/\*\*([^*\n]+)\*\*/).map((part, index) =>
-    index % 2 === 0 ? <Fragment key={index}>{issueLinks(part, openIssue)}</Fragment>
-      : <strong key={index}>{issueLinks(part, openIssue)}</strong>);
+    index % 2 ? <strong key={index}>{part}</strong> : <Fragment key={index}>{part}</Fragment>);
 }
 
-export const DiscussionMessageText = memo(function DiscussionMessageText({ text, formatted }: { text: string; formatted: boolean }) {
-  const openIssue = useContext(IssueLinkContext);
-  if (!formatted) return <p>{issueLinks(text, openIssue)}</p>;
+function CodeBlock({ children, code }: { children: ReactNode; code: string }) {
+  const [status, setStatus] = useState('');
+  return <div className="message-code">
+    <button type="button" onClick={async () => {
+      try { await navigator.clipboard.writeText(code); setStatus('已复制'); }
+      catch { setStatus('复制失败'); }
+    }}>复制代码</button>
+    <span role="status">{status}</span>
+    <pre>{children}</pre>
+  </div>;
+}
 
-  return <div className="discussion-message-text">{sections(text).map((section, sectionIndex) => <div key={sectionIndex}>
-    {section.heading && <h3>{formatInlineText(section.heading, openIssue)}</h3>}
-    {blocks(section.text).map(({ kind, lines }, index) => {
-      if (kind === 'paragraph') return <div key={index}>{lines.map((line, lineIndex) => <p key={lineIndex}>{formatInlineText(line.text, openIssue)}</p>)}</div>;
-      const List = kind;
-      return <List key={index}>{lines.map((line, lineIndex) => <li key={lineIndex} value={line.number}>{formatInlineText(line.text, openIssue)}</li>)}</List>;
-    })}
-  </div>)}</div>;
+const components: Components = {
+  p: ({ children }) => <p><References>{children}</References></p>,
+  li: ({ children }) => <li><References>{children}</References></li>,
+  strong: ({ children }) => <strong><References>{children}</References></strong>,
+  em: ({ children }) => <em><References>{children}</References></em>,
+  td: ({ children }) => <td><References>{children}</References></td>,
+  th: ({ children }) => <th><References>{children}</References></th>,
+  table: ({ children }) => <div className="message-table" tabIndex={0} role="region" aria-label="消息表格"><table>{children}</table></div>,
+  pre: ({ node, children }) => {
+    const code = node?.children[0];
+    const value = code?.type === 'element' && code.children[0]?.type === 'text' ? code.children[0].value : '';
+    return <CodeBlock code={value}>{children}</CodeBlock>;
+  },
+  a: ({ href, children }) => href ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>,
+  img: ({ alt }) => <span>{alt}</span>,
+};
+
+export const DiscussionMessageText = memo(function DiscussionMessageText({ text }: { text: string; formatted?: boolean }) {
+  return <div className="discussion-message-text message-markdown"><Markdown remarkPlugins={[remarkGfm]} components={components}
+    urlTransform={url => /^(https?:\/\/|mailto:)/i.test(url) ? url : ''}>{text}</Markdown></div>;
 });
 
-function ThinkingCard({ event, references, detailed }: {
-  event?: Extract<DiscussionEvent, { type: 'Thinking' }>;
-  references?: ReactNode;
-  detailed: boolean;
-}) {
-  if (!event && !references) return null;
-  return <details className="agent-message-details" open={detailed || undefined}>
-    <summary>{event ? '查看分析说明与依据' : '查看引用与关联'}</summary>
-    {event && <DiscussionMessageText text={event.text} formatted />}
-    {references}
-  </details>;
-}
-
-export function AgentMessageText({ text, plainSummary, references, detailed = false }: {
+export function AgentMessageText({ text, plainSummary, references, mode, important }: {
   text: string;
   plainSummary?: string | null;
   references?: ReactNode;
-  detailed?: boolean;
+  mode: 'compact' | 'standard' | 'detailed';
+  important: boolean;
 }) {
-  const openIssue = useContext(IssueLinkContext);
-  const clean = text.trim();
+  const [expanded, setExpanded] = useState<boolean>();
+  const [sourcesOpen, setSourcesOpen] = useState<boolean>();
   const summary = plainSummary?.trim();
-  const legacyLong = !summary && clean.length > 320;
-  const opening = legacyLong ? clean.match(/^[^\n]*?[。！？]/u)?.[0] : undefined;
-  const prose = summary || (opening && opening.length <= 240 ? opening : undefined);
-  const hasMoreText = !!prose ? prose !== clean : legacyLong;
+  const preview = useMemo(() => messagePreview(text), [text]);
+  const shortened = important ? text : mode === 'compact' && summary && summary !== text.trim() ? summary : preview;
+  const canExpand = shortened !== text;
+  const open = mode === 'detailed' || expanded === true;
   return <>
-    {prose ? <div className="agent-message-prose">
-      {prose.split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{formatInlineText(paragraph, openIssue)}</p>)}
-    </div> : !legacyLong && <DiscussionMessageText text={clean} formatted />}
-    <ThinkingCard event={hasMoreText ? { type: 'Thinking', text: clean } : undefined} references={references} detailed={detailed} />
+    {mode !== 'compact' && summary && summary !== text.trim() && summary !== shortened?.trim()
+      && <DiscussionMessageText text={summary} />}
+    <DiscussionMessageText text={canExpand && !open ? shortened : text} />
+    {canExpand && mode !== 'detailed' && <button type="button" className="message-read-more" aria-expanded={open}
+      onClick={() => setExpanded(!open)}>{open ? '收起完整发言' : '展开完整发言'}</button>}
+    {references && <details className="agent-message-details" open={mode === 'detailed' || sourcesOpen}
+      onToggle={event => { if (mode !== 'detailed') setSourcesOpen(event.currentTarget.open); }}>
+      <summary>查看引用与依据</summary>{references}
+    </details>}
   </>;
 }

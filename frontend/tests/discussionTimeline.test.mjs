@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { discussionArtifact, timelineEntries, visibleMessages, workingDraftStatus } from '../src/discussionTimeline.ts';
+import { discussionArtifact, groupDiscussionMessages, timelineEntries, visibleMessages, workingDraftStatus } from '../src/discussionTimeline.ts';
 
 const message = (seq, role, kind, text = '', round_no = 1) => ({ seq, role, kind, text, round_no });
 
@@ -20,7 +20,7 @@ test('display modes preserve the source records and a referenced item can be rev
 
 test('execution events group only when their role, round and adjacency match', () => {
   const entries = timelineEntries([
-    message(1, 'host', 'system'), message(2, 'host', 'decision', '提交候选稿送审'),
+    message(1, 'host', 'system'), message(2, 'host', 'system'),
     message(3, 'host', 'system', '', 2), message(4, 'architect', 'system', '', 2),
     message(5, 'host', 'decision', '采纳方案 A'), message(6, 'host', 'integration'),
   ]);
@@ -70,4 +70,20 @@ test('a pending draft stays separate from a signed artifact', () => {
   assert.equal(discussionArtifact(session).signed, false);
   assert.equal(discussionArtifact({ ...session, status: 'completed' }).signed, true);
   assert.equal(discussionArtifact(null), null);
+});
+
+test('progress does not merge distinct tasks, topics, or failure records', () => {
+  const active = { ...message(1, 'host', 'system', '执行任务'), task_id: 'a', topic_id: 'T1' };
+  const entries = timelineEntries([active, { ...active, seq: 2, task_id: 'b' },
+    { ...active, seq: 3, task_id: 'b', topic_id: 'T2' }, { ...active, seq: 4, text: '执行超时' }]);
+  assert.deepEqual(entries.map(entry => entry.type), ['Progress', 'Progress', 'Progress', 'Message']);
+  assert.deepEqual(visibleMessages([entries[3].message], 'compact', null).map(item => item.seq), [4]);
+});
+
+test('round and topic grouping preserves order and lets untagged replies stay with their round', () => {
+  const first = { ...message(1, 'host', 'agenda'), topic_id: 'T1' };
+  const groups = groupDiscussionMessages([first, message(2, 'user', 'user_input'),
+    { ...first, seq: 3, topic_id: 'T2' }, { ...first, seq: 4, round_no: 2 }]);
+  assert.deepEqual(groups.map(group => [group.round, group.topic, group.messages.map(item => item.seq)]),
+    [[1, 'T1', [1, 2]], [1, 'T2', [3]], [2, 'T1', [4]]]);
 });

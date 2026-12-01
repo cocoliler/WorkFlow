@@ -1,12 +1,15 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api, deleteDiscussion, discussionPath, readMessages } from './discussions';
 import type { Action, ChangeScope, ClarificationAnswer, Decision, DirectedType, Finding, Handoff, Message, Session, Task,
   UserInteraction, UserInteractionType } from './discussions';
 import { DiscussionSpec } from './DiscussionSpec';
 import { ClarificationForm } from './ClarificationForm';
-import { AgentMessageText, DiscussionMessageText, IssueLinkContext } from './DiscussionMessageText';
+import { AgentMessageText, DiscussionMessageText, IssueLinkContext, MessageReferenceContext } from './DiscussionMessageText';
 import { IssueReferenceDialog } from './IssueReferenceDialog';
-import { LocalDiscussionHistory } from './LocalDiscussionHistory';
+import { DiscussionSidebar } from './DiscussionSidebar';
+import { DiscussionAvatar } from './DiscussionAvatar';
+import { SidebarIcon } from './SidebarIcon';
+import { agentTeam, teamStatuses } from './sidebarModel';
 import { ReviewFindings } from './ReviewFindings';
 import { ArtifactCard, ProgressEvents, SpeechCard } from './DiscussionCards';
 import { WorkingDraftCard } from './WorkingDraftCard';
@@ -15,9 +18,11 @@ import { DirectedMessageActions, DirectedTaskState } from './DirectedInteraction
 import { ComposerIcon, ComposerMenu, type Command } from './ComposerMenu';
 import { AgentComposer } from './AgentComposer';
 import { directedLabels, resolveComposerMode, selectableRoles } from './directedInteractions';
-import { discussionArtifact, displayModes, timelineEntries, visibleMessages, workingDraftStatus } from './discussionTimeline';
+import { discussionArtifact, displayModes, groupDiscussionMessages, isCriticalMessage, timelineEntries, visibleMessages, workingDraftStatus } from './discussionTimeline';
 import type { DisplayMode } from './discussionTimeline';
 import './workbench.css';
+import './sidebar.css';
+import './discussionLayout.css';
 
 const statusLabels: Record<string, string> = {
   clarifying: '澄清需求', discussing: '讨论中', reviewing: '评审中', awaiting_confirmation: '待人工审阅',
@@ -27,9 +32,6 @@ const waitingLabels: Record<string, string> = {
   host_agenda: '等待主持人提交议题', host_decision: '等待主持人调度', role_results: '等待角色结果',
   user_input: '等待你补充信息', review: '等待独立评审', none: '当前没有待处理的调度',
 };
-const phaseLabels: Record<string, string> = {
-  statements: '专业角色发言', challenge: '质疑', responses: '定向回应', integration: '整合', drafting: '成稿',
-};
 const agentPhaseLabels: Record<string, string> = {
   statements: '专业角色正在并行发言', challenge: '质疑者正在审视本轮发言', responses: '专业角色正在回应问题',
   stances: '专业角色正在独立比较方案', integration: '主持人正在整合讨论', drafting: '主持人正在撰写规格',
@@ -37,6 +39,21 @@ const agentPhaseLabels: Record<string, string> = {
 const roleLabels: Record<string, string> = {
   user: '你', host: '主持人', product: '产品经理', research: '用户研究员', architect: '技术架构师',
   designer: '用户体验设计师', business: '商业分析', challenger: '质疑者', recorder: '记录员', reviewer: '独立评审',
+};
+const roleDuties: Record<string, string> = {
+  host: '组织议题、分派任务并整合协作结论。',
+  challenger: '检查方案的关键风险、遗漏和验证条件。',
+  reviewer: '独立核查冻结候选稿、验收条件与证据。',
+  recorder: '整理协作记录与成果。',
+  product: '梳理产品范围、需求优先级和验收条件。',
+  architect: '核对架构、接口、数据和系统边界。',
+  designer: '审查交互流程、体验与可访问性。',
+  research: '核对用户证据、假设和待验证事项。',
+  business: '分析市场、竞品和商业假设。',
+};
+const roleFailureLabels: Record<string, string> = {
+  timeout: '模型响应超时', rate_limit: '模型服务调用受限',
+  invalid_output: '结果未通过校验', PROCESS_INTERRUPTED: '执行服务中断',
 };
 const participantLabels: Record<string, string> = {
   queued: '待执行', running: '进行中', done: '已发言', succeeded: '已完成', failed: '失败',
@@ -57,10 +74,6 @@ const defaultActions = [
   ['submit_agenda', '提交主持人议题'], ['propose', '提交主持人调度'],
   ['submit_output', '提交角色结果'], ['submit_review', '提交评审结论'], ['abandon_task', '放弃角色任务'],
 ] as const;
-
-function Avatar({ role }: { role: string }) {
-  return <span className="avatar" aria-hidden="true">{(roleLabels[role] ?? role)[0]}</span>;
-}
 
 function readStorage(key: string) {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -126,6 +139,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const [taskSelection, setTaskSelection] = useState<{ role: string; task?: Task } | null>(null);
   const [selectedIssue, setSelectedIssue] = useState<string | null>(null);
   const taskDialog = useRef<HTMLDialogElement>(null);
+  const [roleUsage, setRoleUsage] = useState<{ role: string; sessionId: string; tokens: number; observed: number; calls: number } | null>(null);
   const [handoff, setHandoff] = useState<Handoff | null>(null);
   const [idea, setIdea] = useState('');
   const [text, setText] = useState('');
@@ -160,10 +174,11 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const composer = useRef<HTMLTextAreaElement>(null);
   const [canJumpToBottom, setCanJumpToBottom] = useState(false);
   const [activeRound, setActiveRound] = useState<number | null>(null);
-  const shownMessages = useMemo(() => visibleMessages(messages, mode, highlight), [messages, mode, highlight]);
-  const timeline = useMemo(() => timelineEntries(shownMessages), [shownMessages]);
+  const primaryMessages = useMemo(() => new Set(visibleMessages(messages, 'compact', null).map(message => message.seq)), [messages]);
+  const rounds = useMemo(() => groupDiscussionMessages(messages).map(group => ({ ...group, entries: timelineEntries(group.messages) })), [messages]);
+  const [expandedRounds, setExpandedRounds] = useState<Set<number>>(() => new Set());
   const taskResults = useMemo(() => new Map(messages.flatMap((message) => message.task_id ? [[message.task_id, message.seq] as const] : [])), [messages]);
-  const roundStarts = useMemo(() => discussionRoundStarts(shownMessages), [shownMessages]);
+  const roundStarts = useMemo(() => discussionRoundStarts(messages), [messages]);
   const reviews = session?.reviews;
   const reviewsByMessage = useMemo(() => {
     const entries = new Map<number, Session['reviews'][number]>();
@@ -192,7 +207,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     const top = list.getBoundingClientRect().top + 28;
     let visible = roundStarts[0]?.[0] ?? null;
     for (const [round, message] of roundStarts) {
-      const target = document.getElementById(`message-${message.seq}`);
+      const target = document.getElementById(`message-${message.seq}`)?.closest('.discussion-round');
       if (target && target.getBoundingClientRect().top > top) break;
       if (target) visible = round;
     }
@@ -290,9 +305,27 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     if (taskSelection && !taskDialog.current?.open) taskDialog.current?.showModal();
   }, [taskSelection]);
 
+  useEffect(() => {
+    const role = taskSelection?.role;
+    if (!id || !role) return;
+    const controller = new AbortController();
+    type Usage = { real_calls: number; known_token_subtotals: { total_tokens: number | null }; token_observed_calls: { total_tokens: number } };
+    void api<{ cost_usage?: { by_role: Record<string, Usage> } }>(
+      `${discussionPath(id)}/draft-metrics`, undefined, undefined, controller.signal,
+    ).then(data => {
+      const usage = data.cost_usage?.by_role[role];
+      const tokens = usage?.known_token_subtotals.total_tokens;
+      if (!controller.signal.aborted && usage && tokens != null) {
+        setRoleUsage({ role, sessionId: id, tokens, observed: usage.token_observed_calls.total_tokens, calls: usage.real_calls });
+      }
+    }).catch(() => { /* Optional measurement. The role details remain available. */ });
+    return () => { controller.abort(); setRoleUsage(null); };
+  }, [id, taskSelection?.role, activityRevision]);
+
   function selectSession(nextId: string | null) {
     sessionRead.current?.abort();
     saveStorage(storageKey, nextId);
+    setExpandedRounds(new Set());
     setId(nextId);
     setSession(null);
     setMessages([]);
@@ -411,14 +444,40 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     command('/actions', { type, payload: data }, success);
   }
 
-  function locate(seq: number) {
+  function locate(seq: number, align: ScrollLogicalPosition = 'nearest') {
     setHighlight(seq);
     shouldScroll.current = false;
+    const round = rounds.find(group => group.messages.some(message => message.seq === seq));
+    if (round && !primaryMessages.has(seq)) {
+      setExpandedRounds(previous => new Set(previous).add(round.key));
+    }
     requestAnimationFrame(() => {
       const target = document.getElementById(`message-${seq}`);
+      let ancestor = target?.parentElement;
+      while (ancestor && ancestor !== thread.current) {
+        if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+        ancestor = ancestor.parentElement;
+      }
       target?.focus({ preventScroll: true });
-      target?.scrollIntoView({ block: 'nearest' });
+      target?.scrollIntoView({ block: align });
     });
+  }
+
+  function changeReadingMode(next: DisplayMode) {
+    const list = thread.current;
+    if (list && !isAtThreadBottom(list)) {
+      const top = list.getBoundingClientRect().top;
+      const anchor = Array.from(list.querySelectorAll<HTMLElement>('[id^="message-"]')).find(element =>
+        element.getClientRects().length && element.getBoundingClientRect().bottom > top);
+      const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
+      shouldScroll.current = false;
+      if (anchor) requestAnimationFrame(() => {
+        const target = anchor.getClientRects().length ? anchor : anchor.closest('.discussion-round')?.querySelector('summary');
+        if (target) list.scrollTop += target.getBoundingClientRect().top - list.getBoundingClientRect().top - offset;
+      });
+    }
+    setMode(next);
+    saveStorage(displayModeKey, next);
   }
 
   function messageReferences(message: Message, exclude?: number) {
@@ -440,14 +499,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   }
 
   function jumpToRound(seq: number) {
-    const list = thread.current;
-    const target = document.getElementById(`message-${seq}`);
-    if (!list || !target) return;
-    shouldScroll.current = false;
-    list.scrollTop += target.getBoundingClientRect().top - list.getBoundingClientRect().top - 12;
-    setHighlight(seq);
-    target.focus({ preventScroll: true });
-    updateThreadPosition(list);
+    locate(seq, 'start');
   }
 
   function jumpToBottom() {
@@ -506,15 +558,19 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     });
   }
   const currentTasks = session ? (session.pending_tasks ?? tasks).filter((task) => task.input_version === session.input_version && task.round_no === session.round_no) : [];
-  const selectedTask = taskSelection?.task;
-  const selectedPerson = session?.participants.find((person) => person.role === taskSelection?.role);
-  const relatedMessages = taskSelection ? messages.filter((message) => selectedTask
+  const selectedTask = taskSelection?.task ?? currentTasks.find(task => task.role === taskSelection?.role);
+  const selectedMember = session && taskSelection ? agentTeam(session).find(person => person.role === taskSelection.role) : undefined;
+  const selectedDirected = selectedTask ? undefined : selectedMember?.directed;
+  const selectedDirectedIsActive = selectedDirected && ['RUNNING', 'QUEUED', 'CANCELING'].includes(selectedDirected.execution_status);
+  const selectedPerson = selectedTask ? session?.participants.find(person => person.role === taskSelection?.role) : selectedMember;
+  const relatedMessages = taskSelection ? messages.filter(message => selectedTask
     ? message.task_id === selectedTask.task_id || selectedTask.message_seqs?.includes(message.seq)
-    : message.role === taskSelection.role).slice(-5) : [];
+    : selectedDirected ? [selectedDirected.focus_seq, selectedDirected.result_message_seq].includes(message.seq)
+      : message.role === taskSelection.role).slice(-4).reverse() : [];
   const activeDraft = session?.active_draft;
   const artifact = discussionArtifact(session);
   const workingDraftSeq = session?.initial_draft?.discussion_seq;
-  const hasDraftAnchor = workingDraftSeq != null && timeline.some((entry) => entry.type !== 'Progress' && entry.message.seq === workingDraftSeq);
+  const hasDraftAnchor = workingDraftSeq != null && messages.some(message => message.seq === workingDraftSeq && message.kind !== 'system');
   const canConfirm = session?.status === 'awaiting_confirmation' && activeDraft != null
     && (activeDraft.review_verdict === 'pass' || activeDraft.review_verdict === 'revise')
     && activeDraft.input_version === session.input_version;
@@ -622,6 +678,20 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
   }
 
+  function askAboutRequirement(item: string) {
+    if (!activeDraft || !session || !activeDraft.content.requirements?.some(req => req.id === item)) return;
+    setDirectedContext({ topic: '', issue: '', item, draft: activeDraft.draft_id });
+    setReply(null);
+    setInteractionMode('ask_agent');
+    setAnalysisRole('');
+    requestAnimationFrame(() => composer.current?.focus());
+  }
+
+  function collectRevision(comments: string) {
+    setRevision({ draftId: activeDraft!.draft_id, text: [revisionText, comments].filter(Boolean).join('\n\n'), reopen: canReopen });
+    requestAnimationFrame(() => composer.current?.focus());
+  }
+
   function beginDirected(kind: DirectedType | 'question', message: Message) {
     if (kind === 'question') {
       beginReply(message.seq);
@@ -711,44 +781,30 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
         <button disabled={busy} onClick={openDemo}>会议室演示</button></div>
     </header>
     <div className={`workspace live-workspace${specCollapsed ? ' spec-collapsed' : ''}`}>
-      <aside className="rail" aria-label="讨论状态和参与者">
-        <div className="rail-toolbar">
-          <h2>当前会话</h2>
-          {id && <button type="button" className="primary new-chat" disabled={busy}
-            onClick={() => selectSession(null)}>＋ 新聊天</button>}
-        </div>
-        <div className="session-status"><strong>{projectIdea || (session ? '项目讨论' : '新讨论')}</strong>
-          {session && <p>{statusLabels[session.status] ?? session.status} · 输入 v{session.input_version}{session.round_no > 0 && ` · 第 ${session.round_no} 轮`}</p>}</div>
-        <LocalDiscussionHistory activeId={id} activeStatus={session?.status} labels={statusLabels} disabled={busy}
-          activeDiscussion={session?.id === id && session ? {
-            id: session.id, project_id: session.project_id, title: projectIdea?.slice(0, 120) || '项目讨论',
-            status: session.status, round_no: session.round_no, updated_at: '',
-          } : undefined}
-          onOpen={(discussion) => {
-            setProjectId(discussion.project_id);
-            saveStorage(projectKey, discussion.project_id);
-            selectSession(discussion.id);
-          }}
-          onDelete={async (discussion) => {
-            setBusy(true);
-            try {
-              await deleteDiscussion(discussion.id);
-              selectSession(null);
-            } finally {
-              setBusy(false);
-            }
-          }} />
-        {session && <><h2>参与角色</h2><ul className="roles">{session.participants.map((person) => {
-          const task = currentTasks.find((item) => item.role === person.role);
-          const name = roleLabels[person.role] ?? person.role;
-          return <li key={person.role}>
-            <button className="role-task" aria-haspopup="dialog" aria-label={`查看${name}详情`} onClick={() => setTaskSelection({ role: person.role, task })}>
-              <Avatar role={person.role} /><span>{name}<small><i data-status={person.status} />{participantLabels[person.status] ?? person.status}{person.attempt_no != null && ` · 尝试 ${person.attempt_no}`}</small></span>
-              <span className="task-chevron" aria-hidden="true">›</span>
-            </button>
-          </li>;
-        })}</ul></>}
-        {session && !terminal && <div className="sidebar-tools">
+      <DiscussionSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy}
+        draftName={(session?.initial_draft?.input_version === session?.input_version ? session?.initial_draft?.content.product_name : undefined)
+          || (activeDraft?.input_version === session?.input_version ? activeDraft?.content.product_name : undefined)}
+        activeDiscussion={session?.id === id && session ? {
+          id: session.id, project_id: session.project_id, title: projectIdea || '项目讨论',
+          status: session.status, round_no: session.round_no, updated_at: '',
+        } : undefined}
+        onNew={() => id ? selectSession(null) : projectIdeaField.current?.focus()}
+        onOpen={discussion => {
+          setProjectId(discussion.project_id);
+          saveStorage(projectKey, discussion.project_id);
+          selectSession(discussion.id);
+        }}
+        onDelete={async discussion => {
+          setBusy(true);
+          try {
+            await deleteDiscussion(discussion.id);
+            if (id === discussion.id) selectSession(null);
+          } finally {
+            setBusy(false);
+          }
+        }}
+        onAgent={role => setTaskSelection({ role })}>
+        {session && !terminal && !paused && <div className="sidebar-tools">
           {!paused && <details><summary>编排联调</summary>
             <div className="live-form"><p>{agentsEnabled ? '角色任务由 Agent 执行。联调时也可在这里手动提交结果。' : '可在这里手动提交议题和角色结果。'}</p>
               {!session.pending_tasks && <div className="action-row"><button disabled={busy} onClick={() => act('retry')}>读取待处理任务</button></div>}
@@ -778,34 +834,32 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             </div>
           </details>}
         </div>}
-      </aside>
-      <main className="discussion">
-        <header className="pane-title"><div><h1>项目讨论</h1>{session?.phase && <p>{phaseLabels[session.phase] ?? session.phase}</p>}</div>
+      </DiscussionSidebar>
+      <main className="discussion discussion-layout">
+        <header className="pane-title"><h1>讨论</h1>
           {(session || specCollapsed) && <div className="pane-actions">
             {(session?.initial_draft || session?.has_working_draft_history) && <button type="button" onClick={() => {
               shouldScroll.current = false;
+              if (hasDraftAnchor && workingDraftSeq != null) locate(workingDraftSeq);
               document.getElementById('working-draft-card')?.focus();
             }}>工作草稿</button>}
-            {session && <span className="count">{session.last_seq} 条消息</span>}
-            {id && <label className="discussion-mode">显示模式<select aria-label="消息展示模式" value={mode}
+            {id && <label className="discussion-mode"><select aria-label="消息展示模式" value={mode}
               onChange={(event) => {
                 const next = event.target.value as DisplayMode;
-                setMode(next);
-                saveStorage(displayModeKey, next);
+                changeReadingMode(next);
               }}>{Object.entries(displayModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
             {specCollapsed
               ? <button type="button" className="spec-toggle" ref={revealSpec} aria-controls="live-spec-panel"
                   aria-expanded={false} onClick={showSpec}>展开规格</button>
               : <a href="#live-spec-title">查看规格</a>}
           </div>}</header>
-        {session && artifact && <ArtifactCard event={artifact} sessionId={session.id} open={() => showReference(null)} />}
         <div className="thread-pane">
           {id && roundStarts.some(([round]) => round > 0) && <nav className="round-nav" aria-label="聊天轮次">
             {roundStarts.map(([round, message]) => {
               const label = round === 0 ? '讨论开场' : `第 ${round} 轮`;
-              return <button key={round} type="button" aria-label={`跳到${label}`} title={label}
+              return <button key={round} type="button" aria-label={`跳到${label}`} title={`${label} · 消息 #${message.seq}`}
                 aria-controls="discussion-thread" aria-current={activeRound === round ? 'location' : undefined}
-                onClick={() => jumpToRound(message.seq)}><span aria-hidden="true">{round || '始'}</span></button>;
+                onClick={() => jumpToRound(message.seq)} />;
             })}
           </nav>}
           <div ref={thread} id="discussion-thread" className="thread" role="region" aria-label="讨论消息" tabIndex={-1}
@@ -815,18 +869,39 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               updateThreadPosition(list);
             }}>
             {!hasDraftAnchor && workingDraftCard}
-            {id ? timeline.map((entry) => {
+            {id ? <MessageReferenceContext.Provider value={{
+              locate, requirement: showReference, requirements: new Set(activeDraft?.content.requirements?.map(item => item.id)),
+              messages: new Set(messages.map(message => message.seq)),
+            }}>{rounds.map(round => {
+              const hiddenCount = round.entries.filter(entry => entry.type !== 'Progress' && !primaryMessages.has(entry.message.seq)
+                && entry.message.seq !== workingDraftSeq).length;
+              const showAll = expandedRounds.has(round.key);
+              const integration = round.messages.filter(message => message.role === 'host' && message.kind === 'integration').at(-1);
+              return <details open className="discussion-round" key={round.key}>
+                <summary><strong>{round.round ? `第 ${round.round} 轮` : '讨论开场'}</strong>
+                  {round.topic && <span>{round.topic}</span>}<span>{round.messages.length} 条</span>
+                  {integration && <span className="round-summary">{integration.plain_summary || integration.text}</span>}
+                </summary>
+                {mode === 'compact' && hiddenCount > 0 && <button type="button" className="round-more" aria-expanded={showAll}
+                  onClick={() => setExpandedRounds(previous => {
+                    const next = new Set(previous);
+                    if (showAll) next.delete(round.key);
+                    else next.add(round.key);
+                    return next;
+                  })}>{showAll ? '收起其余发言' : `查看其余 ${hiddenCount} 条发言`}</button>}
+                {round.entries.map(entry => {
               if (entry.type === 'Progress') return <ProgressEvents key={entry.messages[0].seq} event={entry}
-                author={roleLabels[entry.messages[0].role] ?? entry.messages[0].role} highlight={highlight}
+                detailed={mode === 'detailed'} author={roleLabels[entry.messages[0].role] ?? entry.messages[0].role} highlight={highlight}
                 renderActions={(message) => <>{messageReferences(message)}{replyButton(message.seq)}</>} />;
               const { message } = entry;
               const review = reviewsByMessage.get(message.seq);
               const directedTask = message.interaction_id ? directedById.get(message.interaction_id) : undefined;
               const directedResult = directedTask?.result_message_seq === message.seq;
               const linkedSources = messageReferences(message, directedResult ? directedTask?.focus_seq : undefined);
-              return <Fragment key={message.seq}><SpeechCard type={entry.type} id={`message-${message.seq}`}
-                directedResult={directedResult} highlight={highlight === message.seq}>
-              <Avatar role={message.role} /><div className="message-body"><header>
+              return <div className="discussion-entry" key={message.seq} hidden={mode === 'compact' && !showAll &&
+                !primaryMessages.has(message.seq) && message.seq !== highlight && message.seq !== workingDraftSeq}><SpeechCard type={entry.type} id={`message-${message.seq}`}
+                kind={message.kind} directedResult={directedResult} highlight={highlight === message.seq}>
+              <DiscussionAvatar role={message.role} /><div className="message-body"><header>
                 {directedRoles.some((role) => role.role === message.role) && !paused
                   ? <button type="button" className="directed-author" disabled={busy} onClick={() => beginDirected('ask_agent', message)}>
                     {roleLabels[message.role] ?? message.role}</button> : <strong>{roleLabels[message.role] ?? message.role}</strong>}
@@ -858,7 +933,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                       <DiscussionMessageText text={entry.question} formatted />
                       <p><strong>回答</strong> {entry.answer}</p>
                     </div>)}</div>
-                  : usesAgentPreview(message) ? <AgentMessageText text={message.text} plainSummary={message.plain_summary} detailed={mode === 'detailed'}
+                  : usesAgentPreview(message) ? <AgentMessageText text={message.text} plainSummary={message.plain_summary} mode={mode} important={isCriticalMessage(message)}
                       references={linkedSources} />
                     : <DiscussionMessageText text={message.text} formatted={message.kind === 'clarification'} />}
                   {!usesAgentPreview(message) && linkedSources}
@@ -879,19 +954,20 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 </>}
               </div></SpeechCard>
               {message.seq === workingDraftSeq && workingDraftCard}
-              {!!review?.findings.length && <article className="message" aria-label={`评审 #${message.seq} 的评审意见`}>
-                <Avatar role="reviewer" />
+              {!!review?.findings.length && <article className="message" data-kind="review" aria-label={`评审 #${message.seq} 的评审意见`}>
+                <DiscussionAvatar role="reviewer" />
                 <div className="message-body">
                   <header><strong>{roleLabels.reviewer}</strong><span className="event-label">评审意见</span></header>
-                  {mode === 'detailed' ? <ReviewFindings findings={review.findings} /> : <details>
+                  <details open>
                     <summary>查看评审依据与完成条件（{review.findings.length} 项）</summary>
                     <ReviewFindings findings={review.findings} />
-                  </details>}
+                  </details>
                   <div className="references"><button type="button" onClick={() => locate(message.seq)}>查看评审结论 #{message.seq}</button></div>
                 </div>
               </article>}
-              </Fragment>;
-            }) : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
+              </div>;
+            })}</details>;
+            })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
               <h2>你想做什么产品？</h2>
               <label>项目想法<textarea ref={projectIdeaField} required maxLength={4000} rows={4} placeholder="例如：做一个内部会议室预约工具，首版支持查空闲和预约。" value={idea} onChange={(event) => setIdea(event.target.value)} /></label>
               <details className="project-settings"><summary>项目设置</summary><label>项目 ID（UUID）<input value={projectId} onChange={(event) => setProjectId(event.target.value)} /></label></details>
@@ -906,10 +982,10 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 text: answer, reply_to_seq: clarificationSeq, substantive: true, input_version: session.input_version,
                 ...(session.superseded_answer_seqs && clarificationSeq ? { clarification_answers: answers } : {}),
               })} />}
-            {session && nextStep && !clarificationKey && !editMessage && <section className="next-step" aria-labelledby="next-step-title">
-              <div className="next-step-heading"><span className="step-symbol" aria-hidden="true">{terminal ? '✓' : '↳'}</span><div>
+            {session && artifact && <ArtifactCard event={artifact} sessionId={session.id} open={() => showReference(null)} />}
+            {session && nextStep && !clarificationKey && !editMessage && <section className="next-step" data-attention={failedAgent ? 'failure' : paused || session.status === 'awaiting_confirmation' ? 'waiting' : undefined} aria-labelledby="next-step-title">
+              <div className="next-step-heading"><span className="step-symbol" aria-hidden="true"><SidebarIcon kind={failedAgent ? 'alert' : terminal ? 'check' : agentRunning ? 'progress' : 'clock'} /></span><div>
                 <h2 id="next-step-title" role="status">{nextStep}</h2>
-                {agentsEnabled && (waitingForAgenda || autoExchange) && <p>{session.agent_mode === 'simulation' ? '模拟 Agent' : '模型 Agent'}生成的发言会自动显示在讨论中。</p>}
                 {failedAgent?.error_code === 'AGENT_NO_PROGRESS' && <p>这次执行没有推进待处理任务，已停止自动重复调用。</p>}
                 {failedAgent?.error_code === 'PROVIDER_CONFIG' && <p>请检查后端的 DeepSeek 密钥和模型名配置。</p>}
                 {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
@@ -918,7 +994,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               {!paused && agentsEnabled && (waitingForAgenda || autoExchange) && !agentRunning && <button disabled={busy} onClick={() => act('run_agents')}>{failedAgent ? '重试 Agent' : '继续执行 Agent'}</button>}
               {!paused && pendingAnalysis && <button disabled={busy} onClick={() =>
                 act('abandon_task', { task_id: pendingAnalysis.task_id })}>取消问答或分析</button>}
-              {session.status === 'awaiting_confirmation' && <a href="#live-spec-title" onClick={(event) => { event.preventDefault(); showSpec(); }}>查看待审阅规格</a>}
+              {session.status === 'awaiting_confirmation' && !artifact && <a href="#live-spec-title" onClick={(event) => { event.preventDefault(); showSpec(); }}>查看待审阅规格</a>}
               {waitingForAgenda && !agentsEnabled && <form className="live-form agenda-form" onSubmit={(event) => {
                 event.preventDefault();
                 startDiscussion();
@@ -1011,7 +1087,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               helper={changingRequirements ? (changeScope === 'local'
                 ? '局部修改目前也会使在途任务失效，并按新需求重新生成初稿。'
                 : '提交后，在途任务将失效，并按新需求重新生成初稿。')
-                : optionalRole && !reply ? '请从 ＋ 引用一条需要第二意见的消息。' : compares && !selectedRole ? '请通过 @ 选择比较方案的专家。' : !agentsEnabled ? '启用自动 Agent 后可发送提问和专项任务。'
+                : optionalRole && !reply ? '请从 ＋ 引用一条需要第二意见的消息。' : interactionMode === 'ask_agent' && !selectedRole ? '通过 @ 选择要追问的专家。' : compares && !selectedRole ? '请通过 @ 选择比较方案的专家。' : !agentsEnabled ? '启用自动 Agent 后可发送提问和专项任务。'
                 : interactionMode === 'question' && !availableQuestion ? '普通提问当前不可用，可指定 Agent 提交专项任务。' : undefined}
               fields={<>
                 {staleContext && <button type="button" onClick={() => { setDirectedContext({ topic: '', issue: '', item: '', draft: '' }); if (reply !== null && supersededAnswers.has(reply)) setReply(null); }}>清除已失效的关联</button>}
@@ -1044,33 +1120,60 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
         confirm={canConfirm ? () => command('/confirm', {
           draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,
         }) : undefined}
+        messages={messages} roleLabels={roleLabels} historyErrorMessage={readError}
+        askItem={agentsEnabled && !paused && !terminal && !revisionTarget && !busy && allowedRoles.length ? askAboutRequirement : undefined}
+        collectRevision={canConfirm || canReopen ? collectRevision : undefined} revisionLength={revisionText.length}
         requestChanges={canConfirm || canReopen ? openRevision : undefined} />
     </div>
-    {session && taskSelection && <dialog className="task-dialog" ref={taskDialog} aria-labelledby="task-dialog-title" onClose={() => setTaskSelection(null)}>
+    {session && taskSelection && <dialog className="task-dialog role-detail" ref={taskDialog} aria-labelledby="task-dialog-title"
+      onClose={() => {
+        setTaskSelection(null);
+        if (document.activeElement === document.body) {
+          document.querySelector<HTMLButtonElement>('.sidebar-mobile-trigger')?.focus({ preventScroll: true });
+        }
+      }}>
       <header className="task-dialog-header">
-        <Avatar role={taskSelection.role} />
-        <div><h2 id="task-dialog-title">{roleLabels[taskSelection.role] ?? taskSelection.role} · 详情</h2>
-          {selectedTask && <p>{taskLabels[selectedTask.kind] ?? selectedTask.kind}</p>}</div>
-        <button onClick={() => taskDialog.current?.close()}>关闭</button>
+        <span className="role-detail-icon"><SidebarIcon kind="team" /></span>
+        <div><h2 id="task-dialog-title">{directedRoles.find(role => role.role === taskSelection.role)?.name ?? roleLabels[taskSelection.role] ?? taskSelection.role}</h2>
+          <p>{directedRoles.find(role => role.role === taskSelection.role)?.description ?? roleDuties[taskSelection.role]}</p></div>
+        <button type="button" autoFocus className="quiet-control" aria-label="关闭角色详情" title="关闭角色详情"
+          onClick={() => taskDialog.current?.close()}><SidebarIcon kind="close" /></button>
       </header>
       <dl className="task-metadata">
-        {selectedPerson && <div><dt>角色状态</dt><dd>{participantLabels[selectedPerson.status] ?? selectedPerson.status}</dd></div>}
-        <div><dt>讨论轮次</dt><dd>第 {selectedTask?.round_no ?? session.round_no} 轮</dd></div>
-        <div><dt>输入版本</dt><dd>v{selectedTask?.input_version ?? session.input_version}</dd></div>
-        {(selectedTask?.topic_id ?? session.topic_id) && <div><dt>议题</dt><dd>{selectedTask?.topic_id ?? session.topic_id}</dd></div>}
+        {selectedPerson && <div><dt>角色状态</dt><dd>{teamStatuses[selectedPerson.status]?.label ?? participantLabels[selectedPerson.status] ?? selectedPerson.status}</dd></div>}
+        {(selectedTask || selectedDirected) && <div><dt>{selectedTask || selectedDirectedIsActive ? '当前任务' : '最近专项'}</dt><dd>{selectedTask
+          ? taskLabels[selectedTask.kind] ?? selectedTask.kind : directedLabels[selectedDirected!.interaction_type]}</dd></div>}
         {selectedPerson?.attempt_no != null && <div><dt>执行尝试</dt><dd>第 {selectedPerson.attempt_no} 次</dd></div>}
-        {selectedPerson?.error_code && <div><dt>失败原因</dt><dd>{selectedPerson.error_code}</dd></div>}
-        {selectedPerson?.diagnostic && <div><dt>校验详情</dt><dd>{selectedPerson.diagnostic}</dd></div>}
-        {selectedTask && <div><dt>任务 ID</dt><dd><code>{selectedTask.task_id}</code></dd></div>}
-        {!!selectedTask?.issue_ids?.length && <div><dt>关联问题</dt><dd>{selectedTask.issue_ids.join('、')}</dd></div>}
+        {roleUsage?.role === taskSelection.role && roleUsage.sessionId === session.id &&
+          <div><dt>已统计 Token</dt><dd>{roleUsage.tokens.toLocaleString('zh-CN')} · 本会话 {roleUsage.observed}/{roleUsage.calls} 次模型调用有记录</dd></div>}
+        {selectedPerson?.error_code && <div><dt>失败原因</dt><dd>{selectedPerson.diagnostic
+          ? describeAgentDiagnostic(taskSelection.role, selectedPerson.diagnostic) : roleFailureLabels[selectedPerson.error_code] ?? selectedPerson.error_code}</dd></div>}
       </dl>
-      {!selectedTask && <p className="task-detail-note">此角色当前没有待处理任务。</p>}
-      <h3>{selectedTask ? '关联消息' : '角色近期消息'}</h3>
-      {relatedMessages.length > 0 ? <ul className="task-message-list">{relatedMessages.map((message) => <li key={message.seq}>
-        <button onClick={() => { taskDialog.current?.close(); requestAnimationFrame(() => locate(message.seq)); }}>
-          <span>#{message.seq}</span><span>{message.text}</span>
+      {directedRoles.some(role => role.role === taskSelection.role) && !terminal && !paused && <button type="button" className="role-detail-ask"
+        disabled={busy} onClick={() => {
+          setAnalysisRole(taskSelection.role);
+          setInteractionMode('ask_agent');
+          setReply(null);
+          setDirectedContext({ topic: '', issue: '', item: '', draft: '' });
+          setRevision(null);
+          taskDialog.current?.close();
+          requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
+        }}><SidebarIcon kind="chat" />向此 Agent 提问</button>}
+      <h3>{selectedTask || selectedDirected ? '任务消息' : '近期消息'}</h3>
+      {relatedMessages.length > 0 ? <ul className="task-message-list">{relatedMessages.map(message => <li key={message.seq}>
+        <button type="button" onClick={() => { taskDialog.current?.close(); requestAnimationFrame(() => locate(message.seq)); }}>
+          <span>#{message.seq}</span><span>{message.plain_summary || message.text}</span>
         </button>
       </li>)}</ul> : <p className="task-detail-note">暂无消息。</p>}
+      {selectedTask && <details className="role-detail-technical"><summary>任务技术信息</summary>
+        <dl className="task-metadata">
+          <div><dt>任务 ID</dt><dd><code>{selectedTask.task_id}</code></dd></div>
+          <div><dt>输入版本</dt><dd>v{selectedTask.input_version}</dd></div>
+          <div><dt>讨论轮次</dt><dd>第 {selectedTask.round_no} 轮</dd></div>
+          <div><dt>议题</dt><dd>{selectedTask.topic_id}</dd></div>
+          {!!selectedTask.issue_ids?.length && <div><dt>关联问题</dt><dd>{selectedTask.issue_ids.join('、')}</dd></div>}
+        </dl>
+      </details>}
     </dialog>}
     {session && selectedIssue && <IssueReferenceDialog key={`${session.id}:${selectedIssue}`} sessionId={session.id}
       issueId={selectedIssue} related={[...new Set(messages.filter((message) => message.issue_ids?.includes(selectedIssue))

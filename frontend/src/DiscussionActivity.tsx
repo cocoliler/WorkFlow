@@ -53,7 +53,11 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
   const readsActivity = expanded || mode !== 'compact';
   const current = session.participants.filter((person) => person.role !== 'user');
   const roles = current.filter((person) => activeStates.has(person.status) || attentionStates.has(person.status));
-  const running = current.filter((person) => person.status === 'running').length;
+  const running = new Set([
+    ...current.filter((person) => person.status === 'running').map(person => person.role),
+    ...(session.directed_tasks ?? []).filter(task => task.input_version === session.input_version &&
+      task.execution_status === 'RUNNING').map(task => task.target_role),
+  ]).size;
   const failures = current.filter((person) => attentionStates.has(person.status)).length;
   const status = [
     session.status === 'awaiting_confirmation' ? '等待确认' : session.status === 'clarifying' && session.waiting_for === 'user_input' ? '等待补充' : '',
@@ -88,19 +92,18 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
 
   const next = older ? older.next_cursor : latest?.next_cursor;
   return <section className="discussion-activity" aria-label="Agent 执行活动">
-    <div className="activity-heading">
-      <strong>执行活动</strong>
-      <span role="status">{status}</span>
-      {session.agent_mode === 'simulation' && <span className="activity-mode">模拟模式</span>}
-    </div>
+    <details open={mode === 'detailed' || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary className="activity-heading">
+        <span>执行记录</span>
+        <span className="activity-status" role="status">{status}</span>
+        {session.agent_mode === 'simulation' && <span className="activity-mode">模拟模式</span>}
+      </summary>
     {!!roles.length && <ul className="activity-roles">{roles.map((person) => <li key={person.role}>
       <button type="button" onClick={() => openRole(person.role)}>
         <span>{labels.role[person.role] ?? person.role}</span>
         <strong data-activity-status={person.status}>{labels.status[person.status] ?? person.status}</strong>
       </button>
     </li>)}</ul>}
-    <details open={mode === 'detailed' || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary>查看执行记录</summary>
       {error ? <p role="alert">{error} <button type="button" onClick={() => setRetry((value) => value + 1)}>重试</button></p>
         : !latest ? <p role="status">正在读取执行记录…</p>
           : !groups.length ? <p>还没有调用记录。</p>

@@ -10,6 +10,7 @@ export type DirectedTask = {
   interaction_type: DirectedType;
   target_role: string;
   focus_seq: number;
+  input_version: number;
   execution_status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELED' | 'CANCELING' | 'STALE';
   result_message_seq: number | null;
   submitted_message_seq: number | null;
@@ -55,7 +56,9 @@ export type Message = {
 export type Requirement = {
   id: string;
   text: string;
-  priority?: string;
+  priority?: 'must' | 'should' | 'could';
+  kind?: 'functional' | 'nonfunctional';
+  covers?: string[];
   acceptance_criteria?: string[];
   source_seqs?: number[];
 };

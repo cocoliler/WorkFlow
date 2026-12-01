@@ -14,10 +14,10 @@ export function ComposerIcon({ kind }: { kind: Icon }) {
     fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[kind]} /></svg>;
 }
 
-export type Command = { id: string; label: string; note?: string; group?: string; icon?: Icon; selected?: boolean; run: () => void };
+export type Command = { id: string; label: string; note?: string; group?: string; icon?: Icon; selected?: boolean; danger?: boolean; run: () => void };
 
-export function ComposerMenu({ label, trigger, commands, disabled, searchable }: {
-  label: string; trigger: ReactNode; commands: Command[]; disabled?: boolean; searchable?: boolean;
+export function ComposerMenu({ label, trigger, commands, disabled, searchable, placement = 'above', className, title }: {
+  label: string; trigger: ReactNode; commands: Command[]; disabled?: boolean; searchable?: boolean; placement?: 'above' | 'auto'; className?: string; title?: string;
 }) {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
@@ -36,8 +36,11 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable }:
     const box = anchor.current?.getBoundingClientRect();
     const list = panel.current;
     if (!box || !list) return;
-    list.style.left = `${Math.max(8, Math.min(box.left, window.innerWidth - list.offsetWidth - 8))}px`;
-    list.style.top = `${Math.max(8, box.top - list.offsetHeight - 8)}px`;
+    const left = placement === 'auto' ? box.right - list.offsetWidth : box.left;
+    const top = placement === 'auto' && box.bottom + list.offsetHeight + 8 <= window.innerHeight
+      ? box.bottom + 6 : box.top - list.offsetHeight - 8;
+    list.style.left = `${Math.max(8, Math.min(left, window.innerWidth - list.offsetWidth - 8))}px`;
+    list.style.top = `${Math.max(8, Math.min(top, window.innerHeight - list.offsetHeight - 8))}px`;
   }
 
   useEffect(() => {
@@ -45,9 +48,11 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable }:
     const observer = new ResizeObserver(place);
     if (panel.current) observer.observe(panel.current);
     window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
     };
   }, [open]);
 
@@ -61,9 +66,9 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable }:
       list.querySelector<HTMLButtonElement>('button'))?.focus();
   }
 
-  return <><button ref={anchor} type="button" className="quiet-control composer-command" aria-label={label} disabled={disabled}
-    title={label} aria-expanded={open} aria-controls={id} aria-haspopup="menu" onClick={toggle}>{trigger}</button>
-    <div ref={panel} id={id} popover="auto" className="composer-pop" role="menu" aria-label={label}
+  return <><button ref={anchor} type="button" className={`quiet-control composer-command ${className ?? ''}`} aria-label={label} disabled={disabled}
+    title={title ?? label} aria-expanded={open} aria-controls={id} aria-haspopup="menu" onClick={toggle}>{trigger}</button>
+    <div ref={panel} id={id} popover="auto" className={`composer-pop ${placement === 'auto' ? 'anchored-menu' : ''}`} role="menu" aria-label={label}
       onToggle={event => {
         const shown = event.currentTarget.matches(':popover-open');
         setOpen(shown);
@@ -99,7 +104,7 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable }:
       {visibleCommands.map((command, index) => <div key={command.id} role="none">
         {command.group && visibleCommands[index - 1]?.group !== command.group && <small>{command.group}</small>}
         <button type="button" role={command.selected === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={command.selected}
-          title={command.label} onClick={() => { close(); command.run(); }}>
+          title={command.label} data-danger={command.danger || undefined} onClick={() => { close(); command.run(); }}>
           {command.icon && <ComposerIcon kind={command.icon} />}
           <span>{command.label}{command.note && <small>{command.note}</small>}</span>
           {command.selected && <span className="composer-check" aria-hidden="true">✓</span>}

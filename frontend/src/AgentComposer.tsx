@@ -185,9 +185,10 @@ export function AgentComposer({
     {helper && <p className="composer-impact">{helper}</p>}
     <div className="composer-toolbar">
       {controls}
-      {canPickRole && <button type="button" ref={trigger} className="quiet-control composer-mention"
-        aria-label="选择 Agent" title="选择 Agent" aria-expanded={open} aria-controls={open ? `${ids}-roles` : undefined}
-        aria-haspopup="listbox" disabled={busy} onClick={() => open ? setPicker(null) : searchRoles()}>@</button>}
+      {!changing && <button type="button" ref={trigger} className="quiet-control composer-mention"
+        aria-label="选择 Agent" title={canPickRole ? '选择 Agent' : '当前会话暂无可选 Agent'}
+        aria-expanded={open} aria-controls={open ? `${ids}-roles` : undefined}
+        aria-haspopup="listbox" disabled={busy || !canPickRole} onClick={() => open ? setPicker(null) : searchRoles()}>@</button>}
       <ComposerMenu label="交互模式" disabled={busy} trigger={<><ComposerIcon kind={mainMode} />{modeLabel}<ComposerIcon kind="chevron" /></>} commands={[
         { id: 'question', label: '提问', icon: 'question', note: '普通交流或向指定专家提问', selected: isQuestion, run: () => setMode('question') },
         { id: 'analysis', label: '专业分析', icon: 'analysis', note: '深入研究、比较与第二意见', selected: mainMode === 'analysis',

@@ -1,90 +1,140 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type LocalDiscussion, type LocalDiscussionPage } from './discussions';
+import { ComposerMenu } from './ComposerMenu';
+import { mergeHistory, sessionTitle } from './sidebarModel';
+import { SidebarIcon } from './SidebarIcon';
 
-const updatedLabel = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
+const updatedLabel = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+const nameCacheKey = 'design-room.discussion-titles';
 
-export function LocalDiscussionHistory({ activeId, activeStatus, activeDiscussion, labels, disabled, onOpen, onDelete }: {
+function readTitles(): Record<string, string> {
+  try {
+    const entries: unknown = JSON.parse(localStorage.getItem(nameCacheKey) ?? '{}');
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return {};
+    return Object.fromEntries(Object.entries(entries).filter(([, value]) => typeof value === 'string'));
+  }
+  catch { return {}; }
+}
+
+export function LocalDiscussionHistory({ activeId, activeDiscussion, activeDraftName, query, labels, disabled, onOpen, onDelete }: {
   activeId: string | null;
-  activeStatus?: string;
   activeDiscussion?: LocalDiscussion;
+  activeDraftName?: string;
+  query: string;
   labels: Record<string, string>;
   disabled: boolean;
   onOpen: (discussion: LocalDiscussion) => void;
   onDelete: (discussion: LocalDiscussion) => Promise<void>;
 }) {
   const [page, setPage] = useState<LocalDiscussionPage>({ items: [], next_cursor: null });
-  const [loading, setLoading] = useState(false);
+  const [names, setNames] = useState(readTitles);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [deleteError, setDeleteError] = useState('');
+  const [feedback, setFeedback] = useState<{ kind: 'status' | 'alert'; text: string } | null>(null);
   const request = useRef<AbortController | null>(null);
+  const failedCursor = useRef<string | undefined>(undefined);
+  const deleted = useRef(new Set<string>());
+  const needle = query.trim().toLocaleLowerCase();
 
-  async function load(cursor?: string) {
+  const load = useCallback(async (cursor?: string) => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     setLoading(true);
     setError('');
-    const query = new URLSearchParams({ limit: '20' });
-    if (cursor) query.set('cursor', cursor);
+    const params = new URLSearchParams({ limit: '20' });
+    if (cursor) params.set('cursor', cursor);
     try {
-      const next = await api<LocalDiscussionPage>(`/discussions?${query}`, undefined, undefined, controller.signal);
+      const next = await api<LocalDiscussionPage>(`/discussions?${params}`, undefined, undefined, controller.signal);
       if (controller.signal.aborted) return;
-      setPage((current) => ({
-        ...next,
-        items: cursor ? [
-          ...current.items,
-          ...next.items.filter((item) => !current.items.some((old) => old.id === item.id)),
-        ] : next.items,
-      }));
+      setPage((current) => {
+        const items = cursor ? [...new Map([...current.items, ...next.items].map(item => [item.id, item])).values()] : next.items;
+        return { ...next, items: items.filter(item => !deleted.current.has(item.id)) };
+      });
     } catch {
-      if (!controller.signal.aborted) setError('暂时无法读取聊天历史。');
+      if (!controller.signal.aborted) {
+        failedCursor.current = cursor;
+        setError('暂时无法读取会话。');
+      }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
-    setDeleteError('');
     void load();
     return () => request.current?.abort();
-  }, [activeId]);
+  }, [activeId, load]);
 
-  async function remove(item: LocalDiscussion) {
-    if (!window.confirm(`从聊天历史删除「${item.title}」？`)) return;
-    setDeleteError('');
+  useEffect(() => {
+    if (!needle || loading || error || !page.next_cursor) return;
+    void load(page.next_cursor);
+  }, [needle, loading, error, page.next_cursor, load]);
+
+  useEffect(() => {
+    if (!activeId || !activeDraftName || names[activeId] === activeDraftName) return;
+    const next = { ...names };
+    delete next[activeId];
+    next[activeId] = activeDraftName;
+    const recent = Object.fromEntries(Object.entries(next).slice(-200));
+    setNames(recent);
+    try { localStorage.setItem(nameCacheKey, JSON.stringify(recent)); }
+    catch { /* The title is still available in this tab. */ }
+  }, [activeId, activeDraftName, names]);
+
+  async function remove(item: LocalDiscussion, title: string) {
+    if (!window.confirm(`删除「${title}」？此会话将从会话列表移除。`)) return;
+    setFeedback(null);
     try {
       await onDelete(item);
-      setPage((current) => ({ ...current, items: current.items.filter((discussion) => discussion.id !== item.id) }));
+      deleted.current.add(item.id);
+      setPage(current => ({ ...current, items: current.items.filter(discussion => discussion.id !== item.id) }));
+      setFeedback({ kind: 'status', text: '会话已删除。' });
     } catch {
-      setDeleteError('删除失败，请重试。');
+      setFeedback({ kind: 'alert', text: '删除失败，请重试。' });
     }
   }
 
-  const items = activeDiscussion && !page.items.some((item) => item.id === activeDiscussion.id)
-    ? [activeDiscussion, ...page.items] : page.items;
+  async function copy(title: string) {
+    try {
+      await navigator.clipboard.writeText(title);
+      setFeedback({ kind: 'status', text: '已复制标题。' });
+    } catch {
+      setFeedback({ kind: 'alert', text: '无法访问剪贴板。' });
+    }
+  }
 
-  return <details className="local-discussions" open>
-    <summary>聊天历史</summary>
-    {items.length > 0 && <ul>{items.map((item) => {
+  const rows = mergeHistory(page.items, activeDiscussion).map(item => ({
+    item, title: sessionTitle(item.title, (item.id === activeId ? activeDraftName : undefined) ?? names[item.id]),
+  })).filter(({ item, title }) => !needle || `${title} ${item.title}`.toLocaleLowerCase().includes(needle));
+
+  return <section className="local-discussions" aria-label="会话列表">
+    <h3>{needle ? '搜索结果' : '最近会话'}</h3>
+    {!!rows.length && <ul>{rows.map(({ item, title }) => {
       const current = activeId === item.id;
-      const status = current && activeStatus ? activeStatus : item.status;
+      const status = labels[item.status] ?? item.status;
       return <li className="history-row" key={item.id}>
-        <button className="history-open" type="button" disabled={disabled} aria-current={current ? 'true' : undefined}
-          onClick={() => { if (!current) onOpen(item); }}>
-          <span className="history-title" title={item.title}>{item.title}</span>
-          <span className="history-meta">{labels[status] ?? status}{item.updated_at && <time dateTime={item.updated_at}>
-            {updatedLabel.format(new Date(item.updated_at))}
-          </time>}</span>
+        <button className="history-open" type="button" disabled={disabled} aria-current={current ? 'page' : undefined}
+          aria-label={title} aria-description={status} title={title} onClick={() => onOpen(item)}>
+          <SidebarIcon kind="chat" />
+          <span className="history-content"><span className="history-title">{title}</span>
+            <span className="history-meta">{status}{item.updated_at && <time dateTime={item.updated_at}>
+              {updatedLabel.format(new Date(item.updated_at))}
+            </time>}</span>
+          </span>
         </button>
-        {current && <button className="history-delete" type="button" disabled={disabled}
-          aria-label={`删除聊天：${item.title}`} onClick={() => void remove(item)}>删除</button>}
+        <ComposerMenu label={`会话操作：${title}`} title="会话操作" className="history-actions" placement="auto" disabled={disabled}
+          trigger={<SidebarIcon kind="more" />} commands={[
+            { id: 'copy', label: '复制标题', run: () => void copy(title) },
+            { id: 'delete', label: '删除会话', danger: true, run: () => void remove(item, title) },
+          ]} />
       </li>;
     })}</ul>}
-    {loading && items.length === 0 && <p role="status">正在读取历史…</p>}
-    {!loading && !error && items.length === 0 && <p>还没有历史讨论。</p>}
-    {deleteError && <p role="alert">{deleteError}</p>}
-    {error && <p role="alert">{error} <button type="button" onClick={() => void load()}>重试</button></p>}
-    {page.next_cursor && !error && <button className="history-more" type="button" disabled={loading}
-      onClick={() => void load(page.next_cursor!)}>{loading ? '读取中…' : '查看更多'}</button>}
-  </details>;
+    {loading && <p role="status">{needle ? '正在搜索会话…' : '正在读取会话…'}</p>}
+    {!loading && !error && !rows.length && <p>{needle ? '没有匹配的会话。' : '还没有协作会话。'}</p>}
+    {feedback && <p role={feedback.kind}>{feedback.text}</p>}
+    {error && <p role="alert">{error} <button type="button" onClick={() => void load(failedCursor.current)}>重试</button></p>}
+    {!needle && page.next_cursor && !error && <button className="history-more quiet-control" type="button" disabled={loading}
+      onClick={() => void load(page.next_cursor!)}>查看更多</button>}
+  </section>;
 }
