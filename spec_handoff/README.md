@@ -1,6 +1,6 @@
 # 规格校验与 FlowStudio 交接
 
-成员 5 的交付实现：把记录员的候选稿转成 FlowStudio v3.1 的 `DesignSpecContent` v1.0，负责
+成员 5 的交付实现：把主持人冻结送审的候选稿转成 FlowStudio v3.1 的 `DesignSpecContent` v1.0，负责
 需求 ID、来源覆盖、验收条件与签收校验，并交付 JSON 导出和规格版本 API 适配。
 
 本目录只回答三个问题：**这份草稿能不能签收**、**签收后的 JSON 能不能被 FlowStudio 导入**、
@@ -43,7 +43,7 @@ flowchart LR
 
 ## 3. 草稿契约
 
-记录员提交的 `draft_content` 固定为下列结构。除 12 个 `DesignSpecContent` 字段外，
+成稿任务提交的 `draft_content` 固定为下列结构。除 12 个 `DesignSpecContent` 字段外，
 另有 5 个**只用于校验、不导出**的追溯字段：
 
 | 字段 | 作用 |
@@ -107,14 +107,16 @@ flowchart LR
 1. 会话处于 `AWAITING_CONFIRMATION`，否则 `INVALID_STATUS`；
 2. 草稿仍是当前版本，否则 `STALE_DRAFT`；
 3. 输入版本与当前一致，否则 `STALE_INPUT_VERSION`；
-4. 存在同版本 `PASS` 评审且 `draft.review_id` 与之匹配，否则 `REVIEW_NOT_PASSED`；
-5. 通过评审中无 `blocking` 发现，否则 `BLOCKING_FINDING`；
+4. 存在同草稿、同输入版本的 `PASS` 或 `REVISE` 评审，且 `draft.review_id` 与之匹配，否则 `REVIEW_NOT_PASSED`；
+5. `PASS` 评审无 `blocking` 发现，否则 `BLOCKING_FINDING`；
 6. 会话无开放阻断问题，否则 `OPEN_BLOCKING_ISSUE`；
 7. 成稿条件（必需发言、质疑、阻断问题）齐备，否则 `NOT_SIGNED_OFF`；
 8. 第 3–4 节的交付校验全通过。
 
 通过后生成 `SpecHandoff`（`session_id, project_id, draft_id, draft_version, review_id,
 input_version, content, content_hash, confirmed_at`），对应设计文档第 5 节的 `SpecHandoff` 记录。
+
+处于工作草稿阶段时先冻结为候选规格并完成独立评审。进入人工审阅后，可以在[前端工作台](../frontend/README.md)查看版本差异和评审意见，选择签收或退回修订；正式导出使用签收时保存的正文。
 
 ## 6. 导出
 
@@ -124,7 +126,7 @@ input_version, content, content_hash, confirmed_at`），对应设计文档第 5
 - `content_hash` 与 FlowStudio `content_hash` 同一规范化算法（键排序、紧凑分隔符、
   `ensure_ascii=False`），可直接比对 `SpecRevision.hash`；
 - 需要归档评审与草稿关联时用 `export_handoff_bundle`，该包**不可**用于导入；
-- 讨论工作台的 `GET /api/v1/discussions/{id}/export`（可带 `?draft_id=` 导出任意草稿版本）与
+- 讨论工作台的 `GET /api/v1/discussions/{id}/export`（默认返回已签收正文，带 `?draft_id=` 可导出通过结构校验的候选规格预览）与
   `/api/demo/{id}/export` 直接复用 `dump_text` + `check_export`，下载到的文件就是本节的正文，
   可直接导入 FlowStudio。
 
@@ -189,9 +191,9 @@ python -m unittest discover -s spec_handoff/tests -t . -v
 | 依赖 | 本包用法 | 现状 |
 | --- | --- | --- |
 | 成员 1 讨论编排 | 只读 `DiscussionSession.current_draft / reviews / issues / messages` 与 `draft_blockers` | 已在 `discussion_orchestration/` 交付，可直接运行 |
-| 成员 2 角色执行 | 记录员 `draft_content` 按第 3 节契约输出 | 契约已固定，本包负责转换与报错定位 |
-| 成员 3 后端持久化 | 存 `SubmissionRecord.as_dict()` 与 `SpecHandoff`，提供 `POST /spec-revisions` 代理 | 接口语义已按 FlowStudio 契约对齐 |
+| 成员 2 角色执行 | 成稿任务的 `draft_content` 按第 3 节契约输出 | 契约已固定，本包负责转换与报错定位 |
+| 成员 3 后端持久化 | 保存签收正文和哈希，`SpecRevisionHandoff` 提供对 FlowStudio 的提交适配 | 本地工作台的签收下载走讨论导出入口 |
 | 成员 4 前端 | 展示 `Finding.code + path`，签收按钮调用 `sign_off` 结果 | 缺陷码稳定、可直接映射提示 |
-| 成员 6 集成测试 | `samples/` 与 `tests/` 作为验收入口 | 端到端流程仍需成员 6 串起 |
+| 成员 6 集成测试 | `samples/` 与 `tests/` 作为验收入口 | 本地演示可复现评审、修订、签收和 JSON 下载 |
 
 本包不实现：角色提示词与模型调用、数据库与 HTTP 服务、群聊与签收界面、FlowStudio 侧代码。

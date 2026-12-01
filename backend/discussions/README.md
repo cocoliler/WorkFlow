@@ -1,6 +1,6 @@
 # 讨论工作台后端（API 与持久化）
 
-讨论工作台的 HTTP 接口与 SQLite 持久化层。编排决策在仓库根目录 `discussion_orchestration/`（成员 1），模型调用在 `backend/roles/`（成员 2）；本目录只负责**把引擎状态存下来、按 `seq` 读回来、按约定的 6 条接口暴露出去**。
+讨论工作台的 HTTP、SQLite 持久化和 Agent 执行协调层。会话状态由[编排内核](../../discussion_orchestration/README.md)管理，角色契约与模型调用由 [Agent 角色模块](../roles/README.md)负责。
 
 依据：`README.md` 分工表、`FLOWSTUDIO_DESIGN_INPUT.md` §5/§6、`architecture/API_SPECIFICATION.md`。
 
@@ -11,12 +11,13 @@
 ```text
 backend/discussions/
 ├── codec.py        # 引擎 dataclass <-> JSON（唯一反射引擎模型的文件）
-├── schema.sql      # 8 张表，幂等建表 + 已发布库的列迁移
+├── schema.sql      # 表结构与索引，已有数据库由 repository.py 迁移
 ├── repository.py   # 事务、seq 镜像、CAS、幂等、调用尝试、草稿/评审/交接
 ├── schemas.py      # HTTP 出入参（对外字段只改这里）
 ├── errors.py       # ReasonCode -> HTTP 映射与错误信封
 ├── application.py  # 协调服务：幂等 -> 读状态 -> 调引擎 -> 单事务落库
-└── routes.py       # /api/v1/discussions/*，含 install(app)
+├── agent_execution.py # 快照组装、自动执行、租约恢复与用量协调
+└── routes.py       # /api/v1 路由与 install(app)
 ```
 
 ## 接线
@@ -25,16 +26,16 @@ backend/discussions/
 from backend.discussions.routes import install
 
 install(app)                    # 只追加路由与异常处理器，既有 demo 路由原样保留
-install(app, with_export=True)  # 正式工作台启用签收后的下载；嵌入式服务可按需启用
+install(app, with_agents=True, with_export=True)  # 正式工作台的接线方式
 ```
 
-存储路径由环境变量 `DISCUSSION_DB` 决定，默认 `backend/.data/discussions.sqlite3`。首次连接自动建表；启动时把上次未终结的调用置为 `FAILED` / `PROCESS_INTERRUPTED`，避免前端一直看到「运行中」。
+存储路径由环境变量 `DISCUSSION_DB` 决定，默认 `backend/.data/discussions.sqlite3`。首次连接初始化表结构。启用 Agent 后，启动时扫描同一执行模式下可恢复的运行记录，并通过租约接续执行。默认执行模式为 `simulation`，可用 `DISCUSSION_AGENT_MODE=off` 进入手动联调。
 
-轮次硬上限由 `DISCUSSION_MAX_DIRECTED_ROUNDS` / `DISCUSSION_MAX_REVISION_ROUNDS` 指定（默认各 2）：定向补充超限返回 `ROUND_LIMIT`；评审再次退回且修订轮用尽时转人工澄清。价值分歧（`Issue.kind=value`）不走点名回应，直接进澄清卡交用户裁决。权衡分歧（`Issue.kind=tradeoff`）在成稿或切议题前自动派发一次主持人 `SCORING` 任务，按五个维度加权排名，会话详情里的 `scorecard` 返回各方案得分与被采纳方案。模拟模式下可用 `DISCUSSION_SIMULATE_DIVERGENCE=tradeoff`（或 `value`）复现这两条支路。记录员保留的 `agreements` / `alternatives` / `disagreements` 随草稿版本返回，仅用于展示，不进入导出正文。
+轮次硬上限由 `DISCUSSION_MAX_DIRECTED_ROUNDS` / `DISCUSSION_MAX_REVISION_ROUNDS` 指定（定向补充默认 2 轮，修订轮次可配置）：定向补充超限返回 `ROUND_LIMIT`；评审再次退回且修订轮用尽时转人工澄清。价值分歧（`Issue.kind=value`）不走点名回应，直接进澄清卡交用户裁决。权衡分歧（`Issue.kind=tradeoff`）在成稿或切议题前自动派发一次主持人 `SCORING` 任务，按五个维度加权排名，会话详情里的 `scorecard` 返回各方案得分与被采纳方案。模拟模式下可用 `DISCUSSION_SIMULATE_DIVERGENCE=tradeoff`（或 `value`）复现这两条支路。记录员保留的 `agreements` / `alternatives` / `disagreements` 随草稿版本返回，仅用于展示，不进入导出正文。
 
 ## 接口
 
-讨论的 6 项操作对应 `FLOWSTUDIO_DESIGN_INPUT.md` §6。正式工作台额外启用签收规格下载。
+以下为讨论工作台主要路由。写命令还会核对相关版本号和会话状态。
 
 | 方法 | 路径 | 成功码 | 说明 |
 | --- | --- | --- | --- |
@@ -44,19 +45,25 @@ install(app, with_export=True)  # 正式工作台启用签收后的下载；嵌�
 | POST | `/api/v1/discussions/{id}/messages` | 200 | 用户补充/回复，带上下文 `input_version` |
 | POST | `/api/v1/discussions/{id}/actions` | 200 | `pause`/`resume`/`cancel`/`require_changes`/`submit_*` |
 | POST | `/api/v1/discussions/{id}/confirm` | 200 | 签收：先过 `spec_handoff.sign_off` 门禁，通过后写 `spec_handoffs`（含正文与 `content_hash`） |
-| GET | `/api/v1/discussions/{id}/export?draft_id=` | 200 | 下载 `DesignSpecContent` 正文：缺省导已签收版本（未签收 409）；带 `draft_id` 可导任意草稿版本（未知 404） |
+| GET | `/api/v1/discussions/{id}/export?draft_id=` | 200 | 默认导出已签收正文。指定版本可下载签收正文或通过结构校验的候选规格预览 |
+| GET / DELETE | `/api/v1/discussions` / `/api/v1/discussions/{id}` | 200 | 列出会话供最近会话和搜索使用，或从本地历史移除某一会话 |
+| GET | `/api/v1/discussions/{id}/drafts/{draft_id}` | 200 | 按需读取历史候选规格与版本信息 |
+| GET | `/api/v1/discussions/{id}/working-drafts` 和 `/working-drafts/{draft_id}` | 200 | 工作草稿历史及单版正文 |
+| GET | `/api/v1/discussions/{id}/issues/{issue_id}` | 200 | 读取当前或历史问题状态、关闭条件、来源和关联条目 |
+| GET | `/api/v1/discussions/{id}/events` / `/activity` / `/draft-metrics` | 200 | SSE 变更通知、执行记录与草稿指标 |
+| POST | `/api/v1/discussions/{id}/interactions` | 200 | 提问、定向分析及需求修改等统一交互 |
 
 签收回执的 `handoff.export_url` 和已完成会话详情的 `export_url` 都指向下载入口。下载使用签收时保存的正文，哈希及交接信息保存在签收记录中。
 
 下载不走 `JSONResponse` 直接序列化，而是复用 `spec_handoff.export`：契约字段顺序、2 空格缩进、UTF-8 无 BOM、LF 行尾，写出前再跑一次结构 + 1 MiB 校验（不通过返回 409）。因此下载到的 `design-spec.json` 可**直接**用 FlowStudio「导入规格 JSON」加载；响应头 `X-Content-Hash` 与 FlowStudio `content_hash()` 同算法，可用于比对 `SpecRevision.hash`。
 
-所有写命令要求 `Idempotency-Key`（UUID），scope 为「HTTP 方法 + 资源路径」：同键同体回放原响应，同键异体返回 409 `IDEMPOTENCY_CONFLICT`，入参校验失败不占用键。
+创建会话、发消息、交互、调度和签收等写命令要求 `Idempotency-Key`（UUID），scope 为「HTTP 方法 + 资源路径」：同键同体回放原响应，同键异体返回 409 `IDEMPOTENCY_CONFLICT`，入参校验失败不占用键。
 
 ## 数据表
 
-当最新调用因输出校验失败时，讨论详情的 `participants[].error_code` 为 `invalid_output`，可选的 `diagnostic` 给出字段或规则。例如 `literal_error at findings/0/severity` 表示第一条评审发现的严重度枚举不合法。对应的调用记录保存在 `role_attempts.error`，旧版记录没有该字段。
+当最新调用因输出校验失败时，讨论详情的 `participants[].error_code` 为 `invalid_output`，可选的 `diagnostic` 给出字段或规则。例如 `literal_error at findings/0/severity` 表示第一条评审发现的严重度枚举不合法。对应的调用记录保存在 `role_attempts`。旧记录可能缺少诊断或用量。
 
-`discussion_sessions`（整包 `session_state` + `state_version`）、`discussion_messages`（`PRIMARY KEY(session_id, seq)`）、`role_attempts`、`draft_revisions`、`review_results`、`spec_handoffs`（含签收正文 `content_json` 与 `content_hash`）、`idempotency_keys`、`discussion_events`。
+`discussion_sessions`（整包 `session_state` + `state_version`）、`discussion_messages`（`PRIMARY KEY(session_id, seq)`）、`role_attempts`、`draft_revisions`、`review_results`、`spec_handoffs`（含签收正文 `content_json` 与 `content_hash`）、`idempotency_keys`、`discussion_events`、`discussion_runs`、`discussion_milestones` 和 `spec_handoff_versions`。
 
 ## 三条不可违背的实现约定
 
@@ -78,18 +85,17 @@ install(app, with_export=True)  # 正式工作台启用签收后的下载；嵌�
 python -m unittest discover -s backend/tests -v
 ```
 
-80 项，无额外依赖：真实引擎（`discussion_orchestration/`）、真实 SQLite、真实 `TestClient`。
+测试使用编排内核、SQLite 和 FastAPI TestClient。仓库根目录下的 `tests/test_discussion_agent_execution.py`、`tests/test_discussion_activity.py` 与 `tests/test_discussion_stress.py` 分别覆盖自动执行、活动记录和并发。
 
 | 文件 | 覆盖 |
 | --- | --- |
 | `test_acceptance.py` | README 成员 3 的三条验收：重启后续读、同一写入重试幂等、跨会话引用拒绝 |
-| `test_api.py` | 路由面严格 6 条、错误信封、幂等键强制、1 MiB 上限、`limit` 20/100 |
+| `test_api.py` | 主要讨论路由、错误信封、幂等键强制、1 MiB 上限、`limit` 20/100 |
 | `test_repository.py` | 事务、`seq` 镜像、CAS 冲突、`after_seq` 分页、换连接后重启往返 |
 | `test_codec.py` | tuple/set/枚举键还原、未知字段保留、`codec_version` 信封 |
 | `test_service.py` | 协调服务：幂等 → 读状态 → 调引擎 → 单事务落库 |
-| `test_engine_contract.py` | 引擎行为前提：`last_seq` 从 1 起、枚举小写、创建会话派发 5 个任务 |
+| `test_engine_contract.py` | 引擎行为前提：`last_seq` 从 1 起、枚举小写、创建会话进入待开题状态 |
 
-## 待办
+## 消息读取约定
 
-- 签收后的规格保存由成员 5 的 `SpecRevisionHandoff` 负责（`POST /projects/{id}/spec-revisions`，`expected_revision` CAS + `Idempotency-Key`）；本层负责把返回的 `spec_revision_id` 回填到 `spec_handoffs`。
-- 成员 2 的 runner 需调用 `record_attempt` / `finish_attempt`，才能让 `GET /discussions/{id}` 的参与者状态与预算消耗反映真实调用。
+SSE 事件提示会话已更新，客户端随后重读会话快照并按 `seq` 增量分页，断连时使用轮询。消息可包含 `plain_summary`、澄清问题与回答、`replaces_answer_seq`、验证说明以及整合字段。正文、来源序号和问题状态在三种阅读模式中共用；界面的折叠、中文标签和引用跳转属于[前端展示](../../frontend/README.md)。

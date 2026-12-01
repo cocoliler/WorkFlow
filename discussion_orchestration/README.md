@@ -23,6 +23,8 @@ discussion_orchestration/
 ├── models.py           # 数据模型
 ├── state_machine.py    # 状态迁移表
 ├── validation.py       # 纯校验规则
+├── review_validation.py # 评审、问题复核与签收相关校验
+├── scoring.py          # 确定性方案评分
 └── engine.py           # 编排引擎
 ```
 
@@ -53,6 +55,8 @@ stateDiagram-v2
 迁移由服务端判定，主持人只能提交调度建议（`HostProposal`）。越过阶段、越权点名或超出预算的动作整卡拒绝，并写入 `session.rejections`。
 
 ## 4. 回合与阶段
+
+正式工作台的执行层默认采用 `draft_first`。主持人先生成可追溯的工作草稿或提出澄清，再派发专业审查；工作草稿与后续冻结送审的候选规格分别版本化。手动联调可直接提交议程。普通提问与定向分析产生关联原消息的发言，采纳为全局或局部需求修改时才进入修改流程。
 
 | 回合 `RoundKind` | 阶段顺序 | 派发对象 |
 | --- | --- | --- |
@@ -87,7 +91,7 @@ stateDiagram-v2
 | 引用 | 来源与回复只能指向本会话已提交消息 | 跨会话引用返回 `CROSS_SESSION_REFERENCE` |
 | 点名 | 目标角色必须落在当前议题 `role_scope` 内，主持人与评审不可被点名 | 越界返回 `INVALID_TARGET_ROLE` |
 | 问题关闭 | 阻断问题必须带 `evidence` 才能由回应关闭 | 缺少证据返回 `MISSING_EVIDENCE` |
-| 评审 | 通过结论不得附带阻断发现，签收要求同版本 PASS 评审 | `REVIEW_PASS_WITH_BLOCKING` / `REVIEW_NOT_PASSED` |
+| 评审 | PASS 结论不得附带阻断发现。当前冻结稿的同版本 PASS 或 REVISE 评审均可进入签收门禁 | `REVIEW_PASS_WITH_BLOCKING` / `REVIEW_NOT_PASSED` |
 | 修订收敛 | 同一输入版本再次出现相同规格正文和同一组未解决评审项时，生成澄清问题 | `AWAITING_USER_INPUT` |
 | 轮次上限 | 启用轮次保护后，超限时定向轮返回 `ROUND_LIMIT`，修订轮转人工澄清 | `detail.remaining_*_rounds` 给出余量；修订超限时 `detail.escalated="revision_limit"` |
 | 价值分歧 | `Issue.kind=value` 的问题标记为待用户裁决，不允许点名角色回应，也不能成稿 | `ISSUE_NEEDS_USER` / `VALUE_DIVERGENCE_UNRESOLVED` |
@@ -106,7 +110,7 @@ stateDiagram-v2
 3. **点名范围受限**：目标角色必须落在议题 `role_scope` 内。
 4. **问题关闭要有依据**：关闭阻断问题需要证据或可验证的处理方式。
 5. **自动执行批次**：角色执行器每批最多调用 32 次。讨论仍需推进时，执行器自动开启下一批。
-6. **草稿版本化**：每次送审生成新的 `DraftRevision`（`parent_id` 指向上一版），旧版本 `current=False`；签收只认当前版本 + 同版本 PASS 评审。
+6. **草稿版本化**：每次送审生成新的 `DraftRevision`（`parent_id` 指向上一版），旧版本 `current=False`；签收要求当前冻结稿、同输入版本的可签收评审和[交付门禁](../spec_handoff/README.md#5-签收门禁)。
 7. **分歧记录随稿留存**：主持人成稿任务返回的 `agreements` / `alternatives` / `disagreements` 落到 `DraftRevision`，供界面展示与签收归档；导出 `DesignSpecContent` 时不含这些字段。
 8. **轮次保护可配置**：新输入重新计算定向补充和修订轮次。
 9. **打分确定性**：同一份评分卡与权重永远得到同一个排名（同分先比用户价值，再按 `option_id`），权重默认 0.30/0.25/0.15/0.15/0.15。
@@ -116,7 +120,7 @@ stateDiagram-v2
 
 ```python
 from discussion_orchestration import (
-    Agenda, AgendaItem, DiscussionEngine, HostAction, HostProposal, Role,
+    Agenda, AgendaItem, DiscussionEngine,
 )
 
 engine = DiscussionEngine()
@@ -128,17 +132,8 @@ decision = engine.submit_agenda(session, Agenda(
     summary="明确首版范围与并发冲突处理",
     items=(AgendaItem(topic_id="T1", title="预约与冲突", question="如何避免重复预约？"),),
 ))
-# decision.tasks 即首轮并行的 3 个专业角色任务
-
-# 回灌角色结果
-engine.submit_output(session, output)
-
-# 主持人调度卡
-engine.propose(session, HostProposal(
-    action=HostAction.NAME_RESPONSES,
-    assignments={Role.ARCHITECT: ("I-1",)},
-    reason="并发写入由架构师回答",
-))
+print(decision.ok, decision.waiting_for, len(decision.tasks))
+# 收到合法的 SpeakerOutput 后，通过 engine.submit_output(session, output) 回灌。
 ```
 
 角色任务、角色结果、评审结论、签收移交信息都是纯 dataclass，可直接映射到后端记录（`RoleAttempt`、`DiscussionMessage`、`ReviewResult`、`SpecHandoff`）。
@@ -147,7 +142,11 @@ engine.propose(session, HostProposal(
 
 本目录是纯 Python 模块（3.10+，无第三方依赖），按第 7 节导入即可，不需要单独启动进程。
 
-## 9. 边界
+## 9. 消息与界面约定
+
+持久化和阅读模式依赖稳定的消息 `seq`、`source_seqs`、问题 ID 及回应或关闭记录。整合和成稿保留已达成的结论、备选方案、尚存分歧、假设和风险。暂定默认值需要保留出处和重新讨论的条件。角色如何组织摘要与正文见 [Agent 表达规范](../backend/roles/README.md)，历史记录如何呈现见[前端工作台](../frontend/README.md)。
+
+## 10. 边界
 
 本目录不包含以下能力：
 
