@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { composerMode, resolveComposerMode, matchingRoles, mentionAt, nextOption, selectableRoles } from '../src/directedInteractions.ts';
+import { comparisonOptions, emptyContext, selectContext, composerMode, resolveComposerMode, matchingRoles, mentionAt, nextOption, selectableRoles } from '../src/directedInteractions.ts';
 
 test('mention selects supplied Chinese, English and custom role identities', () => {
   const roles = [{ role: 'architect', name: '技术架构师' }, { role: 'data-safety', name: '数据治理' }];
@@ -8,6 +8,7 @@ test('mention selects supplied Chinese, English and custom role identities', () 
   assert.equal(mention('@'), '');
   assert.equal(mention('请核对 @ARCH'), 'ARCH');
   assert.equal(mention('说明 ＠架构'), '架构');
+  assert.equal(mention('请问＠架构'), '架构');
   assert.equal(mention('邮箱 user@example.com'), undefined);
   const draft = '先讲结论 @data-safety 然后说明依据';
   const range = mentionAt(draft, '先讲结论 @data'.length);
@@ -46,4 +47,26 @@ test('the default picker shows callable session participants once and leaves oth
   assert.deepEqual(selectableRoles(roles, participants, '', false), [architect]);
   assert.deepEqual(selectableRoles(roles, participants, 'research', false), [architect, researcher]);
   assert.deepEqual(selectableRoles(roles, participants, '', true, 'architect'), [researcher]);
+});
+
+
+test('draft attachments pin revisions and clear only dependent context', () => {
+  const draft = {id: 'draft-1', revision: 3};
+  const attached = selectContext(emptyContext, 'item', 'FR-01', 2, draft);
+  assert.deepEqual([attached.draft, attached.revision, attached.inputVersion], ['draft-1', 3, 2]);
+  const removedItem = selectContext(attached, 'item', '', 2);
+  assert.deepEqual([removedItem.item, removedItem.draft, removedItem.revision], ['', 'draft-1', 3]);
+  const removedDraft = selectContext(attached, 'draft', '', 2);
+  assert.deepEqual([removedDraft.item, removedDraft.draft, removedDraft.revision], ['', '', undefined]);
+  const topic = selectContext(emptyContext, 'topic', 'T1', 2);
+  assert.equal(selectContext(topic, 'issue', 'I-1', 2, undefined, 'T1').topic, 'T1');
+  assert.equal(selectContext(topic, 'issue', 'I-2', 2, undefined, 'T2').topic, '');
+});
+
+test('comparison requires an eligible scorecard or two to eight distinct options', () => {
+  assert.equal(comparisonOptions('', false).valid, false);
+  assert.equal(comparisonOptions('', true).valid, true);
+  assert.equal(comparisonOptions('方案甲\n方案甲', true).valid, false);
+  assert.deepEqual(comparisonOptions('方案甲\n 方案乙 ', false), {options: ['方案甲','方案乙'], valid: true});
+  assert.equal(comparisonOptions('甲'.repeat(401) + '\n乙', false).valid, false);
 });

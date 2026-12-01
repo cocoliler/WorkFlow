@@ -16,16 +16,29 @@ export function ComposerIcon({ kind }: { kind: Icon }) {
 
 export type Command = { id: string; label: string; note?: string; group?: string; icon?: Icon; selected?: boolean; danger?: boolean; run: () => void };
 
-export function ComposerMenu({ label, trigger, commands, disabled, searchable, placement = 'above', className, title }: {
-  label: string; trigger: ReactNode; commands: Command[]; disabled?: boolean; searchable?: boolean; placement?: 'above' | 'auto'; className?: string; title?: string;
+export function ComposerMenu({ label, trigger, commands, disabled, searchable, categorized, triggerRef, placement = 'above', className, title }: {
+  label: string; trigger: ReactNode; commands: Command[]; disabled?: boolean; searchable?: boolean; categorized?: boolean;
+  triggerRef?: React.RefObject<HTMLButtonElement | null>; placement?: 'above' | 'auto'; className?: string; title?: string;
 }) {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
-  const anchor = useRef<HTMLButtonElement>(null);
+  const localAnchor = useRef<HTMLButtonElement>(null);
+  const anchor = triggerRef ?? localAnchor;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const visibleCommands = searchable && query.trim() ? commands.filter(command =>
-    `${command.group ?? ''} ${command.label}`.toLowerCase().includes(query.trim().toLowerCase())) : commands;
+  const [category, setCategory] = useState<string>();
+  const groups = [...new Set(commands.flatMap(command => command.group ? [command.group] : []))];
+  const topLevel = categorized && category === undefined;
+  const showSearch = searchable && !topLevel;
+  const visibleCommands = commands.filter(command => (!categorized || command.group === category)
+    && (!showSearch || `${command.group ?? ''} ${command.label}`.toLowerCase().includes(query.trim().toLowerCase())));
+
+  function enterCategory(value?: string) {
+    setCategory(value);
+    setQuery('');
+    requestAnimationFrame(() => (panel.current?.querySelector<HTMLInputElement>('input') ??
+      panel.current?.querySelector<HTMLButtonElement>('button'))?.focus());
+  }
 
   function close() {
     panel.current?.hidePopover();
@@ -72,19 +85,19 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable, p
       onToggle={event => {
         const shown = event.currentTarget.matches(':popover-open');
         setOpen(shown);
-        if (!shown) setQuery('');
+        if (!shown) { setQuery(''); setCategory(undefined); }
       }}
       onBlur={event => {
         const target = event.relatedTarget;
         if (target && !event.currentTarget.contains(target) && target !== anchor.current) panel.current?.hidePopover();
       }}
       onKeyDown={event => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape') { event.preventDefault(); close(); return; }
         const searching = event.target instanceof HTMLInputElement;
-        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (searching && event.key === 'Enter') {
           event.preventDefault();
-          event.currentTarget.querySelector<HTMLButtonElement>('button')?.click();
+          event.currentTarget.querySelector<HTMLButtonElement>('[data-command]')?.click();
           return;
         }
         if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
@@ -98,12 +111,15 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable, p
             (index + buttons.length + (event.key === 'ArrowDown' ? 1 : -1)) % buttons.length);
         buttons[next].focus();
       }}>
-      {searchable && <input className="composer-search" aria-label="搜索上下文" placeholder="搜索议题、条目或消息…"
+      {topLevel && groups.map(group => <button key={group} type="button" role="menuitem" onClick={() => enterCategory(group)}>
+        <span>{group}</span><span className="composer-check" aria-hidden="true">›</span></button>)}
+      {categorized && category && <button type="button" role="menuitem" onClick={() => enterCategory()}>‹ {category}</button>}
+      {showSearch && <input className="composer-search" aria-label={category ? `搜索${category}` : '搜索上下文'} placeholder={category ? `搜索${category}…` : '搜索议题、条目或消息…'}
         value={query} onChange={event => { setQuery(event.target.value); event.currentTarget.closest('.composer-pop')?.scrollTo(0, 0); }} />}
-      {!visibleCommands.length && <small className="composer-no-results" role="status">没有匹配的上下文</small>}
+      {!(topLevel ? groups.length : visibleCommands.length) && <small className="composer-no-results" role="status">没有匹配的上下文</small>}
       {visibleCommands.map((command, index) => <div key={command.id} role="none">
-        {command.group && visibleCommands[index - 1]?.group !== command.group && <small>{command.group}</small>}
-        <button type="button" role={command.selected === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={command.selected}
+        {!categorized && command.group && visibleCommands[index - 1]?.group !== command.group && <small>{command.group}</small>}
+        <button type="button" data-command role={command.selected === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={command.selected}
           title={command.label} data-danger={command.danger || undefined} onClick={() => { close(); command.run(); }}>
           {command.icon && <ComposerIcon kind={command.icon} />}
           <span>{command.label}{command.note && <small>{command.note}</small>}</span>

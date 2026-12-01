@@ -1,58 +1,68 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { api, discussionPath } from './discussions';
-import type { Draft, Handoff, Message, Requirement, Session } from './discussions';
+import type { Draft, Handoff, InitialDraft, Message, Requirement, Session } from './discussions';
 import { ComposerIcon, ComposerMenu } from './ComposerMenu';
 import './specPanel.css';
 import { SpecRequirements } from './SpecRequirements';
 import { SpecOverview } from './SpecOverview';
-import { ReviewFindings } from './ReviewFindings';
+import { SpecChanges } from './SpecChanges';
+import { requirementTarget } from './specDiff';
+import { hasRevisionNotes, type RevisionNote } from './specRevisionNotes';
+import { ReviewConclusion, ReviewFindings, verdictLabels } from './ReviewFindings';
 
-const verdictLabels: Record<string, string> = { pass: '通过', revise: '建议修订', needs_input: '需要补充' };
+
 
 function requirements(draft?: Draft | null): Requirement[] {
   return Array.isArray(draft?.content.requirements) ? draft.content.requirements : [];
 }
 
-export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength }: {
+export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
+
+export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft }: {
   session: Session | null;
   collapsed: boolean;
   onCollapse: () => void;
   handoff: Handoff | null;
   locate: (seq: number) => void;
-  itemRef: { value: string | null } | null;
+  itemRef: SpecReference | null;
+  workingView?: ReactNode;
+  showConsensus: () => void;
+  preserveReading: (action: () => void) => void;
+  workingDraft?: Session['initial_draft'];
   busy: boolean;
   confirm?: () => void;
   messages: Message[];
   roleLabels: Record<string, string>;
   historyErrorMessage: string;
-  askItem?: (id: string) => void;
-  collectRevision?: (comments: string) => void;
+  askItem?: (id: string, mode?: 'ask_agent' | 'focused_analysis') => void;
+  collectRevision?: (notes: RevisionNote[]) => void;
   revisionLength: number;
   requestChanges?: () => void;
 }) {
   const [selection, select] = useState<string | null>(null);
   const [history, setHistory] = useState<Record<string, Draft>>({});
+  const [linkedWorking, setLinkedWorking] = useState<Record<string, InitialDraft>>({});
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyRetry, retryHistory] = useState(0);
-  const [comparison, setComparison] = useState(false);
+  const [navigation, setNavigation] = useState<SpecReference | null>(null);
+  const [navigationError, setNavigationError] = useState('');
   const [highlighted, setHighlighted] = useState<string | null>(null);
-  const [view, setView] = useState<'overview' | 'requirements' | 'reviews'>('overview');
-  const [listKey, resetList] = useState(0);
+  const [view, setView] = useState<'overview' | 'requirements' | 'changes' | 'reviews'>('overview');
   const [focused, setFocused] = useState(false);
   useEffect(() => {
     if (!focused) return;
     function exit(event: KeyboardEvent) {
       if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector(':popover-open')) {
-        setFocused(false);
+        preserveReading(() => setFocused(false));
       }
     }
     window.addEventListener('keydown', exit);
     return () => window.removeEventListener('keydown', exit);
-  }, [focused]);
+  }, [focused, preserveReading]);
 
   function inDiscussion(action: () => void) {
     if (!focused) return action();
-    setFocused(false);
+    preserveReading(() => setFocused(false));
     requestAnimationFrame(action);
   }
 
@@ -62,11 +72,8 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
   const active = session?.active_draft;
   const selected = drafts.find((draft) => draft.draft_id === selection) ?? active ?? drafts.at(-1);
   const draft = active?.draft_id === selected?.draft_id ? active : selected && history[selected.draft_id];
-  const prior = selected && (draft?.parent_id
-    ? drafts.find((item) => item.draft_id === draft.parent_id)
-    : drafts.filter((item) => item.version < selected.version).at(-1));
-  const priorDraft = prior && (active?.draft_id === prior.draft_id ? active : history[prior.draft_id]);
-  const oldItems = requirements(priorDraft);
+  const priorId = draft?.parent_id;
+  const priorDraft = priorId ? (active?.draft_id === priorId ? active : history[priorId]) : undefined;
   const items = requirements(draft);
   const reviews = session?.reviews.filter((review) => review.draft_id === selected?.draft_id) ?? [];
   const latestReview = reviews.at(-1);
@@ -82,10 +89,27 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
   };
   const deliveryLabel = draft?.delivery_status ? deliveryLabels[draft.delivery_status] : '等待导入预检';
   const canUseReviewReasons = verdict === 'revise';
-  const comparing = comparison && !!priorDraft && !!draft;
+  const openIssues = selected?.open_issue_ids ?? [];
   const scorecard = draft?.scorecard;
-  const draftToLoad = !draft ? selected?.draft_id : view === 'requirements' && comparison && !priorDraft ? prior?.draft_id : undefined;
+  const draftToLoad = !draft ? selected?.draft_id : view === 'changes' && !priorDraft ? priorId : undefined;
   const sessionId = session?.id;
+  const viewingWorking = !!workingView;
+  const oldNotes = !!(current && sessionId && drafts.some(item => item.draft_id !== selected?.draft_id &&
+    hasRevisionNotes({ session_id: sessionId, draft_id: item.draft_id, base_revision: item.version })));
+  const workingId = draft?.based_on_working_draft_id;
+  const overviewWorking = workingId ? (workingId === workingDraft?.draft_id ? workingDraft : linkedWorking[workingId]) : undefined;
+
+  useEffect(() => {
+    if (collapsed || viewingWorking || view !== 'overview' || !sessionId || !workingId || overviewWorking) return;
+    const controller = new AbortController();
+    void api<InitialDraft>(`${discussionPath(sessionId)}/working-drafts/${encodeURIComponent(workingId)}`,
+      undefined, undefined, controller.signal).then(result => {
+        if (!controller.signal.aborted && result.draft_id === workingId) {
+          setLinkedWorking(previous => ({ ...previous, [workingId]: result }));
+        }
+      }).catch(() => { /* Formal content is available even when historical working data is missing. */ });
+    return () => controller.abort();
+  }, [collapsed, viewingWorking, view, sessionId, workingId, overviewWorking]);
 
   useEffect(() => {
     if (!sessionId || !draftToLoad) return;
@@ -106,32 +130,40 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
 
   useEffect(() => {
     if (!itemRef) return;
-    const path = itemRef.value && /^\/requirements\/(\d+)(?:\/|$)/.exec(itemRef.value);
-    const id = path ? requirements(active)[Number(path[1])]?.id : itemRef.value;
-    const targetId = id && requirements(active).some((item) => item.id === id) ? id : null;
-    select(null);
-    setView(targetId ? 'requirements' : 'overview');
-    setComparison(false);
-    resetList(key => key + 1);
-    setHighlighted(targetId);
-    const frame = requestAnimationFrame(() => {
-      const target = document.getElementById(targetId ? `live-requirement-${targetId}` : 'live-spec-title');
-      target?.focus({ preventScroll: true });
-      target?.scrollIntoView({ block: 'nearest' });
-    });
-    return () => cancelAnimationFrame(frame);
-  // A new reference requests navigation. Polls should not return focus to an old target.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    setNavigationError(itemRef.unavailable ? '此发言未记录关联的规格版本，无法定位需求。' : '');
+    setNavigation(itemRef.unavailable ? null : itemRef);
+    setHighlighted(null);
+    if (!itemRef.unavailable) {
+      select(itemRef.draftId ?? null);
+      setView(itemRef.view ?? (itemRef.value ? 'requirements' : 'overview'));
+    }
   }, [itemRef]);
 
-  function showRequirement(requirementId: string) {
-    setHighlighted(requirementId);
-    setView('requirements');
+  useEffect(() => {
+    if (!navigation || workingView) return;
+    if (navigation.draftId && !drafts.some(item => item.draft_id === navigation.draftId)) {
+      setNavigationError('引用的规格版本不可读取。');
+      setNavigation(null);
+      return;
+    }
+    if (navigation.value && (!draft || (navigation.draftId && navigation.draftId !== draft.draft_id))) return;
+    const id = navigation.value && draft ? requirementTarget(navigation.value, items) : undefined;
+    if (navigation.value && !id) setNavigationError('该版本没有此需求条目。');
+    if (id) setHighlighted(id);
+    setNavigation(null);
     requestAnimationFrame(() => {
-      const target = document.getElementById(`live-requirement-${requirementId}`);
+      const target = document.getElementById(id ? `live-requirement-${id}` : 'live-spec-title');
       target?.focus({ preventScroll: true });
       target?.scrollIntoView({ block: 'nearest' });
     });
+  }, [navigation, draft, drafts, items, workingView]);
+
+  function showRequirement(value: string, draftId = selected?.draft_id) {
+    setNavigationError('');
+    setHighlighted(null);
+    select(draftId ?? null);
+    setView('requirements');
+    setNavigation({ value, draftId });
   }
 
   async function exportDraft() {
@@ -151,7 +183,7 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
       const href = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = href;
-      link.download = 'design-spec.json';
+      link.download = `design-spec-v${selected.version}-${signed ? 'signed' : 'preview'}.json`;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(href), 1000);
     } catch (cause) {
@@ -163,89 +195,83 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
 
   return <aside id="live-spec-panel" className="spec" data-focused={focused || undefined} aria-label="共识规格" hidden={collapsed}>
     <header className="review-toolbar">
-      <h2 id="live-spec-title" tabIndex={-1}>共识规格</h2>
-      {selected && <ComposerMenu label="选择规格版本" placement="auto" trigger={<>v{selected.version}<ComposerIcon kind="chevron" /></>}
+      <h2 id="live-spec-title" tabIndex={-1}>{workingView ? '工作草稿' : '共识规格'}</h2>
+      {workingView && selected && <button className="quiet-control" type="button" onClick={showConsensus}>查看共识规格</button>}
+      {!workingView && selected && <ComposerMenu label="选择规格版本" placement="auto" trigger={<>v{selected.version}<ComposerIcon kind="chevron" /></>}
         commands={[...drafts].reverse().map(item => ({
           id: item.draft_id, label: `v${item.version}${item.current ? ' · 当前' : ''}${item.signed ? ' · 已签收' : ''}`,
           selected: selected.draft_id === item.draft_id,
-          run: () => { select(item.current ? null : item.draft_id); setComparison(false); setHighlighted(null); },
+          run: () => { select(item.current ? null : item.draft_id); setNavigation(null); setNavigationError(''); setHighlighted(null); },
         }))} />}
       <div className="review-tools">
-        {selected && <button type="button" aria-label={signed ? '导出签收 JSON' : '导出预览 JSON'}
+        {!workingView && selected && <button type="button" aria-label={signed ? '导出签收 JSON' : '导出预览 JSON'}
           title={signed ? '导出签收 JSON' : '导出预览 JSON'} disabled={!draft || exporting || busy || draft.delivery_status === 'invalid'}
           onClick={() => void exportDraft()}><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></button>}
         <button type="button" aria-label={focused ? '退出专注审阅' : '专注审阅'} title={focused ? '退出专注审阅（Esc）' : '专注审阅'}
-          aria-pressed={focused} onClick={() => setFocused(!focused)}><svg viewBox="0 0 24 24"><path d={focused
+          aria-pressed={focused} onClick={() => preserveReading(() => setFocused(!focused))}><svg viewBox="0 0 24 24"><path d={focused
             ? 'M3 8h5V3m13 13h-5v5' : 'M3 9V3h6m12 12v6h-6'}/></svg></button>
         <button type="button" aria-label="收起共识规格" title="收起共识规格" aria-controls="live-spec-panel" aria-expanded
-          onClick={() => { setFocused(false); onCollapse(); }}><svg viewBox="0 0 24 24"><path d="M3 4h18v16H3zM15 4v16m-8-12 4 4-4 4"/></svg></button>
+          onClick={() => preserveReading(() => { setFocused(false); onCollapse(); })}><svg viewBox="0 0 24 24"><path d="M3 4h18v16H3zM15 4v16m-8-12 4 4-4 4"/></svg></button>
       </div>
     </header>
-    {!selected ? <div className="spec-empty"><span aria-hidden="true">▤</span><h3>还没有规格草稿</h3><p>共识形成后，需求和验收条件会显示在这里。</p></div> : <>
+    {workingView ? <div className="spec-content spec-working-content">{workingView}</div> : !selected ? <div className="spec-empty"><span aria-hidden="true">▤</span><h3>还没有规格草稿</h3><p>共识形成后，需求和验收条件会显示在这里。</p></div> : <>
     <div className="review-heading">
       {draft?.content.product_name && <h3 title={draft.content.product_name}>{draft.content.product_name}</h3>}
       <div className="spec-meta"><span>{signed ? '已正式签收' : '候选稿'}</span>
+        {!current && <span>历史版本</span>}
         {verdict && <span>独立评审 · {verdictLabels[verdict] ?? verdict}</span>}
         {!!selected.open_issue_ids.length && <span>{selected.open_issue_ids.length} 个待处理问题</span>}
+        {draft && <span>{deliveryLabel}</span>}
       </div>
     </div>
+    {oldNotes && <p className="draft-context spec-navigation-feedback">旧版本仍有暂存意见，可从版本菜单查看。</p>}
     <div className="spec-navigation">
       <div className="spec-tabs" aria-label="规格视图">
         <button aria-pressed={view === 'overview'} onClick={() => setView('overview')}>总览</button>
         <button aria-pressed={view === 'requirements'} onClick={() => setView('requirements')}>需求 {draft && <span>{items.length}</span>}</button>
+        <button aria-pressed={view === 'changes'} onClick={() => setView('changes')}>变更</button>
         <button aria-pressed={view === 'reviews'} onClick={() => setView('reviews')}>评审记录 <span>{reviews.length}</span></button>
       </div>
     </div>
+    {navigationError && <p className="draft-context spec-navigation-feedback" role="status">{navigationError}</p>}
     {exportError && <p className="review-export-error" role="alert">{exportError}</p>}
     <div className="spec-content">
       {receipt?.content_hash && <details className="draft-context"><summary>签收记录</summary><code>{receipt.content_hash}</code></details>}
+      {view === 'reviews' && openIssues.length > 0 && <details className="draft-context">
+        <summary>此版本待处理问题 · {openIssues.length}</summary>
+        <ul>{openIssues.map(id => {
+          const issue = session?.open_issues.find(issue => issue.issue_id === id && issue.input_version === selected.input_version);
+          return <li key={id}><strong>{id}</strong>{issue && ` · ${issue.summary}`}</li>;
+        })}</ul>
+      </details>}
       {view === 'reviews' && reviews.length === 0 && <p className="draft-context">此版本还没有评审记录。</p>}
       {view === 'reviews' && reviews.map((review) => <section key={review.review_id} className="requirement">
-        <header><strong>{review.findings.length ? '评审 Agent 的建议' : '独立评审'}</strong><span>{verdictLabels[review.verdict] ?? review.verdict}</span></header>
-        {!!review.findings.length && <ReviewFindings findings={review.findings} requirements={items} openRequirement={showRequirement} />}
+        <ReviewConclusion review={review} version={selected?.version} />
+        {!!review.findings.length && <ReviewFindings findings={review.findings} requirements={items} openRequirement={showRequirement} locate={seq => inDiscussion(() => locate(seq))} />}
+        {!!review.verified_findings?.length && <details><summary>已核验意见 · {review.verified_findings.length}</summary>
+          <ReviewFindings findings={review.verified_findings} requirements={items} openRequirement={showRequirement} locate={seq => inDiscussion(() => locate(seq))} /></details>}
       </section>)}
       {draftToLoad && (historyError === draftToLoad
         ? <p className="draft-context" role="alert">暂时无法读取历史版本。 <button type="button"
             onClick={() => retryHistory((attempt) => attempt + 1)}>重试</button></p>
         : <p className="draft-context" role="status">正在读取{draft ? '对比版本' : '历史规格'}…</p>)}
-      {view === 'requirements' && draft && <>
-      {prior && <button className="compare" aria-expanded={comparison} onClick={() => setComparison(!comparison)}>
-        {comparison ? '收起版本差异' : `比较 v${prior.version} 与 v${draft.version}`}</button>}
-      {!comparing && <SpecRequirements key={JSON.stringify([sessionId, selected.draft_id, selected.version, listKey])} items={items} highlighted={highlighted}
-        scope={{ session_id: session!.id, draft_id: draft.draft_id, base_revision: draft.version }}
-        current={current && draft.input_version === session!.input_version}
-        messages={messages} roleLabels={roleLabels} readError={historyErrorMessage}
-        ask={askItem && (id => inDiscussion(() => askItem(id)))}
-        collect={!busy && collectRevision ? comments => inDiscussion(() => collectRevision(comments)) : undefined}
-        revisionLength={revisionLength}
-        findings={reviews.flatMap(review => review.findings)} locate={seq => inDiscussion(() => locate(seq))} />}
-      {comparing && items.map((item) => {
-        const old = oldItems.find((candidate) => candidate.id === item.id);
-        const oldCriteria = old?.acceptance_criteria ?? [];
-        const nextCriteria = item.acceptance_criteria ?? [];
-        const changed = !!old && JSON.stringify(oldCriteria) !== JSON.stringify(nextCriteria);
-        const changedText = !!old && old.text !== item.text;
-        const changedPriority = !!old && old.priority !== item.priority;
-        return <section key={item.id} id={`live-requirement-${item.id}`} tabIndex={-1}
-          className={`requirement${highlighted === item.id ? ' highlight' : ''}`}>
-          <header><strong>{item.id}</strong><span>{comparing && changedPriority && <><s>{old?.priority}</s> → </>}{item.priority}{comparing && (!old ? ' · 新增' : (changed || changedText || changedPriority) && ' · 已修改')}</span></header>
-          {comparing && changedText && <p className="removed"><s>{old?.text}</s></p>}
-          <h3>{item.text}</h3>
-          {comparing && changed && <ul className="removed">{oldCriteria.map((criterion, index) => <li key={index}><s>{criterion}</s></li>)}</ul>}
-          {nextCriteria.length > 0 && <><p className="section-label">验收条件</p><ul className={comparing && changed ? 'added' : ''}>
-            {nextCriteria.map((criterion, index) => <li key={index}>{criterion}</li>)}
-          </ul></>}
-          {!!item.source_seqs?.length && <div className="references"><span>来源</span>{item.source_seqs.map((seq) =>
-            <button key={seq} onClick={() => inDiscussion(() => locate(seq))} aria-label={`定位来源消息 ${seq}`}>#{seq}</button>)}</div>}
-        </section>;
-      })}
-      {comparing && oldItems.filter((item) => !items.some((current) => current.id === item.id)).map((item) =>
-        <section className="requirement" key={item.id}><header><strong>{item.id}</strong><span>已移除</span></header><p className="removed"><s>{item.text}</s></p></section>)}
-      </>}
+      {draft && <div hidden={view !== 'requirements'}>
+        <SpecRequirements key={draft.draft_id} items={items} highlighted={highlighted}
+          scope={{ session_id: session!.id, draft_id: draft.draft_id, base_revision: draft.version }}
+          current={current && draft.input_version === session!.input_version}
+          messages={messages} roleLabels={roleLabels} readError={historyErrorMessage}
+          ask={askItem && ((id, mode) => inDiscussion(() => askItem(id, mode)))}
+          collect={!busy && collectRevision ? notes => inDiscussion(() => collectRevision(notes)) : undefined}
+          revisionLength={revisionLength}
+          findings={reviews.flatMap(review => review.findings)} locate={seq => inDiscussion(() => locate(seq))} />
+      </div>}
+      {view === 'changes' && draft && (priorDraft
+        ? <SpecChanges previous={priorDraft} draft={draft} locate={seq => inDiscussion(() => locate(seq))} show={showRequirement} />
+        : !priorId && <p className="draft-context">此版本未记录父版本，暂无可比较的差异。</p>)}
       {view === 'overview' && draft && <>
-      <SpecOverview content={draft.content} />
-      {scorecard && <section className="scorecard">
-        <p className="section-label">方案评分（加权）</p>
+      <SpecOverview content={draft.content} working={overviewWorking?.working_draft?.content} />
+      {scorecard && <details className="scorecard">
+        <summary>方案评分（加权）</summary>
         <ol>{scorecard.options.map((option) => <li key={option.option_id}
           className={option.option_id === scorecard.chosen_option_id ? 'chosen' : ''}>
           <strong>{option.option_id}</strong> {option.title} · {option.total.toFixed(2)} 分
@@ -266,7 +292,7 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
             </li>)}</ul>
           </div>)}
         </details>}
-      </section>}
+      </details>}
       {draft && ((draft.disagreements?.length ?? 0) > 0 || (draft.alternatives?.length ?? 0) > 0) &&
         <section className="divergence">
           {(draft.disagreements?.length ?? 0) > 0 && <>
@@ -288,7 +314,6 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
             </div>)}
         </details>}
       {draft && <div className="spec-export">
-        <span>{deliveryLabel}</span>
         {!!draft.delivery_errors?.length && <details className="draft-context">
           <summary>查看预检问题</summary>
           <ul>{draft.delivery_errors.map((issue, index) => <li key={index}>{issue.path} {issue.message}</li>)}</ul>

@@ -25,7 +25,7 @@ function visibleControl(control: HTMLElement) {
 }
 
 export function DiscussionSidebar({ activeId, activeDiscussion, draftName, session, roleLabels, statusLabels, busy,
-  onOpen, onNew, onDelete, onAgent, children }: {
+  onOpen, onNew, onDelete, onAgent, settings, children }: {
   activeId: string | null;
   activeDiscussion?: LocalDiscussion;
   draftName?: string;
@@ -37,6 +37,7 @@ export function DiscussionSidebar({ activeId, activeDiscussion, draftName, sessi
   onNew: () => void;
   onDelete: (discussion: LocalDiscussion) => Promise<void>;
   onAgent: (role: string) => void;
+  settings: ReactNode;
   children?: ReactNode;
 }) {
   const id = useId();
@@ -97,25 +98,17 @@ export function DiscussionSidebar({ activeId, activeDiscussion, draftName, sessi
     }}>
     <button ref={mobileToggle} type="button" className="quiet-control sidebar-mobile-trigger" title="会话与协作团队"
       aria-expanded={mobileOpen} aria-controls={id} onClick={() => setMobileOpen(!mobileOpen)}>
-      <SidebarIcon kind="panel" />会话与团队
+      <SidebarIcon kind="brand" />
     </button>
     {mobileOpen && <button className="sidebar-backdrop" type="button" aria-label="关闭会话侧栏" tabIndex={-1} onClick={() => dismissMobile()} />}
     <aside id={id} className="discussion-sidebar" aria-label="会话与协作团队">
       <header className="sidebar-header">
-        <h2>会话</h2>
+        <div className="sidebar-brand"><SidebarIcon kind="brand" /><span>Design Room</span></div>
         <div className="sidebar-header-actions">
-          <button ref={searchButton} type="button" className="quiet-control sidebar-icon-button" title="搜索会话"
-            aria-label="搜索会话" aria-expanded={searching} aria-controls={`${id}-search`} onClick={() => {
-              if (searching && (!collapsed || mobileOpen)) endSearch();
-              else {
-                setDesktopCollapsed(false);
-                setSearching(true);
-              }
-            }}><SidebarIcon kind="search" /></button>
           <button type="button" className="quiet-control sidebar-icon-button sidebar-desktop-toggle"
             title={collapsed ? '展开左侧栏' : '折叠左侧栏'} aria-label={collapsed ? '展开左侧栏' : '折叠左侧栏'}
             aria-expanded={!collapsed} aria-controls={`${id}-expanded`} onClick={() => setDesktopCollapsed(!collapsed)}>
-            <SidebarIcon kind="panel" />
+            <SidebarIcon kind="panel" /><SidebarIcon kind="brand" />
           </button>
           <button ref={mobileClose} type="button" className="quiet-control sidebar-icon-button sidebar-close"
             title="收起会话侧栏" aria-label="收起会话侧栏" onClick={() => dismissMobile()}><SidebarIcon kind="close" /></button>
@@ -125,6 +118,14 @@ export function DiscussionSidebar({ activeId, activeDiscussion, draftName, sessi
         if (mobileOpen) dismissMobile(false);
         onNew();
       }}><SidebarIcon kind="plus" /><span>新建协作</span></button>
+      <button ref={searchButton} type="button" className="quiet-control sidebar-search-button" title="搜索会话"
+        aria-label="搜索会话" aria-expanded={searching} aria-controls={`${id}-search`} onClick={() => {
+          if (searching && (!collapsed || mobileOpen)) endSearch();
+          else {
+            setDesktopCollapsed(false);
+            setSearching(true);
+          }
+        }}><SidebarIcon kind="search" /><span>搜索会话</span></button>
       <div className="sidebar-expanded" id={`${id}-expanded`}>
         <div className="sidebar-search" id={`${id}-search`} hidden={!searching}>
           <input ref={search} type="search" aria-label="搜索会话标题" placeholder="搜索会话…" value={query}
@@ -165,9 +166,10 @@ export function DiscussionSidebar({ activeId, activeDiscussion, draftName, sessi
           })}</ul> : <p className="sidebar-team-note">{session ? '等待协作角色加入。' : '打开会话以查看协作团队。'}</p>}
         </details>
         {children && <details className="sidebar-settings">
-          <summary><SidebarIcon kind="settings" />讨论工具</summary>{children}
+          <summary><SidebarIcon kind="tools" />讨论工具</summary>{children}
         </details>}
       </div>
+      <footer className="sidebar-footer">{settings}</footer>
     </aside>
   </div>;
 }

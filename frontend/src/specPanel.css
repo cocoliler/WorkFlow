@@ -1,6 +1,6 @@
 #live-spec-panel .review-toolbar {
-  display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 6px;
-  padding: 10px 12px; background: var(--surface); border-bottom: 1px solid var(--border);
+  display: flex; flex: none; align-items: center; gap: 6px;
+  height: var(--workbench-header-height); padding: 0 12px; background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .review-toolbar h2 { margin: 0; font-size: 14px; font-weight: 650; }
 .review-tools { margin-left: auto; display: flex; gap: 2px; }
@@ -19,12 +19,8 @@
 .review-export-error { color: var(--danger); margin: 4px 12px; font-size: 12px; }
 .workbench-shell .live-workspace:has(> #live-spec-panel[data-focused]:not([hidden])) { display: block; }
 .live-workspace:has(> #live-spec-panel[data-focused]:not([hidden])) > :not(#live-spec-panel) { display: none; }
-#live-spec-panel[data-focused] { height: calc(100dvh - 64px); min-height: 0; }
 #live-spec-panel[data-focused] > :is(.spec-content,.review-heading,.spec-navigation,.spec-actions) {
   padding-inline: max(16px, calc((100% - 840px) / 2));
-}
-@media (max-width: 600px) {
-  #live-spec-panel:not([hidden]) { height: calc(100dvh - 64px); min-height: 0; }
 }
 .spec-overview section + section, .spec-req-list > section { border-top: 1px solid var(--border); }
 .spec-overview section, .spec-req-list > section { padding: 12px 0; overflow-wrap: anywhere; }
@@ -89,3 +85,26 @@
 .spec-note-editor textarea { display: block; width: 100%; min-height: 60px; margin-block: 6px; }
 .spec-readonly, .spec-notes small { color: var(--muted); font-size: 12px; }
 .spec-evidence { padding: 8px 0; }
+
+.spec-navigation-feedback { padding: 0 16px; }
+.spec-changes section { border-block-start: 1px solid var(--border); padding: 12px 0; overflow-wrap: anywhere; }
+.spec-changes section header { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.spec-changes p { line-height: 1.55; overflow-wrap: anywhere; }
+.spec-changes section p { margin: 4px 0; }
+.spec-changes details { margin-block: 8px; }
+.spec-diff-field { padding-block: 6px; font-size: 13px; }
+.spec-changes [data-diff='added'] { color: var(--success); }
+.spec-changes [data-diff='removed'] { color: var(--danger); }
+.spec-changes [data-diff='modified'] { color: var(--warning); }
+.spec-review-severity { color: var(--muted); }
+#live-spec-panel .spec-row-actions .composer-pop {
+  --composer-menu: var(--surface);
+  --composer-border: var(--border);
+  --menu-radius: 10px;
+}
+.spec-working-content .workbench-artifact { width: 100%; margin: 0; border: 0; padding: 0; background: transparent; }
+.spec-working-content .workbench-artifact > details > summary { display: none; }
+.spec-working-content .initial-outline-body { margin-top: 0; }
+.composer-collected-notes { font-size: 12px; padding: 4px; }
+.composer-collected-notes ul { margin: 5px 0; padding-inline-start: 20px; }
+.composer-collected-notes li { white-space: pre-wrap; overflow-wrap: anywhere; }

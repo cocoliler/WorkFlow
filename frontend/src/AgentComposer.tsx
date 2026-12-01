@@ -3,9 +3,10 @@ import type { KeyboardEvent, ReactNode, RefObject } from 'react';
 import type { DirectedRole, Message, UserInteractionType } from './discussions';
 import { composerMode, directedLabels, matchingRoles, mentionAt, nextOption } from './directedInteractions';
 
+import { ComposerEditor, ComposerToolbar } from './ComposerParts';
 import { ComposerIcon, ComposerMenu } from './ComposerMenu';
 
-const roleMarks: Record<string, string> = { designer: '设', research: '研' };
+import { DiscussionAvatar } from './DiscussionAvatar';
 
 type Props = {
   composer: RefObject<HTMLTextAreaElement | null>;
@@ -25,11 +26,13 @@ type Props = {
   helper?: string;
   fields?: ReactNode; chips?: ReactNode;
   controls: ReactNode;
+  modeOptions?: ReactNode;
+  describedBy?: string;
 };
 
 export function AgentComposer({
   composer, text, setText, mode, setMode, roles, selectedRole, selectRole, clearRole,
-  reply, clearReply, locate, canSend, busy, helper, fields, chips, controls,
+  reply, clearReply, locate, canSend, busy, helper, fields, chips, controls, modeOptions, describedBy,
 }: Props) {
   const [picker, setPicker] = useState<'mention' | 'search' | null>(null);
   const [search, setSearch] = useState('');
@@ -156,7 +159,7 @@ export function AgentComposer({
       {selectedRole && <button className="composer-chip" type="button" title={`移除${selectedRole.name}`}
         aria-label={`移除目标 ${selectedRole.name}`} disabled={busy}
         onClick={() => { clearRole(); composer.current?.focus({ preventScroll: true }); }}>
-        <span>@{selectedRole.name}</span><span aria-hidden="true">×</span>
+        <DiscussionAvatar role={selectedRole.role} /><span>@{selectedRole.name}</span><span aria-hidden="true">×</span>
       </button>}
       {chips}
       {reply && <div className="composer-quote">
@@ -167,13 +170,12 @@ export function AgentComposer({
           disabled={busy} onClick={() => { clearReply(); composer.current?.focus({ preventScroll: true }); }}>×</button>
       </div>}
     </div>}
-    <textarea ref={composer} aria-label={label}
+    <ComposerEditor ref={composer} aria-label={label} aria-describedby={describedBy}
       aria-controls={open && picker === 'mention' ? `${ids}-roles` : undefined}
       aria-autocomplete={open && picker === 'mention' ? 'list' : undefined}
       aria-activedescendant={open && picker === 'mention' ? activeId : undefined}
-      placeholder={changing ? '写下要修改的需求…' : isQuestion && selectedRole ? '输入你的问题…'
-        : isDirected ? '说明希望分析的问题…' : '提问或补充讨论，输入 @ 可选择 Agent…'}
-      value={text} rows={1} maxLength={8000} required onKeyDown={onKeyDown}
+      placeholder={changing ? '描述你希望修改的需求…' : isQuestion ? '提问或补充讨论…' : '说明希望分析的问题…'}
+      value={text} required readOnly={busy} onKeyDown={onKeyDown}
       onCompositionStart={() => { composing.current = true; }}
       onCompositionEnd={(event) => {
         composing.current = false;
@@ -183,7 +185,8 @@ export function AgentComposer({
 
     {fields}
     {helper && <p className="composer-impact">{helper}</p>}
-    <div className="composer-toolbar">
+    <ComposerToolbar action={<button className="primary composer-send" type="submit" aria-label={sendLabel} title={`${sendLabel}（Enter）`}
+        disabled={busy || !text.trim() || !canSend || open}><span aria-hidden="true">↑</span></button>}>
       {controls}
       {!changing && <button type="button" ref={trigger} className="quiet-control composer-mention"
         aria-label="选择 Agent" title={canPickRole ? '选择 Agent' : '当前会话暂无可选 Agent'}
@@ -195,14 +198,16 @@ export function AgentComposer({
           run: () => setMode(selectedRole ? 'focused_analysis' : 'team_delegation') },
         { id: 'change', label: '修改需求', icon: 'change', note: '调整项目目标或范围', selected: changing, run: () => setMode('requirement_change') },
       ]} />
-      {mainMode === 'analysis' && <ComposerMenu label="分析方式" disabled={busy} trigger={mode === 'request_second_opinion' ? '第二意见' : mode === 'compare_options' ? '比较方案' : '深入分析'} commands={[
-        {id:'deep', label:'深入分析', selected: mode === 'focused_analysis' || mode === 'team_delegation', run: () => setMode(selectedRole ? 'focused_analysis' : 'team_delegation')},
-        {id:'compare', label:'比较方案', selected: mode === 'compare_options', run: () => { setMode('compare_options'); if (!selectedRole) searchRoles(); }},
-        {id:'other', label:'第二意见', selected: mode === 'request_second_opinion', run: () => setMode('request_second_opinion')},
+      {mainMode === 'analysis' && <ComposerMenu label="分析方式" disabled={busy}
+        trigger={<>{mode === 'request_second_opinion' ? '第二意见' : mode === 'compare_options' ? '比较方案'
+          : mode === 'team_delegation' ? '主持人分派' : '深入分析'}<ComposerIcon kind="chevron" /></>} commands={[
+        {id:'deep', label:'深入分析', selected: mode === 'focused_analysis', run: () => setMode('focused_analysis')},
+        {id:'compare', label:'比较方案', selected: mode === 'compare_options', run: () => setMode('compare_options')},
+        {id:'other', label:'第二意见', note: '请另一位专家复核原发言', selected: mode === 'request_second_opinion', run: () => setMode('request_second_opinion')},
+        {id:'delegate', label:'主持人分派', note: '由主持人为这项任务选择一位专家', selected: mode === 'team_delegation', run: () => setMode('team_delegation')},
       ]} />}
-      <button className="primary composer-send" type="submit" aria-label={sendLabel} title={`${sendLabel}（Enter）`}
-        disabled={busy || !text.trim() || !canSend || open}><span aria-hidden="true">↑</span></button>
-    </div>
+      {modeOptions}
+    </ComposerToolbar>
     {open && <div className="agent-picker" popover="manual" ref={panel}>
       <div className="agent-picker-head">
         <span aria-hidden="true" className="agent-picker-search-icon">⌕</span>
@@ -220,9 +225,9 @@ export function AgentComposer({
           aria-selected={index === activeIndex} onPointerMove={(event) => {
             if (event.pointerType === 'mouse') setActive(index);
           }} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(role.role)}>
-          <span className="agent-picker-icon" aria-hidden="true">{roleMarks[role.role] ?? role.name[0]}</span>
+          <DiscussionAvatar role={role.role} />
           <span className="agent-picker-identity"><strong>{role.name}</strong><small>{role.description}</small></span>
-          {role.status === 'running' && <small>忙碌 · 可排队</small>}
+          {role.status === 'running' && <small>执行中</small>}
         </li>)}
       </ul>
       {!roleMatches.length && <p role="status">没有匹配的角色</p>}

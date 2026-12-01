@@ -2,7 +2,6 @@ import { SidebarIcon } from './SidebarIcon';
 import { memo, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Message } from './discussions';
-import { discussionPath } from './discussions';
 import type { DiscussionEvent, SpeechEvent } from './discussionTimeline';
 
 type SpeechCardProps = { id: string; highlight: boolean; children: ReactNode; kind: string; directedResult?: boolean };
@@ -45,21 +44,18 @@ export const ProgressEvents = memo(function ProgressEvents({ event, author, high
   </details>;
 });
 
-export function ArtifactCard({ event, sessionId, open }: {
+export function ArtifactCard({ event, open }: {
   event: Extract<DiscussionEvent, { type: 'Artifact' }>;
-  sessionId: string;
   open: () => void;
 }) {
   const { draft, signed } = event;
-  const requirementCount = Array.isArray(draft.content.requirements) ? draft.content.requirements.length : undefined;
   return <section className="workbench-artifact" aria-label="规格成果">
     <SidebarIcon kind="file" />
-    <div className="artifact-heading"><span>冻结评审候选稿 · v{draft.version} · {signed ? '已正式签收' : draft.review_verdict === 'revise' ? '评审建议修订' : draft.review_verdict === 'pass' ? '正式评审通过，待签收' : draft.review_verdict === 'needs_input' ? '评审待补充' : '待独立评审'}
-      {signed && requirementCount !== undefined && ` · ${requirementCount} 项需求`}</span>
+    <div className="artifact-heading"><span>{signed ? '签收规格' : '冻结评审候选稿'} · v{draft.version} · {signed ? '已正式签收' : draft.review_verdict === 'revise' ? '评审建议修订' : draft.review_verdict === 'pass' ? '正式评审通过，待签收' : draft.review_verdict === 'needs_input' ? '评审待补充' : '待独立评审'}
+</span>
       <strong>{draft.content.product_name || '共识规格'}</strong></div>
     <div className="action-row">
       <button type="button" onClick={open}>查看规格</button>
-      {signed && <a href={`/api/v1${discussionPath(sessionId)}/export?draft_id=${encodeURIComponent(draft.draft_id)}`}>下载规格 JSON</a>}
     </div>
   </section>;
 }

@@ -31,9 +31,9 @@
 .discussion-sidebar {
   display: flex;
   flex-direction: column;
-  height: calc(100dvh - 64px);
+  height: 100%;
   min-height: 0;
-  padding: 16px 12px 12px;
+  padding: 0 12px 12px;
   gap: 10px;
   border-inline-end: 1px solid var(--sidebar-line);
   background: var(--sidebar-bg);
@@ -44,8 +44,20 @@
   justify-content: space-between;
   gap: 4px;
 }
-.sidebar-header { padding-inline: 6px 0; }
-.sidebar-header h2 { font-size: 14px; font-weight: 650; }
+.sidebar-header { flex: 0 0 var(--workbench-header-height); padding-inline-start: 5px; }
+.sidebar-brand { display: flex; align-items: center; gap: 7px; white-space: nowrap; font-size: 15px; font-weight: 650; }
+.sidebar-brand svg { color: var(--muted); }
+.sidebar-desktop-toggle .sidebar-icon-brand { display: none; }
+.sidebar-footer { flex: none; margin-top: auto; }
+.workbench-shell :is(.sidebar-settings-button, .sidebar-search-button) {
+  display: flex;
+  width: 100%;
+  min-height: 30px;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 0 7px;
+  font-size: 13px;
+}
 .sidebar-icon { width: 16px; height: 16px; flex: 0 0 16px; }
 .workbench-shell .sidebar-icon-button { display: grid; place-items: center; width: 30px; min-height: 30px; padding: 0; }
 .workbench-shell .sidebar-new {
@@ -169,22 +181,29 @@
 .workbench-shell .sidebar-mobile-trigger, .workbench-shell .sidebar-backdrop, .workbench-shell .sidebar-close { display: none; }
 @media (min-width: 901px) {
   .sidebar-slot[data-collapsed='true'] .discussion-sidebar { padding-inline: 10px; }
-  .sidebar-slot[data-collapsed='true'] :is(.sidebar-header h2, .sidebar-new span, .sidebar-expanded) { display: none; }
-  .sidebar-slot[data-collapsed='true'] :is(.sidebar-header, .sidebar-header-actions) { flex-direction: column; align-items: center; padding: 0; }
-  .sidebar-slot[data-collapsed='true'] .sidebar-desktop-toggle { order: -1; }
-  .sidebar-slot[data-collapsed='true'] .sidebar-new { justify-content: center; padding: 0; }
+  .sidebar-slot[data-collapsed='true'] :is(.sidebar-brand, .sidebar-new span, .sidebar-expanded, .sidebar-settings-button span, .sidebar-search-button span) { display: none; }
+  .sidebar-slot[data-collapsed='true'] .sidebar-header { justify-content: center; padding: 0; }
+  .sidebar-slot[data-collapsed='true'] .sidebar-desktop-toggle .sidebar-icon-panel { display: none; }
+  .sidebar-slot[data-collapsed='true'] .sidebar-desktop-toggle .sidebar-icon-brand { display: block; }
+  .workbench-shell .sidebar-slot[data-collapsed='true'] :is(.sidebar-new, .sidebar-settings-button, .sidebar-search-button) { justify-content: center; padding: 0; }
 }
 @media (max-width: 900px) {
   .workbench-shell .live-workspace { grid-template-columns: minmax(0, 1fr) minmax(260px, 36vw); }
   .workbench-shell .live-workspace.spec-collapsed { grid-template-columns: minmax(0, 1fr); }
-  .sidebar-slot { grid-column: 1 / -1; padding: 4px 10px; background: var(--sidebar-bg); border-bottom: 1px solid var(--sidebar-line); }
-  .workbench-shell .sidebar-mobile-trigger { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; }
+  .sidebar-slot { position: absolute; inset-block-start: 0; inset-inline-start: 0; z-index: 3; }
+  .workbench-shell .sidebar-mobile-trigger { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; margin: 9px 8px; }
   .workbench-shell .sidebar-desktop-toggle, .sidebar-slot[data-drawer-open='false'] .discussion-sidebar { display: none; }
   .workbench-shell .sidebar-close { display: grid; }
   .workbench-shell .sidebar-backdrop { display: block; position: fixed; inset: 0; z-index: 20; border: 0; border-radius: 0; background: var(--scrim); }
   .workbench-shell .sidebar-backdrop:hover { background: var(--scrim); }
   .discussion-sidebar { position: fixed; z-index: 21; top: 0; left: 0; height: 100dvh; width: min(282px, calc(100vw - 38px)); }
   .workbench-shell .history-actions { opacity: 1; pointer-events: auto; }
+}
+@media (max-width: 600px) {
+  .workbench-shell .live-workspace { grid-template-columns: minmax(0, 1fr); }
+  .live-workspace > :is(.discussion, .spec) { grid-area: 1 / 1; }
+  .live-workspace:not(.spec-collapsed) > :is(.sidebar-slot, .discussion) { visibility: hidden; }
+  .workbench-shell #live-spec-panel { border: 0; }
 }
 @media (hover: none) {
   .workbench-shell .history-actions { opacity: 1; pointer-events: auto; }

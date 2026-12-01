@@ -1,4 +1,4 @@
-import type { Draft } from './discussions';
+import type { Draft, WorkingDraftContent } from './discussions';
 
 const fields = [
   ['background', '项目背景'], ['goals', '项目目标'], ['target_users', '目标用户'],
@@ -7,7 +7,7 @@ const fields = [
   ['confirmed_assumptions', '已确认假设'], ['supplemental_text', '补充说明'],
 ] as const;
 
-export function SpecOverview({ content }: { content: Draft['content'] }) {
+export function SpecOverview({ content, working }: { content: Draft['content']; working?: WorkingDraftContent }) {
   return <div className="spec-overview">{fields.map(([key, title]) => {
     const value = content[key];
     const entries = Array.isArray(value) ? value.filter((entry): entry is string =>
@@ -16,5 +16,8 @@ export function SpecOverview({ content }: { content: Draft['content'] }) {
     if (!paragraph && !entries.length) return null;
     return <section key={key}><h4>{title}</h4>{paragraph ? <p>{paragraph}</p>
       : <ul>{entries.map((entry, index) => <li key={index}>{entry}</li>)}</ul>}</section>;
-  })}</div>;
+  })}
+    {!!working?.modules.length && <section><h4>依据工作草稿 · 核心模块</h4><ul>{working.modules.map(item => <li key={item.id}>{item.name}</li>)}</ul></section>}
+    {!!working?.boundaries.length && <section><h4>依据工作草稿 · 系统边界</h4><ul>{working.boundaries.map(item => <li key={item.id}>{item.text}</li>)}</ul></section>}
+  </div>;
 }

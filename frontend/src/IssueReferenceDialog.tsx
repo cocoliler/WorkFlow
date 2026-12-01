@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, discussionPath } from './discussions';
 import type { IssueDetail } from './discussions';
 
-const statuses: Record<string, string> = { open: '待处理', answered: '已回应', user_decided: '用户已裁决', closed: '已关闭', deferred: '暂缓 · 待验证' };
+export const issueStatuses: Record<string, string> = { open: '待处理', answered: '已回应', user_decided: '用户已裁决', closed: '已关闭', deferred: '暂缓 · 待验证' };
 
 export function IssueReferenceDialog({ sessionId, issueId, related, onClose, locate }: {
   sessionId: string;
@@ -33,7 +33,7 @@ export function IssueReferenceDialog({ sessionId, issueId, related, onClose, loc
   return <dialog ref={dialog} className="task-dialog issue-dialog" aria-labelledby="issue-reference-title" onClose={onClose}>
     <header className="task-dialog-header">
       <div><h2 id="issue-reference-title">问题 {issueId}</h2>
-        {issue && <p>{statuses[issue.status] ?? issue.status} · 输入 v{issue.input_version}</p>}
+        {issue && <p>{issueStatuses[issue.status] ?? issue.status} · 输入 v{issue.input_version}</p>}
       </div>
       <button type="button" onClick={() => dialog.current?.close()}>关闭</button>
     </header>

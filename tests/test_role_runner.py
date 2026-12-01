@@ -27,6 +27,23 @@ class Fake:
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_json_retry_requests_complete_escaped_object(self):
+        prompts = []
+
+        class MalformedThenValid:
+            async def complete(self, req, messages):
+                prompts.append(messages)
+                if len(prompts) == 1:
+                    return Completion('{"text": "未转义\n换行"}')
+                return Completion(json.dumps({"text": "已修正", "source_seqs": [], "basis": "assumption"}))
+
+        result = await RoleRunner("s", MalformedThenValid(), mode="real").run(request())
+        self.assertIsNone(result.error)
+        self.assertEqual(prompts[1][:-1], prompts[0])
+        feedback = json.loads(prompts[1][-1]["content"])
+        self.assertTrue(feedback["previous_validation_error"].startswith("invalid_json at "))
+        self.assertIn("转义", feedback["format_instruction"])
+
     async def test_retry_reports_exact_nested_objection_field_without_echoing_model_value(self):
         source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
         objection = dict(description="核实预约边界", owner_role="architect", source_seqs=[1],

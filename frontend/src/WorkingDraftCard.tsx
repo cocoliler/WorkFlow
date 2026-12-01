@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, discussionPath } from './discussions';
 import type { InitialDraft, WorkingDraftHistoryItem } from './discussions';
+import { SidebarIcon } from './SidebarIcon';
 import { WorkingDraftStructure } from './WorkingDraftStructure';
 
 const formalLabels = { pending: '候选稿待评审', pass: '关联候选稿评审通过', revise: '关联候选稿建议修订', needs_input: '关联候选稿待补充' };
 
-export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, hasHistory, inputVersion }: {
+export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, hasHistory, inputVersion, itemRef, open, inPanel }: {
   sessionId: string;
   draft?: InitialDraft | null;
   locate: (seq: number) => void;
@@ -13,13 +14,36 @@ export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, ha
   status: string;
   hasHistory?: boolean;
   inputVersion: number;
+  open?: () => void;
+  inPanel?: boolean;
+  itemRef?: { id: string | null } | null;
 }) {
   const card = useRef<HTMLDivElement>(null);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(!!inPanel);
+  const handledRef = useRef<{ id: string | null } | null>(null);
+  useEffect(() => {
+    if (!itemRef || itemRef === handledRef.current || !card.current) return;
+    const container = card.current;
+    if (itemRef.id && !expanded) {
+      const details = container.querySelector('details');
+      if (details) details.open = true;
+      return;
+    }
+    const item = itemRef.id ? container.querySelector<HTMLElement>(
+      `[data-working-draft-item="${CSS.escape(itemRef.id)}"]`) : null;
+    handledRef.current = itemRef;
+    const target = item ?? container;
+    for (let ancestor = target.parentElement; ancestor && ancestor.id !== 'discussion-thread'; ancestor = ancestor.parentElement) {
+      if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+    }
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'nearest' });
+  }, [itemRef, expanded]);
+
   const draftId = draft?.draft_id;
   const schemaVersion = draft?.schema_version;
   useEffect(() => {
-    if (!card.current || !draftId || !schemaVersion || typeof IntersectionObserver === 'undefined') return;
+    if (inPanel || !card.current || !draftId || !schemaVersion || typeof IntersectionObserver === 'undefined') return;
     const subject = draftId;
     const controller = new AbortController();
     let intersecting = false;
@@ -57,12 +81,23 @@ export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, ha
       observer.disconnect();
       document.removeEventListener('visibilitychange', reportVisible);
     };
-  }, [sessionId, draftId, schemaVersion]);
+  }, [sessionId, draftId, schemaVersion, inPanel]);
   const content = draft?.working_draft?.content;
   const important = content?.open_questions.filter(({ category }) => category !== 'deferred').length;
   const agendaSeq = draft?.discussion_seq ?? draft?.source_seqs.at(-1);
-  return <div ref={card} id="working-draft-card" tabIndex={-1} className="workbench-artifact initial-outline" aria-label="工作草稿成果">
-    {draft ? <details onToggle={(event) => setExpanded(event.currentTarget.open)}>
+  if (open) return <section ref={card} id="working-draft-card" tabIndex={-1} className="workbench-artifact" aria-label="工作草稿成果">
+    <SidebarIcon kind="file" />
+    <div className="artifact-heading"><span>工作草稿{draft && ` · v${draft.revision ?? 1}`} · {status}</span>
+      {draft && <strong>{draft.content.product_name}</strong>}</div>
+    {(draft || hasHistory) && <button type="button" onClick={open}>查看草稿</button>}
+  </section>;
+  return <div ref={card} id={inPanel ? "working-draft-preview" : "working-draft-card"} tabIndex={-1} className="workbench-artifact initial-outline" aria-label="工作草稿成果">
+    {inPanel && draft && <div className="review-heading">
+      <h3>{draft.content.product_name}</h3><p className="spec-meta">v{draft.revision ?? 1} · {status}</p>
+      <p className="spec-meta">{draft.professional_reviewed ? '已完成专业审查' : '等待专业审查'}
+        {draft.formal_review && ` · ${formalLabels[draft.formal_review]}`}</p>
+    </div>}
+    {draft ? <details open={inPanel || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         <strong>{draft.content.product_name}</strong>
         <span className="working-draft-meta">{(draft.revision ?? 1) > 1 ? '专业完善草稿' : '初始工作草稿'}
@@ -84,7 +119,7 @@ export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, ha
 
 function DraftDetails({ draft, locate }: { draft: InitialDraft; locate: (seq: number) => void }) {
   return <div className="initial-outline-body">
-      <p>{draft.content.positioning}</p>
+      <p tabIndex={-1} data-working-draft-item={draft.working_draft?.content.positioning?.id}>{draft.content.positioning}</p>
       {!!draft.quality_gate_result?.findings.length && <details className="draft-view">
         <summary>结构检查提醒（{draft.quality_gate_result.findings.length}）</summary>
         <ul>{draft.quality_gate_result.findings.map((finding, index) =>

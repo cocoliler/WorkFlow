@@ -1,17 +1,17 @@
-import { useRef, useState } from 'react';
+import { Fragment, useRef, useState } from 'react';
 import type { Requirement, Finding, Message } from './discussions';
 
 import { ComposerMenu } from './ComposerMenu';
 import { SidebarIcon } from './SidebarIcon';
 import { ReviewFindings } from './ReviewFindings';
-import { useRevisionNotes, type NoteScope } from './specRevisionNotes';
+import { revisionReason, useRevisionNotes, type NoteScope, type RevisionNote } from './specRevisionNotes';
 
 const priorities = { must: '必须', should: '建议', could: '可选' };
 const kinds = { functional: '功能需求', nonfunctional: '非功能需求' };
 
 export function SpecRequirements({ items, findings, highlighted, locate, scope, current, messages, roleLabels, readError, ask, collect, revisionLength }: {
   scope: NoteScope; current: boolean; messages: Message[]; roleLabels: Record<string, string>; readError: string;
-  ask?: (id: string) => void; collect?: (comments: string) => void; revisionLength: number;
+  ask?: (id: string, mode?: 'ask_agent' | 'focused_analysis') => void; collect?: (notes: RevisionNote[]) => void; revisionLength: number;
   items: Requirement[]; findings: Finding[]; highlighted: string | null; locate: (seq: number) => void;
 }) {
   const [query, search] = useState('');
@@ -19,11 +19,11 @@ export function SpecRequirements({ items, findings, highlighted, locate, scope, 
   const [kind, setKind] = useState<keyof typeof kinds | ''>('');
   const searchField = useRef<HTMLInputElement>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const { notes, update, clear, warning } = useRevisionNotes(scope);
+  const { notes, update, warning } = useRevisionNotes(scope);
   const [editing, setEditing] = useState<string | null>(null);
   const [comment, setComment] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
-  const summary = notes.map(n => n.requirement_id + ' · ' + n.comment).join('\n');
+  const summary = revisionReason('', notes);
   const tooLong = summary.length + revisionLength + (revisionLength ? 2 : 0) > 8000;
   function startNote(id: string) {
     setEditing(id);
@@ -41,8 +41,8 @@ export function SpecRequirements({ items, findings, highlighted, locate, scope, 
     setKind('');
     clearSearch();
   }
-  const visible = items.filter(item => (!priority || item.priority === priority) && (!kind || item.kind === kind)
-    && (item.id.toLowerCase().includes(needle) || item.text.toLowerCase().includes(needle)));
+  const visible = items.filter(item => item.id === highlighted || ((!priority || item.priority === priority) && (!kind || item.kind === kind)
+    && (item.id.toLowerCase().includes(needle) || item.text.toLowerCase().includes(needle))));
   const expandable = visible.filter(item => item.acceptance_criteria?.length);
   const allOpen = expandable.length > 0 && expandable.every(item => expanded.has(item.id));
   function expand(ids: string[], open: boolean) {
@@ -62,9 +62,10 @@ export function SpecRequirements({ items, findings, highlighted, locate, scope, 
       <ul>{notes.map(note => <li key={note.requirement_id}><strong>{note.requirement_id}</strong> {note.comment}
         {current && <><button onClick={() => startNote(note.requirement_id)}>编辑</button>
           <button onClick={() => { update(note.requirement_id, ''); if (editing === note.requirement_id) setEditing(null); }}>移除</button></>}</li>)}</ul>
-      <button disabled={!current || !collect || tooLong || !!editing} onClick={() => { collect?.(summary); clear(); }}>汇总到修订输入框</button>
+      <button disabled={!current || !collect || tooLong || !!editing} onClick={() => collect?.(notes)}>汇总到修订输入框</button>
       {tooLong && <small>合并后超过修订理由的 8000 字限制，请精简意见。</small>}
       {current && !collect && <small>当前暂不能提交正式修订。</small>}
+      {!current && <small>这些意见保留在旧版本，需人工核对后重新记录。</small>}
     </details>}
     {current && editing && <form className="spec-note-editor" onSubmit={event => {
       event.preventDefault(); if (comment.trim()) { update(editing, comment); setEditing(null); }
@@ -110,26 +111,33 @@ export function SpecRequirements({ items, findings, highlighted, locate, scope, 
       <p>{items.length ? '没有匹配的需求' : '此版本没有需求条目'}</p>
       {narrowed && <button type="button" onClick={resetSearch}>重置搜索和筛选</button>}
     </div>}
-    {visible.map(item => {
+    {visible.map((item, position) => {
       const criteria = item.acceptance_criteria ?? [];
       const sources = item.source_seqs ?? [];
       const index = items.indexOf(item);
       const related = findings.filter(finding => finding.target_item === item.id ||
         [finding.target_item, finding.path].some(path => path?.split('/')[1] === 'requirements' && path.split('/')[2] === String(index)));
-      return <section key={item.id} id={'live-requirement-' + item.id} tabIndex={-1} data-highlight={highlighted === item.id || undefined}>
-        <header><strong>{item.id}</strong>{item.priority && <span>{priorities[item.priority] ?? item.priority}</span>}
-          {item.kind && <span>{kinds[item.kind] ?? item.kind}</span>}
+      return <Fragment key={item.id}>
+        {item.kind && item.kind !== visible[position - 1]?.kind && <h4 className="requirement-group">{kinds[item.kind] ?? item.kind}</h4>}
+        <section id={'live-requirement-' + item.id} tabIndex={-1} data-highlight={highlighted === item.id || undefined}>
+        <header><strong className="requirement-id">{item.id}</strong>{item.priority && <span>{priorities[item.priority] ?? item.priority}</span>}
+
           <div className="spec-row-actions">
-            <button disabled={!current || !ask} title={current && !ask ? '当前暂不能定向提问' : '在讨论输入框中选择专家'} onClick={() => ask?.(item.id)}>追问</button>
-            <button disabled={!current} onClick={() => startNote(item.id)}>修订意见</button>
-            <button onClick={async () => { try { await navigator.clipboard.writeText(item.id + ' · ' + item.text); setCopyStatus('已复制 ' + item.id); }
-              catch { setCopyStatus('无法访问剪贴板，请选中正文复制。'); } }}>复制</button>
+            {current && ask && <button type="button" onClick={() => ask(item.id)}>追问</button>}
+            <ComposerMenu label={`需求 ${item.id} 的更多操作`} trigger={<SidebarIcon kind="more" />} placement="auto" commands={[
+              ...(current && ask ? [{ id: 'analyze', label: '专业分析', run: () => ask(item.id, 'focused_analysis') }] : []),
+              ...(current ? [{ id: 'note', label: '修订意见', run: () => startNote(item.id) }] : []),
+              { id: 'copy', label: '复制需求', run: async () => {
+                try { await navigator.clipboard.writeText(item.id + ' · ' + item.text); setCopyStatus('已复制 ' + item.id); }
+                catch { setCopyStatus('无法访问剪贴板，可选中正文复制。'); }
+              } },
+            ]} />
           </div></header>
-        <p>{item.text}</p>
+        <p className="requirement-text">{item.text}</p>
         <div className="spec-req-meta">
           {criteria.length ? <button aria-expanded={expanded.has(item.id)} onClick={() => expand([item.id], !expanded.has(item.id))}>
-            {expanded.has(item.id) ? '▾' : '▸'} 验收条件 {criteria.length}</button> : <span>验收条件 0</span>}
-          {related.length ? <details><summary>评审意见 {related.length}</summary><ReviewFindings findings={related} /></details> : <span>评审意见 0</span>}
+            {expanded.has(item.id) ? '▾' : '▸'} 验收条件 {criteria.length}</button> : null}
+          {related.length ? <details><summary>评审意见 {related.length}</summary><ReviewFindings findings={related} locate={locate} /></details> : null}
         </div>
         {expanded.has(item.id) && <ul>{criteria.map((line, i) => <li key={i}>{line}</li>)}</ul>}
         {sources.length ? <details className="spec-row-sources"><summary>来源 {sources.length}</summary>
@@ -142,8 +150,8 @@ export function SpecRequirements({ items, findings, highlighted, locate, scope, 
               {message.text.length > 160 && <details><summary>完整消息</summary><p>{message.text}</p></details>}
             </div>;
           })}
-        </details> : <small>来源 0</small>}
-      </section>;
+        </details> : null}
+      </section></Fragment>;
     })}
   </div>;
 }

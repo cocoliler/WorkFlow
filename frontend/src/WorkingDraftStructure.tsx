@@ -13,7 +13,7 @@ function View({ title, children, initiallyOpen = false }: { title: string; child
 function Entries({ title, items }: { title: string; items: DraftEntry[] }) {
   if (!items.length) return null;
   return <section><h4>{title}</h4><ul>{items.map((item) =>
-    <li key={item.id}>{item.text} <small>{states[item.status]}</small></li>)}</ul></section>;
+    <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>{item.text} <small>{states[item.status]}</small></li>)}</ul></section>;
 }
 
 function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; locate: (seq: number) => void }) {
@@ -28,7 +28,7 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
   });
   function moduleTree(parent: string | null): ReactNode {
     const group = children.get(parent);
-    return group?.length ? <ul>{group.map((item) => <li key={item.id}>
+    return group?.length ? <ul>{group.map((item) => <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>
       <strong>{item.name}</strong> · {item.text} <small>{states[item.status]}</small>
       {moduleTree(item.id)}
     </li>)}</ul> : null;
@@ -38,17 +38,17 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
       <Entries title="产品目标" items={content.goals} />
       <Entries title="目标用户" items={content.actors} />
       {!!content.scenarios.length && <section><h4>典型场景</h4><ul>{content.scenarios.map((item) =>
-        <li key={item.id}>{item.text} · {item.trigger} → {item.outcome}</li>)}</ul></section>}
+        <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>{item.text} · {item.trigger} → {item.outcome}</li>)}</ul></section>}
       <Entries title="首版范围" items={content.scope_in} /><Entries title="暂缓范围" items={content.scope_out} />
     </View>
     <View title="功能模块与职责">{moduleTree(null)}<Entries title="设计补充" items={content.suggestions} /></View>
     <View title="业务流程与模块关系">
-      {content.business_flows.map((flow) => <section key={flow.id}><h4>{flow.text}</h4><ol>
+      {content.business_flows.map((flow) => <section key={flow.id} tabIndex={-1} data-working-draft-item={flow.id}><h4>{flow.text}</h4><ol>
         {flow.steps.map((step) => <li key={step.id}><strong>{modules.get(step.module_id)?.name ?? step.module_id}</strong>
           {actors.has(step.actor_id) && ` · ${actors.get(step.actor_id)}`} · {step.text} → {step.outcome}</li>)}
       </ol></section>)}
       {!!content.modules.some((item) => item.depends_on.length) && <section><h4>依赖关系</h4>
-        <ul>{content.modules.filter((item) => item.depends_on.length).map((item) => <li key={item.id}>
+        <ul>{content.modules.filter((item) => item.depends_on.length).map((item) => <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>
           {item.name} 依赖 {item.depends_on.map((id) => modules.get(id)?.name ?? id).join('、')}
         </li>)}</ul></section>}
     </View>
@@ -57,13 +57,13 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
     </View>
     <View title="约束、风险与待确认事项">
       {!!content.constraints.length && <section><h4>硬性约束</h4><ul>{content.constraints.map((item) =>
-        <li key={item.id}><strong>{item.origin === 'enterprise' ? '企业规则' : '用户约束'}</strong> · {item.text}
+        <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}><strong>{item.origin === 'enterprise' ? '企业规则' : '用户约束'}</strong> · {item.text}
           {item.rule_ref && <small> · {item.rule_ref}</small>}
           {item.source_seqs.map((seq) => <button type="button" key={seq} onClick={() => locate(seq)}>#{seq}</button>)}
         </li>)}</ul></section>}
       <Entries title="假设" items={content.assumptions} /><Entries title="风险" items={content.risks} />
       {!!content.open_questions.length && <section><h4>待确认事项</h4><ul>{content.open_questions.map((item) =>
-        <li key={item.question_id}><strong>{item.question}</strong>
+        <li key={item.question_id} tabIndex={-1} data-working-draft-item={item.question_id}><strong>{item.question}</strong>
           <small> · {{ blocking: '阻断', important: '重要', deferred: '可延后' }[item.category]}</small>
           <div>{item.reason}</div>
           {item.affected_modules.length > 0 && <small>涉及 {item.affected_modules.map((id) => modules.get(id)?.name ?? id).join('、')}</small>}

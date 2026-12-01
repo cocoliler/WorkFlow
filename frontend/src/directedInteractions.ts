@@ -26,7 +26,7 @@ export function selectableRoles(roles: DirectedRole[], participantIds: ReadonlyS
 }
 
 export function mentionAt(text: string, caret: number) {
-  const match = /(?:^|\s)[@＠]([^\s@＠]*)$/u.exec(text.slice(0, caret));
+  const match = /(?:＠|(?<!\S)@)([^\s@＠]*)$/u.exec(text.slice(0, caret));
   if (!match) return null;
   const start = caret - match[1].length - 1;
   const suffix = /^[^\s@＠]*/u.exec(text.slice(caret))?.[0] ?? '';
@@ -34,8 +34,33 @@ export function mentionAt(text: string, caret: number) {
 }
 
 export function matchingRoles(roles: DirectedRole[], query: string) {
-  const term = query.toLowerCase();
+  const term = query.trim().toLowerCase();
   return roles.filter((role) => role.role.toLowerCase().includes(term) || role.name.toLowerCase().includes(term));
+}
+
+export function comparisonOptions(value: string, hasScorecard: boolean) {
+  const options = [...new Set(value.split(/\r?\n/).map(option => option.trim()).filter(Boolean))];
+  return { options, valid: options.length === 0 ? hasScorecard
+    : options.length >= 2 && options.length <= 8 && options.every(option => [...option].length <= 400) };
+}
+
+export const emptyContext = { topic: '', issue: '', item: '', draft: '', revision: undefined as number | undefined, inputVersion: undefined as number | undefined };
+
+export function selectContext(previous: typeof emptyContext, field: 'topic' | 'issue' | 'item' | 'draft', value: string,
+  inputVersion: number, draft?: { id: string; revision: number }, issueTopic?: string) {
+  const next = { ...previous, [field]: value, inputVersion };
+  if (field === 'draft') {
+    next.item = '';
+    next.revision = draft?.revision;
+  } else if (field === 'item' && value && draft) {
+    next.draft = draft.id;
+    next.revision = draft.revision;
+  } else if (field === 'topic' && value) {
+    next.issue = '';
+  } else if (field === 'issue' && value && issueTopic && next.topic !== issueTopic) {
+    next.topic = '';
+  }
+  return next;
 }
 
 export function nextOption(index: number, delta: number, count: number) {

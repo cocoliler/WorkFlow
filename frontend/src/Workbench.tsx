@@ -2,27 +2,31 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ApiError, api, deleteDiscussion, discussionPath, readMessages } from './discussions';
 import type { Action, ChangeScope, ClarificationAnswer, Decision, DirectedType, Finding, Handoff, Message, Session, Task,
   UserInteraction, UserInteractionType } from './discussions';
-import { DiscussionSpec } from './DiscussionSpec';
+import { DiscussionSpec, type SpecReference } from './DiscussionSpec';
 import { ClarificationForm } from './ClarificationForm';
 import { AgentMessageText, DiscussionMessageText, IssueLinkContext, MessageReferenceContext } from './DiscussionMessageText';
-import { IssueReferenceDialog } from './IssueReferenceDialog';
+import { IssueReferenceDialog, issueStatuses } from './IssueReferenceDialog';
 import { DiscussionSidebar } from './DiscussionSidebar';
 import { DiscussionAvatar } from './DiscussionAvatar';
 import { SidebarIcon } from './SidebarIcon';
-import { agentTeam, teamStatuses } from './sidebarModel';
-import { ReviewFindings } from './ReviewFindings';
+import { agentTeam, sessionTitle, teamStatuses } from './sidebarModel';
+import { ReviewConclusion, ReviewFindings } from './ReviewFindings';
 import { ArtifactCard, ProgressEvents, SpeechCard } from './DiscussionCards';
 import { WorkingDraftCard } from './WorkingDraftCard';
 import { DiscussionActivity } from './DiscussionActivity';
 import { DirectedMessageActions, DirectedTaskState } from './DirectedInteraction';
 import { ComposerIcon, ComposerMenu, type Command } from './ComposerMenu';
+import { ComposerEditor, ComposerToolbar } from './ComposerParts';
 import { AgentComposer } from './AgentComposer';
-import { directedLabels, resolveComposerMode, selectableRoles } from './directedInteractions';
+import { comparisonOptions, emptyContext, selectContext, directedLabels, resolveComposerMode, selectableRoles } from './directedInteractions';
 import { discussionArtifact, displayModes, groupDiscussionMessages, isCriticalMessage, timelineEntries, visibleMessages, workingDraftStatus } from './discussionTimeline';
 import type { DisplayMode } from './discussionTimeline';
 import './workbench.css';
 import './sidebar.css';
 import './discussionLayout.css';
+import './composer.css';
+import './visualHierarchy.css';
+import { discardSubmittedNotes, revisionReason, type RevisionNote } from './specRevisionNotes';
 
 const statusLabels: Record<string, string> = {
   clarifying: '澄清需求', discussing: '讨论中', reviewing: '评审中', awaiting_confirmation: '待人工审阅',
@@ -147,7 +151,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const [analysisRole, setAnalysisRole] = useState('');
   const [theme, setTheme] = useState(() => readStorage(themeKey) === 'light' ? 'light' : 'dark');
   const [optionText, setOptionText] = useState('');
-  const [directedContext, setDirectedContext] = useState({ topic: '', issue: '', item: '', draft: '' });
+  const [directedContext, setDirectedContext] = useState(emptyContext);
   const [interactionMode, setInteractionMode] = useState<UserInteractionType>('question');
   const [changeScope, setChangeScope] = useState<ChangeScope>('global');
   const [showProgress, setShowProgress] = useState(false);
@@ -157,19 +161,23 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     return saved === 'standard' || saved === 'detailed' ? saved : 'compact';
   });
   const [activityRevision, setActivityRevision] = useState(0);
-  const [itemRef, setItemRef] = useState<{ value: string | null } | null>(null);
-  const [specCollapsed, setSpecCollapsed] = useState(() => readStorage(specVisibilityKey) === 'collapsed');
+  const [workingRef, setWorkingRef] = useState<{ id: string | null } | null>(null);
+  const [itemRef, setItemRef] = useState<SpecReference | null>(null);
+  const [showWorking, setShowWorking] = useState(false);
+  const [specCollapsed, setSpecCollapsed] = useState(() => readStorage(specVisibilityKey) !== 'open');
   const revealSpec = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState('');
   const [findings, setFindings] = useState<Finding[]>([]);
   const [answerToEdit, setAnswerToEdit] = useState<number | null>(null);
-  const [revision, setRevision] = useState<{ draftId: string; text: string; reopen?: boolean } | null>(null);
+  const [revision, setRevision] = useState<{ draftId: string; version: number; inputVersion: number; reviewSeq?: number; text: string; reopen?: boolean; notes?: RevisionNote[] } | null>(null);
+  const savedRevisions = useRef(new Map<string, NonNullable<typeof revision>>());
   const [action, setAction] = useState<Action | ''>('');
   const [payload, setPayload] = useState('');
   const [agendaDraft, setAgendaDraft] = useState<{ version: number; text: string } | null>(null);
   const thread = useRef<HTMLDivElement>(null);
+  const readingAnchor = useRef<{ element?: HTMLElement; offset: number; scrollTop: number; follow: boolean } | null>(null);
   const firstDraftSeen = useRef<string | null>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const [canJumpToBottom, setCanJumpToBottom] = useState(false);
@@ -177,6 +185,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const primaryMessages = useMemo(() => new Set(visibleMessages(messages, 'compact', null).map(message => message.seq)), [messages]);
   const rounds = useMemo(() => groupDiscussionMessages(messages).map(group => ({ ...group, entries: timelineEntries(group.messages) })), [messages]);
   const [expandedRounds, setExpandedRounds] = useState<Set<number>>(() => new Set());
+  const messageSeqs = useMemo(() => new Set(messages.map(message => message.seq)), [messages]);
   const taskResults = useMemo(() => new Map(messages.flatMap((message) => message.task_id ? [[message.task_id, message.seq] as const] : [])), [messages]);
   const roundStarts = useMemo(() => discussionRoundStarts(messages), [messages]);
   const reviews = session?.reviews;
@@ -195,7 +204,13 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const sessionRead = useRef<AbortController | null>(null);
   const shouldScroll = useRef(true);
   const refresh = useRef<() => Promise<void>>(async () => {});
-  const pending = useRef<{ signature: string; key: string; body: object } | null>(null);
+  const pending = useRef(new Map<string, { key: string; body: object }>());
+  const writing = useRef<symbol | null>(null);
+  const contextTrigger = useRef<HTMLButtonElement>(null);
+  const unsent = useRef(new Map<string, {
+    text: string; reply: number | null; role: string; options: string; context: typeof emptyContext;
+    mode: UserInteractionType; scope: ChangeScope;
+  }>());
 
   const updateThreadPosition = useCallback((list: HTMLDivElement) => {
     const atBottom = isAtThreadBottom(list);
@@ -280,7 +295,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     const list = thread.current;
     if (!list) return;
     const draft = session?.initial_draft;
-    if (shouldScroll.current) {
+    if (shouldScroll.current && !readingAnchor.current) {
       const readyDraft = draft?.revision === 1 && firstDraftSeen.current !== draft.draft_id;
       const target = readyDraft ? list.querySelector('#working-draft-card')
         : list.querySelector(':scope > .clarification-card:not([hidden])');
@@ -324,6 +339,11 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
 
   function selectSession(nextId: string | null) {
     sessionRead.current?.abort();
+    if (id) unsent.current.set(id, { text, reply, role: analysisRole, options: optionText, context: directedContext,
+      mode: interactionMode, scope: changeScope });
+    const restored = nextId ? unsent.current.get(nextId) : undefined;
+    writing.current = null;
+    setBusy(false);
     saveStorage(storageKey, nextId);
     setExpandedRounds(new Set());
     setId(nextId);
@@ -339,51 +359,82 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     setAnswerToEdit(null);
     setRevision(null);
     setIdea('');
-    setText('');
-    setReply(null);
-    setAnalysisRole('');
-    setOptionText('');
-    setDirectedContext({ topic: '', issue: '', item: '', draft: '' });
-    setInteractionMode('question');
-    setChangeScope('global');
+    setText(restored?.text ?? '');
+    setReply(restored?.reply ?? null);
+    setAnalysisRole(restored?.role ?? '');
+    setOptionText(restored?.options ?? '');
+    setDirectedContext(restored?.context ?? emptyContext);
+    setInteractionMode(restored?.mode ?? 'question');
+    setChangeScope(restored?.scope ?? 'global');
     setShowProgress(false);
     setAction('');
     setPayload('');
     setAgendaDraft(null);
     setHighlight(null);
     setItemRef(null);
+    setWorkingRef(null);
+    setShowWorking(false);
+    readingAnchor.current = null;
     shouldScroll.current = true;
     setCanJumpToBottom(false);
     setActiveRound(null);
-    pending.current = null;
     if (!nextId) requestAnimationFrame(() => projectIdeaField.current?.focus());
   }
 
+  const preserveReading = useCallback((action: () => void) => {
+    const list = thread.current;
+    if (list?.getClientRects().length) {
+      const top = list.getBoundingClientRect().top;
+      const element = [...list.querySelectorAll<HTMLElement>('.message[id], .discussion-round > summary')]
+        .find(node => node.getClientRects().length && node.getBoundingClientRect().bottom > top);
+      readingAnchor.current = { element, offset: (element?.getBoundingClientRect().top ?? top) - top,
+        scrollTop: list.scrollTop, follow: isAtThreadBottom(list) };
+      shouldScroll.current = false;
+    }
+    action();
+    requestAnimationFrame(() => {
+      const anchor = readingAnchor.current;
+      if (!anchor || !list?.getClientRects().length) return;
+      const offset = anchor.element?.getClientRects().length
+        ? anchor.element.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset : null;
+      list.scrollTop = anchor.follow ? list.scrollHeight : offset === null ? anchor.scrollTop : list.scrollTop + offset;
+      shouldScroll.current = anchor.follow;
+      readingAnchor.current = null;
+      updateThreadPosition(list);
+    });
+  }, [updateThreadPosition]);
+
   function setSpecVisibility(collapsed: boolean) {
-    setSpecCollapsed(collapsed);
-    saveStorage(specVisibilityKey, collapsed ? 'collapsed' : null);
+    preserveReading(() => setSpecCollapsed(collapsed));
+    saveStorage(specVisibilityKey, collapsed ? 'collapsed' : 'open');
   }
 
   function collapseSpec() {
     setSpecVisibility(true);
-    requestAnimationFrame(() => revealSpec.current?.focus());
+    requestAnimationFrame(() => revealSpec.current?.focus({ preventScroll: true }));
   }
 
   function showSpec() {
     setSpecVisibility(false);
-    requestAnimationFrame(() => {
-      const title = document.getElementById('live-spec-title');
-      title?.focus({ preventScroll: true });
-      title?.scrollIntoView({ block: 'nearest' });
-    });
+    requestAnimationFrame(() => document.getElementById('live-spec-title')?.focus({ preventScroll: true }));
   }
 
-  function showReference(value: string | null) {
+  function showReference(value: string | null, draftId?: string, view?: SpecReference['view']) {
+    setShowWorking(false);
+    setItemRef({ value, draftId, view });
+    showSpec();
+  }
+
+  function openWorking(id: string | null = null) {
+    setShowWorking(true);
+    setWorkingRef({ id });
     setSpecVisibility(false);
-    setItemRef({ value });
   }
 
   async function write<T>(path: string, body: object, onResult: (result: T) => void) {
+    if (writing.current) return;
+    const token = Symbol();
+    writing.current = token;
     setBusy(true);
     setError('');
     setFindings([]);
@@ -392,16 +443,27 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     const identity = path.endsWith('/interactions')
       ? { ...body, expected_state_version: undefined, expected_input_version: undefined } : body;
     const signature = JSON.stringify([path, identity]);
-    if (pending.current?.signature !== signature) pending.current = { signature, key: crypto.randomUUID(), body };
+    const request = pending.current.get(signature) ?? { key: crypto.randomUUID(), body };
+    pending.current.set(signature, request);
     try {
-      const result = await api<T>(path, pending.current.body, pending.current.key);
-      pending.current = null;
-      onResult(result);
+      const result = await api<T>(path, request.body, request.key);
+      if (writing.current === token) {
+        pending.current.delete(signature);
+        onResult(result);
+      }
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status < 500) pending.current = null;
+      if (cause instanceof ApiError && cause.status < 500) pending.current.delete(signature);
+      if (writing.current !== token) return;
       if (cause instanceof ApiError && (cause.code === 'REVISION_CONFLICT' || cause.status === 409)) await refresh.current();
+      if (writing.current !== token) return;
       setError(describeError(cause));
-    } finally { setBusy(false); }
+      if (path.endsWith('/interactions')) requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
+    } finally {
+      if (writing.current === token) {
+        writing.current = null;
+        setBusy(false);
+      }
+    }
   }
 
   function create() {
@@ -417,7 +479,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   }
 
   function command(endpoint: string, body: object, success?: () => void) {
-    if (!session || busy) return;
+    if (!session || busy || writing.current) return;
     void write<Decision>(discussionPath(session.id) + endpoint, { ...body, expected_state_version: session.state_version }, (result) => {
       if (result.session) {
         const next = result.session;
@@ -426,6 +488,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
       if (!result.decision.ok) {
         setError(result.decision.message || result.decision.code);
         setFindings(result.result?.findings ?? []);
+        if (endpoint === '/interactions') requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
         return;
       }
       if ('type' in body && body.type === 'retry') setTasks(result.tasks ?? []);
@@ -480,13 +543,34 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     saveStorage(displayModeKey, next);
   }
 
+  function specVersionFor(message: Message) {
+    const review = reviewsByMessage.get(message.seq);
+    if (review) return review.draft_id;
+    const directed = session?.directed_tasks?.find(task => task.interaction_id === message.interaction_id
+      && (task.result_message_seq === message.seq || task.focus_seq === message.seq));
+    if (directed?.draft_id) return directed.draft_id;
+    const frozen = message.kind === 'draft' && message.role === 'host' ? /^候选稿 v(\d+) 已冻结送审$/.exec(message.text) : null;
+    return frozen ? session?.drafts.find(draft => draft.version === Number(frozen[1]) &&
+      (message.input_version === undefined || draft.input_version === message.input_version))?.draft_id : undefined;
+  }
+
+  function showMessageRequirement(value: string, message: Message) {
+    const draftId = specVersionFor(message);
+    if (draftId) showReference(value, draftId);
+    else {
+      setShowWorking(false);
+      setItemRef({ value, unavailable: true });
+      showSpec();
+    }
+  }
+
   function messageReferences(message: Message, exclude?: number) {
     const sources = [...new Set([...(message.source_seqs ?? []), ...(message.reply_to_seq ? [message.reply_to_seq] : [])])]
       .filter((seq) => seq !== exclude);
     if (!sources.length && !message.item_refs?.length && !message.issue_ids?.length) return null;
     return <div className="references message-source-links">
       {sources.map((seq) => <button key={seq} onClick={() => locate(seq)} aria-label={`定位消息 ${seq}`}>#{seq}</button>)}
-      {message.item_refs?.map((item) => <button key={item} onClick={() => showReference(item)}>{item}</button>)}
+      {message.item_refs?.map((item) => <button key={item} onClick={() => showMessageRequirement(item, message)}>{item}</button>)}
       {message.issue_ids?.map((issue) => <button key={issue} type="button" onClick={() => setSelectedIssue(issue)}>{issue}</button>)}
     </div>;
   }
@@ -528,7 +612,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const beginReply = useCallback((seq: number) => {
     setReply(seq);
     setAnalysisRole('');
-    setDirectedContext({ topic: '', issue: '', item: '', draft: '' });
+    setDirectedContext(emptyContext);
     setRevision(null);
     setInteractionMode('question');
     composer.current?.focus({ preventScroll: true });
@@ -598,23 +682,41 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const allowedRoles = selectableRoles(directedRoles, participantIds, analysisRole, optionalRole, referencedMessage?.role);
   const selectedRole = allowedRoles.find((role) => role.role === analysisRole);
   const directedById = new Map(session?.directed_tasks?.map((task) => [task.interaction_id, task]));
-  const sendAllowed = isDirected
-    ? directedRoles.length > 0 && (!needsRole || !!selectedRole) && (!optionalRole || reply != null)
-    : changingRequirements || availableQuestion;
-  const issueOptions = optionText.split(/\r?\n/).map((option) => option.trim()).filter(Boolean);
   const activeWork = session?.initial_draft;
   const draftVersion = directedContext.draft === activeDraft?.draft_id ? activeDraft?.version
     : directedContext.draft === activeWork?.draft_id ? activeWork?.revision ?? 1 : undefined;
-  const contextChoices: Command[] = [];
-  function contextOption(group: string, field: keyof typeof directedContext, id: string, label: string, parentDraft?: string, issueTopic?: string) {
+  const effectiveTopic = directedContext.topic
+    || session?.open_issues.find(issue => issue.issue_id === directedContext.issue)?.topic_id
+    || (directedContext.issue ? session?.topic_id : referencedMessage?.topic_id) || session?.topic_id;
+  const scorecard = session?.scorecard;
+  const hasComparisonScorecard = !!scorecard && scorecard.input_version === session?.input_version
+    && scorecard.topic_id === effectiveTopic && scorecard.options.length >= 2 && scorecard.options.length <= 8;
+  const comparison = comparisonOptions(optionText, hasComparisonScorecard);
+  const sendAllowed = isDirected
+    ? directedRoles.length > 0 && (!needsRole || !!selectedRole) && (!optionalRole || reply != null)
+      && (!compares || comparison.valid)
+    : changingRequirements || availableQuestion;
+  const contextChoices: (Command & { locate?: () => void })[] = [];
+  function contextOption(group: string, field: 'topic' | 'issue' | 'item' | 'draft', id: string, label: string,
+    parentDraft?: string, issueTopic?: string) {
     const selected = directedContext[field] === id && (!parentDraft || directedContext.draft === parentDraft);
-    contextChoices.push({ id: [field, parentDraft, id].join('/'), label, group, selected, run: () => {
-      setDirectedContext(previous => ({ ...previous, [field]: selected ? '' : id,
-        ...(field === 'draft' ? { item: '' } : {}), ...(parentDraft ? { draft: selected ? '' : parentDraft } : {}),
-        ...(!selected && field === 'issue' && issueTopic ? {topic: ''} : {}),
-        ...(!selected && field === 'topic' ? {issue: ''} : {}) }));
-
-    }});
+    const targetDraft = parentDraft ?? (field === 'draft' ? id : undefined);
+    const revision = targetDraft === activeDraft?.draft_id ? activeDraft?.version
+      : targetDraft === activeWork?.draft_id ? activeWork?.revision ?? 1 : undefined;
+    const topicMessage = field === 'topic' ? messages.find(message => message.topic_id === id) : undefined;
+    const jump = field === 'issue' ? group === '评审意见'
+      ? currentReviewSeq === undefined ? undefined : () => locate(currentReviewSeq)
+      : () => setSelectedIssue(id)
+      : topicMessage ? () => locate(topicMessage.seq)
+        : targetDraft && targetDraft === activeDraft?.draft_id ? () => showReference(field === 'item' ? id : null, targetDraft)
+          : targetDraft && targetDraft === activeWork?.draft_id ? () => openWorking(field === 'item' ? id : null) : undefined;
+    contextChoices.push({ id: [field, parentDraft, id].join('/'), label, group, selected, locate: jump, run: () => {
+      if (!session) return;
+      const draft = !selected && targetDraft && revision !== undefined ? { id: targetDraft, revision } : undefined;
+      setDirectedContext(previous => selectContext(previous.inputVersion === session.input_version ? previous : emptyContext,
+        field, selected ? '' : id, session.input_version, draft, issueTopic));
+      composer.current?.focus({ preventScroll: true });
+    } });
   }
   if (session && !changingRequirements) {
     if (session.topic_id && (isDirected || !referencedMessage?.topic_id || session.topic_id === referencedMessage.topic_id)) {
@@ -637,7 +739,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
       }
     }
     if (activeWork?.input_version === session.input_version) {
-      contextOption('关联草稿', 'draft', activeWork.draft_id, `工作草稿 v${activeWork.revision ?? 1}`);
+      contextOption('工作草稿', 'draft', activeWork.draft_id, `工作草稿 v${activeWork.revision ?? 1}`);
       const content = activeWork.working_draft?.content;
       if (content && isDirected) {
         for (const module of content.modules) contextOption('工作草稿条目', 'item', module.id, module.name, activeWork.draft_id);
@@ -649,71 +751,119 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
       }
     }
     if (activeDraft?.input_version === session.input_version) {
-      contextOption('关联草稿', 'draft', activeDraft.draft_id, `候选稿 v${activeDraft.version}`);
+      contextOption('候选规格', 'draft', activeDraft.draft_id, `候选稿 v${activeDraft.version}`);
       if (isDirected) for (const req of activeDraft.content.requirements ?? []) {
         contextOption('候选稿需求', 'item', req.id, `${req.id} · ${req.text}`, activeDraft.draft_id);
       }
     }
   }
   const selectedContext = contextChoices.filter(choice => choice.selected);
-  const visibleContext = selectedContext.some(choice => choice.id.startsWith('item/'))
-    ? selectedContext.filter(choice => !choice.id.startsWith('draft/')) : selectedContext;
-  const staleContext = !changingRequirements && (
-    (directedContext.draft && draftVersion === undefined)
-    || (directedContext.topic && !selectedContext.some(choice => choice.id.startsWith('topic/')))
-    || (isDirected && Boolean(directedContext.issue) && !selectedContext.some(choice => choice.id.startsWith('issue/')))
-    || (isDirected && Boolean(directedContext.item) && !selectedContext.some(choice => choice.id.startsWith('item/')))
-    || (reply !== null && supersededAnswers.has(reply)));
+  function renderContextChip(choice: typeof contextChoices[number]) {
+    return <span className="composer-attachment" key={choice.id}>
+      {choice.locate
+        ? <button type="button" className="quiet-control composer-attachment-label" onClick={choice.locate} title={choice.label}>{choice.label}</button>
+        : <span className="composer-attachment-label" title={choice.label}>{choice.label}</span>}
+      <button type="button" className="quiet-control" aria-label={`移除${choice.label}`} disabled={busy}
+        onClick={() => { choice.run(); composer.current?.focus({ preventScroll: true }); }}>×</button>
+    </span>;
+  }
+
+  const activeContext = !!(directedContext.draft || directedContext.topic || directedContext.issue || directedContext.item);
+  const staleReply = reply !== null && (!referencedMessage || supersededAnswers.has(reply) ||
+    (referencedMessage.input_version !== undefined && referencedMessage.input_version !== session?.input_version));
+  const staleContext = !changingRequirements && (staleReply || (
+    (activeContext && directedContext.inputVersion !== session?.input_version)
+    || (!!directedContext.draft && (draftVersion === undefined || draftVersion !== directedContext.revision))
+    || (!!directedContext.topic && !selectedContext.some(choice => choice.id.startsWith('topic/')))
+    || (isDirected && !!directedContext.issue && !selectedContext.some(choice => choice.id.startsWith('issue/')))
+    || (isDirected && !!directedContext.item && !selectedContext.some(choice => choice.id.startsWith('item/')))));
   const revisionTarget = revisionDraft && (canConfirm || reopening) ? activeDraft : null;
   const revisionText = revisionDraft?.text ?? '';
+  const collectedReason = revisionReason(revisionText, revisionDraft?.notes ?? []);
+  const staleRevision = !!revision && (!revisionTarget || revision.inputVersion !== session?.input_version || revision.version !== revisionTarget.version);
   const canUseReviewReasons = activeDraft?.review_verdict === 'revise';
 
   function cancelDiscussion() {
     if (window.confirm('取消后，此会话将结束。')) act('cancel');
   }
 
-  function openRevision() {
-    if ((!canConfirm && !canReopen) || !activeDraft || busy) return;
-    setRevision({ draftId: activeDraft.draft_id, text: revisionText, reopen: canReopen });
+  function editRevision(next: NonNullable<typeof revision>) {
+    savedRevisions.current.set(next.draftId, next);
+    setRevision(next);
+  }
+
+  function openRevision(notes?: RevisionNote[]) {
+    if ((!canConfirm && !canReopen) || !activeDraft || !session || busy) return;
+    const saved = savedRevisions.current.get(activeDraft.draft_id);
+    const previous = saved?.version === activeDraft.version && saved.inputVersion === session.input_version ? saved : undefined;
+    editRevision({ draftId: activeDraft.draft_id, version: activeDraft.version, inputVersion: session.input_version,
+      reviewSeq: currentReviewSeq, text: previous?.text ?? '', reopen: canReopen, notes: notes ?? previous?.notes });
     requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
   }
 
-  function askAboutRequirement(item: string) {
+  function askAboutRequirement(item: string, kind: 'ask_agent' | 'focused_analysis' = 'ask_agent') {
     if (!activeDraft || !session || !activeDraft.content.requirements?.some(req => req.id === item)) return;
-    setDirectedContext({ topic: '', issue: '', item, draft: activeDraft.draft_id });
+    setDirectedContext({ ...emptyContext, item, draft: activeDraft.draft_id, revision: activeDraft.version, inputVersion: session.input_version });
     setReply(null);
-    setInteractionMode('ask_agent');
+    setInteractionMode(kind);
     setAnalysisRole('');
     requestAnimationFrame(() => composer.current?.focus());
   }
 
-  function collectRevision(comments: string) {
-    setRevision({ draftId: activeDraft!.draft_id, text: [revisionText, comments].filter(Boolean).join('\n\n'), reopen: canReopen });
-    requestAnimationFrame(() => composer.current?.focus());
+  function collectRevision(notes: RevisionNote[]) {
+    if (!activeDraft || !session || notes.some(note => note.session_id !== session.id ||
+      note.draft_id !== activeDraft.draft_id || note.base_revision !== activeDraft.version)) return;
+    openRevision(notes);
   }
 
   function beginDirected(kind: DirectedType | 'question', message: Message) {
+    if (!session || supersededAnswers.has(message.seq) ||
+        (message.input_version !== undefined && message.input_version !== session.input_version)) return;
     if (kind === 'question') {
       beginReply(message.seq);
       return;
     }
-    const sender = directedRoles.find((role) => role.role === message.role);
+    const sender = directedRoles.find(role => role.role === message.role);
     if (kind === 'ask_agent' && !sender) {
       beginReply(message.seq);
       return;
     }
+    const task = message.interaction_id ? directedById.get(message.interaction_id) : undefined;
+    const previous = task?.execution_status === 'COMPLETED' && task.result_message_seq === message.seq ? task : undefined;
+    const reviewDraft = activeDraft && reviewsByMessage.get(message.seq)?.draft_id === activeDraft.draft_id ? activeDraft : undefined;
+    const topic = message.topic_id === session.topic_id ? message.topic_id ?? '' : '';
+    const issue = previous?.issue_id ?? '';
+    const issueIsCurrent = session.open_issues.some(item => item.issue_id === issue && item.input_version === session.input_version)
+      || currentReview?.findings.some(finding => finding.finding_id === issue);
+    setDirectedContext({ topic: issueIsCurrent ? '' : topic, issue: issueIsCurrent ? issue : '', item: previous?.draft_item_id ?? '',
+      draft: previous?.draft_id ?? reviewDraft?.draft_id ?? '', revision: previous?.base_revision ?? reviewDraft?.version,
+      inputVersion: session.input_version });
+    const role = kind === 'request_second_opinion' || kind === 'team_delegation' ? '' : sender?.role ?? '';
     setInteractionMode(kind);
-    setAnalysisRole(kind === 'request_second_opinion' || kind === 'team_delegation' ? '' : sender?.role ?? '');
+    setAnalysisRole(role);
     setReply(message.seq);
-    setDirectedContext({ topic: '', issue: '', item: '', draft: message.kind === 'review' ? activeDraft?.draft_id ?? '' : '' });
+    setOptionText('');
     setRevision(null);
-    composer.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
+  }
+
+  function changeInteractionMode(next: UserInteractionType, role = selectedRole?.role ?? '') {
+    if (next === 'requirement_change') {
+      setAnalysisRole('');
+      setReply(null);
+      setDirectedContext(emptyContext);
+    } else {
+      if (next === 'team_delegation' || (next === 'request_second_opinion' && role === referencedMessage?.role)) role = '';
+      setAnalysisRole(role);
+      if (next === 'question' && !role) setDirectedContext(previous => ({ ...previous, issue: '', item: '' }));
+    }
+    if (next !== 'compare_options') setOptionText('');
+    setInteractionMode(next === 'focused_analysis' ? next : resolveComposerMode(next, role));
+    requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
   }
 
   function chooseMention(role: string) {
-    setAnalysisRole(role);
-    setInteractionMode(resolveComposerMode(interactionMode, role));
-    composer.current?.focus({ preventScroll: true });
+    changeInteractionMode(interactionMode === 'team_delegation' ? 'focused_analysis' : interactionMode, role);
   }
   const awaitingClarification = session?.status === 'clarifying' && session.waiting_for === 'user_input';
   const clarificationMessage = awaitingClarification ? messages.filter((message) => message.kind === 'clarification'
@@ -764,26 +914,30 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const workingDraftCard = session && (session.initial_draft || session.has_working_draft_history || waitingForAgenda)
     ? <WorkingDraftCard key={session.id} sessionId={session.id} draft={session.initial_draft}
         hasHistory={session.has_working_draft_history} inputVersion={session.input_version}
-        status={workingDraftStatus(session)} locate={locate}
+        status={workingDraftStatus(session)} locate={locate} open={() => openWorking()}
         discuss={!terminal && !paused && !busy ? beginReply : undefined} />
     : null;
 
+  const draftName = (session?.initial_draft?.input_version === session?.input_version
+    ? session?.initial_draft?.content.product_name?.trim() : undefined)
+    || (activeDraft?.input_version === session?.input_version ? activeDraft?.content.product_name?.trim() : undefined);
+  const projectTitle = id ? sessionTitle(projectIdea ?? (session ? '项目讨论' : '正在打开会话'), draftName) : '新建协作';
+
+  function changeTheme(next: 'dark' | 'light') {
+    setTheme(next);
+    saveStorage(themeKey, next);
+  }
+
   return <IssueLinkContext.Provider value={setSelectedIssue}><div className="shell workbench-shell" data-workbench-theme={theme}>
-    <header className="topbar">
-      <div className="brand"><span className="brand-icon" aria-hidden="true">✳</span><div><strong>Design Room</strong><small>多 Agent 需求工作台</small></div></div>
-      <div className="top-actions">
-        <button type="button" className="quiet-control theme-toggle" title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-          aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} onClick={() => {
-            const next = theme === 'dark' ? 'light' : 'dark';
-            setTheme(next);
-            saveStorage(themeKey, next);
-          }}><span aria-hidden="true">{theme === 'dark' ? '☼' : '☾'}</span></button>
-        <button disabled={busy} onClick={openDemo}>会议室演示</button></div>
-    </header>
     <div className={`workspace live-workspace${specCollapsed ? ' spec-collapsed' : ''}`}>
       <DiscussionSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy}
-        draftName={(session?.initial_draft?.input_version === session?.input_version ? session?.initial_draft?.content.product_name : undefined)
-          || (activeDraft?.input_version === session?.input_version ? activeDraft?.content.product_name : undefined)}
+        draftName={draftName}
+        settings={<ComposerMenu label="设置" className="sidebar-settings-button"
+          trigger={<><SidebarIcon kind="settings" /><span>设置</span></>}
+          commands={[
+            { id: 'dark', label: '深色主题', selected: theme === 'dark', run: () => changeTheme('dark') },
+            { id: 'light', label: '浅色主题', selected: theme === 'light', run: () => changeTheme('light') },
+          ]} />}
         activeDiscussion={session?.id === id && session ? {
           id: session.id, project_id: session.project_id, title: projectIdea || '项目讨论',
           status: session.status, round_no: session.round_no, updated_at: '',
@@ -836,23 +990,33 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
         </div>}
       </DiscussionSidebar>
       <main className="discussion discussion-layout">
-        <header className="pane-title"><h1>讨论</h1>
-          {(session || specCollapsed) && <div className="pane-actions">
-            {(session?.initial_draft || session?.has_working_draft_history) && <button type="button" onClick={() => {
-              shouldScroll.current = false;
-              if (hasDraftAnchor && workingDraftSeq != null) locate(workingDraftSeq);
-              document.getElementById('working-draft-card')?.focus();
-            }}>工作草稿</button>}
+        <header className="pane-title">
+          <h1 title={projectTitle}>{projectTitle}</h1>
+          <div className="pane-actions">
+            {(session?.initial_draft || session?.has_working_draft_history) && <button type="button"
+              className="pane-draft" aria-label="工作草稿" title="工作草稿" onClick={() => openWorking()}>
+              <SidebarIcon kind="file" /><span>工作草稿</span>
+            </button>}
             {id && <label className="discussion-mode"><select aria-label="消息展示模式" value={mode}
-              onChange={(event) => {
-                const next = event.target.value as DisplayMode;
-                changeReadingMode(next);
-              }}>{Object.entries(displayModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
-            {specCollapsed
-              ? <button type="button" className="spec-toggle" ref={revealSpec} aria-controls="live-spec-panel"
-                  aria-expanded={false} onClick={showSpec}>展开规格</button>
-              : <a href="#live-spec-title">查看规格</a>}
-          </div>}</header>
+              onChange={event => changeReadingMode(event.target.value as DisplayMode)}>
+              {Object.entries(displayModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>}
+            <ComposerMenu label="更多操作" placement="auto" disabled={busy} trigger={<SidebarIcon kind="more" />} commands={[
+              ...(session && !terminal ? [
+                { id: 'progress', label: showProgress ? '收起进度' : '查看进度', run: () => {
+                  setShowProgress(!showProgress);
+                  if (!showProgress) void refresh.current();
+                } },
+                { id: 'pause', label: paused ? '恢复讨论' : '暂停讨论', run: () => act(paused ? 'resume' : 'pause') },
+                { id: 'cancel', label: '取消讨论', danger: true, run: cancelDiscussion },
+              ] : []),
+              { id: 'demo', label: '会议室演示', run: openDemo },
+            ]} />
+            <button type="button" ref={revealSpec} aria-controls="live-spec-panel" aria-expanded={!specCollapsed}
+              aria-label={specCollapsed ? '展开规格' : '收起规格'} title={specCollapsed ? '展开规格' : '收起规格'}
+              onClick={specCollapsed ? showSpec : collapseSpec}><SidebarIcon kind="spec-panel" /></button>
+          </div>
+        </header>
         <div className="thread-pane">
           {id && roundStarts.some(([round]) => round > 0) && <nav className="round-nav" aria-label="聊天轮次">
             {roundStarts.map(([round, message]) => {
@@ -871,7 +1035,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             {!hasDraftAnchor && workingDraftCard}
             {id ? <MessageReferenceContext.Provider value={{
               locate, requirement: showReference, requirements: new Set(activeDraft?.content.requirements?.map(item => item.id)),
-              messages: new Set(messages.map(message => message.seq)),
+              messages: messageSeqs,
             }}>{rounds.map(round => {
               const hiddenCount = round.entries.filter(entry => entry.type !== 'Progress' && !primaryMessages.has(entry.message.seq)
                 && entry.message.seq !== workingDraftSeq).length;
@@ -897,11 +1061,19 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               const review = reviewsByMessage.get(message.seq);
               const directedTask = message.interaction_id ? directedById.get(message.interaction_id) : undefined;
               const directedResult = directedTask?.result_message_seq === message.seq;
+              const challengeIssues = message.kind === 'challenge' ? session?.open_issues.filter(issue =>
+                issue.input_version === message.input_version && (message.issue_ids?.includes(issue.issue_id) ||
+                  issue.source_seqs.includes(message.seq))) : undefined;
               const linkedSources = messageReferences(message, directedResult ? directedTask?.focus_seq : undefined);
               return <div className="discussion-entry" key={message.seq} hidden={mode === 'compact' && !showAll &&
                 !primaryMessages.has(message.seq) && message.seq !== highlight && message.seq !== workingDraftSeq}><SpeechCard type={entry.type} id={`message-${message.seq}`}
                 kind={message.kind} directedResult={directedResult} highlight={highlight === message.seq}>
-              <DiscussionAvatar role={message.role} /><div className="message-body"><header>
+              <DiscussionAvatar role={message.role} /><div className="message-body">
+              <MessageReferenceContext.Provider value={{
+                locate, requirement: id => showMessageRequirement(id, message),
+                requirements: new Set([...(message.item_refs ?? []), ...(activeDraft?.content.requirements?.map(item => item.id) ?? [])]),
+                messages: messageSeqs,
+              }}><header>
                 {directedRoles.some((role) => role.role === message.role) && !paused
                   ? <button type="button" className="directed-author" disabled={busy} onClick={() => beginDirected('ask_agent', message)}>
                     {roleLabels[message.role] ?? message.role}</button> : <strong>{roleLabels[message.role] ?? message.role}</strong>}
@@ -933,12 +1105,27 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                       <DiscussionMessageText text={entry.question} formatted />
                       <p><strong>回答</strong> {entry.answer}</p>
                     </div>)}</div>
-                  : usesAgentPreview(message) ? <AgentMessageText text={message.text} plainSummary={message.plain_summary} mode={mode} important={isCriticalMessage(message)}
+                  : review ? <>
+                    <ReviewConclusion review={review} version={session?.drafts.find(d => d.draft_id === review.draft_id)?.version}
+                      summary={message.plain_summary} />
+                    {!!review.findings.length && <ReviewFindings findings={review.findings} locate={locate}
+                      requirements={activeDraft?.draft_id === review.draft_id ? activeDraft.content.requirements : undefined}
+                      openRequirement={id => showReference(id, review.draft_id)} />}
+                    <details className="review-original" open={!review.findings.length && !message.plain_summary || undefined}><summary>查看完整评审原文与引用</summary>
+                      {message.plain_summary && message.plain_summary !== message.text && <DiscussionMessageText text={message.plain_summary} />}
+                      <DiscussionMessageText text={message.text} />{linkedSources}
+                    </details>
+                  </> : usesAgentPreview(message) ? <AgentMessageText text={message.text} plainSummary={message.plain_summary} mode={mode} important={isCriticalMessage(message)}
                       references={linkedSources} />
                     : <DiscussionMessageText text={message.text} formatted={message.kind === 'clarification'} />}
-                  {!usesAgentPreview(message) && linkedSources}
-                  {(canReopen || canConfirm) && message.seq === currentReviewSeq && <div className="references">
-                    <button type="button" disabled={busy} onClick={openRevision}>填写修订意见</button>
+                  {!!challengeIssues?.length && <div className="challenge-issues">{challengeIssues.map(issue =>
+                    <button type="button" key={issue.issue_id} onClick={() => setSelectedIssue(issue.issue_id)}>
+                      {issue.summary} · {issueStatuses[issue.status] ?? issue.status}</button>)}</div>}
+                  {!review && !usesAgentPreview(message) && linkedSources}
+                  {review && <div className="references">
+                    <button type="button" onClick={() => showReference(null, review.draft_id, 'reviews')}>查看该版本评审</button>
+                    {(canReopen || canConfirm) && message.seq === currentReviewSeq &&
+                      <button type="button" disabled={busy} onClick={() => openRevision()}>填写修订意见</button>}
                   </div>}
                   {directedTask && <DirectedTaskState task={directedTask}
                     original={directedTask.result_message_seq === message.seq
@@ -947,24 +1134,17 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                     message={message} busy={busy} allowChanges={!terminal} locate={locate}
                     followUp={paused ? undefined : () => beginDirected('ask_agent', message)} act={(type, payload) =>
                       act(type, { ...payload, expected_input_version: session?.input_version })} />}
-                  <DirectedMessageActions message={message} busy={busy || !!terminal || !!paused}
+                  <DirectedMessageActions message={message} busy={busy || !!terminal || !!paused || supersededAnswers.has(message.seq) ||
+                    (message.input_version !== undefined && message.input_version !== session?.input_version)}
                     canAddressAuthor={directedRoles.some((role) => role.role === message.role)}
                     specialists={directedRoles.length > 0 && !terminal && !paused}
                     onSources={linkedSources ? () => revealSources(message.seq) : undefined} begin={beginDirected} />
                 </>}
-              </div></SpeechCard>
+              </MessageReferenceContext.Provider></div></SpeechCard>
               {message.seq === workingDraftSeq && workingDraftCard}
-              {!!review?.findings.length && <article className="message" data-kind="review" aria-label={`评审 #${message.seq} 的评审意见`}>
-                <DiscussionAvatar role="reviewer" />
-                <div className="message-body">
-                  <header><strong>{roleLabels.reviewer}</strong><span className="event-label">评审意见</span></header>
-                  <details open>
-                    <summary>查看评审依据与完成条件（{review.findings.length} 项）</summary>
-                    <ReviewFindings findings={review.findings} />
-                  </details>
-                  <div className="references"><button type="button" onClick={() => locate(message.seq)}>查看评审结论 #{message.seq}</button></div>
-                </div>
-              </article>}
+              {message.kind === 'draft' && specVersionFor(message) && specVersionFor(message) !== activeDraft?.draft_id &&
+                <div className="references"><button type="button" onClick={() => showReference(null, specVersionFor(message))}>
+                  查看此消息关联的历史规格</button></div>}
               </div>;
             })}</details>;
             })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
@@ -982,7 +1162,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 text: answer, reply_to_seq: clarificationSeq, substantive: true, input_version: session.input_version,
                 ...(session.superseded_answer_seqs && clarificationSeq ? { clarification_answers: answers } : {}),
               })} />}
-            {session && artifact && <ArtifactCard event={artifact} sessionId={session.id} open={() => showReference(null)} />}
+            {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)} />}
             {session && nextStep && !clarificationKey && !editMessage && <section className="next-step" data-attention={failedAgent ? 'failure' : paused || session.status === 'awaiting_confirmation' ? 'waiting' : undefined} aria-labelledby="next-step-title">
               <div className="next-step-heading"><span className="step-symbol" aria-hidden="true"><SidebarIcon kind={failedAgent ? 'alert' : terminal ? 'check' : agentRunning ? 'progress' : 'clock'} /></span><div>
                 <h2 id="next-step-title" role="status">{nextStep}</h2>
@@ -1024,96 +1204,131 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             {finding.path ? <button onClick={() => showReference(finding.path!)}>{finding.path}</button> : finding.code} {finding.message}
           </li>)}</ul>}
         </div>}
-        {session && (!terminal || revisionTarget) && <footer className="workbench-controls">
-          <form className="discussion-composer" onSubmit={(event) => {
+        {session && (!terminal || revision) && <footer className="workbench-controls">
+          <form className={`discussion-composer${!paused ? ' composer-unified' : ''}`} onSubmit={(event) => {
             event.preventDefault();
-            if (busy || paused) return;
+            if (busy || paused || staleRevision) return;
             if (revisionTarget) {
-              const reason = revisionText.trim();
-              if (canUseReviewReasons || reason) {
-                act('require_changes', { reason, draft_id: revisionTarget.draft_id }, () => setRevision(null));
+              const reason = collectedReason;
+              if (reason.length <= 8000 && (canUseReviewReasons || reason)) {
+                act('require_changes', { reason, draft_id: revisionTarget.draft_id }, () => { discardSubmittedNotes(revisionDraft?.notes ?? []); savedRevisions.current.delete(revisionTarget.draft_id); setRevision(null); });
               }
               return;
             }
             if (terminal || staleContext || !text.trim() || !sendAllowed) return;
             const interaction: UserInteraction = {
               interaction_type: interactionMode, content: text.trim(), expected_input_version: session.input_version,
-              ...(reply !== null ? { target_message_seq: reply } : {}),
+              ...(!changingRequirements && reply !== null ? { target_message_seq: reply } : {}),
               ...((needsRole || optionalRole) && selectedRole ? { target_role: selectedRole.role } : {}),
               ...(isDirected && directedContext.issue.trim() ? { issue_id: directedContext.issue.trim() } : {}),
               ...(isDirected && directedContext.item.trim() ? { draft_item_id: directedContext.item.trim() } : {}),
               ...(!changingRequirements && directedContext.topic ? { target_topic_id: directedContext.topic } : {}),
-              ...(!changingRequirements && directedContext.draft ? { target_draft_id: directedContext.draft, ...(isDirected ? { base_revision: draftVersion } : {}) } : {}),
-              ...(compares && issueOptions.length ? { options: issueOptions } : {}),
+              ...(!changingRequirements && directedContext.draft ? { target_draft_id: directedContext.draft, ...(isDirected ? { base_revision: directedContext.revision } : {}) } : {}),
+              ...(compares && comparison.options.length ? { options: comparison.options } : {}),
               ...(changingRequirements ? { change_scope: changeScope } : {}),
             };
             command('/interactions', interaction, () => {
-              setText(''); setReply(null); setOptionText(''); setDirectedContext({ topic: '', issue: '', item: '', draft: '' });
-              if (optionalRole || compares || interactionMode === 'team_delegation') {
+              setText(''); setReply(null); setOptionText(''); setDirectedContext(emptyContext);
+              if (changingRequirements || optionalRole || compares || interactionMode === 'team_delegation') {
                 setInteractionMode('question');
                 setAnalysisRole('');
               }
             });
           }}>
-            {revisionTarget && !paused ? <>
-              <div className="composer-reply">
-                {currentReviewSeq !== undefined && <button type="button" onClick={() => locate(currentReviewSeq)}>修订 v{revisionTarget.version} · 查看评审</button>}
-                <button type="button" aria-label="退出修订模式" disabled={busy} onClick={() => setRevision(null)}>×</button>
+            {revision && !paused ? <div className="agent-composer">
+              <div className="composer-contextline revision-context">
+                <span><SidebarIcon kind="file" />候选规格 v{revision.version}</span>
+                {revision.reviewSeq !== undefined && <button className="quiet-control revision-context-link" type="button"
+                  title="定位独立评审" onClick={() => locate(revision.reviewSeq!)}>评审 #{revision.reviewSeq} ↗</button>}
+                <button type="button" className="quiet-control revision-close" aria-label="退出修订模式" title="退出修订模式"
+                  disabled={busy} onClick={() => { setRevision(null); requestAnimationFrame(() => composer.current?.focus({ preventScroll: true })); }}><SidebarIcon kind="close" /></button>
               </div>
-              <textarea ref={composer} aria-label="修订意见"
-                placeholder={canUseReviewReasons ? '写下修订意见（可选）…' : '写下退回修订的理由…'}
-                rows={1} required={!canUseReviewReasons} maxLength={8000} disabled={busy} value={revisionText}
-                onChange={(event) => setRevision({ draftId: revisionTarget.draft_id, text: event.target.value, reopen: reopening })} />
-              <div className="composer-toolbar">
-                <button type="submit" className="primary composer-revision-submit"
-                  disabled={busy || (!canUseReviewReasons && !revisionText.trim())}>确认退回 v{revisionTarget.version}</button>
-              </div>
-            </> : paused ? <div className="composer-toolbar composer-actions">
+              <ComposerEditor ref={composer} aria-label="修订意见" aria-describedby="revision-impact"
+                placeholder={canUseReviewReasons || revision.notes?.length ? '补充修订意见（可选）…' : '说明需要修订的内容…'}
+                required={!canUseReviewReasons && !revision.notes?.length} readOnly={busy || staleRevision} value={revision.text}
+                onChange={event => editRevision({ ...revision, text: event.target.value })} />
+              {!!revision.notes?.length && <details className="composer-collected-notes">
+                <summary>随本次提交的条目意见 · {revision.notes.length}</summary>
+                <ul>{revision.notes.map(note => <li key={note.requirement_id}>{note.requirement_id} · {note.comment}</li>)}</ul>
+                <button type="button" disabled={busy || staleRevision} onClick={() => editRevision({ ...revision, notes: [] })}>取消附带意见</button>
+              </details>}
+              {collectedReason.length > 8000 && <small role="status">修订理由超过 8000 字，请精简后再提交。</small>}
+              <ComposerToolbar action={<button type="submit" className="composer-revision-submit"
+                disabled={busy || staleRevision || collectedReason.length > 8000 || (!canUseReviewReasons && !collectedReason)}>
+                {busy ? '提交中…' : '确认退回'}</button>}>
+                <span className="revision-mode"><span aria-hidden="true">↶</span>退回修订</span>
+              </ComposerToolbar>
+            </div> : paused ? <div className="composer-toolbar composer-actions">
               <button type="button" disabled={busy} onClick={() => act('resume')}>恢复讨论</button>
               <button type="button" disabled={busy} onClick={cancelDiscussion}>取消讨论</button>
             </div> : <AgentComposer key={session.id} composer={composer} text={text} setText={setText} mode={interactionMode}
-              setMode={(value) => {
-                setInteractionMode(resolveComposerMode(value, selectedRole?.role));
-              }}
+              setMode={changeInteractionMode}
               roles={allowedRoles} selectedRole={!changingRequirements && interactionMode !== 'team_delegation' ? selectedRole : undefined}
-              selectRole={chooseMention} clearRole={() => {
-                setAnalysisRole('');
-                setInteractionMode(resolveComposerMode(interactionMode));
-              }}
+              selectRole={chooseMention} clearRole={() => changeInteractionMode(resolveComposerMode(interactionMode), '')}
               reply={referencedMessage} clearReply={() => {
                 setReply(null);
               }} locate={locate}
               canSend={sendAllowed && !staleContext} busy={busy}
-              helper={changingRequirements ? (changeScope === 'local'
-                ? '局部修改目前也会使在途任务失效，并按新需求重新生成初稿。'
-                : '提交后，在途任务将失效，并按新需求重新生成初稿。')
-                : optionalRole && !reply ? '请从 ＋ 引用一条需要第二意见的消息。' : interactionMode === 'ask_agent' && !selectedRole ? '通过 @ 选择要追问的专家。' : compares && !selectedRole ? '请通过 @ 选择比较方案的专家。' : !agentsEnabled ? '启用自动 Agent 后可发送提问和专项任务。'
-                : interactionMode === 'question' && !availableQuestion ? '普通提问当前不可用，可指定 Agent 提交专项任务。' : undefined}
+              describedBy={changingRequirements ? 'composer-change-impact' : undefined}
+              modeOptions={changingRequirements && <ComposerMenu label="需求变更范围" disabled={busy}
+                trigger={<>{changeScope === 'local' ? '局部修改' : '全局变更'}<ComposerIcon kind="chevron" /></>}
+                commands={[
+                  { id: 'global', label: '全局变更', selected: changeScope === 'global', run: () => setChangeScope('global') },
+                  { id: 'local', label: '局部修改', selected: changeScope === 'local', run: () => setChangeScope('local') },
+                ]} />}
+              helper={optionalRole && reply == null ? '请先从 ＋ 引用需要复核的原发言。'
+                : needsRole && !selectedRole ? '请通过 @ 选择专家。'
+                : !agentsEnabled && text.trim() && !changingRequirements ? '启用自动 Agent 后可发送。'
+                : interactionMode === 'question' && !availableQuestion && text.trim() ? '当前可通过 @ 指定专家排队执行。' : undefined}
               fields={<>
-                {staleContext && <button type="button" onClick={() => { setDirectedContext({ topic: '', issue: '', item: '', draft: '' }); if (reply !== null && supersededAnswers.has(reply)) setReply(null); }}>清除已失效的关联</button>}
-                {changingRequirements && <label className="composer-field">变更范围
-                  <select aria-label="需求变更范围" value={changeScope} disabled={busy}
-                    onChange={(event) => setChangeScope(event.target.value as ChangeScope)}>
-                    <option value="global">全局变更</option><option value="local">局部修改</option>
-                  </select></label>}
-                {compares && <details className="composer-options"><summary>{issueOptions.length ? `比较方案（${issueOptions.length}）` : '填写比较方案'}</summary><textarea aria-label="待比较方案" rows={2} maxLength={3200}
-                  placeholder="每行一个方案。留空时沿用当前议题的评分卡。"
-                  value={optionText} onChange={(event) => setOptionText(event.target.value)} /></details>}
+                {staleContext && <div className="composer-scope" role="status">关联的消息或草稿版本已失效。
+                  <button type="button" disabled={busy} onClick={() => {
+                    setDirectedContext(emptyContext);
+                    if (staleReply) setReply(null);
+                    contextTrigger.current?.click();
+                  }}>重新选择上下文</button></div>}
+                {compares && <details className="composer-options" open={!hasComparisonScorecard || undefined}>
+                  <summary>{comparison.options.length ? `比较方案（${comparison.options.length}）` : '候选方案'}</summary>
+                  <textarea aria-label="待比较方案" rows={2} maxLength={3208}
+                    placeholder="每行一个方案，填写 2–8 个不同方案，每项最多 400 字。"
+                    value={optionText} onChange={event => setOptionText(event.target.value)} />
+                  <small>{hasComparisonScorecard && !comparison.options.length ? '将使用当前议题的评分卡选项。' : '专项比较供讨论参考。'} 正式评分卡由主讨论流程维护。</small>
+                  {!comparison.valid && comparison.options.length > 0 && <p role="status">请检查候选方案的数量和长度。</p>}
+                </details>}
                 {showProgress && <p className="composer-scope" role="status">
                   {statusLabels[session.status]} · {nextStep} · {session.initial_draft ? '已有工作草稿' : '暂无当前工作草稿'}
                 </p>}
               </>}
-              chips={visibleContext.length ? <div className="context-chips">{visibleContext.map(c =>
-                <button className="composer-chip" type="button" key={c.id} aria-label={`移除${c.label}`} title={`移除${c.label}`} disabled={busy} onClick={() => { c.run(); composer.current?.focus(); }}>{c.label} ×</button>)}</div> : undefined}
-              controls={<ComposerMenu label="添加上下文" searchable disabled={busy} trigger={<ComposerIcon kind="plus" />} commands={[...contextChoices.slice().sort((a, b) => (a.group ?? '').localeCompare(b.group ?? '')), ...messages.filter(m =>
-                m.input_version === session.input_version && !supersededAnswers.has(m.seq)).slice().reverse().map(m => ({
-                  id: 'msg-' + m.seq, group: '引用消息', label: '#' + m.seq + ' ' + (m.plain_summary || m.text),
-                  run: () => { setReply(m.seq); if (m.topic_id && m.topic_id !== directedContext.topic) setDirectedContext(ctx => ({ ...ctx, topic: '' })); },
-                })), {id:'progress', group:'会话', label:showProgress ? '收起进度' : '查看进度',run:() => {
-                  setShowProgress(!showProgress); if (!showProgress) void refresh.current(); }},
-                {id:'pause', group:'会话', label:'暂停讨论',run:() => act('pause')},
-                {id:'cancel', group:'会话', label:'取消讨论',run:cancelDiscussion}]} />} />}
+              chips={selectedContext.length ? <div className="context-chips">
+                {selectedContext.slice(0, 2).map(renderContextChip)}
+                {selectedContext.length > 2 && <details className="composer-more-context">
+                  <summary>另有 {selectedContext.length - 2} 项</summary>
+                  {selectedContext.slice(2).map(renderContextChip)}
+                </details>}
+              </div> : undefined}
+              controls={!changingRequirements && <ComposerMenu label="添加上下文" searchable categorized triggerRef={contextTrigger}
+                disabled={busy} trigger={<ComposerIcon kind="plus" />} commands={[...contextChoices, ...messages.filter(message =>
+                  (message.input_version === undefined || message.input_version === session.input_version) && !supersededAnswers.has(message.seq))
+                  .slice().reverse().map(message => ({
+                    id: `msg-${message.seq}`, group: '讨论消息',
+                    label: `#${message.seq} ${message.plain_summary || message.text}`,
+                    selected: reply === message.seq,
+                    run: () => {
+                      setReply(reply === message.seq ? null : message.seq);
+                      if (message.topic_id && message.topic_id !== directedContext.topic)
+                        setDirectedContext(context => ({ ...context, topic: '', issue: '' }));
+                      if (optionalRole && analysisRole === message.role) setAnalysisRole('');
+                      composer.current?.focus({ preventScroll: true });
+                    },
+                  }))]} />} />}
           </form>
+          {revision && !paused && <p className="composer-change-impact revision-impact" id="revision-impact" role="status">
+            {staleRevision ? '目标规格或会话状态已变更。请保留需要的意见，退出后重新选择候选规格。' : '退回后将进入规格修订流程。'}
+          </p>}
+          {changingRequirements && !paused && !revision && <details className="composer-change-impact">
+            <summary id="composer-change-impact"><SidebarIcon kind="alert" />提交将更新需求版本，旧版任务将失效。</summary>
+            <p>全局变更和局部修改都会升级输入版本并重建会话快照。</p>
+          </details>}
         </footer>}
       </main>
       <DiscussionSpec key={id} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
@@ -1122,6 +1337,11 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
         }) : undefined}
         messages={messages} roleLabels={roleLabels} historyErrorMessage={readError}
         askItem={agentsEnabled && !paused && !terminal && !revisionTarget && !busy && allowedRoles.length ? askAboutRequirement : undefined}
+        workingDraft={session?.initial_draft} showConsensus={() => showReference(null)} preserveReading={preserveReading}
+        workingView={showWorking && session && <WorkingDraftCard key={session.id + ':preview'} sessionId={session.id}
+          draft={session.initial_draft} hasHistory={session.has_working_draft_history} inputVersion={session.input_version}
+          status={workingDraftStatus(session)} locate={seq => { setSpecVisibility(true); requestAnimationFrame(() => locate(seq)); }}
+          itemRef={workingRef} inPanel />}
         collectRevision={canConfirm || canReopen ? collectRevision : undefined} revisionLength={revisionText.length}
         requestChanges={canConfirm || canReopen ? openRevision : undefined} />
     </div>
@@ -1154,7 +1374,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
           setAnalysisRole(taskSelection.role);
           setInteractionMode('ask_agent');
           setReply(null);
-          setDirectedContext({ topic: '', issue: '', item: '', draft: '' });
+          setDirectedContext(emptyContext);
           setRevision(null);
           taskDialog.current?.close();
           requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));

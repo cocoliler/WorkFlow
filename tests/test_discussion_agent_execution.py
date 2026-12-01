@@ -22,7 +22,8 @@ from discussion_orchestration import (
     DiscussionSession, Issue, IssueStatus, Message, MessageKind, Phase, Role, RoundKind,
     SessionStatus, Severity, SpeakerTask, TaskKind, WaitingFor,
 )
-from discussion_orchestration.models import IssueResponse
+from discussion_orchestration.models import DraftRevision, IssueResponse, ReviewFinding, ReviewResult
+from discussion_orchestration.enums import Verdict
 from backend.roles.contracts import RoleRequest
 from backend.roles.provider import Completion, DeepSeekProvider, ProviderError
 from backend.roles.simulation import SimulationProvider
@@ -96,6 +97,40 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
         seqs = {message.seq for message in job.request.messages}
         self.assertTrue({1, 2, 3, 4, 44} <= seqs)
         self.assertNotIn(5, seqs)
+
+    def test_review_revision_sends_target_requirement_and_its_dispatched_evidence(self):
+        session = DiscussionSession("session", "project", round_no=2, topic_id="T1",
+                                    status=SessionStatus.DISCUSSING, waiting_for=WaitingFor.ROLE_RESULTS)
+        session.messages = [
+            Message(1, Role.USER, MessageKind.USER_INPUT, "预约会议室", 1, 0),
+            Message(2, Role.ARCHITECT, MessageKind.STATEMENT, "并发时只能生成一条预约", 1, 1, "T1"),
+            Message(3, Role.REVIEWER, MessageKind.REVIEW, "补上并发验收细节", 1, 1, "T1"),
+            Message(4, Role.USER, MessageKind.DECISION, "按评审修订", 1, 2, "T1"),
+            Message(5, Role.PRODUCT, MessageKind.RESPONSE, "并行任务稍后提交", 1, 2, "T1"),
+        ]
+        fixture = Path(__file__).resolve().parents[1] / "backend/fixtures/meeting-discussion-spec.json"
+        content = json.loads(fixture.read_text(encoding="utf-8"))
+        requirement = content["requirements"][1]
+        requirement["source_seqs"] = [2]
+        session.drafts.append(DraftRevision("draft-v1", 1, 1, content))
+        session.reviews.append(ReviewResult(
+            "review-v1", session.session_id, "draft-v1", 1, Verdict.REVISE,
+            findings=(ReviewFinding("I1", Severity.MAJOR, "FR-02", "并发约束", "补验收用例",
+                                    Role.ARCHITECT, "I1", (3,)),),
+        ))
+        session.issues["I1"] = Issue("I1", "T1", Role.REVIEWER, "并发约束", Severity.MAJOR,
+                                     source_seqs=(3,), assignee=Role.ARCHITECT, input_version=1)
+        session.tasks["revise"] = SpeakerTask(
+            "revise", session.session_id, Role.ARCHITECT, TaskKind.RESPONSE, Phase.RESPONSES,
+            RoundKind.REVISION, 2, "T1", session.snapshot_ref, 1, (1, 4), ("I1",),
+        )
+
+        job, = AgentExecution()._jobs(load_session(dump_session(session)))
+        request = job.request
+        self.assertIsNone(request.draft)
+        self.assertEqual(request.draft_excerpt, [f"FR-02 {requirement['text']}\n验收：{requirement['acceptance_criteria'][0]}"])
+        self.assertEqual(request.issues[0].source_seqs, [3, 2])
+        self.assertEqual([message.seq for message in request.messages], [1, 2, 3, 4])
 
     def advance_reviewed_revisions(self, client, path, *, max_returns=20):
         state = client.get(path).json()

@@ -404,6 +404,7 @@ class AgentExecution:
             visible = {m.seq: m for m in messages}
             previous = session.drafts[-1] if session.drafts and all_messages else None
             issues = self._review_issues(session, previous.draft_id, messages) if previous else []
+            draft_excerpt = []
             if task.kind in (TaskKind.INTEGRATION, TaskKind.DRAFT):
                 known = {issue.issue_id for issue in issues}
                 answered = [issue for issue in session.issues.values()
@@ -448,6 +449,17 @@ class AgentExecution:
                 } if draft else {}
                 issues = [findings.get(issue_id) or self._prior_issue(visible, session.issues[issue_id], owner)
                           for issue_id in task.issue_ids if issue_id in session.issues]
+                if findings:
+                    targets = {issue.target_item for issue in issues if issue.issue_id in findings}
+                    requirements = {req.requirement_id: req for req in DraftSpec.parse(draft.content).requirements
+                                    if req.requirement_id in targets}
+                    draft_excerpt = [f"{req.requirement_id} {req.text}\n验收：{'；'.join(req.acceptance_criteria)}"
+                                     for req in requirements.values()]
+                    for index, issue in enumerate(issues):
+                        if issue.issue_id in findings and (req := requirements.get(issue.target_item)):
+                            issues[index] = issue.model_copy(update={
+                                "source_seqs": list(dict.fromkeys((*issue.source_seqs, *req.source_seqs))),
+                            })
             previous_ids = ()
             if task.kind == TaskKind.DRAFT and previous and parent is None:
                 previous_ids = tuple(item.requirement_id for item in DraftSpec.parse(previous.content).requirements)
@@ -457,7 +469,8 @@ class AgentExecution:
             task_idea = "\n".join(m.text for m in user_messages if m.seq <= cutoff)
             jobs.append(self._job(session, messages, task_idea, task.role.value, task.kind.value, task.topic_id,
                                   task=task, topic=topic, allowed_roles=item.role_scope if item else None,
-                                  draft=parent, issues=issues, candidates=candidates, previous_ids=previous_ids))
+                                  draft=parent, issues=issues, candidates=candidates, previous_ids=previous_ids,
+                                  draft_excerpt=draft_excerpt))
         return jobs
 
     @staticmethod

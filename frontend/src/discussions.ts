@@ -10,6 +10,11 @@ export type DirectedTask = {
   interaction_type: DirectedType;
   target_role: string;
   focus_seq: number;
+  topic_id?: string | null;
+  draft_id?: string | null;
+  base_revision?: number | null;
+  draft_item_id?: string | null;
+  issue_id?: string | null;
   input_version: number;
   execution_status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELED' | 'CANCELING' | 'STALE';
   result_message_seq: number | null;
@@ -150,6 +155,7 @@ export type Draft = DraftVersion & {
   risks?: string[];
   scorecard_id?: string | null;
   parent_id?: string | null;
+  based_on_working_draft_id?: string | null;
   scorecard?: Scorecard | null;
   chosen_option_id?: string | null;
 };
@@ -174,7 +180,7 @@ export type Scorecard = {
 };
 
 export type Finding = { code?: string; path?: string; message?: string; finding_id?: string;
-  target_item?: string; summary?: string; severity?: string; close_condition?: string; responsible_role?: string };
+  target_item?: string; summary?: string; severity?: string; close_condition?: string; responsible_role?: string; issue_id?: string; source_seqs?: number[] };
 
 export type IssueDetail = {
   issue_id: string;
@@ -241,7 +247,7 @@ export type Session = {
   has_working_draft_history?: boolean;
   scorecard?: Scorecard | null;
   drafts: (DraftVersion & { current: boolean })[];
-  reviews: { review_id: string; draft_id: string; verdict: string; findings: Finding[] }[];
+  reviews: { review_id: string; draft_id: string; verdict: string; findings: Finding[]; verified_findings?: Finding[] }[];
   open_issues: { issue_id: string; summary: string; severity: string; kind?: string; status: string; input_version?: number; topic_id?: string; source_seqs: number[] }[];
 };
 

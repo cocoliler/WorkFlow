@@ -255,8 +255,8 @@ class RoleRequest(Contract):
             self.focus is None or self.focus_reference_seq not in {message.seq for message in self.messages}
         ):
             raise RoleRuleError("focused reply reference must be visible in the task")
-        if self.draft_excerpt and self.kind not in {"agenda", "initial_outline"} and self.focus is None:
-            raise RoleRuleError("draft_excerpt is reserved for agenda and focused analysis")
+        if self.draft_excerpt and self.kind not in {"agenda", "initial_outline", "response"} and self.focus is None:
+            raise RoleRuleError("draft_excerpt is reserved for agenda, issue responses and focused analysis")
         unique([option.option_id for option in self.candidate_options], "candidate option IDs")
         if self.kind == "stance" and not 2 <= len(self.candidate_options) <= 8:
             raise RoleRuleError("stance tasks need between two and eight candidate options")
@@ -648,7 +648,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         elif request.kind == "response":
             instructions.append(
                 "回应任务必须在 responses 数组逐条填写每个 issues 的 issue_id、treatment、verification、source_seqs。"
-                "只输出 responses，不输出 stances。"
+                "使用 responses 而非 stances，并保留契约要求的顶层字段。"
+                "若提供 draft_excerpt，按编号核对评审所指需求的原文与验收条件，再说明建议如何修改。"
                 "回应每项异议里的关闭条件，说明这次新增了什么、原观点是否需要调整，并在 source_seqs 引用相关发言。"
                 "verification 写出可执行步骤与预期结果；无法验证的部分应明确说明，勿声称已做过测试。"
             )

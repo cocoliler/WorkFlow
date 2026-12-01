@@ -24,7 +24,7 @@ function References({ children }: { children: ReactNode }) {
       const seq = part.startsWith('#') ? Number(part.slice(1)) : NaN;
       const action = part.startsWith('I-') && issue ? () => issue(part)
         : refs?.messages.has(seq) ? () => refs.locate(seq)
-          : refs?.requirements.has(part) ? () => refs.requirement(part) : null;
+          : refs && (refs.requirements.has(part) || /^(?:FR|NFR|REQ|R)-\d+$/i.test(part)) ? () => refs.requirement(part) : null;
       return action ? <button key={i} type="button" className="inline-issue-reference" onClick={action}>{part}</button> : part;
     }) : child}</Fragment>)}</>;
 }
@@ -79,13 +79,17 @@ export function AgentMessageText({ text, plainSummary, references, mode, importa
   const [expanded, setExpanded] = useState<boolean>();
   const [sourcesOpen, setSourcesOpen] = useState<boolean>();
   const summary = plainSummary?.trim();
+  const summaryPreview = useMemo(() => summary ? messagePreview(summary) : undefined, [summary]);
   const preview = useMemo(() => messagePreview(text), [text]);
   const shortened = important ? text : mode === 'compact' && summary && summary !== text.trim() ? summary : preview;
   const canExpand = shortened !== text;
   const open = mode === 'detailed' || expanded === true;
   return <>
     {mode !== 'compact' && summary && summary !== text.trim() && summary !== shortened?.trim()
-      && <DiscussionMessageText text={summary} />}
+      && (summary === summaryPreview ? <DiscussionMessageText text={summary} /> : <>
+        <DiscussionMessageText text={summaryPreview ?? summary} />
+        <details className="agent-message-details"><summary>完整发言摘要</summary><DiscussionMessageText text={summary} /></details>
+      </>)}
     <DiscussionMessageText text={canExpand && !open ? shortened : text} />
     {canExpand && mode !== 'detailed' && <button type="button" className="message-read-more" aria-expanded={open}
       onClick={() => setExpanded(!open)}>{open ? '收起完整发言' : '展开完整发言'}</button>}

@@ -3,7 +3,7 @@ import type { KeyboardEvent } from 'react';
 import type { Action, DirectedTask, DirectedType, Message } from './discussions';
 
 const statusLabels: Record<DirectedTask['execution_status'], string> = {
-  QUEUED: '等待执行', RUNNING: '分析中', COMPLETED: '已完成', FAILED: '执行失败',
+  QUEUED: '专项已排队', RUNNING: '专项执行中', COMPLETED: '已完成', FAILED: '执行失败',
   CANCELED: '已取消', CANCELING: '正在取消', STALE: '已失效',
 };
 const statusMarks: Record<DirectedTask['execution_status'], string> = {
@@ -123,13 +123,13 @@ export function DirectedTaskState({ task, role, message, original, busy, allowCh
     return <div className="directed-result-context">
       <button type="button" className="quiet-control" onClick={() => locate(task.focus_seq)}>原问题 #{task.focus_seq}</button>
       {original?.reply_to_seq != null && <button type="button" className="quiet-control" onClick={() => locate(original.reply_to_seq!)}>引用 #{original.reply_to_seq}</button>}
-      {task.submitted_message_seq != null ? <button type="button" className="quiet-control" onClick={() => locate(task.submitted_message_seq!)}>已提交主持人 · 待核对</button>
+      {task.submitted_message_seq != null ? <button type="button" className="quiet-control" onClick={() => locate(task.submitted_message_seq!)}>已提交主持人核对</button>
         : task.execution_status === 'COMPLETED' && <>
           <span>供参考</span>
           {allowChanges && <button type="button" className="quiet-control" disabled={busy || !message.source_seqs.some((seq) => seq !== task.focus_seq)}
             title="提交后由主持人核对" onClick={() => act('submit_directed_to_host', { interaction_id: task.interaction_id })}>提交给主持人</button>}
         </>}
-      {task.interaction_type !== 'ask_agent' && allowChanges && followUp &&
+      {task.execution_status === 'COMPLETED' && allowChanges && followUp &&
         <button type="button" className="quiet-control" disabled={busy} onClick={followUp}>继续追问</button>}
     </div>;
   }

@@ -4,7 +4,7 @@ from functools import lru_cache
 import json
 
 
-PROMPT_VERSION = "role-prompt/v4"
+PROMPT_VERSION = "role-prompt/v5"
 SCHEMA_VERSION = "role-output/v2"
 
 
@@ -73,4 +73,10 @@ def encode_task(request):
 
 def retry_messages(messages, diagnostic):
     # Caller owns the immutable-by-convention base messages for this task.
-    return [*messages, {"role": "user", "content": _encode({"previous_validation_error": diagnostic})}]
+    feedback = {"previous_validation_error": diagnostic}
+    if diagnostic.startswith("invalid_json at "):
+        feedback["format_instruction"] = (
+            "重新生成一个完整的 JSON 对象。正文全部放进字符串字段，转义字符串内的双引号、反斜杠和换行。"
+            "对象外不写 Markdown 代码围栏或说明，不使用尾随逗号。"
+        )
+    return [*messages, {"role": "user", "content": _encode(feedback)}]
