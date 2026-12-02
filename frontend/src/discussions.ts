@@ -121,6 +121,7 @@ export type InitialDraft = {
   quality_gate_result?: { findings: { rule_id: string; path: string; message: string }[] } | null;
   discussion_seq?: number | null;
   working_draft?: { created_at: string; content: WorkingDraftContent } | null;
+  generation_strategy?: 'single' | 'staged' | 'incremental';
   professional_reviewed?: boolean;
   formal_review?: 'pending' | 'pass' | 'revise' | 'needs_input' | null;
   working_changes?: {
@@ -231,6 +232,8 @@ export type ActivityAttempt = {
 
 export type ActivityPage = { items: ActivityAttempt[]; next_cursor: number | null };
 
+export type WorkingDraftCheckpoint = { input_version: number; product_name: string; modules: string[] };
+
 export type Session = {
   directed_tasks?: DirectedTask[];
   directed_roles?: DirectedRole[];
@@ -255,6 +258,19 @@ export type Session = {
   agent_mode?: 'simulation' | 'real' | 'off';
   active_draft: Draft | null;
   initial_draft?: InitialDraft | null;
+  working_draft_checkpoint?: WorkingDraftCheckpoint | null;
+  adaptive_draft?: {
+    status: 'running' | 'paused' | 'blocked' | 'complete';
+    strategy: 'single' | 'continued' | 'staged' | 'incremental';
+    calls: number;
+    recoveries: number;
+    usage: Record<string, number | undefined>;
+    active_unit: string | null;
+    error: string | null;
+    completed: string[];
+    total: number;
+    elapsed_ms: number;
+  } | null;
   has_working_draft_history?: boolean;
   scorecard?: Scorecard | null;
   drafts: (DraftVersion & { current: boolean })[];

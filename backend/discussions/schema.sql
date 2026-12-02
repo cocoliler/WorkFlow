@@ -180,3 +180,19 @@ CREATE TABLE IF NOT EXISTS spec_handoff_versions (
   content_json  TEXT,
   PRIMARY KEY (session_id, draft_id)
 ) WITHOUT ROWID;
+-- Private Adaptive Draft Engine checkpoints. Public reads expose only counters.
+CREATE TABLE IF NOT EXISTS adaptive_drafts (
+  session_id TEXT NOT NULL REFERENCES discussion_sessions(id),
+  task_id TEXT NOT NULL,
+  input_version INTEGER NOT NULL,
+  snapshot_key TEXT NOT NULL,
+  state TEXT NOT NULL,
+  changed_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, task_id, snapshot_key)
+) WITHOUT ROWID;
+
+-- Reservations for real discussion calls outside the adaptive host pipeline.
+CREATE TABLE IF NOT EXISTS discussion_role_token_budget (
+  session_id TEXT PRIMARY KEY REFERENCES discussion_sessions(id),
+  charged_tokens INTEGER NOT NULL CHECK (charged_tokens >= 0)
+) WITHOUT ROWID;

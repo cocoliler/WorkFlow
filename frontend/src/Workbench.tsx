@@ -59,6 +59,7 @@ const roleDuties: Record<string, string> = {
   business: '分析市场、竞品和商业假设。',
 };
 const roleFailureLabels: Record<string, string> = {
+  output_truncated: '模型输出超过长度上限',
   timeout: '模型响应超时', rate_limit: '模型服务调用受限',
   invalid_output: '结果未通过校验', PROCESS_INTERRUPTED: '执行服务中断',
 };
@@ -96,6 +97,12 @@ function describeError(error: unknown) {
 }
 
 function describeAgentDiagnostic(role: string, diagnostic: string) {
+  if (diagnostic.startsWith('invalid_json at ')) {
+    return '模型返回的内容无法解析。重试会要求模型重新生成完整结果。';
+  }
+  if (role === 'host' && (diagnostic === 'extra_forbidden at content' || diagnostic.startsWith('extra_forbidden at content/'))) {
+    return '主持人的草稿包含当前格式不支持的字段。重试会要求按草稿格式重新生成。';
+  }
   if (diagnostic.includes('initial_outline')) return '主持人未能生成可用的初始设计框架。重试会根据当前需求重新开题。';
   if (diagnostic.startsWith('delivery preflight:')) return `稿件未通过导入预检，重试会修正规格。${diagnostic.replace('delivery preflight: ', '')}`;
   if (diagnostic.includes('scorecard')) return '方案评分未通过校验，重试会检查方案编号和五个评分维度。';
@@ -242,7 +249,8 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
           if (controller.signal.aborted) return;
           setSession((current) => current?.id === next.id && (current.state_version > next.state_version || (
             current.state_version === next.state_version && current.export_url === next.export_url &&
-            JSON.stringify(current.participants) === JSON.stringify(next.participants)
+            JSON.stringify(current.participants) === JSON.stringify(next.participants) &&
+            JSON.stringify(current.adaptive_draft) === JSON.stringify(next.adaptive_draft)
           )) ? current : next);
           // The working draft is present in the snapshot and can render while history is loading.
           const batch = next.last_seq > cursor ? await readMessages(id!, cursor, controller.signal) : [];
@@ -893,6 +901,9 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     ? `${session.id}:${session.input_version}:${clarificationSeq ?? 0}` : null;
   const hostWorking = session?.participants.some((person) => person.role === 'host' && person.status === 'running');
   const waitingForAgenda = session?.waiting_for === 'host_agenda' && !paused;
+  const draftProgress = waitingForAgenda ? session?.adaptive_draft : null;
+  const draftInterrupted = draftProgress?.status === 'paused';
+  const draftBudgetReached = draftProgress?.status === 'blocked';
   const agentsEnabled = session?.agent_mode === 'simulation' || session?.agent_mode === 'real';
   const autoExchange = agentsEnabled && (session?.waiting_for === 'role_results' || session?.waiting_for === 'review' ||
     session?.waiting_for === 'host_decision' || currentTasks.length > 0);
@@ -901,6 +912,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const agentRunning = hostWorking || session?.participants.some((person) => isWorkingRole(person.role) && person.status === 'running');
   const failedAgent = session?.participants.find((person) => person.status === 'failed' && (
     isWorkingRole(person.role)));
+  const discussionBudgetReached = failedAgent?.error_code === 'discussion_budget_exhausted';
   const pendingAnalysis = currentTasks.find((task) => task.focus_seq != null);
   const pendingQuestion = pendingAnalysis && messages.find((message) => message.seq === pendingAnalysis.focus_seq)
     ?.interaction_type === 'question';
@@ -917,6 +929,10 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     }, () => setAgendaDraft(null));
   };
   const nextStep = paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
+    : waitingForAgenda && agentRunning ? '主持人正在生成初稿'
+    : draftBudgetReached ? '初稿生成已达到预算上限'
+    : discussionBudgetReached ? '讨论已达到模型用量上限'
+    : draftInterrupted ? '初稿生成已暂停'
     : agentsEnabled && (waitingForAgenda || autoExchange) && failedAgent && !agentRunning ? '有 Agent 执行失败'
       : waitingForAgenda ? (agentsEnabled ? '主持人正在整理议题' : '准备开始讨论')
         : pendingAnalysis && currentTasks.length === 1 ? (pendingQuestion ? '正在回答提问' : '专业 Agent 正在分析')
@@ -928,7 +944,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
           : session && waitingLabels[session.waiting_for];
   const workingDraftCard = session && (session.initial_draft || session.has_working_draft_history || waitingForAgenda)
     ? <WorkingDraftCard key={session.id} sessionId={session.id} draft={session.initial_draft}
-        hasHistory={session.has_working_draft_history} inputVersion={session.input_version}
+        hasHistory={session.has_working_draft_history} checkpoint={session.working_draft_checkpoint} inputVersion={session.input_version}
         status={workingDraftStatus(session)} locate={locate} open={() => openWorking()}
         discuss={!terminal && !paused && !busy ? beginReply : undefined} />
     : null;
@@ -1190,10 +1206,15 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 <h2 id="next-step-title" role="status">{nextStep}</h2>
                 {failedAgent?.error_code === 'AGENT_NO_PROGRESS' && <p>这次执行没有推进待处理任务，已停止自动重复调用。</p>}
                 {failedAgent?.error_code === 'PROVIDER_CONFIG' && <p>请检查后端的 DeepSeek 密钥和模型名配置。</p>}
+                {draftInterrupted && <p>生成进度已保存。继续生成会从未完成的部分恢复。</p>}
+                {draftBudgetReached && <p>已保存生成进度，当前任务无法在剩余额度内继续。</p>}
+                {!draftProgress && failedAgent?.error_code === 'output_truncated' && <p>
+                  {waitingForAgenda ? '主持人未能在输出上限内写完初稿。重试会要求生成更紧凑的完整初稿。' : '模型输出超过长度上限。'}
+                </p>}
                 {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
                 {session.waiting_for === 'role_results' && !paused && !autoExchange && <p>收到角色结果后，会显示在讨论中。</p>}
               </div></div>
-              {!paused && agentsEnabled && (waitingForAgenda || autoExchange) && !agentRunning && <button disabled={busy} onClick={() => act('run_agents')}>{failedAgent ? '重试 Agent' : '继续执行 Agent'}</button>}
+              {!paused && agentsEnabled && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? '重试 Agent' : '继续执行 Agent'}</button>}
               {!paused && pendingAnalysis && <button disabled={busy} onClick={() =>
                 act('abandon_task', { task_id: pendingAnalysis.task_id })}>取消问答或分析</button>}
               {session.status === 'awaiting_confirmation' && !artifact && <a href="#live-spec-title" onClick={(event) => { event.preventDefault(); showSpec(); }}>查看待审阅规格</a>}
@@ -1361,7 +1382,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
         askItem={agentsEnabled && !paused && !terminal && !revisionTarget && !busy && allowedRoles.length ? askAboutRequirement : undefined}
         workingDraft={session?.initial_draft} showConsensus={() => showReference(null)} preserveReading={preserveReading}
         workingView={showWorking && session && <WorkingDraftCard key={session.id + ':preview'} sessionId={session.id}
-          draft={session.initial_draft} hasHistory={session.has_working_draft_history} inputVersion={session.input_version}
+          draft={session.initial_draft} hasHistory={session.has_working_draft_history} checkpoint={session.working_draft_checkpoint} inputVersion={session.input_version}
           status={workingDraftStatus(session)} locate={seq => { setSpecVisibility(true); requestAnimationFrame(() => locate(seq)); }}
           itemRef={workingRef} inPanel />}
         collectRevision={canConfirm || canReopen ? collectRevision : undefined} revisionLength={revisionText.length}

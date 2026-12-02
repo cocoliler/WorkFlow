@@ -107,7 +107,25 @@ ADVICE = {
 
 def _initial_working_draft(req):
     legacy = _host(req.model_copy(update={"kind": "agenda"}))
-    origin = req.messages[-1].seq
+    origin = _latest(req, {"user"}).seq
+    task = req.initial_task
+    if task.base_draft and not task.previous_questions:
+        additions = [
+            (message.seq, value) for message in req.messages if message.seq in task.new_source_seqs
+            if (value := _field(message.text, "新增范围"))
+        ]
+        if additions:
+            return {
+                "action": "UPDATE_OUTLINE", "base_draft_id": task.base_draft.draft_id,
+                "text": "已将明确追加的事项纳入首版范围。",
+                "source_seqs": [seq for seq, _ in additions],
+                "changes": [
+                    {"operation": "add", "section": "scope_in", "item_id": f"scope-{seq}",
+                     "source_seqs": [seq], "item": {"id": f"scope-{seq}", "text": value, "status": "proposed"}}
+                    for seq, value in additions
+                ],
+                "target_roles": legacy["target_roles"], "discussion_focus": "核对新纳入的范围",
+            }
     if req.user_input.strip() in {"想做个工具", "做个工具", "做一个应用", "build an app"}:
         return {
             "action": "ASK_USER", "text": "需要先明确目标。", "source_seqs": [origin],

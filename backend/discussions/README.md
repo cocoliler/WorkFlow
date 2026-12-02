@@ -61,6 +61,8 @@ install(app, with_agents=True, with_export=True)  # 正式工作台的接线方�
 
 ## 数据表
 
+自适应初稿使用 `adaptive_drafts` 保存每个执行成功单元、恢复状态和用量。检查点受会话租约与输入版本保护。真实模式的其他角色用量预留由 `discussion_role_token_budget` 记录，和初稿共用讨论限额。会话读取仅公开进度与用量。详见 [恢复与预算设计](../../docs/reports/adaptive-draft-engine.md)。
+
 当最新调用因输出校验失败时，讨论详情的 `participants[].error_code` 为 `invalid_output`，可选的 `diagnostic` 给出字段或规则。例如 `literal_error at findings/0/severity` 表示第一条评审发现的严重度枚举不合法。对应的调用记录保存在 `role_attempts`。旧记录可能缺少诊断或用量。
 
 `discussion_sessions`（整包 `session_state` + `state_version`）、`discussion_messages`（`PRIMARY KEY(session_id, seq)`）、`role_attempts`、`draft_revisions`、`review_results`、`spec_handoffs`（含签收正文 `content_json` 与 `content_hash`）、`idempotency_keys`、`discussion_events`、`discussion_runs`、`discussion_milestones` 和 `spec_handoff_versions`。

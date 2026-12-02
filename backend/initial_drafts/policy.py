@@ -34,7 +34,8 @@ class DraftPolicy(DraftModel):
     clarification_mode: ClarificationMode = "blocking_before_draft"
     specialist_review_timing: Literal["after_outline", "before_outline"] = "after_outline"
     quality_gate: VersionRef = STRUCTURE_GATE_REF
-    output_token_budget: int = Field(default=4096, gt=0, strict=True)
+    output_token_budget: int = Field(default=6144, gt=0, strict=True)
+    retry_output_token_budget: int | None = Field(default=None, gt=0, strict=True)
 
     @model_validator(mode="after")
     def check_switches(self):
@@ -42,6 +43,8 @@ class DraftPolicy(DraftModel):
             raise ValueError("generation mode and specialist review timing disagree")
         if len(set(self.required_views)) != len(self.required_views):
             raise ValueError("required views must be unique")
+        if self.retry_output_token_budget is not None and self.retry_output_token_budget < self.output_token_budget:
+            raise ValueError("retry output budget must cover the initial budget")
         return self
 
     def clarification_policy(self) -> ClarificationPolicy:
@@ -66,4 +69,4 @@ class DraftPolicy(DraftModel):
         )
 
 
-DEFAULT_DRAFT_POLICY = DraftPolicy()
+DEFAULT_DRAFT_POLICY = DraftPolicy(retry_output_token_budget=8192)

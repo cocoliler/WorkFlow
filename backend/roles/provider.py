@@ -32,11 +32,12 @@ class Completion:
 class ProviderError(Exception):
     """向运行器暴露可记录的错误分类、重试标记和已知用量。"""
 
-    def __init__(self, code: str, retryable: bool = False, usage: Usage | None = None):
+    def __init__(self, code: str, retryable: bool = False, usage: Usage | None = None, *, partial: str = ""):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
         self.usage = usage
+        self.partial = partial
 
 
 def _reported_usage(value: object) -> Usage | None:
@@ -86,7 +87,7 @@ def _response_object(data):
     return value if isinstance(value, dict) else None
 
 
-async def _reported_error_usage(response):
+async def _reported_error(response):
     if "application/json" not in response.headers.get("content-type", "").lower():
         return None
     try:
@@ -94,7 +95,7 @@ async def _reported_error_usage(response):
             envelope = _response_object(await _response_bytes(response))
     except (ProviderError, httpx.RequestError, TimeoutError):
         return None
-    return _reported_usage(envelope.get("usage")) if envelope is not None else None
+    return envelope
 
 
 def _echoes_key(text: str, key: str) -> bool:
@@ -129,8 +130,7 @@ class DeepSeekProvider:
         self._api_key = api_key
         self._transport = transport
 
-    async def complete(self, request: object, messages: Sequence[Mapping[str, str]]) -> Completion:
-        """提交角色提示词并增量读取响应；请求上下文只供上层构建提示词使用。"""
+    def output_budget(self, request: object) -> int:
         initial_task = getattr(request, "initial_task", None)
         directed = getattr(request, "directed", None)
         budget = self.max_tokens
@@ -138,35 +138,134 @@ class DeepSeekProvider:
             budget = min(budget, initial_task.policy.output_token_budget)
         if directed:
             budget = min(budget, 768 if directed.kind == "ask_agent" else 2048)
+        return budget
+
+    async def complete(self, request: object, messages: Sequence[Mapping[str, str]]) -> Completion:
+        """提交角色提示词并增量读取响应；请求上下文只供上层构建提示词使用。"""
         payload = {
             "model": self.model,
             "messages": list(messages),
-            "max_tokens": budget,
+            "max_tokens": self.output_budget(request),
             "response_format": {"type": "json_object"},
             "thinking": {"type": "disabled"},
             "stream": False,
         }
+        return await self._send(payload)
+
+    @property
+    def draft_capabilities(self):
+        if self.model in {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"}:
+            return 1048576, 393216, True
+        if self.model in {"deepseek-chat", "deepseek-reasoner"}:
+            return 131072, 8192, True
+        return 32768, self.max_tokens, False
+
+    async def complete_draft(self, messages, budget, *, prose=False, prefix=None, thinking=False):
+        _, output_limit, native_prefix = self.draft_capabilities
+        messages = list(messages)
+        if prefix:
+            if native_prefix:
+                messages.append({"role": "assistant", "content": prefix, "prefix": True})
+            else:
+                messages.extend((
+                    {"role": "assistant", "content": prefix},
+                    {"role": "user", "content": "从上条消息最后一个字符之后续写，只输出尚未生成的正文。"},
+                ))
+        payload = {
+            "model": self.model, "messages": messages, "max_tokens": min(budget, output_limit, self.max_tokens),
+            "thinking": {"type": "enabled" if thinking else "disabled"}, "stream": prose,
+        }
+        if prose:
+            payload["stream_options"] = {"include_usage": True}
+        else:
+            payload["response_format"] = {"type": "json_object"}
+        url = "https://api.deepseek.com/beta/chat/completions" if prefix and native_prefix else _CHAT_URL
+        return await self._send(payload, url=url, adaptive=True, prose=prose)
+
+    async def _send(self, payload, *, url=_CHAT_URL, adaptive=False, prose=False):
         headers = {"Authorization": f"Bearer {self._api_key}", "Accept-Encoding": "identity"}
         try:
             async with httpx.AsyncClient(
                 transport=self._transport, trust_env=False, follow_redirects=False, timeout=None,
             ) as client:
-                async with client.stream("POST", _CHAT_URL, json=payload, headers=headers) as response:
+                async with client.stream("POST", url, json=payload, headers=headers) as response:
                     if not response.is_success:
                         failure = _http_error(response.status_code)
-                        failure.usage = await _reported_error_usage(response)
+                        envelope = await _reported_error(response) or {}
+                        failure.usage = _reported_usage(envelope.get("usage"))
+                        details = envelope.get("error")
+                        if adaptive and response.status_code in (400, 413, 422) and isinstance(details, dict):
+                            message = str(details.get("message", "")).lower()
+                            if (details.get("code") == "context_length_exceeded"
+                                    or "context length" in message or "context window" in message):
+                                failure = ProviderError("context_exhausted", usage=failure.usage)
                         raise failure
+                    if prose:
+                        return await self._read_prose(response)
                     data = await _response_bytes(response)
         except httpx.TimeoutException:
             error = ProviderError("timeout", retryable=True)
         except httpx.RequestError:
-            error = ProviderError("network", retryable=True)
+            error = ProviderError("stream_interrupted" if adaptive else "network", retryable=True)
         else:
-            return self._parse_response(data)
+            return self._parse_response(data, adaptive=adaptive)
         # 在捕获块外抛出，防止 HTTP 异常链将请求数据带入错误记录。
         raise error
 
-    def _parse_response(self, data: bytearray) -> Completion:
+    async def _read_prose(self, response) -> Completion:
+        chunks = []
+        usage = finish = None
+        thinking = done = False
+        size = 0
+        buffer = ""
+        try:
+            async with asyncio.timeout(40):
+                async for chunk in response.aiter_text():
+                    size += len(chunk.encode("utf-8"))
+                    if size > MAX_RESPONSE_BYTES:
+                        raise ProviderError("response_too_large", usage=usage)
+                    buffer += chunk
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            done = True
+                            break
+                        event = _response_object(payload.encode("utf-8"))
+                        if event is None:
+                            raise ProviderError("invalid_response", usage=usage)
+                        usage = _reported_usage(event.get("usage")) or usage
+                        choices = event.get("choices", [])
+                        if not isinstance(choices, list) or any(not isinstance(item, dict) for item in choices):
+                            raise ProviderError("invalid_response", usage=usage)
+                        for choice in choices:
+                            finish = choice.get("finish_reason") or finish
+                            delta = choice.get("delta") or {}
+                            if not isinstance(delta, dict):
+                                raise ProviderError("invalid_response", usage=usage)
+                            if isinstance(delta.get("content"), str):
+                                chunks.append(delta["content"])
+                            thinking |= bool(delta.get("reasoning_content"))
+                    if done:
+                        break
+        except (httpx.RequestError, TimeoutError):
+            done = False
+        content = "".join(chunks)
+        if _echoes_key(content, self._api_key):
+            raise ProviderError("invalid_response", usage=usage)
+        if finish == "content_filter":
+            raise ProviderError("content_filter", usage=usage)
+        if thinking and not content.strip():
+            raise ProviderError("reasoning_exhausted", usage=usage)
+        if finish == "length":
+            raise ProviderError("output_truncated", usage=usage, partial=content)
+        if not done or finish != "stop" or not content.strip():
+            raise ProviderError("stream_interrupted", usage=usage, partial=content)
+        return Completion(content, usage)
+
+    def _parse_response(self, data: bytearray, *, adaptive=False) -> Completion:
         envelope = _response_object(data)
         if envelope is None:
             raise ProviderError("invalid_response")
@@ -178,12 +277,15 @@ class DeepSeekProvider:
         finish = choice.get("finish_reason")
         if finish in ("insufficient_system_resource", "aborted"):
             raise ProviderError("server", retryable=True, usage=usage)
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if (adaptive and finish in {"length", "stop"} and isinstance(message, dict)
+                and message.get("reasoning_content") and not (isinstance(content, str) and content.strip())):
+            raise ProviderError("reasoning_exhausted", usage=usage)
         if finish == "length":
             raise ProviderError("output_truncated", usage=usage)
         if finish == "content_filter":
             raise ProviderError("content_filter", usage=usage)
-        message = choice.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
         if finish != "stop" or not isinstance(content, str) or _echoes_key(content, self._api_key):
             raise ProviderError("invalid_response", usage=usage)
         return Completion(content, usage)

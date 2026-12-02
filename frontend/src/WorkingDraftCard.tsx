@@ -1,18 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, discussionPath } from './discussions';
-import type { InitialDraft, WorkingDraftHistoryItem } from './discussions';
+import type { InitialDraft, WorkingDraftCheckpoint, WorkingDraftHistoryItem } from './discussions';
 import { SidebarIcon } from './SidebarIcon';
 import { WorkingDraftStructure } from './WorkingDraftStructure';
 
 const formalLabels = { pending: '候选稿待评审', pass: '关联候选稿评审通过', revise: '关联候选稿建议修订', needs_input: '关联候选稿待补充' };
 
-export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, hasHistory, inputVersion, itemRef, open, inPanel }: {
+export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, hasHistory, checkpoint, inputVersion, itemRef, open, inPanel }: {
   sessionId: string;
   draft?: InitialDraft | null;
   locate: (seq: number) => void;
   discuss?: (seq: number) => void;
   status: string;
   hasHistory?: boolean;
+  checkpoint?: WorkingDraftCheckpoint | null;
   inputVersion: number;
   open?: () => void;
   inPanel?: boolean;
@@ -84,11 +85,15 @@ export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, ha
   }, [sessionId, draftId, schemaVersion, inPanel]);
   const content = draft?.working_draft?.content;
   const important = content?.open_questions.filter(({ category }) => category !== 'deferred').length;
+  const draftLabel = draft?.generation_strategy === 'staged' && !draft.professional_reviewed ? '骨架已通过校验 · 等待专业补充'
+    : draft?.generation_strategy === 'incremental' && (draft.revision ?? 1) === 1 ? '变更已合并并通过校验'
+      : draft && (draft.revision ?? 1) > 1 ? '专业完善草稿' : '初始工作草稿';
   const agendaSeq = draft?.discussion_seq ?? draft?.source_seqs.at(-1);
   if (open) return <section ref={card} id="working-draft-card" tabIndex={-1} className="workbench-artifact" aria-label="工作草稿成果">
     <SidebarIcon kind="file" />
-    <div className="artifact-heading"><span>工作草稿{draft && ` · v${draft.revision ?? 1}`} · {status}</span>
-      {draft && <strong>{draft.content.product_name}</strong>}</div>
+    <div className="artifact-heading"><span>工作草稿{draft && ` · v${draft.revision ?? 1}`} · {draft?.generation_strategy === 'staged' && !draft.professional_reviewed ? draftLabel : status}</span>
+      {draft && <strong>{draft.content.product_name}</strong>}
+      {!draft && checkpoint && <span>可查看上一版已校验草稿 · 输入 v{checkpoint.input_version}</span>}</div>
     {(draft || hasHistory) && <button type="button" onClick={open}>查看草稿</button>}
   </section>;
   return <div ref={card} id={inPanel ? "working-draft-preview" : "working-draft-card"} tabIndex={-1} className="workbench-artifact initial-outline" aria-label="工作草稿成果">
@@ -100,7 +105,7 @@ export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, ha
     {draft ? <details open={inPanel || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         <strong>{draft.content.product_name}</strong>
-        <span className="working-draft-meta">{(draft.revision ?? 1) > 1 ? '专业完善草稿' : '初始工作草稿'}
+        <span className="working-draft-meta">{draftLabel}
           {' · '}v{draft.revision ?? 1} · {status}</span>
         <span className="working-draft-meta">{content?.modules.length ?? draft.content.core_modules.length} 个核心模块
           {important !== undefined && ` · ${important} 项重要待确认`}
@@ -112,6 +117,11 @@ export function WorkingDraftCard({ sessionId, draft, locate, discuss, status, ha
         <button type="button" onClick={() => discuss(agendaSeq)}>基于草稿讨论或提出修改</button>
       </div>}
     </details> : <strong>工作草稿 · {status}</strong>}
+    {!draft && checkpoint && <details className="draft-view">
+      <summary>上一版已校验预览 · 输入 v{checkpoint.input_version}</summary>
+      <p>{checkpoint.product_name}</p>
+      <ul>{checkpoint.modules.map((name, index) => <li key={index}>{name}</li>)}</ul>
+    </details>}
     {hasHistory && <DraftHistory key={`${sessionId}:${inputVersion}`} sessionId={sessionId} inputVersion={inputVersion}
       currentId={draftId} locate={locate} />}
   </div>;

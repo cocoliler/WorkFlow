@@ -26,7 +26,7 @@ from spec_handoff.draft import DraftSpec
 from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
 from backend.initial_drafts.contracts import HardConstraint, WorkingDraft
 from backend.initial_drafts.collaboration import agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions
-from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, prepare_working_draft
+from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, initial_strategy, prepare_working_draft
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import EvidenceContext
@@ -151,6 +151,12 @@ class AgentExecution:
         self._prompt_meters[session_id] = meter
         if len(self._prompt_meters) > 2 * self.MAX_ACTIVE_SESSIONS:
             self._prompt_meters.popitem(last=False)
+        from backend.roles.adaptive_draft import AdaptiveDraftEngine, DiscussionBudgetProvider
+
+        adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS)
+                    if self.mode == "real" and hasattr(provider, "complete_draft") else None)
+        if adaptive:
+            provider = DiscussionBudgetProvider(provider, service.repo, owner)
         runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
         while jobs:
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)
@@ -162,6 +168,7 @@ class AgentExecution:
             jobs = jobs[:min(slots, self.MAX_PARALLEL_ROLES)]
             starts = [self._start(service, job, owner) for job in jobs]
             results = await asyncio.gather(*(runner.run(job.request, validation_diagnostic=diagnostic,
+                                                       adaptive_draft=adaptive if job.request.initial_task else None,
                                                        **self._directed_run_options(service, job))
                                              for job, (_, diagnostic) in zip(jobs, starts)), return_exceptions=True)
             failed = False
@@ -358,18 +365,39 @@ class AgentExecution:
                     {**question, "source_seqs": [seq for seq in question.get("source_seqs", ()) if seq in seqs]}
                     for question in previous
                 ]
+                prior = session.previous_outlines[-1] if session.previous_outlines else None
+                base = None
+                if prior and prior.working_schema_version == 2 and prior.input_version < session.input_version:
+                    candidate = WorkingDraft.model_validate(prior.content)
+                    # A replaced answer can invalidate old citations. Rebuild in that case.
+                    if set(candidate.source_seqs) <= {message.seq for message in history}:
+                        base = candidate
+                scoped_messages = [message for message in history if message in user_messages
+                                   or (base and message.seq in base.source_seqs)]
+                visible_seqs = tuple(message.seq for message in scoped_messages)
+                new_seqs = tuple(seq for seq in seqs if base and seq > (prior.publication_seq or max(base.source_seqs)))
+                if not new_seqs:
+                    base = None
+                    scoped_messages = user_messages
+                    visible_seqs = seqs
+                strategy = initial_strategy([message.text for message in user_messages], base)
+                canonical = {item.id: item for item in (base.content.constraints if base else ())}
+                canonical.update((item.id, item) for item in (*self.initial_constraints, *explicit_user_constraints(user_messages)))
                 task = InitialDraftTask(
-                    snapshot_ref=session.snapshot_ref, template=DEFAULT_SOFTWARE_TEMPLATE, policy=DEFAULT_DRAFT_POLICY,
+                    snapshot_ref=session.snapshot_ref, template=DEFAULT_SOFTWARE_TEMPLATE,
+                    policy=DEFAULT_DRAFT_POLICY,
+                    strategy=strategy, base_draft=base,
+                    new_source_seqs=new_seqs,
                     evidence=EvidenceContext(session_id=session.session_id, input_version=session.input_version,
-                                             visible_source_seqs=seqs, confirmed_source_seqs=seqs,
-                                             required_constraints=(*self.initial_constraints, *explicit_user_constraints(user_messages))),
+                                             visible_source_seqs=visible_seqs, confirmed_source_seqs=seqs,
+                                             required_constraints=tuple(canonical.values())),
                     asked_ids=session.initial_question_ids,
                     previous_questions=previous_questions,
                     clarification_seq=next((message.seq for message in reversed(session.messages)
                                             if previous and message.kind == MessageKind.CLARIFICATION), 0),
                 )
-                return [self._job(session, user_messages, idea, "host", "initial_outline", session.topic_id or "T1",
-                                  initial_task=task, draft_excerpt=self._draft_excerpt(latest))]
+                return [self._job(session, scoped_messages, idea, "host", "initial_outline", session.topic_id or "T1",
+                                  initial_task=task, draft_excerpt=[] if base else self._draft_excerpt(latest))]
             return [self._job(session, user_messages, idea, "host", "agenda", session.topic_id or "T1",
                               draft_excerpt=self._draft_excerpt(latest), agenda_only=self.initial_mode == "discussion_first")]
         item = session.current_item()
@@ -715,13 +743,14 @@ class AgentExecution:
                 "initial_input_version": request.input_version,
                 "resolved_initial_questions": [item.model_dump(mode="json") for item in result.resolved_questions],
             }
-            if result.action == "CREATE_OUTLINE":
+            if result.action in {"CREATE_OUTLINE", "UPDATE_OUTLINE"}:
                 working, report = prepare_working_draft(request, result)
                 if not report.can_publish:
                     raise ApiError("VALIDATION_FAILED", "初始草稿未通过结构校验", status=422)
                 payload["items"][0]["required_roles"] = [ENGINE_ROLES.get(role, role) for role in result.target_roles]
                 payload["items"][0]["draft_refs"] = list(agenda_refs(working.content, result.discussion_targets))
                 payload["working_draft"] = encode(replace(working.as_working_revision(),
+                                                          parent_id=result.base_draft_id,
                                                           quality_gate_result=report.model_dump(mode="json")))
             else:
                 plan = request.initial_task.policy.clarification_policy().plan(result.questions,
@@ -918,6 +947,8 @@ class AgentExecution:
             error = previous["error"] or {}
             if error.get("code") == "invalid_output":
                 diagnostic = error.get("diagnostic")
+            elif error.get("code") == "output_truncated" and job.request.kind == "initial_outline":
+                diagnostic = "output_truncated"
         self._record(service, job, owner, number)
         return number, diagnostic
 

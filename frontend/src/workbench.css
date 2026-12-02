@@ -237,6 +237,9 @@
 .activity-roles, .activity-history ul, .activity-preview { list-style: none; padding: 0; margin: 4px 0; }
 .activity-roles button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 .discussion-activity details { margin-top: 4px; }
+.activity-draft { margin-block: 8px; color: var(--muted); }
+.activity-draft p + p { margin-top: 3px; }
+.activity-draft ul { display: flex; flex-wrap: wrap; gap: 4px 14px; list-style: none; padding: 0; margin: 5px 0; }
 .activity-history { max-height: min(25dvh, 220px); overflow: auto; margin-block: 5px; }
 .activity-history section + section { margin-top: 7px; }
 .activity-history h3 { font-size: 12px; }

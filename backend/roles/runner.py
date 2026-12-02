@@ -104,13 +104,14 @@ class RoleRunner:
         self.call_limit += extra_calls
 
     async def run(self, request: RoleRequest, *, validation_diagnostic: str | None = None,
-                  may_start: Callable[[], bool] | None = None) -> RoleResult:
+                  may_start: Callable[[], bool] | None = None, adaptive_draft=None) -> RoleResult:
         if request.session_id != self.session_id:
             raise ValueError("request belongs to a different discussion")
         request = request.model_copy(deep=True)
         snapshot = json.dumps(request.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(snapshot.encode()).hexdigest()
         task_id = request.logical_task_id
+        simple_outline = request.kind == "initial_outline"
         result = RoleResult(logical_task_id=task_id, session_id=self.session_id, role=request.role,
                             input_version=request.input_version, snapshot_ref=digest,
                             mode=self.mode, model=getattr(self.provider, "model", None), attempts=[])
@@ -127,6 +128,8 @@ class RoleRunner:
             result = previous.model_copy(deep=True)
             if previous.attempts and previous.attempts[-1].error == "invalid_output":
                 validation_diagnostic = previous.attempts[-1].diagnostic
+            elif previous.attempts and previous.attempts[-1].error == "output_truncated" and simple_outline:
+                validation_diagnostic = "output_truncated"
 
         system_sizes = {}
         messages = build_messages(request, system_sizes=system_sizes)
@@ -149,13 +152,21 @@ class RoleRunner:
                 retryable = False
                 prompt_metrics = None
                 try:
-                    async with asyncio.timeout(self.timeout_seconds):
+                    async with asyncio.timeout(None if adaptive_draft else self.timeout_seconds):
                         prompt = messages
-                        if validation_diagnostic:
+                        if validation_diagnostic and not adaptive_draft:
                             # 反馈仅包含服务端校验诊断，原任务快照和冻结稿保持一致。
-                            prompt = retry_messages(messages, validation_diagnostic)
+                            prompt = retry_messages(messages, validation_diagnostic, simple_outline=simple_outline)
                         prompt_metrics = self._prompt_meter.measure(request, result.model, prompt, system_sizes)
-                        response = await self.provider.complete(request, prompt)
+                        provider_request = request
+                        task = request.initial_task
+                        if validation_diagnostic == "output_truncated" and task and task.policy.retry_output_token_budget:
+                            retry_policy = task.policy.model_copy(update={"output_token_budget": task.policy.retry_output_token_budget})
+                            provider_request = request.model_copy(update={"initial_task": task.model_copy(update={"policy": retry_policy})})
+                        if adaptive_draft:
+                            response = await adaptive_draft.complete(request, prompt)
+                        else:
+                            response = await self.provider.complete(provider_request, prompt)
                     usage = response.usage
                     try:
                         output = validate_output(request, response.content, allow_missing_agenda_outline=(
@@ -168,7 +179,7 @@ class RoleRunner:
                     except RoleRuleError as exc:
                         error, diagnostic = "invalid_output", str(exc)
                     except json.JSONDecodeError as exc:
-                        error, diagnostic = "invalid_output", f"invalid_json at line {exc.lineno} column {exc.colno}"
+                        error, diagnostic = "invalid_output", f"invalid_json at line {exc.lineno} column {exc.colno}: {exc.msg}"
                     except ValueError:
                         error = "invalid_output"
                         diagnostic = "contract_rule"
@@ -196,7 +207,10 @@ class RoleRunner:
                 if error == "invalid_output":
                     validation_diagnostic = diagnostic
                     retryable = self.calls_used < self.call_limit
-                if not retryable:
+                elif error == "output_truncated" and simple_outline:
+                    validation_diagnostic = error
+                    retryable = self.calls_used < self.call_limit
+                if adaptive_draft or not retryable:
                     break
             return result
         finally:

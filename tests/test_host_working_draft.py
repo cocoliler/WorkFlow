@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from backend.discussions.agent_execution import AgentExecution
 from backend.discussions.routes import build_service, install
-from backend.roles.provider import Completion
+from backend.roles.provider import Completion, ProviderError
 from backend.roles.simulation import SimulationProvider
 
 IDEA = "名称：会议室预约。用户：行政人员。目标：预约不得冲突。约束：首版只覆盖总部。"
@@ -48,6 +48,143 @@ class HostWorkingDraftTests(unittest.TestCase):
         }, headers=headers())
         response.raise_for_status()
         return self.client.get(path).json()
+
+    def test_initial_outline_retry_removes_nested_unknown_field(self):
+        original = SimulationProvider.complete
+        prompts = []
+
+        async def simulate(provider, request, messages):
+            result = await original(provider, request, messages)
+            if request.kind != "initial_outline":
+                return result
+            prompts.append(messages)
+            if len(prompts) == 1:
+                output = json.loads(result.content)
+                output["content"]["server_generated_key"] = "internal text"
+                return Completion(json.dumps(output), result.usage)
+            feedback = json.loads(messages[-1]["content"])
+            self.assertEqual(feedback["previous_validation_error"], "extra_forbidden at content")
+            self.assertIn("保留合法的父字段", feedback["format_instruction"])
+            self.assertNotIn("server_generated_key", messages[-1]["content"])
+            return result
+
+        with patch.object(SimulationProvider, "complete", simulate):
+            _, path = self.create()
+        state = self.client.get(path).json()
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[1][:-1], prompts[0])
+        self.assertEqual(state["status"], "awaiting_confirmation", state)
+        self.assertTrue(state["initial_draft"]["working_draft"]["content"]["modules"])
+
+    def test_initial_outline_repairs_json_and_filters_optional_routing_hints(self):
+        original = SimulationProvider.complete
+        for valid_hints in (True, False):
+            with self.subTest(valid_hints=valid_hints):
+                prompts = []
+                observed_refs = []
+
+                async def simulate(provider, request, messages):
+                    result = await original(provider, request, messages)
+                    if request.kind == "statement" and not observed_refs:
+                        session, _ = self.service.repo.load_state(request.session_id)
+                        observed_refs.extend(session.current_item().draft_refs)
+                    if request.kind != "initial_outline":
+                        return result
+                    prompts.append(messages)
+                    if len(prompts) == 1:
+                        return Completion(result.content[:-1] + ",}", result.usage)
+                    feedback = json.loads(messages[-1]["content"])
+                    self.assertIn("invalid_json at ", feedback["previous_validation_error"])
+                    self.assertIn("可选的 discussion_targets", feedback["format_instruction"])
+                    output = json.loads(result.content)
+                    output["discussion_targets"] = ["missing-id"]
+                    if valid_hints:
+                        output["discussion_targets"] += ["boundary", "boundary"]
+                    return Completion(json.dumps(output), result.usage)
+
+                with patch.object(SimulationProvider, "complete", simulate):
+                    _, path = self.create()
+                state = self.client.get(path).json()
+                self.assertEqual(state["status"], "awaiting_confirmation", state)
+                self.assertEqual(len(prompts), 2)
+                if valid_hints:
+                    self.assertEqual(observed_refs, ["boundary"])
+                else:
+                    self.assertIn("flow", observed_refs)
+                    self.assertNotIn("missing-id", observed_refs)
+
+    def test_complex_idea_publishes_validated_skeleton_before_specialist_enrichment(self):
+        original = SimulationProvider.complete
+        seen = []
+
+        async def inspect_stages(provider, request, messages):
+            if request.kind == "initial_outline":
+                self.assertEqual(request.initial_task.strategy, "staged")
+                self.assertEqual(request.initial_task.policy.output_token_budget, 6144)
+                self.assertIn("骨架阶段", messages[0]["content"])
+            if request.kind == "statement":
+                session, _ = self.service.repo.load_state(request.session_id)
+                self.assertTrue(session.initial_draft.quality_gate_result["can_publish"])
+                self.assertIsNone(session.current_draft)
+                self.assertTrue(request.working_review.from_staged_outline)
+                seen.append(request.role)
+            return await original(provider, request, messages)
+
+        with patch.object(SimulationProvider, "complete", inspect_stages):
+            _, path = self.create(IDEA + "历史业务场景与异常路径说明。" * 160)
+        self.assertTrue(seen)
+        state = self.client.get(path).json()
+        self.assertEqual(state["initial_draft"]["generation_strategy"], "staged")
+        self.assertIsNone(state["working_draft_checkpoint"])
+
+    def test_supplement_merges_typed_changes_and_keeps_validated_base_visible(self):
+        sid, path = self.create()
+        initial = self.client.get(path).json()
+        base = initial["initial_draft"]["working_draft"]
+        original = SimulationProvider.complete
+        attempts = []
+
+        async def update(provider, request, messages):
+            if request.kind != "initial_outline":
+                return await original(provider, request, messages)
+            self.assertEqual(request.initial_task.strategy, "incremental")
+            self.assertEqual(request.initial_task.base_draft.draft_id, base["draft_id"])
+            prompt = json.loads(messages[1]["content"])
+            self.assertIn("related_items", prompt["initial_task"]["base_draft"])
+            self.assertNotIn("content", prompt["initial_task"]["base_draft"])
+            state = self.service.view(sid)
+            self.assertIsNone(state["initial_draft"])
+            self.assertEqual(state["working_draft_checkpoint"]["input_version"], base["input_version"])
+            fresh, = request.initial_task.new_source_seqs
+            attempts.append(fresh)
+            change = dict(operation="add", section="scope_in", item_id="cancel-own",
+                          source_seqs=[fresh if len(attempts) == 2 else 9999],
+                          item=dict(id="cancel-own", text="员工可以取消自己的预约", status="proposed"))
+            return Completion(json.dumps(dict(
+                action="UPDATE_OUTLINE", base_draft_id=base["draft_id"],
+                text="新增取消本人预约", source_seqs=[fresh], changes=[change],
+                target_roles=["product"], discussion_focus="核对取消条件",
+            )))
+
+        with patch.object(SimulationProvider, "complete", update):
+            current = self.supplement(path, initial, "员工可以取消自己的预约")
+        self.assertEqual(len(attempts), 2)
+        published = current["initial_draft"]["working_draft"]
+        self.assertEqual(published["generation_strategy"], "incremental")
+        self.assertEqual(published["content"]["modules"], base["content"]["modules"])
+        self.assertEqual(published["content"]["constraints"], base["content"]["constraints"])
+        self.assertEqual(published["content"]["scope_in"][-1]["id"], "cancel-own")
+        self.assertIsNone(current["working_draft_checkpoint"])
+        session, _ = self.service.repo.load_state(sid)
+        self.assertEqual(session.initial_draft.parent_id, base["draft_id"])
+
+    def test_simulated_explicit_scope_addition_uses_incremental_flow(self):
+        _, path = self.create()
+        before = self.client.get(path).json()
+        after = self.supplement(path, before, "新增范围：员工可以取消自己的预约。")
+        self.assertEqual(after["initial_draft"]["generation_strategy"], "incremental")
+        content = after["initial_draft"]["working_draft"]["content"]
+        self.assertEqual(content["scope_in"][-1]["text"], "员工可以取消自己的预约")
 
     def test_single_host_job_publishes_linked_modules_and_warning_before_statements(self):
         original = SimulationProvider.complete
@@ -366,6 +503,47 @@ class HostWorkingDraftTests(unittest.TestCase):
         self.assertEqual([entry["status"] for entry in attempts], ["FAILED", "FAILED", "SUCCEEDED"])
         self.assertEqual([entry["prompt_tokens"] for entry in attempts[:2]], [11, 11])
         self.assertTrue(attempts[1]["diagnostic"].startswith("invalid_json"))
+
+    def test_truncated_initial_outline_retries_with_compact_feedback(self):
+        original = SimulationProvider.complete
+        for failures in (1, 2):
+            with self.subTest(failures=failures):
+                prompts = []
+                budgets = []
+
+                async def truncate(provider, request, messages):
+                    if request.kind == "initial_outline":
+                        prompts.append(messages)
+                        budgets.append(request.initial_task.policy.output_token_budget)
+                        if len(prompts) > 1:
+                            feedback = json.loads(messages[-1]["content"])
+                            self.assertEqual(feedback["previous_validation_error"], "output_truncated")
+                            self.assertIn("保留用户明确要求、硬约束", feedback["format_instruction"])
+                            self.assertEqual(messages[:-1], prompts[0])
+                        if len(prompts) <= failures:
+                            raise ProviderError("output_truncated", usage={"completion_tokens": budgets[-1]})
+                    return await original(provider, request, messages)
+
+                with patch.object(SimulationProvider, "complete", truncate):
+                    _, path = self.create()
+                    state = self.client.get(path).json()
+                    self.assertEqual(len(prompts), 2)
+                    if failures == 2:
+                        self.assertIsNone(state["initial_draft"])
+                        self.assertEqual(state["waiting_for"], "host_agenda")
+                        self.assertIn("output_truncated", [role.get("error_code") for role in state["participants"]])
+                        retry = self.client.post(f"{path}/actions", json={
+                            "type": "run_agents", "expected_state_version": state["state_version"],
+                        }, headers=headers())
+                        self.assertTrue(retry.json()["decision"]["ok"], retry.text)
+                    state = self.client.get(path).json()
+                    self.assertIsNotNone(state["initial_draft"])
+
+                self.assertEqual(budgets, [6144] + [8192] * failures)
+                metrics = self.client.get(f"{path}/draft-metrics").json()
+                attempts = [entry for entry in metrics["attempts"] if entry["task_kind"] == "initial_outline"]
+                self.assertEqual([entry["status"] for entry in attempts], ["FAILED"] * failures + ["SUCCEEDED"])
+                self.assertEqual([entry["completion_tokens"] for entry in attempts[:failures]], budgets[:failures])
 
     def test_invalid_graph_is_repaired_before_publishing(self):
         original = SimulationProvider.complete

@@ -56,6 +56,7 @@ class WorkingDraftReview(DraftModel):
     draft_id: Identifier
     revision: int
     product_name: str | None
+    from_staged_outline: bool = False
     goals: tuple[DraftEntry, ...]
     topic_refs: tuple[Identifier, ...]
     entries: tuple[DraftEntry, ...]
@@ -136,6 +137,7 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
     entries = tuple(entry(key) for key in index if key in requested)
     return WorkingDraftReview(
         draft_id=draft.draft_id, revision=draft.revision, product_name=draft.content.product_name, topic_refs=refs,
+        from_staged_outline=draft.generation_strategy == "staged",
         goals=tuple(entry(item.id) for item in draft.content.goals if item.id in index),
         constraints=tuple(DraftEntry(target_id=item.id, section="constraints", content=item.model_dump(mode="json"))
                           for item in draft.content.constraints),

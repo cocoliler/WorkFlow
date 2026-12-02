@@ -1,11 +1,13 @@
 from copy import deepcopy
 import unittest
+from types import SimpleNamespace
 
 from discussion_orchestration import DiscussionEngine, SessionStatus
 from spec_handoff import sign_off
 
 from backend.initial_drafts.clarification import ClarificationPolicy, classify_question
 from backend.initial_drafts.contracts import ClarificationQuestion, HardConstraint, WorkingDraft, working_draft_id, working_module_id
+from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, prepare_working_draft
 from backend.initial_drafts.policy import DraftPolicy
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, DraftTemplate, TemplateField
 from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate, SemanticFinding
@@ -108,6 +110,44 @@ class WorkingDraftPolicyTest(unittest.TestCase):
         rules = {item.rule_id for item in self.evaluate().findings}
         self.assertEqual(rules, {"evidence.invalid_reference", "evidence.not_in_draft"})
 
+    def test_generation_indexes_visible_item_sources_without_accepting_unknown_sources(self):
+        request = SimpleNamespace(
+            session_id="session", input_version=2, messages=(),
+            initial_task=InitialDraftTask(snapshot_ref="snapshot", template=DEFAULT_SOFTWARE_TEMPLATE,
+                                         policy=DraftPolicy(), evidence=self.context),
+        )
+        step = self.raw["content"]["business_flows"][0]["steps"][1]
+        step["source_seqs"] = [3]
+        output = InitialDraftOutput(action="CREATE_OUTLINE", text="初稿", source_seqs=(1, 2),
+                                    content=self.raw["content"])
+        draft, result = prepare_working_draft(request, output)
+        self.assertTrue(result.can_publish)
+        self.assertEqual(draft.source_seqs, (1, 2, 3))
+
+        step["source_seqs"] = [999]
+        invalid = InitialDraftOutput(action="CREATE_OUTLINE", text="初稿", source_seqs=(1, 2),
+                                     content=self.raw["content"])
+        draft, result = prepare_working_draft(request, invalid)
+        self.assertFalse(result.can_publish)
+        self.assertNotIn(999, draft.source_seqs)
+        self.assertIn("evidence.invalid_reference", {finding.rule_id for finding in result.findings})
+
+    def test_generation_preserves_unverified_constraints_as_assumptions(self):
+        request = SimpleNamespace(
+            session_id="session", input_version=2, messages=(),
+            initial_task=InitialDraftTask(snapshot_ref="snapshot", template=DEFAULT_SOFTWARE_TEMPLATE,
+                                         policy=DraftPolicy(), evidence=self.context),
+        )
+        content = self.raw["content"]
+        content["constraints"] = [dict(id="unsupported", text="必须采用模型推断的规则",
+                                      origin="user", source_seqs=[1])]
+        output = InitialDraftOutput(action="CREATE_OUTLINE", text="初稿", source_seqs=(1, 2), content=content)
+        draft, report = prepare_working_draft(request, output)
+        self.assertTrue(report.can_publish)
+        self.assertEqual(draft.content.constraints, self.context.required_constraints)
+        self.assertEqual(draft.content.assumptions[-1].status, "assumed")
+        self.assertIn("待核实约束", draft.content.assumptions[-1].text)
+
     def test_versions_and_hard_constraints_cannot_be_omitted_or_invented(self):
         self.raw["input_version"] = 3
         self.raw["draft_id"] = working_draft_id("session", 3, 1)
@@ -115,6 +155,33 @@ class WorkingDraftPolicyTest(unittest.TestCase):
         self.raw["content"]["constraints"].pop()
         self.assertEqual({item.rule_id for item in self.evaluate().findings},
                          {"draft.snapshot", "constraints.unverified", "constraints.missing"})
+
+    def test_incremental_update_and_delete_are_validated_as_a_complete_graph(self):
+        base = WorkingDraft.model_validate(self.raw)
+        task = InitialDraftTask(
+            snapshot_ref="snap-v3", template=DEFAULT_SOFTWARE_TEMPLATE, policy=DraftPolicy(),
+            strategy="incremental", base_draft=base, new_source_seqs=(3,),
+            evidence=EvidenceContext(session_id="session", input_version=3,
+                                     visible_source_seqs=(1, 2, 3), confirmed_source_seqs=(1, 3),
+                                     required_constraints=base.content.constraints),
+        )
+        request = SimpleNamespace(session_id="session", input_version=3, messages=(), initial_task=task)
+        changes = [
+            dict(operation="update", section="scope_in", item_id="IN-1", source_seqs=[3],
+                 item=item("IN-1", "查询、预约及取消")),
+            dict(operation="delete", section="suggestions", item_id="P-1", source_seqs=[3]),
+        ]
+        fields = dict(action="UPDATE_OUTLINE", base_draft_id=base.draft_id, text="更新", source_seqs=(3,))
+        draft, report = prepare_working_draft(request, InitialDraftOutput(**fields, changes=changes))
+        self.assertTrue(report.can_publish)
+        self.assertEqual(draft.content.scope_in[0].id, "IN-1")
+        self.assertEqual(draft.content.scope_in[0].text, "查询、预约及取消")
+        self.assertEqual(draft.content.suggestions, ())
+
+        changes.append(dict(operation="delete", section="modules", item_id=self.bookings, source_seqs=[3]))
+        _, report = prepare_working_draft(request, InitialDraftOutput(**fields, changes=changes))
+        self.assertFalse(report.can_publish)
+        self.assertIn("reference.unknown_id", {finding.rule_id for finding in report.findings})
 
     def test_template_can_require_additional_content(self):
         extension = TemplateField(id="support_window", kind="text", title="支持窗口", description="明确支持工作时段。",

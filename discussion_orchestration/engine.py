@@ -216,6 +216,10 @@ class DiscussionEngine:
             problem = citation_problem(session, working.source_seqs, None)
             if problem:
                 return self._reject(session, problem[0], problem[1])
+            if working.parent_id is not None and (
+                not session.previous_outlines or session.previous_outlines[-1].draft_id != working.parent_id
+            ):
+                return self._reject(session, ReasonCode.INVALID_AGENDA, "增量草稿未基于当前会话的上一版工作草稿")
 
         # The artifact has a single copy in the session snapshot.
         session.agenda = replace(agenda, working_draft=None) if working else agenda

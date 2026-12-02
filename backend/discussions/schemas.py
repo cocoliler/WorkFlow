@@ -259,6 +259,7 @@ class InitialDraftView(_Strict):
     quality_gate_result: dict[str, Any] | None = None
     discussion_seq: int | None = None
     working_changes: dict[str, Any] | None = None
+    generation_strategy: Literal["single", "staged", "incremental"] = "single"
     professional_reviewed: bool = False
     formal_review: Literal["pending", "pass", "revise", "needs_input"] | None = None
 
@@ -326,6 +327,25 @@ class DraftMetricsView(_Strict):
     cost_usage: dict[str, Any] = Field(default_factory=dict)
 
 
+class WorkingDraftCheckpoint(_Strict):
+    input_version: int
+    product_name: str
+    modules: list[str]
+
+
+class AdaptiveDraftProgress(_Strict):
+    status: Literal["running", "paused", "blocked", "complete"]
+    strategy: Literal["single", "continued", "staged", "incremental"]
+    calls: int
+    recoveries: int
+    usage: dict[str, int]
+    active_unit: str | None = None
+    error: str | None = None
+    completed: list[str]
+    total: int
+    elapsed_ms: int
+
+
 class SessionView(_Strict):
     export_url: str | None = None
     id: str
@@ -350,6 +370,8 @@ class SessionView(_Strict):
     usage: SessionUsage = Field(default_factory=SessionUsage)
     active_draft: DraftDetail | None = None
     initial_draft: InitialDraftView | None = None
+    working_draft_checkpoint: WorkingDraftCheckpoint | None = None
+    adaptive_draft: AdaptiveDraftProgress | None = None
     has_working_draft_history: bool = False
     scorecard: ScorecardView | None = None
     drafts: list[DraftHistoryItem] = Field(default_factory=list)

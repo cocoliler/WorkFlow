@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 from graphlib import CycleError, TopologicalSorter
+from itertools import chain
 from typing import Literal
 
 from pydantic import Field, ValidationError, computed_field, model_validator
@@ -92,12 +93,11 @@ def _pointer(*parts) -> str:
     return "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in parts)
 
 
-def _evidence_nodes(draft: WorkingDraft):
-    yield (), draft
-    if draft.content.positioning:
-        yield ("content", "positioning"), draft.content.positioning
+def content_evidence_nodes(content):
+    if content.positioning:
+        yield ("content", "positioning"), content.positioning
     for name in CORE_FIELD_KINDS:
-        values = getattr(draft.content, name)
+        values = getattr(content, name)
         if not isinstance(values, tuple):
             continue
         for index, item in enumerate(values):
@@ -163,7 +163,7 @@ class InitialDraftQualityGate:
         visible = set(context.visible_source_seqs)
         confirmed = set(context.confirmed_source_seqs)
         envelope_sources = set(draft.source_seqs)
-        for path, item in _evidence_nodes(draft):
+        for path, item in chain((((), draft),), content_evidence_nodes(content)):
             sources = set(item.source_seqs)
             if not sources <= visible:
                 add("evidence.invalid_reference", _pointer(*path, "source_seqs"), "引用了当前快照不可见的消息。",

@@ -268,6 +268,72 @@ class DiscussionRepository:
             raise NotFound(session_id)
         return self._meta_from_row(row)
 
+    def read_adaptive_draft(self, session_id, task_id, snapshot_key) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state FROM adaptive_drafts WHERE session_id=? AND task_id=? AND snapshot_key=?",
+                (session_id, task_id, snapshot_key),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def adaptive_session_reservations(self, session_id) -> int:
+        with self.connect() as conn:
+            return self._session_token_charge(conn, session_id)
+
+    @staticmethod
+    def _session_token_charge(conn, session_id) -> int:
+        return conn.execute(
+            "SELECT COALESCE((SELECT SUM(json_extract(state, '$.charged_tokens'))"
+            " FROM adaptive_drafts WHERE session_id=?),0) +"
+            " COALESCE((SELECT charged_tokens FROM discussion_role_token_budget WHERE session_id=?),0)",
+            (session_id, session_id),
+        ).fetchone()[0]
+
+    def reserve_role_tokens(self, session_id, owner, tokens, limit) -> bool:
+        with self._write() as conn:
+            self._check_lease(conn, session_id, owner)
+            if self._session_token_charge(conn, session_id) + tokens > limit:
+                return False
+            conn.execute(
+                "INSERT INTO discussion_role_token_budget VALUES (?,?) ON CONFLICT(session_id)"
+                " DO UPDATE SET charged_tokens=charged_tokens+excluded.charged_tokens", (session_id, tokens),
+            )
+            return True
+
+    def settle_role_tokens(self, session_id, owner, reserved, used) -> None:
+        with self._write() as conn:
+            self._check_lease(conn, session_id, owner)
+            conn.execute("UPDATE discussion_role_token_budget SET charged_tokens=charged_tokens-?+? WHERE session_id=?",
+                         (reserved, used, session_id))
+
+    def write_adaptive_draft(self, session_id, task_id, input_version, snapshot_key, owner, state) -> None:
+        with self._write() as conn:
+            self._check_lease(conn, session_id, owner)
+            if not conn.execute(
+                "SELECT 1 FROM discussion_sessions WHERE id=? AND input_version=? AND deleted_at IS NULL AND status='clarifying'",
+                (session_id, input_version),
+            ).fetchone():
+                raise LeaseLost(session_id)
+            conn.execute(
+                "INSERT INTO adaptive_drafts VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(session_id,task_id,snapshot_key) DO UPDATE SET"
+                " state=excluded.state, changed_at=excluded.changed_at",
+                (session_id, task_id, input_version, snapshot_key, json.dumps(state, ensure_ascii=False), utcnow()),
+            )
+
+    def adaptive_draft_progress(self, session_id, input_version) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state FROM adaptive_drafts WHERE session_id=? AND input_version=? ORDER BY changed_at DESC LIMIT 1",
+                (session_id, input_version),
+            ).fetchone()
+        if not row:
+            return None
+        state = json.loads(row[0])
+        return {**{key: state[key] for key in ("status", "strategy", "calls", "recoveries", "usage", "active_unit", "error")},
+                "completed": list(state["units"]), "total": len(state.get("plan", ())),
+                "elapsed_ms": state.get("elapsed_ms", 0)}
+
     def activity_marker(self, session_id: str) -> tuple[Any, ...]:
         with self.connect() as conn:
             row = conn.execute(
@@ -275,7 +341,8 @@ class DiscussionRepository:
                 " (SELECT MAX(id) FROM role_attempts WHERE session_id = s.id),"
                 " (SELECT MAX(started_at) FROM role_attempts WHERE session_id = s.id),"
                 " (SELECT MAX(finished_at) FROM role_attempts WHERE session_id = s.id),"
-                " (SELECT COUNT(finished_at) FROM role_attempts WHERE session_id = s.id)"
+                " (SELECT COUNT(finished_at) FROM role_attempts WHERE session_id = s.id),"
+                " (SELECT MAX(changed_at) FROM adaptive_drafts WHERE session_id = s.id)"
                 " FROM discussion_sessions s WHERE id = ? AND deleted_at IS NULL",
                 (session_id,),
             ).fetchone()

@@ -12,6 +12,7 @@ Identifier = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.
 Positive = Annotated[StrictInt, Field(gt=0)]
 Sources = tuple[Positive, ...]
 ContentStatus = Literal["confirmed", "proposed", "assumed", "open"]
+OutlineStrategy = Literal["single", "staged", "incremental"]
 QuestionCategory = Literal["blocking", "important", "deferred"]
 
 
@@ -130,6 +131,7 @@ class WorkingDraft(Evidence):
     revision: Positive
     schema_version: Literal[2] = 2
     lifecycle: Literal["working"] = "working"
+    generation_strategy: OutlineStrategy = "single"
     snapshot_ref: Text | None = None
     template_ref: VersionRef
     policy_ref: VersionRef

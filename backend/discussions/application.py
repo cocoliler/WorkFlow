@@ -176,6 +176,7 @@ class DiscussionService:
                 "policy_ref": f"{working.policy_ref.id}@{working.policy_ref.version}",
                 "content": outline_preview(working.content), "source_seqs": list(working.source_seqs),
                 "working_draft": working.model_dump(mode="json"),
+                "generation_strategy": working.generation_strategy,
                 "quality_gate_result": draft.quality_gate_result,
                 "discussion_seq": draft.publication_seq,
                 "working_changes": draft.working_changes,
@@ -921,6 +922,11 @@ class DiscussionService:
             signed_drafts.add(signed_draft)
         draft = getattr(session, "current_draft", None)
         initial_draft = getattr(session, "initial_draft", None)
+        previous_outlines = getattr(session, "previous_outlines", ())
+        checkpoint = next((item for item in reversed(previous_outlines)
+                           if item.working_schema_version == 2 and (item.quality_gate_result or {}).get("can_publish")),
+                          None) if not initial_draft else None
+        preview = checkpoint.content["content"] if checkpoint else None
         participants = self._participants(session, attempts)
         directed_tasks = directed.views(session, attempts)
         return {
@@ -948,7 +954,13 @@ class DiscussionService:
             "agent_mode": self.agent_mode,
             "active_draft": self._draft_view(session, draft) if draft else None,
             "initial_draft": self._outline_view(initial_draft, session) if initial_draft else None,
-            "has_working_draft_history": bool(getattr(session, "previous_outlines", ())),
+            "adaptive_draft": self.repo.adaptive_draft_progress(session.session_id, session.input_version),
+            "working_draft_checkpoint": {
+                "input_version": checkpoint.input_version,
+                "product_name": preview["product_name"],
+                "modules": [item["name"] for item in preview["modules"]],
+            } if checkpoint else None,
+            "has_working_draft_history": bool(previous_outlines),
             "scorecard": self._scorecard_view(session),
             # §6 要求返回"草稿、评审"：历史以版本摘要呈现，正文在 active_draft
             "drafts": [

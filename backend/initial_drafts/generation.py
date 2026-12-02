@@ -2,14 +2,18 @@
 
 from datetime import datetime, timezone
 import re
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
-from .contracts import ClarificationQuestion, DraftModel, HardConstraint, Identifier, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
+from .contracts import Assumption, ClarificationQuestion, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
 from .policy import DraftPolicy
 from .template import DraftTemplate
-from .validation import EvidenceContext, InitialDraftQualityGate
+from .validation import EvidenceContext, InitialDraftQualityGate, content_evidence_nodes
+
+
+ChangeSection = Literal["positioning", "goals", "actors", "scenarios", "modules", "business_flows", "scope_in",
+                        "scope_out", "boundaries", "external_dependencies", "suggestions", "assumptions", "risks"]
 
 
 class InitialDraftTask(DraftModel):
@@ -20,6 +24,24 @@ class InitialDraftTask(DraftModel):
     asked_ids: tuple[Identifier, ...] = ()
     previous_questions: tuple[ClarificationQuestion, ...] = ()
     clarification_seq: int = 0
+    strategy: OutlineStrategy = "single"
+    base_draft: WorkingDraft | None = None
+    new_source_seqs: Sources = ()
+
+    @model_validator(mode="after")
+    def check_base(self):
+        if self.base_draft is None:
+            if self.strategy == "incremental" or self.new_source_seqs:
+                raise ValueError("incremental draft generation requires a base draft")
+            return self
+        base = self.base_draft
+        if (self.strategy != "incremental" or base.session_id != self.evidence.session_id
+                or base.input_version >= self.evidence.input_version
+                or not set(base.source_seqs) <= set(self.evidence.visible_source_seqs)
+                or set(base.source_seqs) & set(self.new_source_seqs)
+                or not self.new_source_seqs or not set(self.new_source_seqs) <= set(self.evidence.confirmed_source_seqs)):
+            raise ValueError("incremental base or user evidence does not match the task")
+        return self
 
 
 class ClarificationResolution(DraftModel):
@@ -28,13 +50,23 @@ class ClarificationResolution(DraftModel):
     source_seqs: Sources
 
 
+class InitialDraftChange(DraftModel):
+    operation: Literal["add", "update", "delete"]
+    section: ChangeSection
+    item_id: Identifier
+    source_seqs: Sources = Field(min_length=1)
+    item: dict[str, Any] | None = None
+
+
 class InitialDraftOutput(DraftModel):
-    action: Literal["ASK_USER", "CREATE_OUTLINE"]
+    action: Literal["ASK_USER", "CREATE_OUTLINE", "UPDATE_OUTLINE"]
     text: Text
     plain_summary: Text | None = None
     source_seqs: Sources
     questions: tuple[ClarificationQuestion, ...] = ()
     content: WorkingDraftContent | None = None
+    base_draft_id: Identifier | None = None
+    changes: tuple[InitialDraftChange, ...] = Field(default=(), max_length=24)
     target_roles: tuple[Identifier, ...] = ()
     discussion_focus: Text | None = None
     discussion_targets: tuple[Identifier, ...] = Field(default=(), max_length=12)
@@ -54,23 +86,93 @@ def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:
     )
 
 
+def initial_strategy(user_texts, base_draft=None) -> OutlineStrategy:
+    if base_draft is not None:
+        return "incremental"
+    return "staged" if sum(map(len, user_texts)) >= 2000 else "single"
+
+
+def merge_initial_changes(task: InitialDraftTask, output: InitialDraftOutput) -> WorkingDraftContent:
+    if output.action != "UPDATE_OUTLINE":
+        return output.content
+    base = task.base_draft
+    if not base or output.base_draft_id != base.draft_id or output.content is not None:
+        raise ValueError("UPDATE_OUTLINE must reference the assigned base_draft_id and omit content")
+    content = base.content.model_dump(mode="json")
+    fresh_sources = set(task.new_source_seqs)
+    visible_sources = set(task.evidence.visible_source_seqs)
+    touched = set()
+    for change in output.changes:
+        if change.item_id in touched:
+            raise ValueError("UPDATE_OUTLINE item IDs must be unique")
+        touched.add(change.item_id)
+        refs = set(change.source_seqs)
+        if not refs <= visible_sources or not refs & fresh_sources:
+            raise ValueError("UPDATE_OUTLINE changes require visible sources including new user evidence")
+        scalar = change.section == "positioning"
+        section = content[change.section]
+        items = ([section] if section else []) if scalar else section
+        index = next((i for i, item in enumerate(items) if item["id"] == change.item_id), None)
+        if (change.operation == "add" and (index is not None or (scalar and items))
+                or change.operation != "add" and index is None):
+            raise ValueError("UPDATE_OUTLINE operation does not match the referenced item and section")
+        if change.operation == "delete":
+            if change.item is not None:
+                raise ValueError("UPDATE_OUTLINE delete must omit item")
+            items.pop(index)
+        else:
+            item = change.item
+            if not item or item.get("id") != change.item_id:
+                raise ValueError("UPDATE_OUTLINE item.id must match item_id")
+            old_refs = items[index].get("source_seqs", ()) if index is not None else ()
+            item = {**item, "source_seqs": list(dict.fromkeys((*old_refs, *change.source_seqs)))}
+            if index is None:
+                items.append(item)
+            else:
+                items[index] = item
+        content[change.section] = next(iter(items), None) if scalar else items
+    return WorkingDraftContent.model_validate(content)
+
+
 def prepare_working_draft(request, output: InitialDraftOutput):
     task = request.initial_task
     context = task.evidence
+    content = merge_initial_changes(task, output)
     # A model may also extract an unlabelled user constraint. Only a verbatim
     # quotation from the stated user evidence can enter the trusted input set.
     trusted = {item.id: item for item in context.required_constraints}
     user_texts = {message.seq: message.text for message in request.messages if message.role == "user"}
-    for constraint in output.content.constraints:
+    for constraint in content.constraints:
         if (constraint.id not in trusted and constraint.origin == "user"
                 and all(constraint.text in user_texts.get(seq, "") for seq in constraint.source_seqs)):
             trusted[constraint.id] = constraint
+    assumptions = list(content.assumptions)
+    used_ids = {item.id for _, item in content_evidence_nodes(content) if hasattr(item, "id")}
+    next_id = 1
+    for item in content.constraints:
+        if item.id in trusted:
+            continue
+        while f"unverified-constraint-{next_id}" in used_ids:
+            next_id += 1
+        identifier = f"unverified-constraint-{next_id}"
+        next_id += 1
+        assumptions.append(Assumption(id=identifier, text=f"待核实约束：{item.text}", source_seqs=item.source_seqs))
+    content = content.model_copy(update={"constraints": tuple(trusted.values()), "assumptions": tuple(assumptions)})
     context = EvidenceContext.model_validate({**context.model_dump(), "required_constraints": tuple(trusted.values())})
+    # Index visible item citations without granting trust to any new evidence.
+    sources = dict.fromkeys(output.source_seqs)
+    visible = set(context.visible_source_seqs)
+    if output.action == "UPDATE_OUTLINE":
+        sources.update(dict.fromkeys(task.base_draft.source_seqs))
+        sources.update(dict.fromkeys(seq for change in output.changes for seq in change.source_seqs))
+    sources.update(dict.fromkeys(seq for _, item in content_evidence_nodes(content)
+                                 for seq in item.source_seqs if seq in visible))
     draft = WorkingDraft(
         session_id=request.session_id, draft_id=working_draft_id(request.session_id, request.input_version, 1),
         input_version=request.input_version, revision=1, created_at=datetime.now(timezone.utc),
         snapshot_ref=task.snapshot_ref, template_ref=task.template.ref, policy_ref=task.policy.ref,
-        source_seqs=output.source_seqs, content=output.content,
+        source_seqs=tuple(sources), content=content,
+        generation_strategy=(task.strategy if output.action == "UPDATE_OUTLINE" or task.strategy != "incremental" else "single"),
     )
     result = InitialDraftQualityGate().evaluate(draft, context, template=task.template, policy=task.policy,
                                                 asked_ids=task.asked_ids)

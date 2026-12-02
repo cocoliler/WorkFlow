@@ -96,6 +96,8 @@ export function workingDraftStatus(session: Session) {
   if (session.waiting_for === 'user_input') return '等待用户补充';
   if (!draft && session.waiting_for === 'host_agenda') {
     const host = session.participants.find((participant) => participant.role === 'host');
+    if (session.adaptive_draft?.status === 'blocked') return '已达生成预算';
+    if (session.adaptive_draft?.status === 'paused') return '生成暂停';
     if (host?.status === 'failed') return '生成失败';
     if (host?.status === 'running') return '正在生成';
     return session.agent_mode === 'off' ? '等待主持人' : '等待生成';

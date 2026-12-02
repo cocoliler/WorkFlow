@@ -7,12 +7,12 @@ from functools import lru_cache
 from typing import Annotated, Any, Literal, get_args
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationInfo, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 
 from .prompt_builder import PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, stable_system
 
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, prepare_working_draft
-from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, agenda_refs
+from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
 from spec_handoff.draft import DraftSpec
 from spec_handoff.validation import build_report
 
@@ -582,18 +582,43 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         instructions = [
             "你是主持人。一次完成初始框架与专业讨论安排。只输出符合下方 Schema 的 JSON。",
             "遇到无法确定项目目标、定位或硬性约束的歧义，选择 ASK_USER，填写 blocking 问题、理由、所涉范围、依据和可选答案。"
+            "ASK_USER 省略 content、target_roles 和 discussion_targets。"
             "沿用尚未解决问题的 ID，不得将一般未知事项当成阻断。由服务端按预算筛选提问。",
             "previous_questions 中已经解决的阻断问题，需要在 resolved_questions 逐项给出原因和 clarification_seq 之后的用户依据。"
             "若仍有旧问题没有依据，继续选择 ASK_USER。",
             "其余情况选 CREATE_OUTLINE，填写 content、source_seqs、discussion_focus 和需要参加的 target_roles。"
+            "content 采用 WorkingDraftContent，直接填写 product_name、goals、actors、modules、business_flows 等已定义字段。"
+            "不嵌套额外的 content 或完整草稿信封，不写 draft_id、schema_version、requirements 或 acceptance_criteria。"
             "plain_summary 用自然语句说明已完成的框架、最重要的模块或业务流程，以及接下来交谁核对什么。"
-            "discussion_targets 选出与议题相关的草稿条目 ID，优先定位关键模块、流程、边界、风险和待确认事项。"
+            "discussion_targets 可省略。若填写，只复制本次 content 中实际存在的条目 ID，优先定位关键模块、流程、边界、风险和待确认事项。"
             "important/deferred 问题写入 content.open_questions。为模块与角色指定唯一稳定 ID，流程逐步引用实际 ID。",
             "原样复制 evidence.required_constraints。引用用户原话时写入当前可见消息序号。"
-            "用 status 区分已确认事实、建议、假设和待确认内容。工作草稿与最终规格的身份和状态由服务器设置。",
-            "填写 template.fields 定义的所有必填内容。草稿级 source_seqs 覆盖逐项引用。text 写自然的全局摘要和下一步讨论重点。",
+            "硬约束只写可核对的已知规则或用户原话。推断出的限制放进 assumptions 或 boundaries 待确认。"
+            "仅有明确的用户确认依据时使用 confirmed，并给出对应 source_seqs。推断的场景、模块和步骤按实际情况标为建议、假设或待确认。"
+            "affected_modules 仅填写本次 content.modules 中的实际 ID。工作草稿身份与版本由服务端生成。",
+            "覆盖 template.fields 的必填内容。每个条目简洁表达一个要点，优先保留硬约束、核心流程、风险与依据。"
+            "text 概述整体设计与下一步，避免复述全部结构化条目。",
             "同时遵循 _task_constraints.initial_requirements。",
         ]
+        if request.initial_task.strategy == "staged":
+            instructions.append(
+                "这是复杂项目的骨架阶段。必填视图只保留主路径所需条目，提供明确的角色、模块和流程引用。"
+                "异常细节、风险处置和可观察验收建议交由后续专业审查，discussion_focus 写清待审查的重点。"
+            )
+        if request.initial_task.base_draft:
+            instructions.append(
+                "优先返回 UPDATE_OUTLINE 和 base_draft_id，通过 changes 补充上一版草稿。"
+                "每项提供 operation、section、item_id、source_seqs，至少引用一个 new_source_seqs。"
+                "add/update 的 item 使用对应内容字段的对象格式，id 与 item_id 相同；delete 省略 item。"
+                "不受补充影响的条目交由服务端沿用，UPDATE_OUTLINE 省略 content。"
+                "若新输入只说需要升级或完善，未说明具体改动，使用 ASK_USER 询问范围。"
+                "仅在变更无法用条目表达（如重命名产品）时才使用 CREATE_OUTLINE 返回完整初稿。"
+            )
+    if request.kind == "statement" and request.working_review and request.working_review.from_staged_outline:
+        instructions.append(
+            "已校验骨架进入专业补充阶段。围绕分配条目补充分工内的异常路径、风险或可观察验收建议；"
+            "通过已有 draft_suggestions 提交可落稿的修改，说明依据，并保留用户硬约束。"
+        )
     if not request.directed and request.kind in {"statement", "challenge", "response", "stance", "scoring", "integration", "draft"}:
         instructions.append(
             "若存在 working_review，它是当前工作草稿的选定条目。围绕当前议题报告新增发现或改动，沿用条目 ID，"
@@ -1027,7 +1052,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                 raise RoleRuleError("initial_outline clarification resolution needs new user evidence for an existing question")
         unresolved = previous_ids - set(resolved_ids)
         if output.action == "ASK_USER":
-            if output.content is not None or output.target_roles or output.discussion_targets:
+            if (output.content is not None or output.target_roles or output.discussion_targets
+                    or output.changes or output.base_draft_id):
                 raise RoleRuleError("initial_outline ASK_USER must omit content, target_roles and discussion_targets")
             if not output.questions or any(question.category != "blocking" for question in output.questions):
                 raise RoleRuleError("initial_outline ASK_USER needs at least one questions entry; all categories must be blocking")
@@ -1049,17 +1075,28 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                 raise RoleRuleError("initial_outline unresolved blocking questions must have new user evidence")
             if output.questions:
                 raise RoleRuleError("initial_outline CREATE_OUTLINE must omit questions; record non-blocking unknowns in content/open_questions")
-            missing = [field for field in ("content", "target_roles", "discussion_focus") if not getattr(output, field)]
+            if output.action == "CREATE_OUTLINE" and (output.changes or output.base_draft_id):
+                raise RoleRuleError("initial_outline CREATE_OUTLINE must omit base_draft_id and changes")
+            required = ("content", "target_roles", "discussion_focus") if output.action == "CREATE_OUTLINE" else (
+                "base_draft_id", "changes", "target_roles", "discussion_focus"
+            )
+            missing = [field for field in required if not getattr(output, field)]
             if missing:
-                raise RoleRuleError("initial_outline CREATE_OUTLINE missing required fields: " + ", ".join(missing))
+                raise RoleRuleError(f"initial_outline {output.action} missing required fields: " + ", ".join(missing))
             unique(list(output.target_roles), "target_roles")
             if set(output.target_roles) - set(request.allowed_roles):
                 raise RoleRuleError("initial_outline target_roles outside allowed_roles")
             try:
-                agenda_refs(output.content, output.discussion_targets)
+                working, report = prepare_working_draft(request, output)
+                targets = target_index(working.content)
+            except ValidationError:
+                raise
             except ValueError as exc:
                 raise RoleRuleError(str(exc)) from exc
-            _, report = prepare_working_draft(request, output)
+            # Optional routing hints may be cleaned up. The draft and its embedded references still pass the full gate.
+            output = output.model_copy(update={"discussion_targets": tuple(
+                key for key in dict.fromkeys(output.discussion_targets) if key in targets
+            )})
             if not report.can_publish:
                 blocking = [f"{finding.rule_id} at {finding.path}" for finding in report.findings if finding.blocks_publication]
                 raise RoleRuleError("initial_outline quality gate: " + "; ".join(blocking[:5]))

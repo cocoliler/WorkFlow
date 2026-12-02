@@ -2,9 +2,10 @@
 
 from functools import lru_cache
 import json
+import re
 
 
-PROMPT_VERSION = "role-prompt/v6"
+PROMPT_VERSION = "role-prompt/v9"
 SCHEMA_VERSION = "role-output/v2"
 
 
@@ -47,6 +48,28 @@ def _ordered_object(data, first=(), nested=None):
                           for key in keys) + "}"
 
 
+def _draft_context(base, new_text):
+    content = base["content"]
+    new_text = new_text.casefold()
+    focus = set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]{2}", new_text))
+    entries = [
+        (section, item) for section, value in content.items()
+        for item in (value if isinstance(value, list) else [value]) if isinstance(item, dict) and "id" in item
+    ]
+    def score(entry):
+        _, item = entry
+        text = item.get("text", "")
+        return (item["id"].casefold() in new_text, sum(word in text.casefold() for word in focus))
+
+    return {
+        "draft_id": base["draft_id"], "product_name": content["product_name"],
+        "index": [{"section": section, "id": item["id"], "hint": item.get("text", "")[:80]}
+                  for section, item in entries],
+        "related_items": [{"section": section, "item": item}
+                          for section, item in sorted(entries, key=score, reverse=True)[:8]],
+    }
+
+
 def encode_task(request):
     data = request.model_dump(mode="json", exclude_none=True)
     data["allowed_roles"] = sorted(data["allowed_roles"])
@@ -56,6 +79,15 @@ def encode_task(request):
         task = request.initial_task
         constraints["initial_requirements"] = task.policy.plan(template=task.template).requirements
         initial = data["initial_task"]
+        if base := initial.get("base_draft"):
+            new_seqs = set(task.new_source_seqs)
+            new_text = "\n".join(message.text for message in request.messages if message.seq in new_seqs)
+            initial["base_draft"] = _draft_context(base, new_text)
+            data["user_input"] = new_text
+            for message in data["messages"]:
+                if message["seq"] not in new_seqs:
+                    message["text"] = message["text"][:240]
+                    message.pop("analysis", None)
         nested["initial_task"] = _ordered_object(initial, ("template", "policy", "evidence"), {
             "evidence": _ordered_object(initial["evidence"], ("required_constraints",)),
         })
@@ -71,12 +103,29 @@ def encode_task(request):
                                   "initial_task", "working_review"), nested)
 
 
-def retry_messages(messages, diagnostic):
+def retry_messages(messages, diagnostic, *, simple_outline=False):
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
-    if diagnostic.startswith("invalid_json at "):
+    if diagnostic == "output_truncated" and simple_outline:
+        feedback["format_instruction"] = (
+            "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
+            "优先保留用户明确要求、硬约束、核心模块、主流程和来源引用。"
+            "省略重复摘要、可选的 discussion_targets 和缺少依据的扩展内容，确保写完对象的闭合符号。"
+        )
+    elif diagnostic.startswith("invalid_json at "):
         feedback["format_instruction"] = (
             "重新生成一个完整的 JSON 对象。正文全部放进字符串字段，转义字符串内的双引号、反斜杠和换行。"
             "对象外不写 Markdown 代码围栏或说明，不使用尾随逗号。"
+        )
+        if simple_outline:
+            feedback["format_instruction"] += (
+                "用简短的自然中文填写初稿，省略重复摘要与可选的 discussion_targets，"
+                "保留必填内容、用户约束、主要流程及必要的来源引用。"
+            )
+    elif diagnostic.startswith("extra_forbidden at "):
+        feedback["format_instruction"] = (
+            "诊断中的路径指向包含非法键的对象。按当前任务 JSON Schema 核对该对象及其子对象，"
+            "删除未声明的键，将有依据的有效内容放入契约允许的字段。保留合法的父字段与必填字段，"
+            "并返回完整 JSON 对象。不要把未知字段移到另一层。"
         )
     return [*messages, {"role": "user", "content": _encode(feedback)}]

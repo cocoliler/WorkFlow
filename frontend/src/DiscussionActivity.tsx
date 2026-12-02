@@ -6,6 +6,21 @@ import type { DiscussionEvent, DisplayMode } from './discussionTimeline';
 const attentionStates = new Set(['failed', 'timed_out', 'abandoned']);
 const activeStates = new Set(['running', 'queued', 'pending']);
 
+const draftUnits: Record<string, string> = {
+  whole: '初稿', plan: '内容规划', foundation: '目标与核心模块', flows: '业务流程与场景',
+  scope: '范围与边界', verification: '风险与待确认事项', summary: '主持人概览',
+  product_name: '产品名称', positioning: '定位', goals: '目标', actors: '用户角色', modules: '核心模块',
+  business_flows: '业务流程', scenarios: '场景', scope_in: '纳入范围', scope_out: '暂缓范围',
+  boundaries: '系统边界', external_dependencies: '外部依赖', constraints: '约束',
+  suggestions: '建议', assumptions: '假设', risks: '风险', open_questions: '待确认问题', custom_sections: '扩展章节',
+};
+
+function draftUnitLabel(unit: string) {
+  const [field, part] = unit.split('@', 2);
+  const title = draftUnits[field] ?? field;
+  return part === 'index' ? `${title}规划` : part ? `${title} · 第 ${part} 部分` : title;
+}
+
 function ToolCallRow({ event, labels, result, locate }: {
   event: Extract<DiscussionEvent, { type: 'ToolCall' }>;
   labels: { status: Record<string, string>; task: Record<string, string> };
@@ -59,6 +74,7 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
       task.execution_status === 'RUNNING').map(task => task.target_role),
   ]).size;
   const failures = current.filter((person) => attentionStates.has(person.status)).length;
+  const draft = session.adaptive_draft;
   const status = [
     session.status === 'awaiting_confirmation' ? '等待确认' : session.status === 'clarifying' && session.waiting_for === 'user_input' ? '等待补充' : '',
     running > 0 ? `${running} 个 Agent 执行中` : '', failures > 0 ? `${failures} 个 Agent 执行异常` : '',
@@ -98,6 +114,16 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
         <span className="activity-status" role="status">{status}</span>
         {session.agent_mode === 'simulation' && <span className="activity-mode">模拟模式</span>}
       </summary>
+      {draft && <div className="activity-draft">
+        <p>主持人初稿 · {draft.total ? `已完成 ${draft.completed.length}/${draft.total}` : (draft.status === 'complete' ? '已完成' : '整稿生成')}
+          {draft.active_unit && ` · ${draftUnitLabel(draft.active_unit)}`}
+          {draft.status === 'running' && draft.recoveries > 0 && ' · 正在自动恢复'}</p>
+        <p>{draft.calls} 次调用 · {draft.recoveries} 次恢复 · {(draft.elapsed_ms / 1000).toFixed(1)} 秒
+          {Object.keys(draft.usage).length > 0 && ' · 已报告用量'}
+          {['prompt_tokens', 'completion_tokens', 'reasoning_tokens'].map((key, index) =>
+            draft.usage[key] !== undefined ? ` · ${['输入', '输出', '推理'][index]} ${draft.usage[key]?.toLocaleString()} token` : '')}</p>
+        {!!draft.completed.length && <ul>{draft.completed.map(unit => <li key={unit}>{draftUnitLabel(unit)}</li>)}</ul>}
+      </div>}
     {!!roles.length && <ul className="activity-roles">{roles.map((person) => <li key={person.role}>
       <button type="button" onClick={() => openRole(person.role)}>
         <span>{labels.role[person.role] ?? person.role}</span>
