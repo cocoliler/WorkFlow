@@ -218,6 +218,45 @@ def test_consistency_failure_recomputes_only_offending_chapter(draft_setup):
     assert model.count["foundation"] == 1
 
 
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+def test_resume_after_repeated_consistency_failure_repairs_only_bad_unit(draft_setup, legacy_checkpoint):
+    service, job, owner, generation, database = draft_setup(long=True)
+    request = job.request
+    bad_section = {}
+
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit == "flows":
+            seed["content"]["business_flows"][0]["steps"][0]["actor_id"] = "nonexistent"
+            bad_section.update({field: seed["content"][field] for field in adaptive.GROUPS[unit]})
+            return Completion(json.dumps(bad_section))
+
+    broken = DraftModel(request, faults)
+    with pytest.raises(ProviderError, match="draft_consistency"):
+        run(broken, service, request, owner)
+    assert broken.count["flows"] == 2
+    assert service._load(request.session_id)[0].initial_draft is None
+    assert "flows" not in progress(service, request)["completed"]
+    if legacy_checkpoint:
+        # 上一版在丢弃错误章节之前暂停，数据库里仍把它记作已完成。
+        with service.repo.connect() as conn:
+            row = conn.execute("SELECT snapshot_key FROM adaptive_drafts WHERE session_id=?",
+                               (request.session_id,)).fetchone()
+        key = row["snapshot_key"]
+        state = service.repo.read_adaptive_draft(request.session_id, request.logical_task_id, key)
+        state["units"]["flows"] = bad_section
+        state["repairs"]["flows"] = "final/business_flows"
+        service.repo.write_adaptive_draft(request.session_id, request.logical_task_id, request.input_version,
+                                          key, owner, state)
+
+    service.repo.release_run(request.session_id, owner, generation, finished=False)
+    restarted = build_service(database)
+    assert restarted.repo.claim_run(request.session_id, "real", "next", 120) == generation
+    healthy = DraftModel(request)
+    output = run(healthy, restarted, request, "next")
+    assert validate_output(request, output.content).action == "CREATE_OUTLINE"
+    assert healthy.count == {"flows": 1, "summary": 1}
+
+
 def test_budget_exhaustion_preserves_completed_units_and_blocks_review(draft_setup, monkeypatch):
     service, job, owner, _, _ = draft_setup(long=True)
     request = job.request

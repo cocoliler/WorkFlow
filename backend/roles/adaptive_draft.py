@@ -467,6 +467,9 @@ class AdaptiveDraftEngine:
                     save()
             pause(error)
 
+        # 本次运行给每个问题单元一次自动回补。持久化的诊断用于指导下次生成，
+        # 不能充当跨重启的重试锁；总调用数与 token 额度仍按持久化检查点累计。
+        repaired_units = set()
         while True:
             for unit, fields in list(state["plan"].items()):
                 if unit in state["units"] or unit == "summary":
@@ -524,10 +527,12 @@ class AdaptiveDraftEngine:
                 except ValueError as exc:
                     field, _, path = _diagnostic(exc).partition("/")
                     affected = _affected_unit(state, field, path)
-                    if state["repairs"].get(affected) == f"final/{field or 'routing'}":
-                        pause("draft_consistency")
-                    state["repairs"][affected] = f"final/{field or 'routing'}"
+                    state["repairs"][affected] = f"final/{field or 'routing'}" + (f"/{path}" if path else "")
                     units.pop(affected, None)
+                    state["active_unit"] = affected
+                    if affected in repaired_units:
+                        pause("draft_consistency")
+                    repaired_units.add(affected)
                     save()
                     continue
                 if "summary" not in units:

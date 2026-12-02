@@ -1206,10 +1206,12 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 <h2 id="next-step-title" role="status">{nextStep}</h2>
                 {failedAgent?.error_code === 'AGENT_NO_PROGRESS' && <p>这次执行没有推进待处理任务，已停止自动重复调用。</p>}
                 {failedAgent?.error_code === 'PROVIDER_CONFIG' && <p>请检查后端的 DeepSeek 密钥和模型名配置。</p>}
-                {draftInterrupted && <p>生成进度已保存。继续生成会从未完成的部分恢复。</p>}
+                {draftInterrupted && <p>{draftProgress?.error === 'draft_consistency'
+                  ? '章节合并后仍有校验问题。点击「继续生成」可重新生成待修章节，其他已完成章节会保留。'
+                  : '生成进度已保存。继续生成会从未完成的部分恢复。'}</p>}
                 {draftBudgetReached && <p>已保存生成进度，当前任务无法在剩余额度内继续。</p>}
                 {!draftProgress && failedAgent?.error_code === 'output_truncated' && <p>
-                  {waitingForAgenda ? '主持人未能在输出上限内写完初稿。重试会要求生成更紧凑的完整初稿。' : '模型输出超过长度上限。'}
+                  {waitingForAgenda ? '本次初稿输出已截断，当前没有可恢复的章节记录。点击「重试 Agent」重新开始初稿任务。' : '模型输出超过长度上限。'}
                 </p>}
                 {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
                 {session.waiting_for === 'role_results' && !paused && !autoExchange && <p>收到角色结果后，会显示在讨论中。</p>}
