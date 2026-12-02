@@ -97,6 +97,17 @@ function describeError(error: unknown) {
 }
 
 function describeAgentDiagnostic(role: string, diagnostic: string) {
+  if (/^HTTP \d{3}$/.test(diagnostic)) return `模型服务返回 ${diagnostic}。`;
+  if (/^literal_error at objections\/\d+\/severity$/.test(diagnostic)) {
+    return '异议的严重级别超出了允许范围。重试会核对严重级别，并保留异议的依据和关闭条件。';
+  }
+  if (diagnostic.includes('reference.unknown_id at /content/business_flows/')) {
+    const step = diagnostic.match(/\/steps\/(\d+)\/(module_id|actor_id)/);
+    if (step) {
+      const reference = step[2] === 'module_id' ? '模块' : '角色';
+      return `业务流程第 ${Number(step[1]) + 1} 步引用了当前草稿中不存在的${reference}。继续生成会使用当前有效标识修正该步骤。`;
+    }
+  }
   if (diagnostic.startsWith('invalid_json at ')) {
     return '模型返回的内容无法解析。重试会要求模型重新生成完整结果。';
   }
@@ -1206,8 +1217,11 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 <h2 id="next-step-title" role="status">{nextStep}</h2>
                 {failedAgent?.error_code === 'AGENT_NO_PROGRESS' && <p>这次执行没有推进待处理任务，已停止自动重复调用。</p>}
                 {failedAgent?.error_code === 'PROVIDER_CONFIG' && <p>请检查后端的 DeepSeek 密钥和模型名配置。</p>}
+                {failedAgent?.error_code === 'insufficient_balance' && <p>DeepSeek 账户余额不足。恢复余额后可继续当前任务。</p>}
+                {failedAgent?.error_code === 'invalid_request' && <p>模型服务拒绝了当前请求的格式或参数。</p>}
+                {['request_too_large', 'context_exhausted'].includes(failedAgent?.error_code ?? '') && <p>当前任务超出了模型的请求大小或上下文限制。</p>}
                 {draftInterrupted && <p>{draftProgress?.error === 'draft_consistency'
-                  ? '章节合并后仍有校验问题。点击「继续生成」可重新生成待修章节，其他已完成章节会保留。'
+                  ? '章节仍有一致性问题。点击「继续生成」可重新生成待修章节，其他已完成章节会保留。'
                   : '生成进度已保存。继续生成会从未完成的部分恢复。'}</p>}
                 {draftBudgetReached && <p>已保存生成进度，当前任务无法在剩余额度内继续。</p>}
                 {!draftProgress && failedAgent?.error_code === 'output_truncated' && <p>

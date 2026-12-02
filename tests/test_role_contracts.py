@@ -159,6 +159,9 @@ class RoleContractTests(unittest.TestCase):
         objection = dict(description="冲突结果不明确。", owner_role="architect", source_seqs=[7], severity="blocking",
                          verification="第二次预约显示冲突提示。", draft_refs=["module-1"])
         self.assertEqual(self.check(req, dict(payload, objections=[objection])).disposition, "objection")
+        major_suggestion = dict(payload, draft_suggestions=[dict(suggestion, severity="major")])
+        with self.assertRaisesRegex(RoleRuleError, "draft_suggestions/0/severity"):
+            self.check(req, dict(major_suggestion, objections=[dict(objection, severity="minor")]))
 
     def test_request_rejects_cross_session_future_or_ambiguous_sources(self):
         for messages in ([message(session_id="other")], [message(input_version=3)], [message(), message()]):
@@ -185,6 +188,11 @@ class RoleContractTests(unittest.TestCase):
         routine = dict(base, divergence="routine", user_question=None, proposed_resolution="显示已取整提示",
                        reopen_if="用户要求界面仅显示数值")
         self.assertEqual(self.check(req, dict(output, objections=[routine])).objections[0].divergence, "routine")
+        for label in ("minor", "advisory", " Minor "):
+            checked = self.check(req, dict(output, objections=[dict(routine, severity=label)]))
+            self.assertEqual(checked.objections[0].severity, "minor")
+        with self.assertRaisesRegex(RoleRuleError, "no user_question or blocking severity"):
+            self.check(req, dict(output, objections=[dict(routine, severity="blocking")]))
 
     def test_review_assigns_new_findings_to_current_specialists_and_keeps_historical_owners(self):
         req = task("reviewer", draft=frozen())

@@ -10,8 +10,10 @@ from pydantic import ValidationError
 
 from backend.initial_drafts.contracts import WorkingDraftContent
 from backend.initial_drafts.generation import InitialDraftOutput, merge_initial_changes
+from backend.initial_drafts.validation import flow_reference_checks
 from .contracts import _json_object, validate_output
-from .provider import Completion, ProviderError
+from .prompt_builder import _draft_context
+from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
 
 
@@ -32,9 +34,15 @@ GROUPS = {
 }
 CHANGE_FIELDS = set(InitialDraftOutput.model_json_schema()["$defs"]["InitialDraftChange"]["properties"]["section"]["enum"])
 ENVELOPE_FIELDS = set(InitialDraftOutput.model_fields) - {"content", "changes", "plain_summary"}
-TERMINAL = {"auth", "http_error", "content_filter", "response_too_large"}
+TERMINAL = {"auth", "http_error", "invalid_request", "insufficient_balance", "content_filter", "response_too_large"}
 SHARDABLE = set(WorkingDraftContent.model_fields) - {"product_name", "positioning", "custom_sections"}
 CHAPTER_TARGET = 5600
+FLOW_FIELDS = {"scenarios", "business_flows"}
+REFERENCE_SECTIONS = {"actors", "modules"}
+
+
+class FlowReferenceError(ValueError):
+    """A workflow references an ID outside the effective working draft."""
 
 
 def _json(value):
@@ -66,6 +74,48 @@ def _diagnostic(error):
         return "/".join(str(item) for item in loc if isinstance(item, int) or item in WorkingDraftContent.model_fields)
     match = re.search(r" at /content/([a-z_]+)((?:/[a-z_0-9]+)*)", str(error))
     return "".join(match.groups()) if match and match[1] in WorkingDraftContent.model_fields else ""
+
+
+def _unit_diagnostic(error):
+    if isinstance(error, FlowReferenceError):
+        return str(error)
+    if isinstance(error, json.JSONDecodeError):
+        return f"invalid_json at line {error.lineno} column {error.colno}"
+    if isinstance(error, ValidationError):
+        entry = error.errors(include_input=False, include_context=False, include_url=False)[0]
+        path = []
+        for segment in entry["loc"]:
+            if isinstance(segment, int) or segment in DIAGNOSTIC_FIELDS:
+                path.append(str(segment))
+            else:
+                break
+        location = "/".join(path) or "<root>"
+        return f"{entry['type']} at {location}"
+    return {
+        "changes outside assigned section": "changes/section: use only the assigned sections",
+        "invalid changes section": "changes: return only an array under the changes key",
+        "UPDATE_OUTLINE item IDs must be unique": "changes/item_id: duplicate ID",
+        "UPDATE_OUTLINE changes require visible sources including new user evidence":
+            "changes/source_seqs: include a new visible user source in each change",
+        "UPDATE_OUTLINE operation does not match the referenced item and section":
+            "changes/operation: updates and deletes require an existing ID in the assigned section",
+        "UPDATE_OUTLINE delete must omit item": "changes/item: delete must omit item",
+        "UPDATE_OUTLINE item.id must match item_id": "changes/item/id: must match item_id",
+    }.get(str(error), "schema")
+
+
+def _known_schema_fields(value):
+    if isinstance(value, dict):
+        for field in value.get("properties", {}):
+            yield field
+        for child in value.values():
+            yield from _known_schema_fields(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _known_schema_fields(child)
+
+
+DIAGNOSTIC_FIELDS = set(_known_schema_fields(InitialDraftOutput.model_json_schema()))
 
 
 def _affected_unit(state, field, path):
@@ -182,11 +232,13 @@ class AdaptiveDraftEngine:
             state["elapsed_ms"] = previous_elapsed + int((perf_counter() - started) * 1000)
             self.repo.write_adaptive_draft(session_id, task_id, request.input_version, key, self.owner, state)
 
-        def pause(code):
+        def pause(code, diagnostic=None):
             state.update(status="blocked" if code in {"draft_budget_exhausted", "discussion_budget_exhausted"} else "paused",
                          error=code)
             save()
-            raise ProviderError(code, usage=new_usage or None)
+            if code in {"invalid_output", "draft_consistency"} and (unit := state["active_unit"]):
+                diagnostic = f"{unit}: {state['repairs'].get(unit, 'schema')}"
+            raise ProviderError(code, usage=new_usage or None, diagnostic=diagnostic)
 
         async def call(unit, prompt, budget, *, prose=False):
             had_attempt = bool(state["attempts"].get(unit))
@@ -223,7 +275,7 @@ class AdaptiveDraftEngine:
                 usage = exc.usage
                 if exc.code == "reasoning_exhausted" and unit not in state["nonthinking"]:
                     state["nonthinking"].append(unit)
-                if exc.code == "context_exhausted" and unit not in state["compact"]:
+                if exc.code in CONTEXT_ERRORS and unit not in state["compact"]:
                     state["compact"].append(unit)
                 raise
             except TimeoutError:
@@ -254,8 +306,8 @@ class AdaptiveDraftEngine:
                     output = validate_output(request, raw).model_dump(mode="json")
                 except ProviderError as exc:
                     if exc.code in TERMINAL or state["status"] in {"paused", "blocked"}:
-                        pause(exc.code)
-                    if exc.code == "context_exhausted":
+                        pause(exc.code, exc.diagnostic)
+                    if exc.code in CONTEXT_ERRORS:
                         state["compact"].append("plan")
                 except ValueError:
                     pass  # Try independently validated fields after a malformed whole response.
@@ -270,6 +322,21 @@ class AdaptiveDraftEngine:
             }
             state["plan"] = {"plan": [], **groups, "summary": []}
             save()
+
+        def incremental_output(payload):
+            metadata = {key: value for key, value in state["units"]["plan"].items() if key in ENVELOPE_FIELDS}
+            return InitialDraftOutput.model_validate({**metadata, **payload})
+
+        def dependency_changes():
+            return [change for data in state["units"].values() if isinstance(data, dict)
+                    for change in data.get("changes", ()) if change["section"] in REFERENCE_SECTIONS]
+
+        def reference_catalog():
+            effective = merge_initial_changes(task, incremental_output({"changes": dependency_changes()}))
+            return {
+                "actors": [{"id": item.id, "label": item.text[:160]} for item in effective.actors],
+                "modules": [{"id": item.id, "label": item.name} for item in effective.modules],
+            }
 
         def prompt_for(unit, fields, *, prose=False):
             compact = unit in state["compact"]
@@ -305,6 +372,14 @@ class AdaptiveDraftEngine:
                         prior[field] = value
             plan = units.get("plan", {})
             mode = state["mode"]
+            references = None
+            if mode == "changes" and fields:
+                base_context = scoped["initial_task"]["base_draft"]
+                section_context = _draft_context(
+                    task.base_draft.model_dump(mode="json"), scoped["user_input"], sections=fields,
+                    limit=2 if compact else 8, max_item_bytes=1200 if compact else 4500,
+                )
+                base_context["related_items"] = section_context["related_items"]
             if unit == "plan":
                 action = "UPDATE_OUTLINE" if mode == "changes" else "CREATE_OUTLINE"
                 directive = (
@@ -325,8 +400,16 @@ class AdaptiveDraftEngine:
                 directive = (
                     f"只输出 JSON 对象 {{\"changes\":[...]}}，仅生成 {fields} 中的变更。"
                     "每条 source_seqs 至少包含一个 initial_task.new_source_seqs 中的序号。"
-                    "更新和删除使用原稿中对应章节的条目 ID；无变更返回空列表。"
+                    "更新和删除使用原稿中对应章节的条目 ID。新增和更新的 item 是完整条目，保留未改字段、步骤和已有引用。"
+                    "删除时省略 item。无变更返回空列表。"
                 )
+                if FLOW_FIELDS.intersection(fields):
+                    references = reference_catalog()
+                    directive += (
+                        "reference_catalog 是合并上游章节后的有效标识清单。"
+                        "流程步骤的 module_id 只能取 modules 的 id，actor_id 和场景的 actor_ids 只能取 actors 的 id。"
+                        "必须逐字复制 id；模块名称、显示名称和自行简写的标识都不能作为引用。"
+                    )
             else:
                 directive = (
                     f"只输出 JSON 对象，顶级字段严格为 {fields}，值使用原初稿 Schema 对应 content 的类型。"
@@ -363,9 +446,27 @@ class AdaptiveDraftEngine:
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
                 system += "\nJSON Schema: " + _json({"properties": properties, "$defs": definitions})
+                if mode == "changes" and unit != "plan":
+                    chapter = WorkingDraftContent.model_json_schema()
+                    item_types = {field: chapter["properties"][field].get("items", chapter["properties"][field])
+                                  for field in fields}
+                    item_defs = {}
+                    while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([item_types, item_defs]))) - item_defs.keys():
+                        item_defs.update({key: chapter["$defs"][key] for key in sorted(refs)})
+                    if references is not None:
+                        actor_ids = [item["id"] for item in references["actors"]]
+                        if "FlowStep" in item_defs:
+                            step_fields = item_defs["FlowStep"]["properties"]
+                            step_fields["actor_id"]["enum"] = actor_ids
+                            step_fields["module_id"]["enum"] = [item["id"] for item in references["modules"]]
+                        if "Scenario" in item_defs:
+                            item_defs["Scenario"]["properties"]["actor_ids"]["items"]["enum"] = actor_ids
+                    system += "\n按 section 选择 item 的完整类型: " + _json(
+                        {"item_by_section": item_types, "$defs": item_defs})
             return [
                 {"role": "system", "content": system},
                 {"role": "user", "content": _json({"task": scoped, "unit": unit, "plan": plan, "prior_ids": prior,
+                                                   **({"reference_catalog": references} if references is not None else {}),
                                                    "shard": state["shards"].get(unit),
                                                    "planned_items": {name.split("@")[0]: [item["id"] for item in data["items"]]
                                                                      for name, data in units.items() if name.endswith("@index")}})},
@@ -407,12 +508,18 @@ class AdaptiveDraftEngine:
             if state["mode"] == "changes":
                 if set(payload) != {"changes"} or not isinstance(payload["changes"], list):
                     raise ValueError("invalid changes section")
-                metadata = {key: value for key, value in state["units"]["plan"].items() if key in ENVELOPE_FIELDS}
-                parsed = InitialDraftOutput.model_validate({**metadata, **payload})
+                parsed = incremental_output(payload)
                 if any(change.section not in fields for change in parsed.changes):
                     raise ValueError("changes outside assigned section")
                 # 先校验局部变更能应用到固定原稿，再把该章节写入检查点。
-                merge_initial_changes(task, parsed)
+                if FLOW_FIELDS.intersection(fields):
+                    effective = merge_initial_changes(task, incremental_output(
+                        {"changes": [*dependency_changes(), *payload["changes"]]}))
+                    for refs, available, path in flow_reference_checks(effective):
+                        if path.split("/")[2] in fields and set(refs) - available:
+                            raise FlowReferenceError(f"reference.unknown_id at {path}; use an ID from reference_catalog")
+                else:
+                    merge_initial_changes(task, parsed)
                 return {"changes": [change.model_dump(mode="json", exclude_none=True) for change in parsed.changes]}
             if set(payload) != set(fields):
                 raise ValueError("section keys do not match the plan")
@@ -425,17 +532,17 @@ class AdaptiveDraftEngine:
 
         if starting_calls and state["mode"] == "changes":
             # 兼容修复前只做了字段校验的检查点，复用仍能应用到原稿的章节。
-            invalid = []
-            for unit, data in state["units"].items():
+            invalid = False
+            for unit, fields in state["plan"].items():
+                data = state["units"].get(unit)
                 if not isinstance(data, dict) or "changes" not in data:
                     continue
                 try:
-                    parse_unit(unit, state["plan"][unit], _json(data))
-                except ValueError:
-                    invalid.append(unit)
-            for unit in invalid:
-                del state["units"][unit]
-                state["repairs"][unit] = "changes/source_seqs or changes/item_id"
+                    parse_unit(unit, fields, _json(data))
+                except ValueError as exc:
+                    del state["units"][unit]
+                    state["repairs"][unit] = _unit_diagnostic(exc)
+                    invalid = True
             if invalid:
                 save()
 
@@ -444,6 +551,7 @@ class AdaptiveDraftEngine:
             for index in range(UNIT_TRIES):
                 already_compact = unit in state["compact"]
                 thinking_disabled = unit in state["nonthinking"]
+                diagnostic = None
                 try:
                     if prose:
                         budget = min(cap, 2048)
@@ -462,9 +570,10 @@ class AdaptiveDraftEngine:
                     if state["status"] in {"paused", "blocked"}:
                         raise
                     error = exc.code
+                    diagnostic = exc.diagnostic
                     if exc.code in TERMINAL:
                         break
-                    if (error == "context_exhausted" and already_compact
+                    if (error in CONTEXT_ERRORS and already_compact
                             or error == "reasoning_exhausted" and thinking_disabled):
                         break
                     if prose and exc.partial:
@@ -483,11 +592,11 @@ class AdaptiveDraftEngine:
                     if error == "rate_limit" and index + 1 < UNIT_TRIES:
                         await asyncio.sleep(2**index)
                 except ValueError as exc:
-                    error = "invalid_output"
-                    state["repairs"][unit] = _diagnostic(exc) or "schema"
+                    error = "draft_consistency" if isinstance(exc, FlowReferenceError) else "invalid_output"
+                    state["repairs"][unit] = _unit_diagnostic(exc)
                 if index + 1 < UNIT_TRIES:
                     save()
-            pause(error)
+            pause(error, diagnostic)
 
         # 本次运行给每个问题单元一次自动回补。持久化的诊断用于指导下次生成，
         # 不能充当跨重启的重试锁；总调用数与 token 额度仍按持久化检查点累计。

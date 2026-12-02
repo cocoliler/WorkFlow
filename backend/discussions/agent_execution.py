@@ -30,7 +30,7 @@ from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTa
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import EvidenceContext
-from backend.roles.provider import DeepSeekProvider
+from backend.roles.provider import CONTEXT_ERRORS, DeepSeekProvider
 from backend.roles.runner import RoleRunner
 from backend.roles.simulation import SimulationProvider
 from backend.roles.telemetry import PriceBook, PromptMeter
@@ -192,7 +192,7 @@ class AgentExecution:
                     code = error if last else attempt.error
                     status = "FAILED" if code else "SUCCEEDED" if applied else "IGNORED"
                     failure = {"code": code} if code else None
-                    if code == "invalid_output" and attempt.diagnostic:
+                    if code and code == attempt.error and attempt.diagnostic:
                         failure["diagnostic"] = attempt.diagnostic
                     self._finish(service, job, owner, number + index, status, usage=attempt.usage,
                                  error=failure, elapsed_seconds=attempt.elapsed_seconds,
@@ -949,6 +949,8 @@ class AgentExecution:
                 diagnostic = error.get("diagnostic")
             elif error.get("code") == "output_truncated" and job.request.kind == "initial_outline":
                 diagnostic = "output_truncated"
+            elif error.get("code") in CONTEXT_ERRORS and job.request.kind == "integration":
+                diagnostic = error["code"]
         self._record(service, job, owner, number)
         return number, diagnostic
 

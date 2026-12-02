@@ -325,7 +325,7 @@ def test_recovery_quantum_can_continue_without_resetting_lifetime_budget(draft_s
     assert progress(service, request)["calls"] == 6
 
 
-@pytest.mark.parametrize("stale_change", ["none", "response", "checkpoint"])
+@pytest.mark.parametrize("stale_change", ["none", "response", "checkpoint", "flow_shape", "flow_reference"])
 def test_incremental_fallback_merges_only_section_changes(draft_setup, monkeypatch, stale_change):
     service, job, owner, generation, _ = draft_setup()
     initial = validate_output(job.request, run(DraftModel(job.request), service, job.request, owner).content)
@@ -351,6 +351,28 @@ def test_incremental_fallback_merges_only_section_changes(draft_setup, monkeypat
         if unit == "scope" and attempt == 1 and stale_change == "response":
             change, = seed["changes"]
             return Completion(json.dumps({"changes": [{**change, "source_seqs": [1]}]}))
+        if unit == "foundation" and stale_change == "flow_reference":
+            return Completion(json.dumps({"changes": [{
+                "operation": "add", "section": "modules", "item_id": "module-export",
+                "source_seqs": list(request.initial_task.new_source_seqs),
+                "item": {"id": "module-export", "name": "Export", "text": "Export records", "status": "proposed"},
+            }]}))
+        if unit == "flows" and stale_change in {"flow_shape", "flow_reference"}:
+            item = next(entry["item"] for entry in data["task"]["initial_task"]["base_draft"]["related_items"]
+                        if entry["section"] == "business_flows")
+            steps = item["steps"]
+            assert steps[0]["module_id"] and steps[0]["actor_id"]
+            if stale_change == "flow_shape" and attempt == 1:
+                del steps[0]["outcome"]
+            if stale_change == "flow_reference":
+                assert {item["id"] for item in data["reference_catalog"]["modules"]} == {
+                    "module-export", *(module.id for module in base.content.modules)}
+                assert steps[0]["actor_id"] in {item["id"] for item in data["reference_catalog"]["actors"]}
+                steps[0]["module_id"] = "export-alias" if attempt == 1 else "module-export"
+            return Completion(json.dumps({"changes": [{
+                "operation": "update", "section": "business_flows", "item_id": item["id"],
+                "source_seqs": list(request.initial_task.new_source_seqs), "item": item,
+            }]}))
 
     model = DraftModel(request, faults)
     if stale_change == "checkpoint":
@@ -369,7 +391,22 @@ def test_incremental_fallback_merges_only_section_changes(draft_setup, monkeypat
     assert model.count.get("plan", 0) == (0 if stale_change == "checkpoint" else 1)
     assert model.count["scope"] == (2 if stale_change == "response" else 1)
     assert changed.action == "UPDATE_OUTLINE"
-    assert len(changed.changes) == 1 and changed.changes[0].section == "scope_in"
+    expected_sections = {"scope_in"}
+    if stale_change == "flow_reference":
+        expected_sections.add("modules")
+        assert model.count["foundation"] == 1
+    if stale_change in {"flow_shape", "flow_reference"}:
+        expected_sections.add("business_flows")
+        assert model.count["flows"] == 2
+        with service.repo.connect() as conn:
+            checkpoint, = conn.execute("SELECT state FROM adaptive_drafts WHERE task_id=?",
+                                       (request.logical_task_id,)).fetchone()
+        diagnostic = json.loads(checkpoint)["repairs"]["flows"]
+        if stale_change == "flow_shape":
+            assert diagnostic == "missing at business_flows/0/steps/0/outcome"
+        else:
+            assert diagnostic.startswith("reference.unknown_id at /content/business_flows/0/steps/0/module_id")
+    assert {change.section for change in changed.changes} == expected_sections
     assert AgentExecution()._apply(service, next_job, changed.model_dump(mode="json"), "second")
     published, _ = service._load(sid)
     assert published.initial_draft.content["content"]["constraints"] == [rule.model_dump(mode="json") for rule in base.content.constraints]

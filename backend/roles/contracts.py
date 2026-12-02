@@ -21,6 +21,7 @@ Specialist = Literal["product", "research", "architect", "designer", "market"]
 Role = Specialist | Literal["host", "critic", "scribe", "reviewer"]
 ScoreDimension = Literal["user_value", "feasibility", "cost", "differentiation", "risk"]
 Divergence = Literal["fact", "value", "tradeoff", "routine"]
+ObjectionSeverity = Literal["minor", "major", "blocking"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Positive = Annotated[int, Field(gt=0)]
 Seqs = list[Positive]
@@ -385,6 +386,16 @@ class StanceOutput(OpinionOutput):
     stances: list[OptionStanceInput]
 
 
+def _objection_severity(value):
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "advisory":
+            return "minor"
+        if normalized in get_args(ObjectionSeverity):
+            return normalized
+    return value
+
+
 class ObjectionInput(Contract):
     description: Text
     owner_role: Specialist
@@ -396,7 +407,7 @@ class ObjectionInput(Contract):
                                  "missing_user_fact", "explicit_preference"] | None = None
     proposed_resolution: Text | None = None
     reopen_if: Text | None = None
-    severity: Literal["major", "blocking"] = "major"
+    severity: Annotated[ObjectionSeverity, BeforeValidator(_objection_severity)] = "major"
     draft_refs: list[Text] = Field(default_factory=list)
 
 
@@ -698,7 +709,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "仅当确实需要用户回答关键业务或价值问题时，使用 disposition=needs_clarification，并在 objections 中"
                 "至少添加一项 divergence=value 的异议，填写 user_question 和 user_decision_scope。"
                 "非 value 异议省略 user_question 和 user_decision_scope。事实和可比较的技术取舍用 objection。"
-                "异议给出依据和可观察的关闭条件，严重到不能成稿时标 blocking。完整依据放在结构化字段和 text。"
+                "异议给出依据和可观察的关闭条件。完整依据放在结构化字段和 text。"
             )
     if role == "critic":
         instructions.append(
@@ -712,6 +723,12 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "如果现有约束足以比较更有影响的方案，用 tradeoff 交由评分，避免把可由证据回答的问题交给用户。"
             "不得把改变用户目标、硬约束、关键事实或业务取舍的问题标成 routine。"
             "text 简述关键冲突。顶层 source_seqs 汇总各条实际引用。当前任务用 objections 表达分歧，省略 target_roles、verification、divergence、user_question 等旧式顶层分歧字段。"
+        )
+    if (role == "critic" or request.kind == "statement") and not request.directed:
+        instructions.append(
+            "objections[].severity 仅使用 minor、major、blocking。"
+            "minor 用于轻微且不阻断的问题，major 用于需要处理的实质异议，blocking 仅用于不解决就无法继续成稿的风险。"
+            "routine 和 tradeoff 不使用 blocking。draft_suggestions 中的 advisory 仅用于建议，不用于异议。"
         )
     if request.kind == "scoring":
         instructions.append("当前只做方案评分。action 固定为 SCORE。每个 option_id 唯一，scores 必须填齐五个维度。")
@@ -1142,7 +1159,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                     raise RoleRuleError(f"{path}/requires_user_confirmation requires a linked value objection with the same target_id in draft_refs")
                 if suggestion.severity != "advisory" and not any(
                     suggestion.target_id in objection.draft_refs
-                    and (suggestion.severity != "blocking" or objection.severity == "blocking")
+                    and (objection.severity == "blocking" or objection.severity == suggestion.severity)
                     for objection in output.objections
                 ):
                     raise RoleRuleError(f"{path}/severity requires a linked objection of sufficient severity with the same target_id in draft_refs")

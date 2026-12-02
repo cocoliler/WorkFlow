@@ -93,6 +93,18 @@ def _pointer(*parts) -> str:
     return "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in parts)
 
 
+def flow_reference_checks(content):
+    actors = {actor.id for actor in content.actors}
+    modules = {module.id for module in content.modules}
+    for index, scenario in enumerate(content.scenarios):
+        yield scenario.actor_ids, actors, _pointer("content", "scenarios", index, "actor_ids")
+    for index, flow in enumerate(content.business_flows):
+        for step_index, step in enumerate(flow.steps):
+            path = ("content", "business_flows", index, "steps", step_index)
+            yield (step.module_id,), modules, _pointer(*path, "module_id")
+            yield (step.actor_id,), actors, _pointer(*path, "actor_id")
+
+
 def content_evidence_nodes(content):
     if content.positioning:
         yield ("content", "positioning"), content.positioning
@@ -227,13 +239,8 @@ class InitialDraftQualityGate:
                 tuple(TopologicalSorter(graph).static_order())
             except CycleError:
                 add("modules.cycle", _pointer("content", "modules", field), "模块关系存在循环。", "调整层级或依赖以打破循环。")
-        for index, scenario in enumerate(content.scenarios):
-            check_refs(scenario.actor_ids, actors, _pointer("content", "scenarios", index, "actor_ids"))
-        for index, flow in enumerate(content.business_flows):
-            for step_index, step in enumerate(flow.steps):
-                path = ("content", "business_flows", index, "steps", step_index)
-                check_refs((step.module_id,), module_ids, _pointer(*path, "module_id"))
-                check_refs((step.actor_id,), actors, _pointer(*path, "actor_id"))
+        for refs, available, path in flow_reference_checks(content):
+            check_refs(refs, available, path)
         for index, question in enumerate(content.open_questions):
             check_refs(question.affected_modules, module_ids, _pointer("content", "open_questions", index, "affected_modules"))
 

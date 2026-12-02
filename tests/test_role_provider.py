@@ -79,7 +79,8 @@ class DeepSeekTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_failures_are_sanitized_and_never_retry_or_follow_redirect(self):
         for status, code, retryable in (
             (307, "http_error", False), (401, "auth", False), (408, "timeout", True),
-            (429, "rate_limit", True), (503, "server", True), (400, "http_error", False),
+            (429, "rate_limit", True), (503, "server", True), (400, "invalid_request", False),
+            (402, "insufficient_balance", False), (413, "request_too_large", False), (422, "invalid_request", False),
         ):
             with self.subTest(status=status):
                 requests = []
@@ -92,8 +93,17 @@ class DeepSeekTransportTests(unittest.IsolatedAsyncioTestCase):
                     await provider(reject).complete({}, MESSAGES)
                 self.assertEqual(len(requests), 1)
                 self.assertEqual((caught.exception.code, caught.exception.retryable), (code, retryable))
+                self.assertEqual(caught.exception.diagnostic, f"HTTP {status}")
                 self.assertNotIn(KEY, repr(caught.exception))
                 self.assertIsNone(caught.exception.__context__)
+
+    async def test_standard_completion_classifies_a_context_error_without_exposing_provider_text(self):
+        response = httpx.Response(400, json={"error": {"message": f"context length exceeded, {KEY}"}})
+        with self.assertRaises(ProviderError) as caught:
+            await provider(lambda _: response).complete({}, MESSAGES)
+        self.assertEqual(caught.exception.code, "context_exhausted")
+        self.assertEqual(caught.exception.diagnostic, "HTTP 400")
+        self.assertNotIn(KEY, str(caught.exception))
 
     async def test_network_failures_drop_raw_exception_and_external_cancellation_propagates(self):
         for error, code in ((httpx.ReadTimeout(KEY), "timeout"), (httpx.ConnectError(KEY), "network")):

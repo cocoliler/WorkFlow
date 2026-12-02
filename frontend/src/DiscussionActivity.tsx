@@ -5,6 +5,16 @@ import type { DiscussionEvent, DisplayMode } from './discussionTimeline';
 
 const attentionStates = new Set(['failed', 'timed_out', 'abandoned']);
 const activeStates = new Set(['running', 'queued', 'pending']);
+const attemptErrors: Record<string, string> = {
+  draft_consistency: '章节一致性校验未通过',
+  invalid_output: '输出格式校验未通过',
+  output_truncated: '模型输出被截断',
+  insufficient_balance: '模型账户余额不足',
+  invalid_request: '模型服务拒绝请求参数',
+  request_too_large: '模型请求过大',
+  context_exhausted: '模型上下文超限',
+  http_error: '模型服务返回 HTTP 错误',
+};
 
 const draftUnits: Record<string, string> = {
   whole: '初稿', plan: '内容规划', foundation: '目标与核心模块', flows: '业务流程与场景',
@@ -34,7 +44,7 @@ function ToolCallRow({ event, labels, result, locate }: {
     <strong data-activity-status={status}>{labels.status[status] ?? status}</strong>
     {attempt.elapsed_seconds !== null && <span>{attempt.elapsed_seconds.toFixed(1)} 秒</span>}
     {attempt.started_at && <time dateTime={attempt.started_at}>{new Date(attempt.started_at).toLocaleString()}</time>}
-    {attempt.error_code && <code>{attempt.error_code}</code>}
+    {attempt.error_code && <code title={attempt.error_code}>{attemptErrors[attempt.error_code] ?? attempt.error_code}</code>}
     {status === 'succeeded' && result !== undefined && <button type="button" onClick={() => locate(result)}>查看结果 #{result}</button>}
   </li>;
 }

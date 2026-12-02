@@ -11,8 +11,8 @@ from typing import Callable, Literal, Protocol
 from pydantic import BaseModel, ValidationError
 
 from .contracts import ReviewOutput, RoleRequest, RoleRuleError, build_messages, output_model, validate_output
-from .prompt_builder import retry_messages
-from .provider import Completion, ProviderError
+from .prompt_builder import compact_integration_messages, retry_messages
+from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import PromptMeter
 
 
@@ -133,6 +133,11 @@ class RoleRunner:
 
         system_sizes = {}
         messages = build_messages(request, system_sizes=system_sizes)
+        allow_compaction = request.kind == "integration" and not adaptive_draft
+        if allow_compaction and validation_diagnostic in CONTEXT_ERRORS:
+            messages = compact_integration_messages(request, messages) or messages
+            allow_compaction = False
+            validation_diagnostic = None
         self._active.add(task_id)
         try:
             for number in range(len(result.attempts) + 1, self.MAX_ATTEMPTS + 1):
@@ -187,6 +192,7 @@ class RoleRunner:
                     error, retryable = "timeout", True
                 except ProviderError as exc:
                     error, retryable, usage = exc.code, exc.retryable, exc.usage
+                    diagnostic = exc.diagnostic
                 except asyncio.CancelledError:
                     error = "cancelled"
                     raise
@@ -210,6 +216,12 @@ class RoleRunner:
                 elif error == "output_truncated" and simple_outline:
                     validation_diagnostic = error
                     retryable = self.calls_used < self.call_limit
+                elif error in CONTEXT_ERRORS and allow_compaction:
+                    compact = compact_integration_messages(request, messages)
+                    if compact:
+                        messages = compact
+                        retryable = self.calls_used < self.call_limit
+                    allow_compaction = False
                 if adaptive_draft or not retryable:
                     break
             return result

@@ -5,7 +5,7 @@ import json
 import re
 
 
-PROMPT_VERSION = "role-prompt/v9"
+PROMPT_VERSION = "role-prompt/v10"
 SCHEMA_VERSION = "role-output/v2"
 
 
@@ -48,7 +48,7 @@ def _ordered_object(data, first=(), nested=None):
                           for key in keys) + "}"
 
 
-def _draft_context(base, new_text):
+def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=None):
     content = base["content"]
     new_text = new_text.casefold()
     focus = set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]{2}", new_text))
@@ -65,8 +65,11 @@ def _draft_context(base, new_text):
         "draft_id": base["draft_id"], "product_name": content["product_name"],
         "index": [{"section": section, "id": item["id"], "hint": item.get("text", "")[:80]}
                   for section, item in entries],
-        "related_items": [{"section": section, "item": item}
-                          for section, item in sorted(entries, key=score, reverse=True)[:8]],
+        "related_items": [{"section": section, "item": item} for section, item in sorted(
+            (entry for entry in entries if (sections is None or entry[0] in sections)
+             and (max_item_bytes is None or len(_encode(entry[1]).encode("utf-8")) <= max_item_bytes)),
+            key=score, reverse=True,
+        )[:limit]],
     }
 
 
@@ -103,6 +106,29 @@ def encode_task(request):
                                   "initial_task", "working_review"), nested)
 
 
+def compact_integration_messages(request, messages):
+    """Shorten optional narrative while keeping the working draft and cited evidence."""
+    task = json.loads(messages[1]["content"])
+    protected = {seq for issue in request.issues for seq in issue.source_seqs}
+    source_map = request.draft.source_map if request.draft else {}
+    protected.update(seq for seqs in source_map.values() for seq in seqs)
+    review = request.working_review
+    if review:
+        protected.update(seq for suggestion in review.suggestions for seq in suggestion.source_seqs)
+        protected.update(seq for entry in (*review.goals, *review.entries, *review.constraints, *review.assumptions)
+                         for seq in entry.content.get("source_seqs", ()))
+    changed = False
+    for message in task["messages"]:
+        text = message["text"]
+        if message["role"] == "user" or message["seq"] in protected or len(text) <= 1000:
+            continue
+        message["text"] = text[:600] + "\n\n[历史发言节选，保留消息编号]\n\n" + text[-300:]
+        changed = True
+    if changed:
+        return [messages[0], {**messages[1], "content": _encode(task)}, *messages[2:]]
+    return None
+
+
 def retry_messages(messages, diagnostic, *, simple_outline=False):
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
@@ -112,10 +138,16 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "优先保留用户明确要求、硬约束、核心模块、主流程和来源引用。"
             "省略重复摘要、可选的 discussion_targets 和缺少依据的扩展内容，确保写完对象的闭合符号。"
         )
+    elif re.fullmatch(r"literal_error at objections/\d+/severity", diagnostic):
+        feedback["format_instruction"] = (
+            "重新返回完整 JSON 对象并修正诊断所指异议的 severity。"
+            "只用 minor（轻微）、major（实质）、blocking（必须先解决才能成稿）。"
+            "routine 和 tradeoff 不用 blocking。保留异议原意、来源和关闭条件。"
+        )
     elif diagnostic.startswith("invalid_json at "):
         feedback["format_instruction"] = (
             "重新生成一个完整的 JSON 对象。正文全部放进字符串字段，转义字符串内的双引号、反斜杠和换行。"
-            "对象外不写 Markdown 代码围栏或说明，不使用尾随逗号。"
+            "对象外不写 Markdown 代码围栏、说明或第二个 JSON 对象，不使用尾随逗号。"
         )
         if simple_outline:
             feedback["format_instruction"] += (

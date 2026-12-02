@@ -19,6 +19,7 @@ _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 # 识别 JSON 字符串，检查模型以转义形式回显凭据的情形。
 _JSON_STRING = re.compile(r'"(?:[^"\\]++|\\[\s\S])*+"?')
 Usage = dict[str, int | None]
+CONTEXT_ERRORS = {"context_exhausted", "request_too_large"}
 
 
 @dataclass(frozen=True)
@@ -32,12 +33,14 @@ class Completion:
 class ProviderError(Exception):
     """向运行器暴露可记录的错误分类、重试标记和已知用量。"""
 
-    def __init__(self, code: str, retryable: bool = False, usage: Usage | None = None, *, partial: str = ""):
+    def __init__(self, code: str, retryable: bool = False, usage: Usage | None = None, *, partial: str = "",
+                 diagnostic: str | None = None):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
         self.usage = usage
         self.partial = partial
+        self.diagnostic = diagnostic
 
 
 def _reported_usage(value: object) -> Usage | None:
@@ -57,15 +60,22 @@ def _reported_usage(value: object) -> Usage | None:
 
 
 def _http_error(status: int) -> ProviderError:
+    diagnostic = f"HTTP {status}"
     if status in (401, 403):
-        return ProviderError("auth")
+        return ProviderError("auth", diagnostic=diagnostic)
+    if status == 402:
+        return ProviderError("insufficient_balance", diagnostic=diagnostic)
+    if status in (400, 422):
+        return ProviderError("invalid_request", diagnostic=diagnostic)
+    if status == 413:
+        return ProviderError("request_too_large", diagnostic=diagnostic)
     if status == 408:
-        return ProviderError("timeout", retryable=True)
+        return ProviderError("timeout", retryable=True, diagnostic=diagnostic)
     if status == 429:
-        return ProviderError("rate_limit", retryable=True)
+        return ProviderError("rate_limit", retryable=True, diagnostic=diagnostic)
     if 500 <= status < 600:
-        return ProviderError("server", retryable=True)
-    return ProviderError("http_error")
+        return ProviderError("server", retryable=True, diagnostic=diagnostic)
+    return ProviderError("http_error", diagnostic=diagnostic)
 
 
 async def _response_bytes(response: httpx.Response) -> bytearray:
@@ -194,11 +204,12 @@ class DeepSeekProvider:
                         envelope = await _reported_error(response) or {}
                         failure.usage = _reported_usage(envelope.get("usage"))
                         details = envelope.get("error")
-                        if adaptive and response.status_code in (400, 413, 422) and isinstance(details, dict):
+                        if response.status_code in (400, 413, 422) and isinstance(details, dict):
                             message = str(details.get("message", "")).lower()
                             if (details.get("code") == "context_length_exceeded"
                                     or "context length" in message or "context window" in message):
-                                failure = ProviderError("context_exhausted", usage=failure.usage)
+                                failure = ProviderError("context_exhausted", usage=failure.usage,
+                                                        diagnostic=failure.diagnostic)
                         raise failure
                     if prose:
                         return await self._read_prose(response)
