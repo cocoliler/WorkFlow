@@ -65,6 +65,8 @@ install(app, with_agents=True, with_export=True)  # 正式工作台的接线方�
 
 当最新调用因输出校验失败时，讨论详情的 `participants[].error_code` 为 `invalid_output`，可选的 `diagnostic` 给出字段或规则。例如 `literal_error at findings/0/severity` 表示第一条评审发现的严重度枚举不合法。对应的调用记录保存在 `role_attempts`。旧记录可能缺少诊断或用量。
 
+初稿章节引用不一致时，`draft_consistency` 的诊断可定位到待修章节和字段。上游模型拒绝请求时，诊断保存 HTTP 状态码，`error_code` 区分余额、无效请求、请求过大和上下文超限。讨论状态返回诊断，执行记录返回分类后的错误码。工作台 API 自身的 HTTP 错误单独处理。
+
 `discussion_sessions`（整包 `session_state` + `state_version`）、`discussion_messages`（`PRIMARY KEY(session_id, seq)`）、`role_attempts`、`draft_revisions`、`review_results`、`spec_handoffs`（含签收正文 `content_json` 与 `content_hash`）、`idempotency_keys`、`discussion_events`、`discussion_runs`、`discussion_milestones` 和 `spec_handoff_versions`。
 
 ## 三条不可违背的实现约定

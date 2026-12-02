@@ -15,9 +15,17 @@ node --test frontend/tests/*.test.mjs
 | --- | --- |
 | [讨论执行](test_discussion_agent_execution.py)、[引擎门禁](test_engine_guards.py) | 自动执行、问题收敛、待人工处理、重试和版本保护 |
 | [工作草稿](test_host_working_draft.py)、[用户交互](test_user_interactions.py) | 先生成工作草稿、澄清、定向分析和需求修改 |
+| [初稿恢复](test_adaptive_draft.py)、[模型适配](test_role_provider.py)、[角色运行器](test_role_runner.py) | 模拟长稿分段、流程引用检查、异议级别校验、HTTP 错误分类与整合任务缩减重试 |
 | [表达规范](test_role_reading_guidance.py)、[角色模拟](test_role_simulation.py) | 角色指令、输出 Schema、模拟执行与关键证据保留 |
 | [签收导出](test_signed_spec_export.py) | 签收版本、JSON 下载、旧版回执和哈希 |
 | [讨论 API](../backend/discussions/README.md#测试)、[规格交付](../spec_handoff/README.md#10-测试)、[前端](../frontend/README.md#本地开发) | 持久化、交付校验、阅读模式、输入框和需求差异 |
+
+自适应初稿包含 pytest 用例。需要同时运行 unittest 与 pytest 用例时，可在本地开发环境中执行。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest
+.\.venv\Scripts\python.exe -m pytest -q tests backend/tests spec_handoff/tests
+```
 
 ## 会议室演示
 
