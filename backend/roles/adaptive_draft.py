@@ -9,7 +9,7 @@ from time import perf_counter
 from pydantic import ValidationError
 
 from backend.initial_drafts.contracts import WorkingDraftContent
-from backend.initial_drafts.generation import InitialDraftOutput
+from backend.initial_drafts.generation import InitialDraftOutput, merge_initial_changes
 from .contracts import _json_object, validate_output
 from .provider import Completion, ProviderError
 from .telemetry import USAGE_FIELDS
@@ -322,7 +322,11 @@ class AdaptiveDraftEngine:
                     "逐项覆盖原始需求及相关边界，避免重复。非必需且无依据可返回空列表。"
                 )
             elif mode == "changes":
-                directive = f"只输出 JSON 对象 {{\"changes\":[...]}}，仅生成 {fields} 中与新增用户证据相关的变更，无变更返回空列表。"
+                directive = (
+                    f"只输出 JSON 对象 {{\"changes\":[...]}}，仅生成 {fields} 中的变更。"
+                    "每条 source_seqs 至少包含一个 initial_task.new_source_seqs 中的序号。"
+                    "更新和删除使用原稿中对应章节的条目 ID；无变更返回空列表。"
+                )
             else:
                 directive = (
                     f"只输出 JSON 对象，顶级字段严格为 {fields}，值使用原初稿 Schema 对应 content 的类型。"
@@ -407,6 +411,8 @@ class AdaptiveDraftEngine:
                 parsed = InitialDraftOutput.model_validate({**metadata, **payload})
                 if any(change.section not in fields for change in parsed.changes):
                     raise ValueError("changes outside assigned section")
+                # 先校验局部变更能应用到固定原稿，再把该章节写入检查点。
+                merge_initial_changes(task, parsed)
                 return {"changes": [change.model_dump(mode="json", exclude_none=True) for change in parsed.changes]}
             if set(payload) != set(fields):
                 raise ValueError("section keys do not match the plan")
@@ -416,6 +422,22 @@ class AdaptiveDraftEngine:
                 if [item[id_field] for item in parsed[fields[0]]] != [entry["id"] for entry in shard]:
                     raise ValueError("section items do not match planned IDs")
             return {key: parsed[key] for key in fields}
+
+        if starting_calls and state["mode"] == "changes":
+            # 兼容修复前只做了字段校验的检查点，复用仍能应用到原稿的章节。
+            invalid = []
+            for unit, data in state["units"].items():
+                if not isinstance(data, dict) or "changes" not in data:
+                    continue
+                try:
+                    parse_unit(unit, state["plan"][unit], _json(data))
+                except ValueError:
+                    invalid.append(unit)
+            for unit in invalid:
+                del state["units"][unit]
+                state["repairs"][unit] = "changes/source_seqs or changes/item_id"
+            if invalid:
+                save()
 
         async def generate(unit, fields):
             prose = unit == "summary"

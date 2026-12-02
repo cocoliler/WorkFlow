@@ -325,7 +325,8 @@ def test_recovery_quantum_can_continue_without_resetting_lifetime_budget(draft_s
     assert progress(service, request)["calls"] == 6
 
 
-def test_incremental_fallback_merges_only_section_changes(draft_setup):
+@pytest.mark.parametrize("stale_change", ["none", "response", "checkpoint"])
+def test_incremental_fallback_merges_only_section_changes(draft_setup, monkeypatch, stale_change):
     service, job, owner, generation, _ = draft_setup()
     initial = validate_output(job.request, run(DraftModel(job.request), service, job.request, owner).content)
     assert AgentExecution()._apply(service, job, initial.model_dump(mode="json"), owner)
@@ -347,9 +348,26 @@ def test_incremental_fallback_merges_only_section_changes(draft_setup):
     def faults(unit, attempt, prefix, thinking, seed, data):
         if unit == "whole":
             raise ProviderError("output_truncated", usage={"total_tokens": 8046})
+        if unit == "scope" and attempt == 1 and stale_change == "response":
+            change, = seed["changes"]
+            return Completion(json.dumps({"changes": [{**change, "source_seqs": [1]}]}))
 
     model = DraftModel(request, faults)
+    if stale_change == "checkpoint":
+        monkeypatch.setattr(adaptive, "CALLS_PER_RUN", 5)
+        with pytest.raises(ProviderError, match="draft_resume_required"):
+            run(model, service, request, "second")
+        with service.repo.connect() as conn:
+            row = conn.execute("SELECT snapshot_key FROM adaptive_drafts WHERE task_id=?",
+                               (request.logical_task_id,)).fetchone()
+        key = row["snapshot_key"]
+        state = service.repo.read_adaptive_draft(sid, request.logical_task_id, key)
+        state["units"]["scope"]["changes"][0]["source_seqs"] = [1]
+        service.repo.write_adaptive_draft(sid, request.logical_task_id, request.input_version, key, "second", state)
+        model = DraftModel(request, faults)
     changed = validate_output(request, run(model, service, request, "second").content)
+    assert model.count.get("plan", 0) == (0 if stale_change == "checkpoint" else 1)
+    assert model.count["scope"] == (2 if stale_change == "response" else 1)
     assert changed.action == "UPDATE_OUTLINE"
     assert len(changed.changes) == 1 and changed.changes[0].section == "scope_in"
     assert AgentExecution()._apply(service, next_job, changed.model_dump(mode="json"), "second")

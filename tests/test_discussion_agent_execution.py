@@ -133,7 +133,19 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
         self.assertEqual([message.seq for message in request.messages], [1, 2, 3, 4])
 
     def advance_reviewed_revisions(self, client, path, *, max_returns=20):
-        state = client.get(path).json()
+        def wait_for_reviewed_revision(previous_id=None):
+            # 恢复线程可能先于请求的 BackgroundTask 认领同一轮执行。
+            # HTTP 返回后仍可能读取到中间状态，等会话到达下一次用户决策点。
+            deadline = monotonic() + 10
+            while True:
+                view = client.get(path).json()
+                draft = view.get("active_draft") or {}
+                if (view["waiting_for"] == "user_input" and (previous_id is None or draft.get("draft_id") != previous_id)
+                        or monotonic() >= deadline):
+                    return view
+                sleep(0.05)
+
+        state = wait_for_reviewed_revision()
         for _ in range(max_returns):
             if state["status"] != "awaiting_confirmation" or state["active_draft"]["review_verdict"] != "revise":
                 return state
@@ -144,7 +156,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 "expected_state_version": state["state_version"],
             })
             self.assertTrue(returned.json()["decision"]["ok"], returned.text)
-            state = client.get(path).json()
+            state = wait_for_reviewed_revision(draft_id)
             self.assertNotEqual(state["active_draft"]["draft_id"], draft_id, state)
         self.fail("模拟会话没有在预期次数内收敛")
 
