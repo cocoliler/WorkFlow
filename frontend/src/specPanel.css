@@ -3,6 +3,10 @@
   height: var(--workbench-header-height); padding: 0 12px; background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .review-toolbar h2 { margin: 0; font-size: 14px; font-weight: 650; }
+#live-spec-panel .review-toolbar > .composer-pop {
+  width: min(164px, calc(100vw - 16px));
+  box-shadow: 0 8px 24px var(--scrim);
+}
 .review-tools { margin-left: auto; display: flex; gap: 2px; }
 #live-spec-panel .review-tools button, #live-spec-panel .composer-command {
   display: inline-flex; align-items: center; justify-content: center; min-height: 30px;

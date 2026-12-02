@@ -564,11 +564,11 @@
   width: min(285px, calc(100vw - 16px));
   max-height: min(48dvh, 380px);
   overflow: auto;
-  border: 1px solid var(--composer-border);
-  border-radius: var(--menu-radius);
+  border: 1px solid var(--composer-border, var(--border));
+  border-radius: var(--menu-radius, 10px);
   padding: 5px;
   color: var(--ink);
-  background: var(--composer-menu);
+  background: var(--composer-menu, var(--surface));
 }
 .workbench-shell .composer-pop button {
   display: flex;
