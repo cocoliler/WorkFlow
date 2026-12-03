@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from uuid import NAMESPACE_URL, uuid5
 
 from backend.initial_drafts.contracts import WorkingDraft, working_draft_id
+from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_kind, delivery_values, replace_delivery_lines
 from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate
 from pydantic import ValidationError
 from spec_handoff import DraftSpec
@@ -15,6 +16,7 @@ from spec_handoff.validation import build_report
 from .design_objects import unique_seqs
 from .errors import ApiError
 from .impact_service import _baseline
+from .impact import delivery_replacement
 from .repository import IdempotencyRecorded
 from .spec_patch import (
     PatchProblem, SpecPatch, base_content, bind_operations, content_hash, explicit_replacement, explicitly_revokes,
@@ -85,6 +87,16 @@ def _preview(session, change, report, draft, operations, challenger_issues=()):
     users = {message.seq: message.text for message in session.messages
              if message.role.value == "user" and message.seq in visible}
     replacement_evidence = set()
+    delivery = delivery_replacement(change.description)
+    if kind == "candidate":
+        enrichment = getattr(change, "enrichment", None)
+        if enrichment and (clause := enrichment.clauses.get("delivery_requirements")):
+            delivery = delivery_values(clause)
+        if delivery:
+            expected_delivery = replace_delivery_lines(draft.content.get("delivery_requirements", ()),
+                                                       {DELIVERY_LABELS[key]: value for key, value in delivery.items()})
+            if any(op.target_id == "delivery_requirements" and op.value != expected_delivery for op in operations):
+                raise ApiError("VALIDATION_FAILED", "交付补丁只能替换本次确认的目标与交付形式", status=422)
     for op in operations:
         if op.target_id not in report.approved_constraint_ids or change.source != "requirement_change":
             continue
@@ -93,7 +105,8 @@ def _preview(session, change, report, draft, operations, challenger_issues=()):
         if isinstance(op.value, dict):
             value = op.value.get("text")
             if isinstance(value, str) and value:
-                explicitly_requested = value == explicit_replacement(change.description)
+                explicitly_requested = (value == explicit_replacement(change.description)
+                                        or value == delivery.get(delivery_kind(op.target_id)))
                 replacement_evidence.update((op.target_id, seq) for seq in op.source_seqs
                                             if seq in users and (value in users[seq] or explicitly_requested))
     working = WorkingDraft.model_validate(draft.content) if kind == "working_draft" else None

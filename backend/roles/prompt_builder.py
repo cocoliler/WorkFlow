@@ -5,7 +5,7 @@ import json
 import re
 
 
-PROMPT_VERSION = "role-prompt/v10"
+PROMPT_VERSION = "role-prompt/v11"
 SCHEMA_VERSION = "role-output/v2"
 
 

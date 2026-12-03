@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError
 
 from backend.initial_drafts.contracts import DraftModel, Positive
+from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_values
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
 from backend.roles.provider import ProviderError
 from discussion_orchestration.models import ClarificationAnswer
@@ -15,8 +16,9 @@ from .changes import ChangeProposal, ChangeTarget, ObjectId, change_identity, dr
 from .design_objects import build_index
 from .errors import ApiError
 from .impact_service import _model_call
+from .observation_store import provider_context
 from .repository import IdempotencyRecorded, utcnow
-from .spec_gaps import OBSERVABLE, VAGUE, Depth, GapReport, Kind, Observation, assess, rule
+from .spec_gaps import OBSERVABLE, VAGUE, Depth, GapReport, Kind, Observation, assess, engineering_acceptance, rule
 from .spec_patch import content_hash
 
 Text = Annotated[str, StringConstraints(min_length=1, max_length=650)]
@@ -112,7 +114,9 @@ async def _semantic(service, sid, session, draft, kind, depth, previous, mode):
     start = monotonic()
     usage = {"model_calls": 1}
     try:
-        completion = await asyncio.wait_for(_model_call(service, sid, messages, size, output_tokens=900), timeout=35)
+        with provider_context(service.repo, sid, task_kind="semantic_gap", draft_id=draft.draft_id,
+                              input_version=draft.input_version):
+            completion = await asyncio.wait_for(_model_call(service, sid, messages, size, output_tokens=900), timeout=35)
         counts = completion.usage or {}
         usage.update(prompt_tokens=counts.get("prompt_tokens"), completion_tokens=counts.get("completion_tokens"))
         findings = SemanticResult.model_validate_json(completion.content).findings
@@ -211,7 +215,10 @@ def handle_gap_action(service, sid, report_id, body, replay):
         raise ApiError("VALIDATION_FAILED", "建议必须来自当前报告且不能重复", status=422)
     selected = [suggestions[key] for key in body.suggestion_ids]
     ids = {key for item in selected for key in item.related_gap_ids}
-    if report.signed or session.status.value == "completed":
+    if (report.signed or session.status.value == "completed") and not (
+        body.action in {"answer", "select"} and ids
+        and all(gap.rule_id.startswith("engineering.") for gap in report.gaps if gap.gap_id in ids)
+    ):
         raise ApiError("REVISION_CONFLICT", "规格已签收，请在新版本中完善", status=409)
     if body.action == "select":
         return _select(service, session, report, saved, selected, ids, body, replay)
@@ -262,13 +269,29 @@ def _select(service, session, report, saved, selected, ids, body, replay):
     if body.guidance:
         description += f"\n用户指导：{body.guidance}"
     clauses = {gap.target_object_refs[0]: answers[gap.gap_id]["text"] for gap in gaps
-               if gap.rule_id == "acceptance.observable" and gap.gap_id in answers and len(gap.target_object_refs) == 1}
+               if gap.rule_id in {"acceptance.observable", "engineering.acceptance"}
+               and gap.gap_id in answers and len(gap.target_object_refs) == 1}
+    strict_targets = {gap.target_object_refs[0] for gap in gaps
+                      if gap.rule_id == "engineering.acceptance" and gap.target_object_refs}
+    if any((not engineering_acceptance(value) if target in strict_targets
+            else not OBSERVABLE.search(value) or VAGUE.search(value)) for target, value in clauses.items()):
+        raise ApiError("VALIDATION_FAILED", "验收条件需要包含可观察的结果", status=422)
+    delivery = {}
+    for gap in gaps:
+        if gap.rule_id not in {"engineering.platform", "engineering.artifact", "engineering.compatibility"}:
+            continue
+        values = {key: value for key, value in delivery_values(answers[gap.gap_id]["text"]).items()
+                  if key in {"platform", "artifact"} and value}
+        required = {"platform", "artifact"} if gap.rule_id.endswith("compatibility") else {gap.rule_id.split(".")[-1]}
+        if not required <= values.keys() or any(key in delivery and delivery[key] != value for key, value in values.items()):
+            raise ApiError("VALIDATION_FAILED", "请填写一致的交付目标，例如「目标平台：Android；交付形式：APK」", status=422)
+        delivery.update(values)
+    if delivery:
+        clauses["delivery_requirements"] = "；".join(f"{DELIVERY_LABELS[key]}：{value}" for key, value in delivery.items())
     if report.paused:
         raise ApiError("REVISION_CONFLICT", "请先继续完善", status=409)
     superseded = {message.replaces_answer_seq for message in session.messages}
     source_seqs = sorted({seq for gap in gaps for seq in gap.evidence_refs} - superseded)
-    if any(not OBSERVABLE.search(value) or VAGUE.search(value) for value in clauses.values()):
-        raise ApiError("VALIDATION_FAILED", "验收条件需要包含可观察的结果", status=422)
     proposal = ChangeProposal(base_draft_id=report.draft_id, base_revision=report.base_revision,
                               input_version=report.input_version,
                               source="candidate_revision" if report.kind == "candidate" else "requirement_change",

@@ -149,7 +149,7 @@ def prepare_working_draft(request, output: InitialDraftOutput):
     trusted = {item.id: item for item in context.required_constraints}
     user_texts = {message.seq: message.text for message in request.messages if message.role == "user"}
     for constraint in content.constraints:
-        if (constraint.id not in trusted and constraint.origin == "user"
+        if (constraint.id not in trusted and not constraint.id.startswith("delivery-") and constraint.origin == "user"
                 and all(constraint.text in user_texts.get(seq, "") for seq in constraint.source_seqs)):
             trusted[constraint.id] = constraint
     assumptions = list(content.assumptions)

@@ -1,6 +1,7 @@
 """在一次讨论会话内执行角色任务；轮次、状态迁移和持久化由协调服务管理。"""
 
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -104,7 +105,7 @@ class RoleRunner:
         self.call_limit += extra_calls
 
     async def run(self, request: RoleRequest, *, validation_diagnostic: str | None = None,
-                  may_start: Callable[[], bool] | None = None, adaptive_draft=None) -> RoleResult:
+                  may_start: Callable[[], bool] | None = None, adaptive_draft=None, observation=None) -> RoleResult:
         if request.session_id != self.session_id:
             raise ValueError("request belongs to a different discussion")
         request = request.model_copy(deep=True)
@@ -168,10 +169,11 @@ class RoleRunner:
                         if validation_diagnostic == "output_truncated" and task and task.policy.retry_output_token_budget:
                             retry_policy = task.policy.model_copy(update={"output_token_budget": task.policy.retry_output_token_budget})
                             provider_request = request.model_copy(update={"initial_task": task.model_copy(update={"policy": retry_policy})})
-                        if adaptive_draft:
-                            response = await adaptive_draft.complete(request, prompt)
-                        else:
-                            response = await self.provider.complete(provider_request, prompt)
+                        with observation(number) if observation else nullcontext():
+                            if adaptive_draft:
+                                response = await adaptive_draft.complete(request, prompt)
+                            else:
+                                response = await self.provider.complete(provider_request, prompt)
                     usage = response.usage
                     try:
                         output = validate_output(request, response.content, allow_missing_agenda_outline=(

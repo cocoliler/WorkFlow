@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Design Room observation page (producer adapter)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "discussion_id", "project_id", "workflow_run_id", "items", "has_more", "next_cursor"],
+  "properties": {
+    "schema_version": { "const": "design-room.observation/v1" },
+    "discussion_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": "string", "format": "uuid" },
+    "workflow_run_id": { "type": ["string", "null"], "format": "uuid" },
+    "items": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/event" } },
+    "has_more": { "type": "boolean" },
+    "next_cursor": { "type": "string", "maxLength": 116 }
+  },
+  "$defs": {
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "sequence", "type", "source", "schema_version", "occurred_at", "recorded_at",
+        "origin", "trace_id", "span_id", "parent_span_id", "data"],
+      "properties": {
+        "id": { "type": "string", "format": "uuid" },
+        "sequence": { "type": "integer", "minimum": 1 },
+        "type": { "type": "string", "pattern": "^[a-z_]+\\.[a-z_]+$" },
+        "source": { "type": "string", "pattern": "^urn:design-room:discussion:" },
+        "schema_version": { "const": "design-room.observation/v1" },
+        "occurred_at": { "type": ["string", "null"], "format": "date-time" },
+        "recorded_at": { "type": "string", "format": "date-time" },
+        "origin": { "enum": ["live", "historical"] },
+        "trace_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "span_id": { "$ref": "#/$defs/span" },
+        "parent_span_id": { "$ref": "#/$defs/span" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(logical_task_id|issue_id|topic_id|draft_id|parent_draft_id|review_id|scorecard_id|bundle_id|submission_id|patch_id|change_id|report_id|spec_revision_id|call_id|execution_id|subject|content_hash|model|started_at|price_version|estimated_cost_usd|status|execution_mode|role|task_kind|severity|stage|action|error_code)$": { "type": "string", "maxLength": 160 },
+            "^(prompt_tokens|completion_tokens|total_tokens|prompt_cache_hit_tokens|prompt_cache_miss_tokens|reasoning_tokens|attempt_id|attempt_no|message_seq|reply_to_seq|input_version|round_no|draft_version|blocking_count|output_budget|model_calls)$": { "type": "integer", "minimum": 0 }
+          },
+          "properties": {
+            "elapsed_seconds": { "type": "number", "minimum": 0 },
+            "source_seqs": { "type": "array", "maxItems": 100, "items": { "type": "integer", "minimum": 1 } },
+            "issue_ids": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 160 } }
+          }
+        }
+      }
+    },
+    "span": { "type": ["string", "null"], "pattern": "^[0-9a-f]{16}$" }
+  }
+}

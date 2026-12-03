@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, Field, StringConstraints, ValidationError
 
 from backend.initial_drafts.contracts import DraftModel, Positive, Sources
+from backend.initial_drafts.delivery import delivery_values
 from backend.roles.provider import ProviderError
 
 from .changes import ChangeBaseline, ChangeScope
@@ -158,6 +159,23 @@ def _matches(text, index):
 
 def recognize_rules(text, change, index):
     original, _, supplement = text.partition("\n用户补充：")
+    delivery = delivery_replacement(original)
+    if delivery and not supplement:
+        targets = tuple(f"delivery-{kind}" for kind in delivery if f"delivery-{kind}" in index.objects)
+        if change.target.kind == "candidate" and "delivery_requirements" in index.objects:
+            targets = ("delivery_requirements",)
+        if targets and change.target.item_id in (None, *targets):
+            working = change.target.kind == "working_draft"
+            if not working or len(targets) == len(delivery):
+                old_artifact = index.objects.get("delivery-artifact" if working else "delivery_requirements")
+                previous = (old_artifact.description or old_artifact.title) if old_artifact else ""
+                platforms = delivery["platform"]
+                incompatible = ((re.search(r"\bEXE\b", previous, re.I) and re.search(r"Android|安卓|网页|\bWeb\b", platforms, re.I))
+                                or (re.search(r"\bAPK\b", previous, re.I) and re.search(r"Windows|网页|\bWeb\b", platforms, re.I)))
+                questions = ("请同时注明迁移后的交付形式，例如「交付形式：APK」。",) if incompatible and "artifact" not in delivery else ()
+                return IntentOutput(intents=(DetectedIntent(
+                    type="CONSTRAINT_CHANGE" if working else "REPLACE", target_ids=targets, summary=original[:1000],
+                ),), clarification_questions=questions)
     clauses = [_normalized(part).removeprefix("请") for part in _CLAUSE.split(original) if _normalized(part)]
     clarification_targets = _matches(supplement, index)
     if supplement:
@@ -205,6 +223,17 @@ def recognize_rules(text, change, index):
             targets = []
         intents.append(DetectedIntent(type=kind, target_ids=targets[:12], summary=clause[:1000]))
     return IntentOutput(intents=tuple(intents), clarification_questions=tuple(dict.fromkeys(questions))[:10])
+
+
+def delivery_replacement(text):
+    match = re.fullmatch(
+        r"(?:请)?(?:把|将)?\s*(?:目标平台|运行平台|(?:Windows|Android|安卓|Web|网页|iOS|macOS|Linux)"
+        r"\s*(?:桌面|手机)?\s*(?:应用|软件|程序|版)?)\s*(?:改为|改成|调整为|切换到)\s*"
+        r"([^。；;，,\n]+)(?:[；;，,]\s*交付形式\s*[:：]\s*([^。；;，,\n]+))?[。！!]?", text.strip(), re.I)
+    if not match:
+        return {}
+    values = delivery_values("目标平台：" + match[1] + (f"\n交付形式：{match[2]}" if match[2] else ""))
+    return values if values.get("platform") and (match[2] is None or values.get("artifact")) else {}
 
 
 def _verify_ids(index, ids):
@@ -257,7 +286,9 @@ def analysis_prompt(change, index, session, text):
 async def analyze_intents(change, index, session, text, mode, model=None):
     rules = recognize_rules(text, change, index)
     simple = (len(rules.intents) == 1 and (rules.intents[0].type == "NO_CHANGE"
-              or rules.intents[0].target_ids == ("@product_name",) and _NAME.match(text)))
+              or rules.intents[0].target_ids == ("@product_name",) and _NAME.match(text)
+              or bool(rules.intents[0].target_ids) and set(rules.intents[0].target_ids)
+              <= {"delivery-platform", "delivery-artifact", "delivery_requirements"} and delivery_replacement(text)))
     if simple or mode == "off":
         return rules, AnalysisUsage(mode="rules", prompt_tokens=0, completion_tokens=0)
     if mode == "simulation":

@@ -9,6 +9,7 @@ import { SpecChanges } from './SpecChanges';
 import { requirementTarget } from './specDiff';
 import { hasRevisionNotes, type RevisionNote } from './specRevisionNotes';
 import { ReviewConclusion, ReviewFindings, verdictLabels } from './ReviewFindings';
+import { EngineeringHandoff } from './EngineeringHandoff';
 
 
 
@@ -18,8 +19,9 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft }: {
+export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck }: {
   gapStatus?: string;
+  onGapCheck?: () => void;
   session: Session | null;
   collapsed: boolean;
   onCollapse: () => void;
@@ -271,6 +273,13 @@ export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, hand
         ? <SpecChanges previous={priorDraft} draft={draft} locate={seq => inDiscussion(() => locate(seq))} show={showRequirement} />
         : !priorId && <p className="draft-context">此版本未记录父版本，暂无可比较的差异。</p>)}
       {view === 'overview' && draft && <>
+      {!collapsed && session && <EngineeringHandoff key={draft.draft_id} sessionId={session.id} draftId={draft.draft_id}
+        stateVersion={session.state_version} busy={busy} onRequirement={id => {
+          const field = document.getElementById(`spec-field-${id}`);
+          if (field) { field.focus({ preventScroll: true }); field.scrollIntoView({ block: 'nearest' }); }
+          else if (id === 'requirements') setView('requirements');
+          else showRequirement(id);
+        }} onGapCheck={onGapCheck} />}
       <SpecOverview content={draft.content} working={overviewWorking?.working_draft?.content} />
       {scorecard && <details className="scorecard">
         <summary>方案评分（加权）</summary>

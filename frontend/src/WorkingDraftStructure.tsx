@@ -2,6 +2,10 @@ import type { ReactNode } from 'react';
 import type { DraftEntry, InitialDraft, WorkingDraftContent } from './discussions';
 
 const states = { confirmed: '已确认', proposed: '建议', assumed: '假设', open: '待确认' };
+const deliveryLabels: Record<string, string> = {
+  'delivery-software': '软件类型', 'delivery-platform': '目标平台', 'delivery-artifact': '交付形式',
+  'delivery-environment': '运行环境', 'delivery-stack': '技术栈', 'delivery-build': '构建约束',
+};
 
 function View({ title, children, initiallyOpen = false }: { title: string; children: ReactNode; initiallyOpen?: boolean }) {
   return <details className="draft-view" open={initiallyOpen || undefined}>
@@ -17,6 +21,10 @@ function Entries({ title, items }: { title: string; items: DraftEntry[] }) {
 }
 
 function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; locate: (seq: number) => void }) {
+  const delivery = content.constraints.filter(item => Object.hasOwn(deliveryLabels, item.id));
+  const proposals = content.suggestions.filter(item => /^交付建议[：:]/.test(item.text));
+  const assumptions = content.assumptions.filter(item => /^交付假设[：:]/.test(item.text));
+  const summary = delivery.filter(item => ['delivery-platform', 'delivery-artifact'].includes(item.id));
   const modules = new Map(content.modules.map((item) => [item.id, item]));
   const actors = new Map(content.actors.map((item) => [item.id, item.text]));
   const children = new Map<string | null, typeof content.modules>();
@@ -42,7 +50,17 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
         <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>{item.text} · {item.trigger} → {item.outcome}</li>)}</ul></section>}
       <Entries title="首版范围" items={content.scope_in} /><Entries title="暂缓范围" items={content.scope_out} />
     </View>
-    <View title="功能模块与职责">{moduleTree(null)}<Entries title="设计补充" items={content.suggestions} /></View>
+    <View title={`软件交付${summary.length ? ` · ${summary.map(item => item.text).join(' / ')}` : ' · 方向待明确'}`}>
+      {summary.length < 2 && <p className="room-meta">尚未确定的交付信息可在讨论中补充。</p>}
+      {!!delivery.length && <ul>{delivery.map(item =>
+        <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>
+          <strong>{deliveryLabels[item.id]}</strong> · {item.text} <small>已确认</small>
+          {item.source_seqs.map(seq => <button type="button" key={seq} onClick={() => locate(seq)}>#{seq}</button>)}
+        </li>)}</ul>}
+      <Entries title="交付方案建议" items={proposals} />
+      <Entries title="暂定假设" items={assumptions} />
+    </View>
+    <View title="功能模块与职责">{moduleTree(null)}<Entries title="设计补充" items={content.suggestions.filter(item => !proposals.includes(item))} /></View>
     <View title="业务流程与模块关系">
       {content.business_flows.map((flow) => <section key={flow.id} tabIndex={-1} data-working-draft-item={flow.id}><h4>{flow.text}</h4><ol>
         {flow.steps.map((step) => <li key={step.id} tabIndex={-1} data-working-draft-item={step.id}>
@@ -59,12 +77,12 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
       <Entries title="系统边界" items={content.boundaries} /><Entries title="外部依赖" items={content.external_dependencies} />
     </View>
     <View title="约束、风险与待确认事项">
-      {!!content.constraints.length && <section><h4>硬性约束</h4><ul>{content.constraints.map((item) =>
+      {content.constraints.some(item => !delivery.includes(item)) && <section><h4>硬性约束</h4><ul>{content.constraints.filter(item => !delivery.includes(item)).map((item) =>
         <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}><strong>{item.origin === 'enterprise' ? '企业规则' : '用户约束'}</strong> · {item.text}
           {item.rule_ref && <small> · {item.rule_ref}</small>}
           {item.source_seqs.map((seq) => <button type="button" key={seq} onClick={() => locate(seq)}>#{seq}</button>)}
         </li>)}</ul></section>}
-      <Entries title="假设" items={content.assumptions} /><Entries title="风险" items={content.risks} />
+      <Entries title="假设" items={content.assumptions.filter(item => !assumptions.includes(item))} /><Entries title="风险" items={content.risks} />
       {!!content.open_questions.length && <section><h4>待确认事项</h4><ul>{content.open_questions.map((item) =>
         <li key={item.question_id} tabIndex={-1} data-working-draft-item={item.question_id}><strong>{item.question}</strong>
           <small> · {{ blocking: '阻断', important: '重要', deferred: '可延后' }[item.category]}</small>

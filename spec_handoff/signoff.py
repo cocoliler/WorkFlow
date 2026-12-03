@@ -195,16 +195,19 @@ def export_handoff(handoff: SpecHandoff) -> str:
     return dump_text(handoff.content)
 
 
-def export_handoff_bundle(handoff: SpecHandoff) -> str:
+def export_handoff_bundle(handoff: SpecHandoff, *, engineering_context=None, manifest=None) -> str:
     """导出「正文 + 交接元数据」包，供工作台归档或人工比对，不用于 FlowStudio 导入。"""
 
     import json
 
     payload = {
-        "schema_version": "1.0",
+        "schema_version": "1.1" if manifest is not None else "1.0",
         "handoff": handoff.as_dict(),
         "spec_content": dict(handoff.content),
     }
+    if manifest is not None:
+        payload["engineering_context"] = engineering_context
+        payload["manifest"] = manifest
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 

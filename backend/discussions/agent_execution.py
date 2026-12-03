@@ -1,6 +1,7 @@
 """Drive discussion roles until the engine needs a user decision."""
 
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ from spec_handoff.draft import DraftSpec
 
 from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
 from backend.initial_drafts.contracts import HardConstraint, WorkingDraft
+from backend.initial_drafts.delivery import merge_delivery_constraints
 from backend.initial_drafts.collaboration import agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, initial_strategy, prepare_working_draft
 from backend.initial_drafts.policy import MINIMAL_DRAFT_POLICY
@@ -35,6 +37,7 @@ from backend.roles.runner import RoleRunner
 from backend.roles.simulation import SimulationProvider
 from backend.roles.telemetry import PriceBook, PromptMeter
 from .codec import encode
+from .observation_store import provider_context
 from . import directed
 from .errors import ApiError
 from .repository import LeaseLost, VersionConflict
@@ -184,10 +187,22 @@ class AgentExecution:
             slots = (runner.call_limit - runner.calls_used) // runner.MAX_ATTEMPTS
             jobs = jobs[:min(slots, self.MAX_PARALLEL_ROLES)]
             starts = [self._start(service, job, owner) for job in jobs]
+            @contextmanager
+            def observe(job, initial_number, number):
+                attempt_no = initial_number + number - 1
+                if number > 1:
+                    self._record(service, job, owner, attempt_no)
+                with provider_context(service.repo, session_id, price_book=self.price_book,
+                                      logical_task_id=job.request.logical_task_id,
+                                      attempt_no=attempt_no, input_version=job.request.input_version,
+                                      role=job.role, task_kind=job.kind):
+                    yield
+
             results = await asyncio.gather(*(runner.run(job.request, validation_diagnostic=diagnostic,
                                                        adaptive_draft=adaptive if job.request.initial_task else None,
+                                                       observation=lambda count, job=job, number=number: observe(job, number, count),
                                                        **self._directed_run_options(service, job))
-                                             for job, (_, diagnostic) in zip(jobs, starts)), return_exceptions=True)
+                                             for job, (number, diagnostic) in zip(jobs, starts)), return_exceptions=True)
             failed = False
             for job, (number, _), result in zip(jobs, starts, results):
                 if isinstance(result, BaseException):
@@ -196,9 +211,6 @@ class AgentExecution:
                     continue
                 applied = False
                 error = result.error
-                # Count validation retries in the milestone written by the result commit.
-                for index in range(1, len(result.attempts)):
-                    self._record(service, job, owner, number + index)
                 if result.output is not None:
                     try:
                         applied = self._apply(service, job, result.output, owner)
@@ -409,7 +421,9 @@ class AgentExecution:
                     new_source_seqs=new_seqs,
                     evidence=EvidenceContext(session_id=session.session_id, input_version=session.input_version,
                                              visible_source_seqs=visible_seqs, confirmed_source_seqs=seqs,
-                                             required_constraints=tuple(canonical.values())),
+                                             required_constraints=merge_delivery_constraints(
+                                                 (message for message in user_messages if not base or message.seq in new_seqs),
+                                                 canonical.values())),
                     asked_ids=session.initial_question_ids,
                     previous_questions=previous_questions,
                     clarification_seq=next((message.seq for message in reversed(session.messages)

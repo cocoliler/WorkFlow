@@ -13,6 +13,12 @@ DesignDepth = Literal["outline", "structured", "detailed", "handoff_ready"]
 DraftTargetDepth = Literal["outline", "structured", "detailed", "handoff_ready", "expanded"]
 
 STRUCTURE_GATE_REF = VersionRef(id="initial-draft-structure", version=1)
+ENGINEERING_DEPTH_GUIDANCE = {
+    "outline": "保留已明确的交付方向。平台、交付物及技术栈未定时继续讨论；备选记入建议，暂定依据记入假设。",
+    "structured": "按项目需要补充平台、运行场景、模块职责、数据交互及已明确技术约束。",
+    "detailed": "按项目需要补充接口关系、存储、外部依赖、异常、集成风险与可观察验收。",
+    "handoff_ready": "补充已确认的运行环境、交付形式和构建或部署约束，并记录仍待决定的问题。",
+}
 
 
 class GenerationPlan(DraftModel):
@@ -69,6 +75,8 @@ class DraftPolicy(DraftModel):
                 "优先遵守用户硬性约束和企业强制设计要求，保留原文和来源。",
                 "优先说明全局结构、核心模块和主流程。避免过早选定技术栈或编造企业规则。",
                 "假设和设计建议保持各自状态，只有有依据的内容才可标为已确认。",
+                ENGINEERING_DEPTH_GUIDANCE[self.design_depth()],
+                "只补充适用的信息。普通交付选择未定时沿用讨论或非阻断澄清，不预设数据库、网络或技术栈。",
                 *template.generation_requirements,
             ),
             clarification=self.clarification_policy().plan(questions, asked_ids=asked_ids),

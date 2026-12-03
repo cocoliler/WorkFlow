@@ -18,6 +18,7 @@ import json
 import os
 import uuid
 from pathlib import Path
+from uuid import UUID
 from typing import Any, Callable
 from urllib.parse import urlencode
 
@@ -33,11 +34,15 @@ from .agent_execution import AgentExecution
 from .changes import ChangeCommand, ChangeProposal, ChangeRequest
 from .change_execution import ExecutionCommand
 from .execution_service import control as control_execution, execution_view
+from .engineering_handoff import EngineeringAction, act_on_engineering_handoff, engineering_view, read_bundle
+from .engineering_port import EngineeringModule
+from .execution_feedback import FeedbackDecision, decide as decide_feedback, read_feedback
 from .errors import ApiError, error_body
 from .impact import ImpactCommand, ImpactReport, ImpactRequest
 from .gap_service import GapAction, GapAnalysisRequest, analyze_gaps, handle_gap_action, read_gap_reports
 from .spec_gaps import GapReport, Kind
 from .impact_service import command_report, read_reports, run_analysis
+from .observability import RunLinkAction, artifacts, event_page, link_run, metrics, run_links, snapshot
 from .patch_generation import generate_patch
 from .patch_service import patch_command, preview_patch, read_patches
 from .spec_patch import PatchCommand, PatchGeneration, PatchProposal, SpecPatch
@@ -70,11 +75,11 @@ DEFAULT_DB = Path(os.getenv("DISCUSSION_DB", str(Path(__file__).resolve().parent
 _service: DiscussionService | None = None
 
 
-def build_service(db_path: str | Path | None = None) -> DiscussionService:
+def build_service(db_path: str | Path | None = None, *, engineering: EngineeringModule | None = None) -> DiscussionService:
     repository = DiscussionRepository(db_path or DEFAULT_DB)
     repository.init_schema()
     repository.mark_interrupted_attempts()
-    return DiscussionService(repository)
+    return DiscussionService(repository, engineering=engineering)
 
 
 def get_service() -> DiscussionService:
@@ -441,6 +446,68 @@ def create_router(
     @router.get("/discussions/{session_id}/spec-gaps")
     def get_gap_reports(session_id: str, kind: Kind, service: DiscussionService = service_dep) -> Any:
         return read_gap_reports(service, _uuid(session_id, "session_id"), kind)
+
+    @router.get("/discussions/{session_id}/observability")
+    def observation_snapshot(session_id: str, service: DiscussionService = service_dep):
+        return snapshot(service, _uuid(session_id, "session_id"))
+
+    @router.get("/discussions/{session_id}/observability/events")
+    def observation_events(session_id: str, cursor: str | None = Query(default=None, max_length=116),
+                           limit: int = Query(100, ge=1, le=200), workflow_run_id: UUID | None = None,
+                           service: DiscussionService = service_dep):
+        return event_page(service, _uuid(session_id, "session_id"), cursor, limit, workflow_run_id=workflow_run_id)
+
+    @router.get("/discussions/{session_id}/observability/trace")
+    def observation_trace(session_id: str, cursor: str | None = Query(default=None, max_length=116),
+                          limit: int = Query(100, ge=1, le=200), workflow_run_id: UUID | None = None,
+                          service: DiscussionService = service_dep):
+        return event_page(service, _uuid(session_id, "session_id"), cursor, limit, trace=True, workflow_run_id=workflow_run_id)
+
+    @router.get("/discussions/{session_id}/observability/metrics")
+    def observation_metrics(session_id: str, service: DiscussionService = service_dep):
+        return metrics(service, _uuid(session_id, "session_id"))
+
+    @router.get("/discussions/{session_id}/observability/artifacts")
+    def observation_artifacts(session_id: str, draft_id: str | None = Query(default=None, max_length=160),
+                              service: DiscussionService = service_dep):
+        return artifacts(service, _uuid(session_id, "session_id"), draft_id)
+
+    @router.get("/discussions/{session_id}/observability/links")
+    def observation_links(session_id: str, service: DiscussionService = service_dep):
+        return {"items": run_links(service, _uuid(session_id, "session_id"))}
+
+    @router.post("/discussions/{session_id}/observability/links")
+    def bind_observation_run(session_id: str, body: RunLinkAction, service: DiscussionService = service_dep):
+        return link_run(service, _uuid(session_id, "session_id"), body)
+
+    @router.get("/discussions/{session_id}/execution-feedback")
+    def list_execution_feedback(session_id: str, before: int | None = Query(None, ge=1),
+                                limit: int = Query(30, ge=1, le=100), service: DiscussionService = service_dep):
+        return read_feedback(service, _uuid(session_id, "session_id"), before=before, limit=limit)
+
+    @router.get("/discussions/{session_id}/execution-feedback/{feedback_id}")
+    def get_execution_feedback(session_id: str, feedback_id: UUID, service: DiscussionService = service_dep):
+        return read_feedback(service, _uuid(session_id, "session_id"), str(feedback_id))
+
+    @router.post("/discussions/{session_id}/execution-feedback/{feedback_id}/decision")
+    def post_feedback_decision(session_id: str, feedback_id: UUID, body: FeedbackDecision,
+                               service: DiscussionService = service_dep):
+        return decide_feedback(service, _uuid(session_id, "session_id"), str(feedback_id), body)
+
+    @router.get("/discussions/{session_id}/drafts/{draft_id}/engineering-handoff")
+    def engineering_handoff_status(session_id: str, draft_id: str, service: DiscussionService = service_dep):
+        return engineering_view(service, _uuid(session_id, "session_id"), draft_id)
+
+    @router.post("/discussions/{session_id}/drafts/{draft_id}/engineering-handoff")
+    def engineering_handoff_action(session_id: str, draft_id: str, body: EngineeringAction, request: Request,
+                                   service: DiscussionService = service_dep):
+        return act_on_engineering_handoff(service, _uuid(session_id, "session_id"), draft_id, body, _request_id(request))
+
+    @router.get("/discussions/{session_id}/drafts/{draft_id}/engineering-handoff/bundle")
+    def download_engineering_bundle(session_id: str, draft_id: str, service: DiscussionService = service_dep):
+        bundle = read_bundle(service, _uuid(session_id, "session_id"), draft_id)
+        return Response(bundle, media_type="application/json",
+                        headers={"Content-Disposition": 'attachment; filename="engineering-handoff.json"'})
 
     @router.post("/discussions/{session_id}/spec-gaps", response_model=GapReport)
     async def post_gap_report(

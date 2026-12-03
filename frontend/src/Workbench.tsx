@@ -18,6 +18,7 @@ import { ArtifactCard, ProgressEvents, SpeechCard } from './DiscussionCards';
 import { WorkingDraftCard } from './WorkingDraftCard';
 import { SpecGapCard } from './SpecGapCard';
 import { ChangeImpactCard, type ImpactProposal, type ImpactReport } from './ChangeImpactCard';
+import { ExecutionFeedback } from './ExecutionFeedback';
 import { SpecPatchCard } from './SpecPatchCard';
 import { DiscussionActivity } from './DiscussionActivity';
 import { DirectedMessageActions, DirectedTaskState } from './DirectedInteraction';
@@ -171,6 +172,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const [interactionMode, setInteractionMode] = useState<UserInteractionType>('question');
   const [changeScope, setChangeScope] = useState<ChangeScope>('global');
   const [gapStatus, setGapStatus] = useState('');
+  const [engineeringCheck, setEngineeringCheck] = useState(0);
   const [impactRefresh, setImpactRefresh] = useState(0);
   const [impactData, setImpactData] = useState<{ id: string; proposals: ImpactProposal[]; reports: ImpactReport[] }>();
   const [analyzingChange, setAnalyzingChange] = useState<string>();
@@ -556,7 +558,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   }
 
   async function prepareImpact(description: string, scope: ChangeScope, kind: 'working_draft' | 'candidate',
-    source: ImpactProposal['source'], sourceSeqs: number[], supplement = '', afterPrepare?: () => void,
+    source: Exclude<ImpactProposal['source'], 'execution_feedback'>, sourceSeqs: number[], supplement = '', afterPrepare?: () => void,
     reviewId?: string) {
     if (!session) return;
     const draft = kind === 'working_draft' ? session.initial_draft : session.active_draft;
@@ -1302,10 +1304,12 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 ...(session.superseded_answer_seqs && clarificationSeq ? { clarification_answers: answers } : {}),
               })} />}
             {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)} />}
+            {session && activeDraft && <ExecutionFeedback key={session.id} session={session} busy={busy}
+              onLinked={() => setImpactRefresh(value => value + 1)} openDraft={id => showReference(null, id)} />}
             {session && impactDraft && (impactDraft === 'candidate' ? activeDraft?.draft_id : activeWork?.working_draft) && <SpecGapCard
               key={`${session.id}:${impactDraft}`} session={session} kind={impactDraft}
               draftId={(impactDraft === 'candidate' ? activeDraft : activeWork)!.draft_id}
-              busy={busy} roleLabels={roleLabels} locate={locate} onStatus={setGapStatus}
+              busy={busy} roleLabels={roleLabels} locate={locate} onStatus={setGapStatus} externalRefresh={engineeringCheck}
               onSelected={async proposal => {
                 setImpactRefresh(value => value + 1);
                 await runImpact(proposal.change_id, proposal.scope);
@@ -1315,7 +1319,8 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               if (!report && (!proposal.analysis_required || proposal.status !== 'proposed')) return null;
               return <ChangeImpactCard key={report?.report_id ?? proposal.change_id} proposal={proposal}
                 report={report} busy={busy} analyzing={analyzingChange === proposal.change_id}
-                canRebase={!proposal.enrichment && (proposal.source === 'requirement_change' ? !!impactDraft : !!activeDraft)}
+                canRebase={!proposal.enrichment && proposal.source !== 'execution_feedback'
+                  && (proposal.source === 'requirement_change' ? !!impactDraft : !!activeDraft)}
                 roleLabels={roleLabels} locate={locate}
                 objectAction={(objectId, kind) => {
                   if (!report) return undefined;
@@ -1327,6 +1332,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 }}
                 analyze={(scope, supplement) => {
                   if (report?.analysis_status === 'stale') {
+                    if (proposal.source === 'execution_feedback') return;
                     const kind = proposal.source === 'requirement_change' ? impactDraft : 'candidate';
                     if (!kind) return;
                     const source = proposal.source === 'review_remediation' ? 'candidate_revision' : proposal.source;
@@ -1532,6 +1538,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
         </footer>}
       </main>
       <DiscussionSpec key={id} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
+        onGapCheck={() => setEngineeringCheck(value => value + 1)}
         confirm={canConfirm ? () => command('/confirm', {
           draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,
         }) : undefined}

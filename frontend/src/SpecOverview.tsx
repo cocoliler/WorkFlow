@@ -14,7 +14,7 @@ export function SpecOverview({ content, working }: { content: Draft['content']; 
       typeof entry === 'string' && !!entry.trim()) : [];
     const paragraph = typeof value === 'string' ? value.trim() : '';
     if (!paragraph && !entries.length) return null;
-    return <section key={key}><h4>{title}</h4>{paragraph ? <p>{paragraph}</p>
+    return <section key={key} id={`spec-field-${key}`} tabIndex={-1}><h4>{title}</h4>{paragraph ? <p>{paragraph}</p>
       : <ul>{entries.map((entry, index) => <li key={index}>{entry}</li>)}</ul>}</section>;
   })}
     {!!working?.modules.length && <section><h4>依据工作草稿 · 核心模块</h4><ul>{working.modules.map(item => <li key={item.id}>{item.name}</li>)}</ul></section>}

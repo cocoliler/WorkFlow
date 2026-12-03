@@ -243,3 +243,91 @@ CREATE TABLE IF NOT EXISTS spec_gap_reports (
   PRIMARY KEY (session_id, report_id)
 );
 CREATE INDEX IF NOT EXISTS idx_gap_reports_session_kind ON spec_gap_reports(session_id, kind);
+
+CREATE TABLE IF NOT EXISTS engineering_handoff_bundles (
+  session_id TEXT NOT NULL,
+  draft_id TEXT NOT NULL,
+  bundle TEXT NOT NULL,
+  PRIMARY KEY (session_id, draft_id),
+  FOREIGN KEY (session_id, draft_id) REFERENCES spec_handoff_versions(session_id, draft_id)
+);
+
+CREATE TABLE IF NOT EXISTS engineering_handoff_submissions (
+  submission_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  draft_id TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  expected_revision INTEGER NOT NULL,
+  record TEXT NOT NULL,
+  owner TEXT,
+  expires_at REAL NOT NULL DEFAULT 0,
+  UNIQUE (session_id, draft_id, destination, project_id, expected_revision),
+  FOREIGN KEY (session_id, draft_id) REFERENCES engineering_handoff_bundles(session_id, draft_id)
+);
+
+-- Delivery index. Discussion state, attempts and artifacts remain authoritative.
+CREATE TABLE IF NOT EXISTS observation_events (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  discussion_id TEXT NOT NULL REFERENCES discussion_sessions(id),
+  fact_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  occurred_at TEXT,
+  recorded_at TEXT NOT NULL,
+  data TEXT NOT NULL,
+  historical INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (discussion_id, fact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_observation_feed ON observation_events(discussion_id, sequence);
+
+CREATE TABLE IF NOT EXISTS observation_run_links (
+  discussion_id TEXT NOT NULL REFERENCES discussion_sessions(id),
+  workflow_run_id TEXT NOT NULL,
+  global_project_id TEXT NOT NULL,
+  relation TEXT NOT NULL CHECK (relation IN ('execution','artifact_reference')),
+  artifact_id TEXT NOT NULL DEFAULT '',
+  start_after INTEGER,
+  end_at INTEGER,
+  created_at TEXT NOT NULL,
+  closed_at TEXT,
+  PRIMARY KEY (discussion_id, workflow_run_id, relation, artifact_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_execution_link ON observation_run_links(discussion_id)
+  WHERE relation='execution' AND end_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS execution_feedback (
+  session_id TEXT NOT NULL,
+  feedback_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  issue_key TEXT NOT NULL,
+  evidence_hash TEXT NOT NULL,
+  dedup_key TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  base_draft_id TEXT NOT NULL,
+  base_input_version INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
+  change_id TEXT,
+  payload TEXT NOT NULL,
+  history TEXT NOT NULL,
+  verification TEXT,
+  PRIMARY KEY (session_id, feedback_id),
+  UNIQUE (session_id, dedup_key),
+  UNIQUE (session_id, change_id),
+  FOREIGN KEY (session_id, base_draft_id) REFERENCES spec_handoff_versions(session_id, draft_id),
+  FOREIGN KEY (session_id, change_id) REFERENCES change_requests(session_id, change_id)
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_issue ON execution_feedback(session_id, project_id, source, issue_key, evidence_hash);
+
+CREATE TRIGGER IF NOT EXISTS stale_execution_feedback
+AFTER UPDATE OF active_draft_id,input_version,status ON discussion_sessions
+WHEN OLD.active_draft_id IS NOT NEW.active_draft_id OR OLD.input_version<>NEW.input_version
+     OR (NEW.status='canceled' AND OLD.status<>NEW.status)
+BEGIN
+  UPDATE execution_feedback
+  SET status='stale', revision=revision+1,
+      history=json_insert(history, '$[#]', json_object('status','stale','at',NEW.updated_at))
+  WHERE session_id=NEW.id AND status IN ('pending','deferred')
+    AND (base_draft_id IS NOT NEW.active_draft_id OR base_input_version<>NEW.input_version OR NEW.status='canceled');
+END;

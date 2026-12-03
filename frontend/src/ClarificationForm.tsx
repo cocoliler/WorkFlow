@@ -2,7 +2,14 @@ import { useId, useRef, useState } from 'react';
 import { formatInlineText } from './DiscussionMessageText';
 import type { ClarificationAnswer, InitialQuestionDetail } from './discussions';
 
+const deliveryQuestion = /目标平台|运行平台|交付形式|交付物|桌面软件.*安卓|platform|delivery artifact/i;
+const undecidedDelivery = '交付形式和目标平台暂未确定，先继续讨论并请 Agent 推荐';
+
 function suggestedAnswers(question: string) {
+  if (deliveryQuestion.test(question)) {
+    return ['目标平台：Windows；交付形式：EXE', '目标平台：Android；交付形式：APK',
+      '目标平台：Web；交付形式：可部署 Web 应用', undecidedDelivery];
+  }
   if (/中国大陆|地区|地域|市场范围|分发范围|region/i.test(question)) {
     return ['首版只做内部试用，暂不公开分发', '首版面向中国大陆用户', '首版仅面向中国大陆以外用户', '上线地区尚未确定，先按内部试用讨论'];
   }
@@ -33,6 +40,9 @@ export function ClarificationForm({ questions, options, details, busy, error, in
   const prompts = questions.length ? questions : ['你想补充什么？'];
   const suggestions = prompts.map((question) => {
     const supplied = options && Object.hasOwn(options, question) ? options[question] : undefined;
+    if (deliveryQuestion.test(question)) {
+      return supplied?.length ? [...new Set([...supplied, undecidedDelivery])] : suggestedAnswers(question);
+    }
     if (details && Object.hasOwn(details, question)) return supplied ?? [];
     return supplied?.length === 4 ? supplied : suggestedAnswers(question);
   });
@@ -74,7 +84,7 @@ export function ClarificationForm({ questions, options, details, busy, error, in
               <input type="radio" name={group} checked={current.choice === suggestion}
                 onChange={() => updateAnswer(index, { choice: suggestion })} />
               <span>{suggestion}</span>
-              {optionIndex === 0 && <small className="clarification-recommended">推荐</small>}
+              {optionIndex === 0 && !deliveryQuestion.test(question) && <small className="clarification-recommended">推荐</small>}
             </label>)}
             <label className="clarification-option">
               <input type="radio" name={group} checked={current.choice === ''} onChange={() => {

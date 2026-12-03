@@ -12,6 +12,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 from .prompt_builder import PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, stable_system
 
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, prepare_working_draft
+from backend.initial_drafts.delivery import candidate_delivery_fields, delivery_kind
 from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
 from spec_handoff.draft import DraftSpec
 from spec_handoff.validation import build_report
@@ -577,6 +578,16 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         "需要用户确认的情形包括会改变产品目标、首版范围、业务规则或硬约束的决定，缺失且只有用户知道的关键事实，以及用户明确保留的选择。",
     ]
     instructions = [role_instruction]
+    engineering_focus = {
+        "host": "识别用户期望的交付物。只在影响关键选择时澄清，允许继续探索或请团队推荐；已有可行方案且无实质分歧时继续推进。",
+        "product": "区分首版必需能力与后续优化。结合交付复杂度给出可观察的核心成功标准。",
+        "architect": "按需说明目标平台、模块交互、存储、外部依赖、运行与构建条件及集成风险。区分用户指定技术与推荐方案，保持在设计层。",
+        "designer": "结合目标平台解释主操作、关键异常、空状态和反馈行为。",
+        "critic": "核对目标环境可运行性、集成、权限与可验收性。普通优化只作普通建议，有证据的重大问题才升级。",
+        "reviewer": "按冻结稿已有范围核对交付与验收的矛盾。只提有证据的发现，可逆的工程优化保持建议级别。",
+    }
+    if role in engineering_focus and request.kind not in {"draft", "scoring", "integration"}:
+        instructions.append(engineering_focus[role])
     if role in ROLE_READING_GUIDANCE and request.kind != "draft":
         instructions.append(ROLE_READING_GUIDANCE[role])
     if request.kind == "agenda":
@@ -609,6 +620,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "覆盖模板必填内容。text 只需一句发布或澄清说明，省略 plain_summary。"
             "内容以约 2000–3500 token 的简洁骨架为默认目标，明确需求多时以覆盖所有用户要点为先。"
             "用户明确给出的业务规则、设计细节和验收条件以有来源的条目记录，没有给出的详细设计留空。",
+            "交付方案的建议和假设在现有 suggestions 或 assumptions 中以「交付建议：」或「交付假设：」开头。交付方向未定且可以继续时，用非阻断问题或留待讨论。",
             "同时遵循 _task_constraints.initial_requirements。",
         ]
         if request.initial_task.strategy == "staged":
@@ -655,6 +667,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             instructions.append(
                 "若有工作草稿，基于它和已有决策形成候选规格。沿用既有正式需求 ID，保留工作草稿中的有效约束、"
                 "假设、风险和未决问题。已采纳的设计补充仍需独立评审；逐项引用 messages 中的依据。"
+                "在 delivery_requirements 保留已确认的平台和交付物，在 technical_constraints 保留已确认的运行条件。备选栈仍写作备选。"
             )
     if request.kind in {"agenda", "initial_outline", "statement"}:
         instructions.append("若提供 draft_excerpt，它是已存候选稿的相关背景。评估它与最新用户输入的差异，来源引用仍以 messages 为准。")
@@ -732,6 +745,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         )
     if request.kind == "scoring":
         instructions.append("当前只做方案评分。action 固定为 SCORE。每个 option_id 唯一，scores 必须填齐五个维度。")
+        instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
     if request.kind == "integration":
         instructions.append("提炼共识、备选方向、分歧、待验证假设和风险，并引用支持摘要的消息。此阶段只产出整合摘要，不生成规格正文、来源映射或需求变更记录。")
     elif request.kind == "draft" or role == "scribe":
@@ -1191,6 +1205,14 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             raise RoleRuleError("critic must provide objections or legacy target_roles and verification")
         check_objections(request, output.objections, visible)
     elif isinstance(output, ScribeOutput):
+        if request.working_review:
+            constraints = request.working_review.constraints
+            output.content = candidate_delivery_fields(output.content, constraints)
+            output.source_seqs = list(dict.fromkeys([
+                *output.source_seqs,
+                *(seq for entry in constraints if delivery_kind(entry.target_id)
+                  for seq in entry.content.get("source_seqs", ()) if seq in visible),
+            ]))
         output.content = split_technical_constraints(output.content)
         check_source_map(output.content, output.source_map, visible)
         check_draft_changes(request, output)

@@ -12,6 +12,7 @@ from backend.roles.provider import DeepSeekProvider, ProviderError
 from .changes import change_identity
 from .design_objects import build_index
 from .errors import ApiError
+from .observation_store import provider_context
 from .impact import (COMPLETION_TOKENS, AnalysisUsage, DetectedIntent, ImpactReport, IntentOutput,
                      analyze_intents, make_report)
 from .repository import IdempotencyRecorded, utcnow
@@ -92,15 +93,20 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
     async def model(messages, size):
         nonlocal attempted_bytes
         attempted_bytes = size
-        return await _model_call(service, session_id, messages, size)
+        with provider_context(service.repo, session_id, task_kind="impact_analysis", change_id=change_id,
+                              draft_id=draft.draft_id, input_version=change.input_version, report_id=base["report_id"]):
+            return await _model_call(service, session_id, messages, size)
 
     try:
         if change.enrichment:
             targets = change.enrichment.target_ids
             if any(key not in index.objects or index.objects[key].protected for key in targets):
                 raise ApiError("REVISION_CONFLICT", "完善目标已失效", status=409)
-            output = IntentOutput(intents=(DetectedIntent(type="REFINE", summary=change.description[:1000],
-                                                          target_ids=targets),))
+            replacement = ("delivery_requirements",) if "delivery_requirements" in change.enrichment.clauses else ()
+            intents = [DetectedIntent(type=kind, summary=change.description[:1000], target_ids=refs)
+                       for kind, refs in (("REFINE", tuple(key for key in targets if key not in replacement)),
+                                          ("REPLACE", replacement)) if refs]
+            output = IntentOutput(intents=tuple(intents))
             usage = AnalysisUsage(mode="rules")
         else:
             output, usage = await analyze_intents(change.model_copy(update={"scope": requested_scope}), index,
@@ -140,7 +146,8 @@ async def _model_call(service, session_id, messages, size, *, output_tokens=COMP
         raise ProviderError("discussion_budget_exhausted")
     used = reserved
     try:
-        completion = await provider.complete(None, messages)
+        with provider_context(service.repo, session_id, task_kind="design_analysis"):
+            completion = await provider.complete(None, messages)
         used = (completion.usage or {}).get("total_tokens") or reserved
         return completion
     except ProviderError as exc:

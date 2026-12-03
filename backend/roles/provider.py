@@ -193,6 +193,14 @@ class DeepSeekProvider:
         return await self._send(payload, url=url, adaptive=True, prose=prose)
 
     async def _send(self, payload, *, url=_CHAT_URL, adaptive=False, prose=False):
+        from .model_observation import observe_exchange
+
+        return await observe_exchange(
+            lambda: self._send_response(payload, url=url, adaptive=adaptive, prose=prose),
+            model=self.model, output_budget=payload["max_tokens"],
+        )
+
+    async def _send_response(self, payload, *, url, adaptive, prose):
         headers = {"Authorization": f"Bearer {self._api_key}", "Accept-Encoding": "identity"}
         try:
             async with httpx.AsyncClient(

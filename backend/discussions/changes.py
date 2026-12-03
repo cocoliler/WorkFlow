@@ -11,7 +11,8 @@ from backend.initial_drafts.contracts import DraftModel, Positive, Sources, Work
 
 from .errors import ApiError
 
-ChangeSource = Literal["requirement_change", "candidate_revision", "review_remediation", "agent_suggestion"]
+ChangeSource = Literal["requirement_change", "candidate_revision", "review_remediation", "agent_suggestion",
+                       "execution_feedback"]
 ChangeStatus = Literal["proposed", "submitted", "withdrawn", "accepted", "rejected"]
 ChangeType = Literal["revise", "add", "update", "delete", "retain"]
 ChangeScope = Literal["local", "global"]
@@ -153,5 +154,8 @@ def validate_baseline(session, *, base_draft_id, base_revision, input_version, t
                 or review.verdict.value != "revise"
                 or (target.item_id is not None and all(f.target_item != target.item_id for f in review.findings))):
             raise ApiError("VALIDATION_FAILED", "请引用当前候选稿待整改的评审及其目标", status=422)
+    elif source == "execution_feedback":
+        if target.kind != "candidate" or not source_ref or not analysis_required or scope != "local":
+            raise ApiError("VALIDATION_FAILED", "执行反馈需要关联已签收候选稿和局部影响分析", status=422)
     elif source_ref is not None:
         raise ApiError("VALIDATION_FAILED", "评审引用仅用于评审整改", status=422)

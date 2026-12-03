@@ -5,6 +5,7 @@ import type { DiscussionEvent, DisplayMode } from './discussionTimeline';
 
 const attentionStates = new Set(['failed', 'timed_out', 'abandoned']);
 const activeStates = new Set(['running', 'queued', 'pending']);
+type RunLink = { workflow_run_id: string; artifact_id: string; relation: 'execution' | 'artifact_reference'; view_url?: string };
 const attemptErrors: Record<string, string> = {
   draft_consistency: '章节一致性校验未通过',
   invalid_output: '输出格式校验未通过',
@@ -75,6 +76,7 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const [historyError, setHistoryError] = useState(false);
+  const [runLinks, setRunLinks] = useState<RunLink[]>([]);
   const readsActivity = expanded || mode !== 'compact';
   const current = session.participants.filter((person) => person.role !== 'user');
   const roles = current.filter((person) => activeStates.has(person.status) || attentionStates.has(person.status));
@@ -116,6 +118,14 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
     return () => controller.abort();
   }, [before, session.id]);
 
+  useEffect(() => {
+    if (!expanded) return;
+    const controller = new AbortController();
+    void api<{ items: RunLink[] }>(`${discussionPath(session.id)}/observability/links`, undefined, undefined, controller.signal)
+      .then(({ items }) => { if (!controller.signal.aborted) setRunLinks(items); }).catch(() => {});
+    return () => controller.abort();
+  }, [expanded, session.id, revision]);
+
   const next = older ? older.next_cursor : latest?.next_cursor;
   return <section className="discussion-activity" aria-label="Agent 执行活动">
     <details open={mode === 'detailed' || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
@@ -124,6 +134,14 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
         <span className="activity-status" role="status">{status}</span>
         {session.agent_mode === 'simulation' && <span className="activity-mode">模拟模式</span>}
       </summary>
+      {!!runLinks.length && <ul className="activity-roles" aria-label="全局运行关联">
+        {runLinks.map(link => <li key={`${link.workflow_run_id}:${link.relation}:${link.artifact_id}`}>
+          {link.view_url
+            ? <a href={link.view_url} target="_blank" rel="noreferrer">查看全局运行 {link.workflow_run_id}</a>
+            : <span>全局运行 {link.workflow_run_id}</span>}
+          <small>{link.relation === 'execution' ? '讨论执行' : '复用签收规格'}</small>
+        </li>)}
+      </ul>}
       {draft && <div className="activity-draft">
         <p>主持人初稿 · {draft.total ? `已完成 ${draft.completed.length}/${draft.total}` : (draft.status === 'complete' ? '已完成' : '整稿生成')}
           {draft.active_unit && ` · ${draftUnitLabel(draft.active_unit)}`}

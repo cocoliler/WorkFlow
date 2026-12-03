@@ -319,8 +319,8 @@ export class ApiError extends Error {
 
 export const discussionPath = (id: string) => `/discussions/${encodeURIComponent(id)}`;
 
-export async function api<T>(path: string, body?: object, key?: string, signal?: AbortSignal, method?: 'DELETE'): Promise<T> {
-  const timeout = AbortSignal.timeout(10000);
+export async function api<T>(path: string, body?: object, key?: string, signal?: AbortSignal, method?: 'DELETE', timeoutMs = 10000): Promise<T> {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const response = await fetch(`/api/v1${path}`, {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json', 'Idempotency-Key': key! },

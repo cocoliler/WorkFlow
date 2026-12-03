@@ -17,8 +17,11 @@ from .change_execution import (
 )
 from .design_objects import build_index
 from .errors import ApiError
-from .impact import _NAME, _normalized
+from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_values, replace_delivery_lines
+
+from .impact import _NAME, _normalized, delivery_replacement
 from .impact_service import _baseline, _model_call
+from .observation_store import provider_context
 from .patch_generation import CAPABILITIES, _contexts, _legacy_suggestions, _operation, _simulate
 from .patch_service import patch_context, preview_patch
 from .repository import IdempotencyRecorded, LeaseLost, VersionConflict, utcnow
@@ -43,6 +46,13 @@ def _rules(change, report, draft):
         requirements = {item["id"]: item for item in draft.content.get("requirements", ())}
         operations = []
         for target, clause in link.clauses.items():
+            if target == "delivery_requirements" and target in direct:
+                updates = {DELIVERY_LABELS[key]: value for key, value in delivery_values(clause).items()
+                           if key in {"platform", "artifact"} and value}
+                operations.append({"operation_type": "REPLACE_OBJECT", "object_type": target, "target_id": target,
+                                   "value": replace_delivery_lines(draft.content.get(target, ()), updates),
+                                   "reason": "应用用户确认的交付条件"})
+                continue
             if target not in direct or target not in requirements:
                 return ()
             criteria = list(requirements[target].get("acceptance_criteria", ()))
@@ -52,6 +62,20 @@ def _rules(change, report, draft):
                                    "reason": "加入用户为该需求确认的验收条件"})
         return tuple(operations)
 
+    direct = {item.object_id for item in report.directly_affected}
+    delivery = delivery_replacement(change.description)
+    if delivery and change.target.kind == "candidate" and direct == {"delivery_requirements"}:
+        values = draft.content["delivery_requirements"]
+        updates = {DELIVERY_LABELS[kind]: value for kind, value in delivery.items()}
+        return ({"operation_type": "REPLACE_OBJECT", "object_type": "delivery_requirements",
+                 "target_id": "delivery_requirements",
+                 "value": replace_delivery_lines(values, updates), "reason": change.description},)
+    if delivery and change.target.kind == "working_draft":
+        updates = {f"delivery-{kind}": value for kind, value in delivery.items()}
+        if set(updates) == set(report.approved_constraint_ids):
+            return tuple({"operation_type": "REPLACE_OBJECT", "object_type": "constraint",
+                          "target_id": key, "value": {"text": value}, "reason": change.description}
+                         for key, value in updates.items())
     policy = report.approved_constraint_ids[0] if len(report.approved_constraint_ids) == 1 else None
     replacement = explicit_replacement(change.description)
     revoke = explicitly_revokes(change.description, policy)
@@ -264,8 +288,11 @@ async def _perform(service, plan, task, session, change, report, draft, messages
                (op.get("target_id") in task.output_object_refs or op.get("operation_type") == "ADD_OBJECT" and task.allow_add)]
         return _validated_result(task, {"operations": ops, "task_status": "PROPOSED" if ops else "NO_NEW_FINDINGS"},
                                  base_content(draft), change, visible), {}
-    async with asyncio.timeout(plan.budget.execution_timeout):
-        output = await _model_call(service, session.session_id, messages, size, output_tokens=task.output_budget)
+    with provider_context(service.repo, session.session_id, task_kind="patch_generation", role=task.role,
+                          logical_task_id=task.task_id, execution_id=plan.plan_id, change_id=plan.change_id,
+                          report_id=plan.report_id, draft_id=draft.draft_id, input_version=draft.input_version):
+        async with asyncio.timeout(plan.budget.execution_timeout):
+            output = await _model_call(service, session.session_id, messages, size, output_tokens=task.output_budget)
     try:
         raw = json.loads(output.content)
         if not isinstance(raw, dict):

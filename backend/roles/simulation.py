@@ -6,6 +6,7 @@ import re
 from copy import deepcopy
 
 from backend.initial_drafts.contracts import working_module_id
+from backend.initial_drafts.delivery import delivery_kind
 from .contracts import RoleRequest
 from .provider import Completion, ProviderError
 
@@ -185,6 +186,13 @@ def _specialist(req):
     goal = _goal(req)
     message = _latest(req, {"user", "critic", "reviewer"})
     text, basis = ADVICE[req.role].format(goal), "assumption"
+    if req.role in {"architect", "designer"} and req.working_review:
+        delivery = {delivery_kind(entry.target_id): entry.content for entry in req.working_review.constraints
+                    if delivery_kind(entry.target_id)}
+        if req.role == "architect" and re.search(r"离线|无需联网|断网", delivery.get("environment", {}).get("text", "")):
+            text += " 建议保留本地运行路径，按需求决定是否持久化；验收时断网执行主流程并核对结果。"
+        if req.role == "designer" and re.search(r"Android|安卓", delivery.get("platform", {}).get("text", ""), re.I):
+            text += " 建议核对手机触控操作、空状态与返回后的状态恢复。"
     if req.role == "market" and re.search(r"内部工具|内部使用|internal tool", req.user_input, re.I):
         text, basis = f"「{goal}」面向内部使用，本轮不讨论外部定价；可通过试用记录比较完成时间。", "not_applicable"
     directed = [i for i in req.issues if i.owner_role == req.role] if req.kind == "response" else []
@@ -195,6 +203,10 @@ def _specialist(req):
     elif req.topic:
         text += f" 本轮重点核对「{req.topic}」。"
     result = dict(text=text, basis=basis, source_seqs=_sources(message))
+    if req.role in {"architect", "designer"} and req.working_review:
+        result["source_seqs"] = list(dict.fromkeys([
+            *result["source_seqs"], *(seq for entry in delivery.values() for seq in entry.get("source_seqs", ())),
+        ]))
     if req.kind == "stance":
         result["stances"] = [
             {"option_id": option.option_id, "position": "conditional",

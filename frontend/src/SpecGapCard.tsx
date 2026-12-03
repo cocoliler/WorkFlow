@@ -25,8 +25,9 @@ type Report = { report_id: string; draft_id: string; base_revision: number; dept
 type History = { items: Report[]; answers: Record<string, { text: string }>;
   linked_changes: { gap_ids: string[]; change_id: string; status: string; report_id: string; base_draft_id: string }[] };
 
-export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelected, onStatus, locate }: {
+export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelected, onStatus, locate, externalRefresh }: {
   session: Session; kind: Kind; draftId: string; busy: boolean; roleLabels: Record<string, string>;
+  externalRefresh?: number;
   onSelected: (proposal: ImpactProposal) => Promise<void>; onStatus: (value: string) => void; locate: (seq: number) => void;
 }) {
   const path = discussionPath(session.id) + '/spec-gaps';
@@ -55,7 +56,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       if (result.items[0]) setDepth(result.items[0].depth);
     }).catch(cause => { if (!ignore) setError(cause instanceof Error ? cause.message : '规格检查失败'); });
     return () => { ignore = true; };
-  }, [path, kind, refresh, session.state_version]);
+  }, [path, kind, refresh, externalRefresh, session.state_version]);
 
   useEffect(() => {
     if (!history || disabled || readOnly || automatic.current.has(signature)) return;
@@ -79,10 +80,15 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   function canSelect(item: Suggestion, data: History | undefined = history) {
     const gapId = item.related_gap_ids[0];
     const activeReport = data?.items[0];
-    return !activeReport?.paused && item.target_object_refs.length > 0 && item.priority !== 'OUT_OF_SCOPE'
+    return canRemediate(item) && !activeReport?.paused && item.target_object_refs.length > 0 && item.priority !== 'OUT_OF_SCOPE'
       && activeReport?.gaps.find(gap => gap.gap_id === gapId)?.status !== 'deferred'
       && (item.priority !== 'NEEDS_USER' || !!data?.answers[gapId])
       && !isLinked(gapId, data);
+  }
+
+  function canRemediate(item: Suggestion) {
+    return !readOnly || session.status === 'completed' && item.related_gap_ids.every(id =>
+      current?.gaps.some(gap => gap.gap_id === id && gap.rule_id.startsWith('engineering.')));
   }
 
   async function submit(endpoint: string, body: object, select = false) {
@@ -133,7 +139,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     const text = answer[id] ?? recorded ?? '';
     return <li key={id}>
       <div className="gap-title">
-        {canSelect(item) && !readOnly && <input type="checkbox" aria-label={item.objective} checked={selected.includes(id)}
+        {canSelect(item) && <input type="checkbox" aria-label={item.objective} checked={selected.includes(id)}
           disabled={disabled || (!selected.includes(id) && selected.length >= 12)}
           onChange={event => setSelection(previous => event.target.checked ? [...previous, id] : previous.filter(key => key !== id))} />}
         <strong title={item.objective}>{item.objective}</strong><span className="room-badge"
@@ -147,7 +153,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
         {gap?.severity !== 'blocking' && !readOnly && <button type="button" disabled={disabled}
           onClick={() => action(deferred ? 'resume' : 'defer', [id])}>{deferred ? '恢复' : '暂缓'}</button>}
       </div>
-      {(question || recorded) && !readOnly && !isLinked(gapId) && <div className="gap-answer">
+      {(question || recorded) && canRemediate(item) && !isLinked(gapId) && <div className="gap-answer">
         <label>{question?.question ?? '更新此前的回答'}
           <input value={text} maxLength={650} onChange={event => setAnswer(old => ({ ...old, [id]: event.target.value }))} />
         </label>
@@ -172,7 +178,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       {current.suggestions.length > 0 && <ul>{current.suggestions.slice(0, 4).map(renderSuggestion)}</ul>}
       {current.suggestions.length > 4 && <details><summary>其余 {current.suggestions.length - 4} 项建议</summary>
         <ul>{current.suggestions.slice(4).map(renderSuggestion)}</ul></details>}
-      {!readOnly && !current.paused && current.suggestions.some(item => canSelect(item)) && <>
+      {!current.paused && current.suggestions.some(item => canSelect(item)) && <>
         <label>完善范围指导（可选）<input value={guidance} maxLength={650} onChange={event => setGuidance(event.target.value)}
           placeholder="例如：只完善异常处理" /></label>
         <div className="gap-actions"><button type="button" disabled={disabled}

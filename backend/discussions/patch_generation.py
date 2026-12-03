@@ -22,7 +22,10 @@ def _operation(base, kind, role, raw, ordinal):
     raw = {key: value for key, value in raw.items() if key not in {"expected_value", "expected_hash", "source_seqs",
                                                                   "operation_id", "depends_on_operations"}}
     raw["operation_id"] = f"{role}-{ordinal}"
-    if raw.get("object_type") not in CAPABILITIES.get(role, set()) | ({"product_name", "constraint", "requirement", "nonfunctional_requirement"} if role == "rules" else set()):
+    if raw.get("object_type") not in CAPABILITIES.get(role, set()) | (
+        {"product_name", "constraint", "requirement", "nonfunctional_requirement", "delivery_requirements"}
+        if role == "rules" else set()
+    ):
         raise ValueError(f"{role} 超出其补丁职责")
     if raw["operation_type"] != "ADD_OBJECT":
         temporary = PatchOperation.model_validate({**raw, "expected_value": None})

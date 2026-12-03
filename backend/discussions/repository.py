@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from .change_execution import ChangeExecutionPlan
 from .codec import dump_message_row, dump_session, encode, load_session
 from .errors import ApiError
 from .impact import ImpactReport
+from .observation_store import install_observation
 from .spec_patch import SpecPatch
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -160,6 +162,8 @@ class DiscussionRepository:
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (1, utcnow()),
             )
+            if os.getenv("DISCUSSION_OBSERVABILITY", "on") != "off":
+                install_observation(conn)
 
     def _apply_column_additions(self, conn: sqlite3.Connection) -> None:
         for table, columns in self.COLUMN_ADDITIONS.items():
@@ -1049,6 +1053,94 @@ class DiscussionRepository:
 
     def latest_gap_report(self, session_id, kind):
         return next(iter(self.read_gap_reports(session_id, kind, limit=1)), None)
+
+    @staticmethod
+    def _engineering_report(conn, session_id, draft_id):
+        row = conn.execute(
+            "SELECT record FROM spec_gap_reports WHERE session_id=? AND kind='candidate'"
+            " AND json_extract(record, '$.report.draft_id')=?"
+            " AND json_extract(record, '$.report.engineering_checked')=1 ORDER BY rowid DESC LIMIT 1",
+            (session_id, draft_id),
+        ).fetchone()
+        return json.loads(row["record"]) if row else None
+
+    def engineering_state(self, session_id, draft_id):
+        with self.connect() as conn:
+            report = self._engineering_report(conn, session_id, draft_id)
+            bundle = conn.execute("SELECT bundle FROM engineering_handoff_bundles WHERE session_id=? AND draft_id=?",
+                                  (session_id, draft_id)).fetchone()
+            rows = conn.execute(
+                "SELECT record FROM engineering_handoff_submissions WHERE session_id=? AND draft_id=? ORDER BY rowid DESC",
+                (session_id, draft_id),
+            ).fetchall()
+        return report, bundle["bundle"] if bundle else None, [json.loads(row["record"]) for row in rows]
+
+    @staticmethod
+    def _engineering_event(conn, session_id, action, payload, decision, request_id):
+        conn.execute("INSERT INTO discussion_events(session_id,action,payload,decision_code,request_id,created_at)"
+                     " VALUES (?,?,?,?,?,?)", (session_id, action, json.dumps(payload), decision, request_id, utcnow()))
+
+    def freeze_engineering_bundle(self, session_id, draft_id, version, report_id, bundle, request_id):
+        with self._write() as conn:
+            self._check_change_version(conn, session_id, version)
+            existing = conn.execute("SELECT bundle FROM engineering_handoff_bundles WHERE session_id=? AND draft_id=?",
+                                    (session_id, draft_id)).fetchone()
+            if existing:
+                return existing["bundle"]
+            report = self._engineering_report(conn, session_id, draft_id)
+            if not report or report["report"]["report_id"] != report_id:
+                raise ApiError("REVISION_CONFLICT", "工程检查已更新，请重新核对版本", status=409)
+            conn.execute("INSERT INTO engineering_handoff_bundles VALUES (?,?,?)", (session_id, draft_id, bundle))
+            manifest = json.loads(bundle)["manifest"]
+            self._engineering_event(conn, session_id, "engineering_bundle_frozen",
+                                    {"draft_id": draft_id, "report_id": report_id, "bundle_id": manifest["bundle_id"],
+                                     "content_hash": manifest["content_hash"]}, "ok", request_id)
+        return bundle
+
+    def claim_engineering_submission(self, session_id, draft_id, version, destination, record, owner, request_id):
+        with self._write() as conn:
+            self._check_change_version(conn, session_id, version)
+            rows = conn.execute(
+                "SELECT * FROM engineering_handoff_submissions WHERE session_id=? AND draft_id=? AND destination=?"
+                " AND project_id=? ORDER BY rowid DESC",
+                (session_id, draft_id, destination, record["project_id"]),
+            ).fetchall()
+            for row in rows:
+                saved = json.loads(row["record"])
+                if saved["status"] == "SUCCEEDED":
+                    return saved, False
+            current = next((row for row in rows if row["submission_id"] == record["submission_id"]), None)
+            if current:
+                saved = json.loads(current["record"])
+                if saved["status"] == "CONFLICT" or current["owner"] and current["expires_at"] > time():
+                    return saved, False
+                record = saved
+            else:
+                if any(json.loads(row["record"])["status"] in {"PENDING", "VERIFY_FAILED"} for row in rows):
+                    raise ApiError("REVISION_CONFLICT", "先使用原项目和期望版本重试尚未确认的交接", status=409)
+                conn.execute("INSERT INTO engineering_handoff_submissions"
+                             "(submission_id,session_id,draft_id,destination,project_id,expected_revision,record)"
+                             " VALUES (?,?,?,?,?,?,?)",
+                             (record["submission_id"], session_id, draft_id, destination, record["project_id"],
+                              record["expected_revision"], json.dumps(record)))
+                self._engineering_event(conn, session_id, "engineering_submission_created", record, "pending", request_id)
+            conn.execute("UPDATE engineering_handoff_submissions SET owner=?, expires_at=? WHERE submission_id=?",
+                         (owner, time() + 120, record["submission_id"]))
+        return record, True
+
+    def finish_engineering_submission(self, session_id, submission_id, owner, record, request_id):
+        with self._write() as conn:
+            result = conn.execute("UPDATE engineering_handoff_submissions SET record=?, owner=NULL, expires_at=0"
+                                  " WHERE session_id=? AND submission_id=? AND owner=?",
+                                  (json.dumps(record), session_id, submission_id, owner))
+            if not result.rowcount:
+                row = conn.execute("SELECT record FROM engineering_handoff_submissions WHERE submission_id=?",
+                                   (submission_id,)).fetchone()
+                return json.loads(row["record"])
+            self._engineering_event(conn, session_id, "engineering_submission_finished",
+                                    {key: value for key, value in record.items() if key != "attempts"},
+                                    record["status"].lower(), request_id)
+        return record
 
     def get_gap_report(self, session_id, report_id):
         with self.connect() as conn:

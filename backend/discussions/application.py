@@ -30,6 +30,7 @@ from .changes import (
     ChangeCommand, ChangeProposal, ChangeTarget, change_identity, draft_revision, new_change, validate_baseline,
 )
 from .errors import ApiError, decision_error_code, decision_status
+from .engineering_port import EngineeringModule
 from .repository import IdempotencyRecorded, DiscussionRepository, NotFound, ReviewIdentityConflict, VersionConflict, utcnow
 from .schemas import UserInteraction
 from .spec_patch import content_hash as patch_content_hash
@@ -54,10 +55,12 @@ class DiscussionService:
         *,
         export_enabled: bool = False,
         directed_authorizer=None,
+        engineering: EngineeringModule | None = None,
     ) -> None:
         self.repo = repository
         self.agent_mode = "off"
         self.directed_authorizer = directed_authorizer
+        self.engineering = engineering
         #: 导出路由是否开启（决定 confirm 是否返回 export_url）
         self.export_enabled = export_enabled
         if engine is None or models is None:
