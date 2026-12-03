@@ -27,8 +27,8 @@ from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapsh
 from backend.initial_drafts.contracts import HardConstraint, WorkingDraft
 from backend.initial_drafts.collaboration import agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, initial_strategy, prepare_working_draft
-from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
-from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
+from backend.initial_drafts.policy import MINIMAL_DRAFT_POLICY
+from backend.initial_drafts.template import MINIMAL_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import EvidenceContext
 from backend.roles.provider import CONTEXT_ERRORS, DeepSeekProvider
 from backend.roles.runner import RoleRunner
@@ -94,6 +94,19 @@ class AgentExecution:
     async def recover(self, service: "DiscussionService") -> None:
         if self.mode == "off":
             return
+        from .execution_service import run_plan
+
+        active_plans = set()
+
+        async def finish_plan(key):
+            try:
+                async with self.session_slots:
+                    await run_plan(service, *key)
+            except Exception:
+                logger.exception("Could not restore change plan %s", key[1])
+            finally:
+                active_plans.discard(key)
+
         async with asyncio.TaskGroup() as tasks:
             while True:
                 try:
@@ -102,6 +115,10 @@ class AgentExecution:
                         for session_id in service.repo.pending_runs(self.mode, limit=capacity):
                             if session_id not in self.active:
                                 tasks.create_task(self.run(service, session_id))
+                    for key in service.repo.pending_executions(self.mode, max(0, self.MAX_ACTIVE_SESSIONS - len(active_plans))):
+                        if key not in active_plans:
+                            active_plans.add(key)
+                            tasks.create_task(finish_plan(key))
                 except Exception:
                     logger.exception("Could not check pending discussions")
                 await asyncio.sleep(1)
@@ -231,6 +248,8 @@ class AgentExecution:
                 attempt = service.repo.latest_attempt(session.session_id, entry.task.task_id)
                 if directed.state(session, entry, attempt) == "QUEUED":
                     return [self._directed_job(session, entry)]
+        if session.awaiting_draft_direction:
+            return []
         if (session.status == SessionStatus.DISCUSSING and session.waiting_for == WaitingFor.HOST_DECISION
                 and not session.tasks and session.current_item() is not None):
             item = session.current_item()
@@ -384,8 +403,8 @@ class AgentExecution:
                 canonical = {item.id: item for item in (base.content.constraints if base else ())}
                 canonical.update((item.id, item) for item in (*self.initial_constraints, *explicit_user_constraints(user_messages)))
                 task = InitialDraftTask(
-                    snapshot_ref=session.snapshot_ref, template=DEFAULT_SOFTWARE_TEMPLATE,
-                    policy=DEFAULT_DRAFT_POLICY,
+                    snapshot_ref=session.snapshot_ref, template=MINIMAL_SOFTWARE_TEMPLATE,
+                    policy=MINIMAL_DRAFT_POLICY,
                     strategy=strategy, base_draft=base,
                     new_source_seqs=new_seqs,
                     evidence=EvidenceContext(session_id=session.session_id, input_version=session.input_version,
@@ -405,6 +424,11 @@ class AgentExecution:
         draft = session.current_draft
         if session.status == SessionStatus.REVIEWING and session.waiting_for == WaitingFor.REVIEW and draft:
             prior = review_parent(session, draft)
+            metadata = draft.patch_metadata or {}
+            targets = "、".join(metadata.get("review_focus", ()))
+            if targets:
+                guidance = "全量核对并优先检查" if metadata.get("review_scope") == "full" else "优先检查本次受影响目标"
+                topic = f"{topic or ''}\n{guidance}：{targets}。同时核对父稿未决问题、保护约束及验收条件。"
             return [self._job(session, history, idea, "reviewer", "review", session.topic_id or "T1",
                               topic=topic, allowed_roles=session.review_roles(), draft=draft,
                               issues=self._pending_review_issues(session, prior.draft_id if prior else None, history))]
@@ -612,6 +636,8 @@ class AgentExecution:
                 cited.update(m.reply_to_seq for m in messages if m.seq == task.focus_seq and m.reply_to_seq is not None)
             if snapshot:
                 cited.update(seq for seqs in snapshot.source_map.values() for seq in seqs)
+                if draft.patch_metadata and draft.patch_metadata.get("user_approval_seq"):
+                    cited.add(draft.patch_metadata["user_approval_seq"])
             if review:
                 cited.update(seq for entry in (*review.goals, *review.entries, *review.constraints, *review.assumptions)
                              for seq in entry.content.get("source_seqs", ()))
@@ -747,6 +773,9 @@ class AgentExecution:
                 working, report = prepare_working_draft(request, result)
                 if not report.can_publish:
                     raise ApiError("VALIDATION_FAILED", "初始草稿未通过结构校验", status=422)
+                payload["summary"] = f"已发布「{working.content.product_name}」工作草稿。"
+                payload["plain_summary"] = None
+                payload["defer_specialists"] = os.getenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT") != "1"
                 payload["items"][0]["required_roles"] = [ENGINE_ROLES.get(role, role) for role in result.target_roles]
                 payload["items"][0]["draft_refs"] = list(agenda_refs(working.content, result.discussion_targets))
                 payload["working_draft"] = encode(replace(working.as_working_revision(),

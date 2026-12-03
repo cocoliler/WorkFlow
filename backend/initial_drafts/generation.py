@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
-from .contracts import Assumption, ClarificationQuestion, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
+from .contracts import Assumption, ClarificationQuestion, DraftItem, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
 from .policy import DraftPolicy
 from .template import DraftTemplate
 from .validation import EvidenceContext, InitialDraftQualityGate, content_evidence_nodes
@@ -86,10 +86,16 @@ def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:
     )
 
 
+_REQUIREMENT_ITEM = re.compile(
+    r"(?im)^\s*(?:(?:FR|NFR)-[a-z0-9][a-z0-9_.-]*[\s:：]+|(?:需求|验收条件|技术方案)[：:]\s*)([^\n]+)"
+)
+
+
 def initial_strategy(user_texts, base_draft=None) -> OutlineStrategy:
     if base_draft is not None:
         return "incremental"
-    return "staged" if sum(map(len, user_texts)) >= 2000 else "single"
+    explicit_items = {match[0].strip() for text in user_texts for match in _REQUIREMENT_ITEM.finditer(text)}
+    return "staged" if len(explicit_items) >= 16 else "single"
 
 
 def merge_initial_changes(task: InitialDraftTask, output: InitialDraftOutput) -> WorkingDraftContent:
@@ -158,6 +164,27 @@ def prepare_working_draft(request, output: InitialDraftOutput):
         next_id += 1
         assumptions.append(Assumption(id=identifier, text=f"待核实约束：{item.text}", source_seqs=item.source_seqs))
     content = content.model_copy(update={"constraints": tuple(trusted.values()), "assumptions": tuple(assumptions)})
+    if task.template.ref.version >= 2:
+        scope = {item.id: item for item in content.scope_in}
+        relevant = (set(task.new_source_seqs) if task.base_draft and output.action == "UPDATE_OUTLINE"
+                    else set(context.confirmed_source_seqs))
+        for seq, text in user_texts.items():
+            if seq not in relevant:
+                continue
+            for index, match in enumerate(_REQUIREMENT_ITEM.finditer(text), 1):
+                clause = match[0].strip()
+                if any(hasattr(item, "text") and clause in item.text and seq in item.source_seqs
+                       for _, item in content_evidence_nodes(content)):
+                    continue
+                key = f"USER-REQ-{seq}-{index}"
+                if key not in scope and key in used_ids:
+                    suffix = 2
+                    while f"{key}-{suffix}" in used_ids:
+                        suffix += 1
+                    key = f"{key}-{suffix}"
+                used_ids.add(key)
+                scope[key] = DraftItem(id=key, text=clause, status="confirmed", source_seqs=(seq,))
+        content = content.model_copy(update={"scope_in": tuple(scope.values())})
     context = EvidenceContext.model_validate({**context.model_dump(), "required_constraints": tuple(trusted.values())})
     # Index visible item citations without granting trust to any new evidence.
     sources = dict.fromkeys(output.source_seqs)

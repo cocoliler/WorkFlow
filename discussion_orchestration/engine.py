@@ -152,6 +152,7 @@ class DiscussionEngine:
         for task in session.tasks.values():
             session.stale_tasks[task.task_id] = task
         session.tasks.clear()
+        session.awaiting_draft_direction = False
         session.input_version += 1
         session.snapshot_ref = f"snap-v{session.input_version}"
         session.covered_statements.clear()
@@ -189,8 +190,14 @@ class DiscussionEngine:
             },
         )
 
+    def restart_from_confirmed_change(self, session: DiscussionSession, description: str, change_id: str) -> Decision:
+        if session.status == SessionStatus.COMPLETED:
+            self._transition(session, SessionStatus.DISCUSSING)
+        return self.note_user_input(session, description, substantive=True,
+                                    interaction_id=change_id, change_scope="global")
+
     # ------------------------------------------------------------ 议题调度
-    def submit_agenda(self, session: DiscussionSession, agenda) -> Decision:
+    def submit_agenda(self, session: DiscussionSession, agenda, *, defer_specialists: bool = False) -> Decision:
         """主持人提交「动作、议题、目标角色、问题、理由」的调度建议。"""
 
         if session.status != SessionStatus.CLARIFYING:
@@ -261,6 +268,17 @@ class DiscussionEngine:
             )
         self._transition(session, SessionStatus.DISCUSSING)
         self._activate_topic(session, lead)
+        if working and defer_specialists:
+            session.awaiting_draft_direction = True
+            session.waiting_for = WaitingFor.HOST_DECISION
+            return self._result(session, ReasonCode.OK)
+        return self._begin_round(session, RoundKind.FIRST)
+
+    def start_draft_discussion(self, session: DiscussionSession) -> Decision:
+        if (not session.awaiting_draft_direction or session.status != SessionStatus.DISCUSSING
+                or session.tasks or session.current_item() is None):
+            return self._reject(session, ReasonCode.INVALID_STATUS, "当前不能开始完善工作草稿")
+        session.awaiting_draft_direction = False
         return self._begin_round(session, RoundKind.FIRST)
 
     def move_to_next_topic(self, session: DiscussionSession) -> Decision:
@@ -529,6 +547,35 @@ class DiscussionEngine:
         self._append(session, Role.HOST, MessageKind.DECISION, "提交候选稿送审")
         return self._enter_phase(session, Phase.DRAFTING)
 
+    def publish_validated_patch(self, session: DiscussionSession, draft: DraftRevision, *, working: bool,
+                                description: str) -> Decision:
+        """Application service supplies a validated, server-versioned artifact."""
+        if session.tasks or session.status not in {
+            SessionStatus.DISCUSSING, SessionStatus.AWAITING_CONFIRMATION, SessionStatus.COMPLETED,
+        }:
+            return self._reject(session, ReasonCode.INVALID_STATUS, "当前讨论阶段不能发布补丁版本")
+        approval = self._append(session, Role.USER, MessageKind.DECISION, f"确认应用规格补丁：{description}",
+                                item_refs=(draft.draft_id,), source_seqs=draft.source_seqs)
+        draft.patch_metadata = {**draft.patch_metadata, "user_approval_seq": approval.seq}
+        for prior in session.drafts:
+            prior.current = False
+        if working:
+            session.previous_outlines.append(session.initial_draft)
+            session.initial_draft = draft
+            if session.status != SessionStatus.DISCUSSING:
+                self._transition(session, SessionStatus.DISCUSSING)
+            session.waiting_for = WaitingFor.HOST_DECISION
+        else:
+            session.drafts.append(draft)
+            self._transition(session, SessionStatus.REVIEWING)
+            session.waiting_for = WaitingFor.REVIEW
+        session.phase = None
+        message = self._append(session, Role.HOST, MessageKind.AGENDA if working else MessageKind.DRAFT,
+                               "工作草稿补丁已发布" if working else f"候选稿 v{draft.version} 已由补丁生成并冻结送审",
+                               source_seqs=(*draft.source_seqs, approval.seq), item_refs=(draft.draft_id,))
+        draft.publication_seq = message.seq
+        return self._result(session, ReasonCode.OK, seq=message.seq, detail={"draft_id": draft.draft_id})
+
     # ------------------------------------------------------------ 角色结果
     def request_analysis(self, session: DiscussionSession, role: Role, focus: str,
                          reply_to_seq: int | None = None, *, topic_id: str | None = None,
@@ -739,6 +786,8 @@ class DiscussionEngine:
             )
         if draft.working_schema_version is not None:
             return self._reject(session, ReasonCode.STALE_DRAFT, "工作草稿须形成冻结候选稿后才能独立评审")
+        if draft.patch_metadata and review.reviewed_content_hash != draft.patch_metadata.get("content_hash"):
+            return self._reject(session, ReasonCode.STALE_DRAFT, "评审未绑定当前补丁正文哈希")
         if problem := review_problem(session, draft, review):
             return self._reject(session, *problem)
 
@@ -822,6 +871,9 @@ class DiscussionEngine:
                 session, ReasonCode.STALE_INPUT_VERSION, "签收的输入版本不是当前版本"
             )
         review = session.review_of(draft.draft_id)
+        if draft.patch_metadata and (review is None or review.verdict != Verdict.PASS
+                                     or review.reviewed_content_hash != draft.patch_metadata.get("content_hash")):
+            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "补丁候选稿需要同一内容哈希的独立评审通过")
         if (
             review is None
             or review.verdict not in (Verdict.PASS, Verdict.REVISE)

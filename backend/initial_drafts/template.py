@@ -74,3 +74,14 @@ DEFAULT_SOFTWARE_TEMPLATE = DraftTemplate(
     )),
     generation_requirements=("先覆盖整体框架及主流程。", "没有依据的条目标为建议、假设或待确认。"),
 )
+
+MINIMAL_SOFTWARE_TEMPLATE = DEFAULT_SOFTWARE_TEMPLATE.model_copy(update={
+    "ref": VersionRef(id="software-design", version=2),
+    "fields": tuple(field.model_copy(update={"required": False}) if field.id in {"scenarios", "boundaries"} else field
+                    for field in DEFAULT_SOFTWARE_TEMPLATE.fields),
+    "generation_requirements": (
+        "只建立可讨论的骨架：定位、目标、角色、核心模块、主流程和简要范围。",
+        "逐项保留用户明确给出的功能、业务规则、验收目标和技术选择及其引用。"
+        "未给出的异常、架构、验收或扩展留空；只有明确排除的内容才记入 scope_out。",
+    ),
+})

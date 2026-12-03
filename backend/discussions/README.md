@@ -52,12 +52,93 @@ install(app, with_agents=True, with_export=True)  # 正式工作台的接线方�
 | GET | `/api/v1/discussions/{id}/issues/{issue_id}` | 200 | 读取当前或历史问题状态、关闭条件、来源和关联条目 |
 | GET | `/api/v1/discussions/{id}/events` / `/activity` / `/draft-metrics` | 200 | SSE 变更通知、执行记录与草稿指标 |
 | POST | `/api/v1/discussions/{id}/interactions` | 200 | 提问、定向分析及需求修改等统一交互 |
+| POST | `/api/v1/discussions/{id}/changes` | 201 | 准备变更提案 |
+| GET | `/api/v1/discussions/{id}/changes` 或 `/changes/{change_id}` | 200 | 列出变更或读取单项及其状态历史 |
+| POST | `/api/v1/discussions/{id}/changes/{change_id}/actions` | 200 | 提交或撤回提案 |
 
 签收回执的 `handoff.export_url` 和已完成会话详情的 `export_url` 都指向下载入口。下载使用签收时保存的正文，哈希及交接信息保存在签收记录中。
 
 下载不走 `JSONResponse` 直接序列化，而是复用 `spec_handoff.export`：契约字段顺序、2 空格缩进、UTF-8 无 BOM、LF 行尾，写出前再跑一次结构 + 1 MiB 校验（不通过返回 409）。因此下载到的 `design-spec.json` 可**直接**用 FlowStudio「导入规格 JSON」加载；响应头 `X-Content-Hash` 与 FlowStudio `content_hash()` 同算法，可用于比对 `SpecRevision.hash`。
 
 创建会话、发消息、交互、调度和签收等写命令要求 `Idempotency-Key`（UUID），scope 为「HTTP 方法 + 资源路径」：同键同体回放原响应，同键异体返回 409 `IDEMPOTENCY_CONFLICT`，入参校验失败不占用键。
+
+### 变更提案
+
+准备提案需要 `base_draft_id`、`base_revision`、`input_version`、`expected_state_version`、`source`、`scope`、`target` 和 `description`。可附会话内的 `source_seqs` 和 `change_type`，后者默认为 `revise`。工作草稿读取 `revision`，候选稿读取 `version`。目标的 `kind` 为 `working_draft` 或 `candidate`，局部范围须填写存在于基线内的 `item_id`。评审整改还须提供本版待整改的 `review_id`。
+
+| 来源 | 记录入口 | 提交或处理方式 |
+| --- | --- | --- |
+| `requirement_change` | 提案 API，或旧交互直接提交时记录 | 走原有实质性输入路径，推进输入版本并重建快照 |
+| `candidate_revision` | 提案 API，或用户退回通过评审的候选稿时记录 | 走原有候选稿退回动作，派发修订 |
+| `review_remediation` | 独立评审返回 `REVISE` 时登记，也可基于该评审创建用户提案 | 走原有整轮整改动作，按评审负责角色派发 |
+| `agent_suggestion` | 现有 Agent 任务产出经过校验的建议时登记 | 主持人发布工作草稿后记录采纳或拒绝，暂缓与质量门禁失败时保留提案 |
+
+提案 API 创建状态为 `proposed`。人工命令携带 `action=submit|withdraw`、当前 `expected_state_version` 和幂等键。准备和撤回仅写入变更记录。提交时重新校验输入版本、草稿 ID、草稿修订、目标和依据，并在一个事务中保存编排结果、状态历史和幂等回执。提交成功返回原有决策信封及 `change`，撤回返回变更记录。已提交代表旧流程已接收，规格是否发布和签收由原流程判断。
+
+合法转换为 `proposed → submitted | withdrawn`（用户及评审来源）和 `proposed → accepted | rejected`（Agent 来源）。旧流程直提可初始记录为 `submitted`。每个变更在 `change_requests` 中以会话 ID 和变更 ID 定位，状态事件随记录保存，提交或主持处理事件引用产生的消息。服务启动时追加建表，旧会话快照和旧消息无需迁移。旧流程在尚无草稿时直接提交的记录允许空草稿 ID 和修订号。已经存在的历史消息仍可使用原有历史接口。
+
+后续 `ImpactReport` 与 `SpecPatch` 可以引用同一组 `session_id`、`change_id` 和 `ChangeBaseline`（草稿 ID、修订、输入版本），继续沿用 `ChangeTarget` 和会话内消息序号。进入下一阶段前需确定影响范围与任务关联规则、补丁操作及需求 ID 继承规则，以及提交确认、冲突与回滚边界。当前的局部范围和变更类型用于定位、校验和追踪。
+
+### Stage 02 变更影响分析
+
+工作台基于当前工作草稿或候选规格准备提案，再生成影响报告。提案携带 `analysis_required=true` 时，局部范围允许先留空目标来进行定位。分析、确认和取消保持规格版本、讨论快照及任务队列。确认的计划可以进入规格补丁预览。
+
+| 方法 | 会话下的路径 | 用途 |
+| --- | --- | --- |
+| POST | `/changes/{change_id}/impact` | 分析或重试。传 `expected_state_version`，可传 `requested_scope` 和 `supplement` |
+| GET | `/changes/{change_id}/impact` | 读取同一次变更的报告历史，最新在前 |
+| GET | `/impact-reports` | 读取各变更的最新报告 |
+| POST | `/changes/{change_id}/impact/{report_id}/actions` | `confirm` 或 `cancel`，携带 `expected_state_version` |
+
+报告以 `report_id` 标识，保留原变更 ID、草稿 ID、修订和输入版本，以及多条意图、请求范围、判定范围、风险、置信度、疑问、角色、证据和用量。新增项可以没有既有对象 ID。直接影响标注当前提议的变更，间接与潜在对象仅供检查，硬约束保留保护属性。每条已知依赖路径保存关系和来源序号。缺失关系随报告公开。状态覆盖 `ready`、`needs_clarification`、`failed`、`confirmed`、`canceled`、`stale` 和 `superseded`。重新分析写入新报告，既有报告保留可查。只有当前基线的最新可确认报告可以确认。幂等回执与报告状态同事务写入。
+
+`design_objects.py` 按版本读取稳定 ID、模块父子和依赖、流程步骤及参与角色、候选需求及验收条件、评审和问题关联。原契约中的无 ID 条目使用父对象、类型、文本摘要和重复序号生成索引键。权限、场景与流程、约束作用域可从基线附带的显式 `design_links` 读取，缺少相应事实时报告未知关系。相同角色或语义接近仅可用于定位提示。既有对象、作用关系与来源按当前会话和基线核验。
+
+`impact.py` 用规则处理明确的产品改名和无实质变化，复杂请求使用模型识别意图与潜在线索，再由程序校验 ID、遍历结构化依赖、识别保护和冲突并判定执行范围。角色计划按对象类型和风险选择现有角色。主持人负责协调，评审员参与后续独立验证。跨模块或全局影响会在局部请求中显示范围升级提示。上下文按全局约束、索引、相关对象详情及证据构建，最多 12,000 UTF-8 内容字节，模型每次尝试最多 1 次调用、1,200 输出 token、35 秒，复用现有会话 token 额度。预算不足时保留失败状态。模拟模式与真实模式分别记录。
+
+参考机制包括 OpenSpec 的基线与增量校验、Spec Kit 的缺口及歧义检查、LangGraph 的持久化等待与条件分流、Aider 的按关联和预算选择上下文、Anthropic 的动态分工及独立验证。当前 SQLite 事务和主持人工作流已覆盖这些边界所需的持久化与协调能力。全量图运行时、仓库级索引、自动修改补丁和自动调度属于不同层面的能力。 [OpenSpec](https://github.com/Fission-AI/OpenSpec/blob/main/docs/concepts.md) · [Spec Kit](https://github.com/github/spec-kit/blob/main/templates/commands/analyze.md) · [LangGraph](https://docs.langchain.com/oss/python/langgraph/interrupts) · [Aider](https://aider.chat/docs/repomap.html) · [Anthropic](https://www.anthropic.com/research/building-effective-agents)
+
+离线测试运行 `python -m pytest tests/test_change_impact.py`。配置真实模型后，可用 `RUN_REAL_IMPACT_EVAL=1` 运行其中的 `test_real_model_impact_quality`，该案例只使用测试生成的虚构请求。接入下一阶段时，需绑定最新已确认报告、变更 ID、基线及证据，校验每个补丁操作的授权和约束，定义应用后审查、冲突及回滚语义。
+
+### Stage 03 规格补丁
+
+当前候选稿优先进入增量补丁。工作草稿面板可以对其独立基线提出补丁。两种基线使用各自的内容 Schema，通过 `PatchOperation` 共享增删、替换、字段修改、关联与需求细化操作。合并和拆分保留操作契约，应用时返回明确的兼容错误。
+
+| 方法 | 会话下的路径 | 用途 |
+| --- | --- | --- |
+| GET | `/changes/{change_id}/patches` | 读取补丁预览、状态及历史 |
+| POST | `/changes/{change_id}/patches` | 预览显式结构化操作集合 |
+| POST | `/changes/{change_id}/patches/generate` | 由规则或专业角色产生合并预览 |
+| POST | `/changes/{change_id}/patches/{patch_id}/actions` | 应用或取消，提交 `patch_hash`、`preview_hash` 和 `expected_state_version` |
+
+操作通过稳定对象 ID 和字段白名单定位。修改类操作携带预期值或哈希。标识、来源、授权、作者及版本在服务端绑定。操作依赖按拓扑顺序执行，相同写入折叠，竞争性写入、失效引用和超授权返回错误。仅直接获授权的既有对象可修改。可见证据及明确的用户替换或撤销意图是修改工作草稿硬约束的额外条件。
+
+预览在副本上计算字段差异、依赖变化、保护检查、冲突、质量校验和预计内容哈希。工作草稿继续通过原质量门禁，候选稿通过原结构、验收、追溯和稳定 ID 校验。已知相反规则与 Challenger 报告的未解语义冲突保存在补丁问题记录中。申请、影响报告、操作、结果谱系和用户应用消息可相互追溯。
+
+套用补丁时重新校验最新已确认报告、基线和预览。补丁记录、会话、草稿版本、消息、变更状态及幂等回执在同一 SQLite 事务写入。候选稿以新版本冻结送审，并要求同一内容哈希的独立评审通过后方可签收。工作草稿发布为新修订。此后成稿如缺少工作草稿到候选规格的对象映射，会记录映射待补齐并沿用现有成稿流程。历史签收正文和 FlowStudio 导出保持可读。
+
+专业生成复用 Product、Designer 和 Architect，并在计划要求时加入只读 Challenger 检查。确定性引擎负责组合操作及报告冲突，Reviewer 独立验证冻结候选稿。真实模型每个专业请求使用受限的对象摘要、相关依赖、证据和全部硬约束，并计入会话额度。专项测试运行 `python -m pytest tests/test_spec_patch.py`。同一合成案例的在线对比可设置 `RUN_REAL_PATCH_EVAL=1` 再运行其中的对比测试。
+
+### Stage 04 增量执行与收敛
+
+已确认的影响计划从原有补丁生成入口进入变更级任务图。规则任务、专业任务和只读质疑任务分别记录职责、读取对象、写入授权、问题 ID、依赖任务、基线、输入指纹、预算和结果引用。独立任务最多三项并行；有依赖的任务等待上游结果落库。简单变更直接处理，竞争字段进入定向质疑与人工选案，重大范围变化经明确确认后交给原有完整讨论入口。当前分支绑定既有会话角色范围。
+
+| 方法 | 会话下的路径 | 用途 |
+| --- | --- | --- |
+| GET | `/changes/{change_id}/execution` | 执行计划、进度账本、竞争方案及当前版本收敛状态 |
+| POST | `/changes/{change_id}/execution/actions` | 暂停、继续、单任务重试、定向重规划、选择方案或确认完整讨论 |
+
+模型调用与规格写入分开进行。每个任务完成后独立写入 SQLite，保留成功结果和失败分类。进程重启可接续已过期的租约，旧租约不能写入结果或生成预览。可恢复失败保留任务、尝试与额度，人工指令使用幂等回执。外部请求中断后的用量按已预留上限保守计账。
+
+复用限定在同一会话。指纹涵盖当前对象及明确依赖、有效用户输入、硬约束、问题、证据、角色和契约配置、任务范围及上游结构化结果。复用前重新检验状态、证据、Schema 和写入范围。跨版结果使用新任务 ID 并记录来源。重新执行的上游若产生相同结构化结果，可剪枝下游；基线、授权或任务输入变化时，旧任务失去当前写入资格。传统补充消息继续走原有输入快照失效路径。
+
+进度账本记录任务完成、问题、补丁、候选哈希、实际与估算用量、停滞和下一步。阶段四生成的预览只有在任务图就绪、确认意图覆盖齐全且通过 Stage 03 门禁时才能应用。收敛还需要新稿的独立评审通过、内容哈希一致和没有阻断问题。评审保留全局结构校验与父稿问题复核，提示优先处理受影响对象。固定前缀和受限上下文沿用已有角色调用及会话预算，关键约束与读取到的证据超过预算时会明确停止。
+
+变更计划新建时读取 `DISCUSSION_CHANGE_MAX_MODEL_CALLS`、`DISCUSSION_CHANGE_MAX_TOTAL_TOKENS`、`DISCUSSION_CHANGE_MAX_OUTPUT_TOKENS`、`DISCUSSION_CHANGE_MAX_REVISION_ROUNDS`、`DISCUSSION_CHANGE_MAX_REPLAN_ATTEMPTS`、`DISCUSSION_CHANGE_MAX_RETRIES`、`DISCUSSION_CHANGE_EXECUTION_TIMEOUT` 和 `DISCUSSION_CHANGE_MAX_STALLS`。默认两轮无进展停止，重规划只涉及受影响任务。用量、额度和停滞计数均随计划持久化。
+
+Magentic-One 的任务与进度账本在本项目中由程序维护。Skyframe 的依赖追踪与变更剪枝映射到任务输入指纹。LangGraph 的 Pending Writes 映射到已有 SQLite 逐任务提交。Anthropic 的分工和独立评估映射到专业任务、只读质疑和现有 Reviewer。项目继续使用自研状态机、SQLite 和现有角色执行器。 [Magentic-One](https://microsoft.github.io/autogen/dev/user-guide/agentchat-user-guide/magentic-one.html) · [Skyframe](https://bazel.build/reference/skyframe) · [LangGraph](https://docs.langchain.com/oss/python/langgraph/checkpointers) · [Anthropic](https://www.anthropic.com/research/building-effective-agents)
+
+专项回归运行 `python -m pytest tests/test_change_execution.py`。设置 `RUN_CHANGE_BENCHMARK=1` 可运行四组离线对照，模型用量字段在模拟路径中保留为空。工作稿到候选稿映射缺失时仍会使用现有成稿流程。Stage 05 可读取当前候选内容哈希、覆盖证据、未决问题、复用记录和独立评审结论，再接入缺口分析。
 
 ## 数据表
 

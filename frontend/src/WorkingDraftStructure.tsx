@@ -35,6 +35,7 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
   }
   return <>
     <View title="产品与使用场景" initiallyOpen>
+      {!content.scenarios.length && <p className="room-meta">典型场景尚未细化。</p>}
       <Entries title="产品目标" items={content.goals} />
       <Entries title="目标用户" items={content.actors} />
       {!!content.scenarios.length && <section><h4>典型场景</h4><ul>{content.scenarios.map((item) =>
@@ -44,7 +45,8 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
     <View title="功能模块与职责">{moduleTree(null)}<Entries title="设计补充" items={content.suggestions} /></View>
     <View title="业务流程与模块关系">
       {content.business_flows.map((flow) => <section key={flow.id} tabIndex={-1} data-working-draft-item={flow.id}><h4>{flow.text}</h4><ol>
-        {flow.steps.map((step) => <li key={step.id}><strong>{modules.get(step.module_id)?.name ?? step.module_id}</strong>
+        {flow.steps.map((step) => <li key={step.id} tabIndex={-1} data-working-draft-item={step.id}>
+          <strong>{modules.get(step.module_id)?.name ?? step.module_id}</strong>
           {actors.has(step.actor_id) && ` · ${actors.get(step.actor_id)}`} · {step.text} → {step.outcome}</li>)}
       </ol></section>)}
       {!!content.modules.some((item) => item.depends_on.length) && <section><h4>依赖关系</h4>
@@ -53,6 +55,7 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
         </li>)}</ul></section>}
     </View>
     <View title="系统边界与外部依赖">
+      {!content.boundaries.length && !content.external_dependencies.length && <p className="room-meta">系统边界和依赖尚未细化。</p>}
       <Entries title="系统边界" items={content.boundaries} /><Entries title="外部依赖" items={content.external_dependencies} />
     </View>
     <View title="约束、风险与待确认事项">

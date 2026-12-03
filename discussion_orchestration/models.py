@@ -336,6 +336,7 @@ class ReviewResult:
     verified_findings: tuple[ReviewFinding, ...] = ()
     plain_summary: str | None = None
     source_seqs: tuple[int, ...] = ()
+    reviewed_content_hash: str | None = None
 
 
 @dataclass
@@ -365,6 +366,7 @@ class DraftRevision:
     publication_seq: int | None = None
     working_changes: Mapping[str, Any] | None = None
     based_on_working_draft_id: str | None = None
+    patch_metadata: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -435,6 +437,7 @@ class DiscussionSession:
     initial_draft: DraftRevision | None = None
     previous_outlines: list[DraftRevision] = field(default_factory=list)
     initial_question_ids: tuple[str, ...] = ()
+    awaiting_draft_direction: bool = False
     reviews: list[ReviewResult] = field(default_factory=list)
     #: 每个议题的收敛评分卡（按输入版本），以及最终采纳的方案。
     scorecards: list[Scorecard] = field(default_factory=list)

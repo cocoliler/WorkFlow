@@ -1,6 +1,7 @@
 import json
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.discussions.agent_execution import AgentExecution
-from backend.discussions.routes import build_service, install
+from backend.discussions.routes import build_service, create_app, install
 from backend.roles.provider import Completion, ProviderError
 from backend.roles.simulation import SimulationProvider
 
@@ -25,7 +26,7 @@ def headers():
 class HostWorkingDraftTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {
-            "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_INITIAL_DRAFT_MODE": "draft_first",
+            "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_INITIAL_DRAFT_MODE": "draft_first", "DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT": "1",
             "DISCUSSION_INITIAL_CONSTRAINTS": "[]",
         }))
         directory = self.enterContext(TemporaryDirectory())
@@ -48,6 +49,160 @@ class HostWorkingDraftTests(unittest.TestCase):
         }, headers=headers())
         response.raise_for_status()
         return self.client.get(path).json()
+
+    def test_default_publishes_only_a_minimal_draft_then_explicitly_starts_discussion(self):
+        original = SimulationProvider.complete
+        kinds = []
+
+        async def outline_only(provider, request, messages):
+            kinds.append(request.kind)
+            response = await original(provider, request, messages)
+            if request.kind != "initial_outline":
+                return response
+            output = json.loads(response.content)
+            for field in ("scenarios", "boundaries", "risks", "external_dependencies", "suggestions"):
+                output["content"][field] = []
+            output["content"]["assumptions"] = [{"id": "unverified", "text": "可能有访客", "status": "assumed"}]
+            output["text"] = "冗长重复概览"
+            output["plain_summary"] = "重复模型摘要"
+            return Completion(json.dumps(output), response.usage)
+
+        clause = "FR-09 审批后显示审批流水号。"
+        with patch.dict(os.environ, {"DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT": "0"}), patch.object(
+            SimulationProvider, "complete", outline_only
+        ):
+            _, path = self.create(f"{IDEA}\n{clause}" + "\n普通背景介绍。" * 350)
+            before = self.client.get(path).json()
+            self.assertEqual(kinds, ["initial_outline"])
+            self.assertTrue(before["awaiting_draft_direction"])
+            self.assertFalse(before["pending_tasks"])
+            self.assertIsNone(before["active_draft"])
+            artifact = before["initial_draft"]
+            self.assertEqual(artifact["generation_strategy"], "single")
+            content = artifact["working_draft"]["content"]
+            self.assertEqual(content["scenarios"], [])
+            self.assertEqual(content["boundaries"], [])
+            self.assertEqual(content["assumptions"][0]["status"], "assumed")
+            self.assertEqual(content["constraints"][0]["text"], "首版只覆盖总部")
+            self.assertIn(clause, {row["text"] for row in content["scope_in"]})
+            gap_response = self.client.post(path + "/spec-gaps", headers=headers(), json={
+                "kind": "working_draft", "depth": "outline", "expected_state_version": before["state_version"],
+            })
+            self.assertEqual(gap_response.status_code, 200, gap_response.text)
+            self.assertFalse({"template.boundaries", "template.scenarios"} & {
+                item["rule_id"] for item in gap_response.json()["gaps"]
+            })
+            stored, _ = self.service._load(before["id"])
+            self.assertTrue(any(message.text == "已发布「会议室预约」工作草稿。" for message in stored.messages))
+            self.assertFalse(any(message.plain_summary == "重复模型摘要" for message in stored.messages))
+
+            restarted = build_service(self.db)
+            with TestClient(create_app(restarted)) as client:
+                persisted = client.get(path).json()
+                self.assertTrue(persisted["awaiting_draft_direction"])
+                resumed = client.post(path + "/actions", headers=headers(), json={
+                    "type": "run_agents", "expected_state_version": persisted["state_version"],
+                }).json()
+                self.assertTrue(resumed["decision"]["ok"], resumed)
+                self.assertFalse(resumed["session"]["awaiting_draft_direction"])
+                self.assertTrue(resumed["session"]["pending_tasks"])
+
+    def test_local_change_is_durable_and_submits_through_existing_input_flow(self):
+        _, path = self.create()
+        before = self.client.get(path).json()
+        draft = before["initial_draft"]
+        item = draft["working_draft"]["content"]["modules"][0]["id"]
+        body = {
+            "base_draft_id": draft["draft_id"], "base_revision": draft["revision"],
+            "input_version": before["input_version"], "expected_state_version": before["state_version"],
+            "source": "requirement_change", "change_type": "update", "scope": "local",
+            "target": {"kind": "working_draft", "item_id": item},
+            "description": "会议室预约需要支持撤销。", "source_seqs": [1],
+        }
+        key = headers()
+        def prepare():
+            return self.client.post(f"{path}/changes", json=body, headers=key)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first, second = executor.submit(prepare), executor.submit(prepare)
+            proposal, duplicate = first.result(), second.result()
+        self.assertEqual(proposal.status_code, 201, proposal.text)
+        self.assertEqual(duplicate.status_code, 201, duplicate.text)
+        self.assertEqual(duplicate.json(), proposal.json())
+        conflict = self.client.post(f"{path}/changes", json={**body, "description": "另一项修改"}, headers=key)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(self.client.get(path).json(), before)
+        change = proposal.json()
+        self.assertEqual(change["status"], "proposed")
+        change_path = f"{path}/changes/{change['change_id']}"
+        with TestClient(create_app(build_service(self.db))) as restarted:
+            self.assertEqual(restarted.get(change_path).json(), change)
+            self.assertIn(change, restarted.get(f"{path}/changes").json()["items"])
+            command = {"action": "submit", "expected_state_version": before["state_version"]}
+            submit_key = headers()
+            submitted = restarted.post(f"{change_path}/actions", json=command, headers=submit_key)
+            self.assertEqual(submitted.status_code, 200, submitted.text)
+            result = submitted.json()
+            self.assertEqual(result["session"]["input_version"], before["input_version"] + 1)
+            self.assertEqual([event["status"] for event in result["change"]["history"]], ["proposed", "submitted"])
+            self.assertEqual(result["new_messages"][0]["interaction_id"], change["change_id"])
+            self.assertEqual(restarted.post(f"{change_path}/actions", json=command, headers=submit_key).json(), result)
+            command["expected_state_version"] = result["session"]["state_version"]
+            duplicate = restarted.post(f"{change_path}/actions", json=command, headers=headers())
+            self.assertEqual(duplicate.status_code, 409, duplicate.text)
+
+    def test_candidate_change_validates_targets_and_stale_bases(self):
+        _, path = self.create()
+        _, other_path = self.create()
+        before = self.client.get(path).json()
+        draft = before["active_draft"]
+        foreign = self.client.get(other_path).json()["active_draft"]
+        body = {
+            "base_draft_id": draft["draft_id"], "base_revision": draft["version"],
+            "input_version": before["input_version"], "expected_state_version": before["state_version"],
+            "source": "candidate_revision", "scope": "local",
+            "target": {"kind": "candidate", "item_id": draft["content"]["requirements"][0]["id"]},
+            "description": "补充验收条件", "source_seqs": [1],
+        }
+        for changes, expected in [
+            ({"base_draft_id": foreign["draft_id"]}, 422),
+            ({"target": {"kind": "candidate", "item_id": "unknown"}}, 422),
+            ({"source_seqs": [before["last_seq"] + 1]}, 422),
+            ({"base_revision": draft["version"] + 1}, 409),
+        ]:
+            invalid = self.client.post(f"{path}/changes", json={**body, **changes}, headers=headers())
+            self.assertEqual(invalid.status_code, expected, invalid.text)
+        created = self.client.post(f"{path}/changes", json=body, headers=headers())
+        self.assertEqual(created.status_code, 201, created.text)
+        change_path = f"{path}/changes/{created.json()['change_id']}"
+        self.assertEqual(self.client.get(path).json(), before)
+        self.assertEqual(self.client.get(change_path.replace(path, other_path)).status_code, 404)
+        after = self.supplement(path, before, "强制补充：所有预约都需要审批。")
+        command = {"action": "submit", "expected_state_version": after["state_version"]}
+        stale = self.client.post(f"{change_path}/actions", json=command, headers=headers())
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(self.client.get(change_path).json()["status"], "proposed")
+        withdrawn = self.client.post(f"{change_path}/actions", json={**command, "action": "withdraw"}, headers=headers())
+        self.assertEqual(withdrawn.status_code, 200, withdrawn.text)
+        self.assertEqual(withdrawn.json()["status"], "withdrawn")
+        self.assertEqual(self.client.get(path).json(), after)
+
+    def test_review_remediation_submits_without_advancing_input_version(self):
+        _, path = self.create()
+        before = self.client.get(path).json()
+        draft = before["active_draft"]
+        changes = self.client.get(f"{path}/changes").json()["items"]
+        review = next(item for item in changes if item["source"] == "review_remediation")
+        self.assertEqual(review["base_draft_id"], draft["draft_id"])
+        self.assertEqual(review["status"], "proposed")
+        with TestClient(create_app(build_service(self.db))) as client:
+            result = client.post(f"{path}/changes/{review['change_id']}/actions", headers=headers(),
+                                 json={"action": "submit", "expected_state_version": before["state_version"]})
+            self.assertEqual(result.status_code, 200, result.text)
+            result = result.json()
+            self.assertEqual(result["change"]["status"], "submitted")
+            self.assertEqual(result["session"]["input_version"], before["input_version"])
+            self.assertEqual(result["session"]["round_kind"], "revision")
 
     def test_initial_outline_retry_removes_nested_unknown_field(self):
         original = SimulationProvider.complete
@@ -120,7 +275,7 @@ class HostWorkingDraftTests(unittest.TestCase):
         async def inspect_stages(provider, request, messages):
             if request.kind == "initial_outline":
                 self.assertEqual(request.initial_task.strategy, "staged")
-                self.assertEqual(request.initial_task.policy.output_token_budget, 6144)
+                self.assertEqual(request.initial_task.policy.output_token_budget, 3500)
                 self.assertIn("骨架阶段", messages[0]["content"])
             if request.kind == "statement":
                 session, _ = self.service.repo.load_state(request.session_id)
@@ -131,7 +286,7 @@ class HostWorkingDraftTests(unittest.TestCase):
             return await original(provider, request, messages)
 
         with patch.object(SimulationProvider, "complete", inspect_stages):
-            _, path = self.create(IDEA + "历史业务场景与异常路径说明。" * 160)
+            _, path = self.create(IDEA + "\n" + "\n".join(f"FR-{i} 独立业务能力 {i}" for i in range(16)))
         self.assertTrue(seen)
         state = self.client.get(path).json()
         self.assertEqual(state["initial_draft"]["generation_strategy"], "staged")
@@ -325,6 +480,12 @@ class HostWorkingDraftTests(unittest.TestCase):
         old_content = old["working_draft"]["content"]
         new_content = current["working_draft"]["content"]
         self.assertEqual([item["decision"] for item in audit["edits"]], ["accept", "accept"])
+        changes = self.client.get(f"{path}/changes").json()["items"]
+        suggestions = [change for change in changes if change["source"] == "agent_suggestion"]
+        self.assertEqual(len(suggestions), 2)
+        for suggestion in suggestions:
+            self.assertEqual(suggestion["base_draft_id"], old["draft_id"])
+            self.assertEqual([event["status"] for event in suggestion["history"]], ["proposed", "accepted"])
         self.assertEqual(new_content["modules"][0]["id"], old_content["modules"][0]["id"])
         self.assertEqual(new_content["modules"][0]["text"], "Updated modules detail")
         self.assertEqual(new_content["boundaries"][0]["text"], "Updated boundaries detail")
@@ -539,7 +700,7 @@ class HostWorkingDraftTests(unittest.TestCase):
                     state = self.client.get(path).json()
                     self.assertIsNotNone(state["initial_draft"])
 
-                self.assertEqual(budgets, [6144] + [8192] * failures)
+                self.assertEqual(budgets, [3500] + [6144] * failures)
                 metrics = self.client.get(f"{path}/draft-metrics").json()
                 attempts = [entry for entry in metrics["attempts"] if entry["task_kind"] == "initial_outline"]
                 self.assertEqual([entry["status"] for entry in attempts], ["FAILED"] * failures + ["SUCCEEDED"])

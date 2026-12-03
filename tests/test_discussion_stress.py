@@ -59,7 +59,8 @@ class AgentStressTests(IsolatedAsyncioTestCase):
         asyncio.get_running_loop().slow_callback_duration = 0.5
 
     async def test_two_workers_share_jobs_and_bound_active_sessions(self):
-        with TemporaryDirectory() as temp, patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}):
+        with TemporaryDirectory() as temp, patch.dict(os.environ, {
+                "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT": "1"}):
             service = build_service(Path(temp) / "workers.sqlite")
             service.agent_mode = "simulation"
             sessions = [service.create("project", IDEA)[1]["id"] for _ in range(12)]
@@ -133,7 +134,8 @@ class AgentStressTests(IsolatedAsyncioTestCase):
             self.assertEqual(missing.exception.status, 404)
 
     async def test_notes_are_visible_in_chat_and_excluded_from_all_role_inputs(self):
-        with TemporaryDirectory() as temp, patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}):
+        with TemporaryDirectory() as temp, patch.dict(os.environ, {
+                "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT": "1"}):
             service = build_service(Path(temp) / "notes.sqlite")
             service.agent_mode = "simulation"
             _, state = service.create("project", IDEA)

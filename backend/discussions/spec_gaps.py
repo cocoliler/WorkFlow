@@ -1,0 +1,437 @@
+"""Versioned diagnostic rules and read-only enrichment reports."""
+import re
+from collections import Counter
+from typing import Literal
+
+from pydantic import Field
+
+from backend.initial_drafts.contracts import ClarificationQuestion, DraftModel, VersionRef
+from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, DesignDepth
+from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate
+from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, MINIMAL_SOFTWARE_TEMPLATE
+from spec_handoff.draft import DraftSpec
+from spec_handoff.validation import build_report, parent_draft
+
+from .changes import change_identity, draft_revision
+from .design_objects import build_index
+from .spec_patch import content_hash
+
+Depth = DesignDepth
+Kind = Literal["working_draft", "candidate"]
+GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
+                  "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
+DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
+RULESET = VersionRef(id="design-gaps", version=1)
+DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
+              "acceptance", "traceability", "risks", "handoff")
+
+
+class GapRule(DraftModel):
+    rule_id: str
+    category: str
+    applicable_object_types: tuple[str, ...]
+    applicability_condition: str
+    target_depth: Depth
+    severity: Literal["blocking", "important", "optional"]
+    detection_method: Literal["deterministic", "semantic"] = "deterministic"
+    gap_type: GapType
+    description: str
+    remediation_guidance: str
+    capabilities: tuple[str, ...]
+
+
+class SpecGap(DraftModel):
+    gap_id: str
+    session_id: str
+    draft_id: str
+    base_revision: int
+    content_hash: str
+    rule_id: str
+    gap_type: GapType
+    target_object_refs: tuple[str, ...]
+    severity: Literal["blocking", "important", "optional"]
+    confidence: Literal["high", "medium", "low"] = "high"
+    description: str
+    evidence_refs: tuple[int, ...] = ()
+    impact: str
+    recommended_action: str
+    responsible_capabilities: tuple[str, ...]
+    resolution_criteria: str
+    status: Literal["open", "deferred", "reopened", "closed", "stale"] = "open"
+
+
+class EnrichmentSuggestion(DraftModel):
+    suggestion_id: str
+    related_gap_ids: tuple[str, ...]
+    objective: str
+    target_object_refs: tuple[str, ...]
+    estimated_scope: Literal["local", "review"]
+    required_roles: tuple[str, ...]
+    expected_improvement: str
+    priority: Literal["REQUIRED", "RECOMMENDED", "OPTIONAL", "OUT_OF_SCOPE", "NEEDS_USER"]
+    requires_user_confirmation: bool = True
+
+
+class Observation(DraftModel):
+    rule: GapRule
+    scope: str
+    fingerprint: str
+    outcome: Literal["pass", "fail", "pending", "not_applicable"]
+    details: str = ""
+    targets: tuple[str, ...] = ()
+    evidence: tuple[int, ...] = ()
+
+
+class QualityDimension(DraftModel):
+    applicable: int
+    passed: int
+    failed: int
+    pending: int
+    not_applicable: int
+    key_gaps: tuple[str, ...]
+    basis: tuple[str, ...]
+
+
+class GapReport(DraftModel):
+    report_id: str
+    session_id: str
+    draft_id: str
+    base_revision: int
+    input_version: int
+    content_hash: str
+    kind: Kind
+    depth: Depth
+    ruleset: VersionRef = RULESET
+    traits: tuple[str, ...]
+    observations: tuple[Observation, ...]
+    gaps: tuple[SpecGap, ...]
+    suggestions: tuple[EnrichmentSuggestion, ...]
+    questions: tuple[ClarificationQuestion, ...]
+    quality: dict[str, QualityDimension]
+    readiness: Literal["discussion", "review", "decomposition_preview", "signoff_ready"]
+    signed: bool
+    paused: bool = False
+    progress: Literal["target_reached", "waiting_user", "blocked", "budget_exhausted", "ready", "paused"]
+    evaluated: int
+    reused: int
+    model_calls: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    model_latency_ms: int | None = None
+    semantic_status: Literal["disabled", "complete", "failed", "budget_exhausted", "unavailable"] = "disabled"
+    semantic_error: str | None = None
+    semantic_reused: int = 0
+    stale: bool = False
+    created_at: str
+
+
+def rule(key, dimension, kinds, condition, depth, severity, gap_type, description, action,
+         roles=("product",), method="deterministic"):
+    return GapRule(rule_id=key, category=dimension, applicable_object_types=kinds,
+                   applicability_condition=condition, target_depth=depth, severity=severity,
+                   gap_type=gap_type, description=description, remediation_guidance=action,
+                   capabilities=roles, detection_method=method)
+
+
+VAGUE = re.compile(r"尽快|适当|便捷|快速|高效|足够|友好|及时|易用|性能良好|as needed|user.friendly|and so on|fast enough", re.I)
+EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开|无效|拒绝|库存不足|error|fail|retry|reject|conflict|invalid", re.I)
+OBSERVABLE = re.compile(r"拒绝|提示|显示|保存|返回|更新|创建|记录|进入|保持|不[得会]|变为|恢复|阻止|清空|删除|≤|≥|\d|reject|display|save|return|show|remain|must not|prevent", re.I)
+TRAITS = {
+    "multiuser": r"多人|多用户|角色|管理员|买家|卖家|商家|社区|会员|multi.user|admin|buyer|seller",
+    "trade": r"交易|支付|退款|下单|商品购买|购买商品|checkout|payment|refund",
+    "realtime": r"实时协作|共同编辑|同步编辑|共享编辑|在线协作|real.time collaborat|co.edit",
+    "personal": r"个人|本地|离线|单人|personal|offline|single.user",
+}
+
+
+def assess(session, draft, *, kind, depth, previous, report_id, created_at, signed=False,
+           max_questions=3, deferred=(), answered=(), paused=False, semantic=(), semantic_usage=None):
+    revision = draft_revision(draft)
+    digest = content_hash(draft.content)
+    index = build_index(session, draft, revision)
+    working = draft.working_schema_version == 2
+    raw = draft.content.get("content", {}) if working else draft.content
+    objects = index.objects
+    corpus = " ".join(f"{obj.title} {obj.description}" for obj in objects.values()
+                      if obj.kind in {"product_name", "goal", "positioning", "module", "flow", "actor", "requirement"})
+    traits = tuple(name for name, pattern in TRAITS.items() if re.search(pattern, corpus, re.I))
+    superseded = {message.replaces_answer_seq for message in session.messages}
+    known = {message.seq for message in session.messages} - superseded
+    previous_observations = {(item.rule.rule_id, item.scope): item for item in previous.observations} if previous else {}
+    observations = []
+    reused = 0
+
+    def check(config, scope, inputs, evaluate, *, active=True, targets=(), evidence=(), details=""):
+        nonlocal reused
+        targets = tuple(key for key in targets if key in objects)
+        evidence = tuple(sorted(known & set(evidence)))
+        applicable = active and DEPTHS.index(depth) >= DEPTHS.index(config.target_depth)
+        fingerprint = content_hash([RULESET.version, config.model_dump(mode="json"), inputs, applicable, targets, evidence, details])
+        saved = previous_observations.get((config.rule_id, scope))
+        if saved and saved.fingerprint == fingerprint:
+            reused += 1
+            observations.append(saved)
+            return
+        outcome = evaluate() if applicable else "not_applicable"
+        observations.append(Observation(rule=config, scope=scope, fingerprint=fingerprint, outcome=outcome,
+                                        targets=targets, evidence=evidence, details=details))
+
+    def present(config, scope, value, **kwargs):
+        check(config, scope, value, lambda: "pass" if value else "fail", **kwargs)
+
+    if working:
+        dimensions = {"product_name": "goals", "positioning": "goals", "goals": "goals",
+                      "actors": "requirements", "modules": "requirements", "business_flows": "flows",
+                      "scenarios": "scenarios", "scope_in": "constraints", "boundaries": "constraints"}
+        minimal_outline = (depth == "outline"
+                           and draft.content.get("template_ref") == MINIMAL_SOFTWARE_TEMPLATE.ref.model_dump())
+        template = MINIMAL_SOFTWARE_TEMPLATE if minimal_outline else DEFAULT_SOFTWARE_TEMPLATE
+        for field in template.fields:
+            if not field.required or field.id not in dimensions:
+                continue
+            config = rule(f"template.{field.id}", dimensions[field.id], ("working_draft",), "模板必填字段",
+                          DEPTHS[field.level - 1], "blocking", "MISSING", f"缺少{field.title}", field.description)
+            present(config, "@draft", raw.get(field.id))
+        trusted = tuple(sorted(message.seq for message in session.messages
+                               if message.seq in known and message.role.value == "user"))
+        context = EvidenceContext(session_id=session.session_id, input_version=draft.input_version,
+                                  visible_source_seqs=tuple(sorted(known)), confirmed_source_seqs=trusted)
+        structural = InitialDraftQualityGate().evaluate(draft.content, context)
+        for finding in structural.findings:
+            if finding.rule_id in {"template.required", "policy.required_view"}:
+                continue
+            if finding.rule_id.startswith(("evidence.", "constraint.")):
+                category = "traceability" if finding.rule_id.startswith("evidence.") else "constraints"
+                item = rule(f"publication.{finding.rule_id}", category, ("working_draft",),
+                            "现有草稿质量门禁", "outline",
+                            "blocking" if finding.blocks_publication else "important",
+                            "UNTRACED" if category == "traceability" else "CONFLICT",
+                            finding.message, finding.suggestion)
+                present(item, finding.path, False)
+            if "cycle" in finding.rule_id:
+                item = rule(f"publication.{finding.rule_id}", "relations", ("working_draft",),
+                            "现有草稿质量门禁", "outline", "blocking", "INVALID_REFERENCE",
+                            finding.message, finding.suggestion, ("architect",))
+                present(item, finding.path, False)
+    else:
+        for field, dimension, title in (("product_name", "goals", "产品名称"), ("goals", "goals", "项目目标"),
+                                        ("target_users", "requirements", "目标用户"),
+                                        ("requirements", "requirements", "核心需求"),
+                                        ("in_scope", "constraints", "项目范围")):
+            config = rule(f"candidate.{field}", dimension, ("candidate",), "候选规格",
+                          "structured", "blocking", "MISSING", f"缺少{title}", f"明确{title}并引用已确认依据。")
+            if field == "in_scope":
+                linked = next((item for item in (session.initial_draft, *session.previous_outlines)
+                               if item and item.draft_id == draft.based_on_working_draft_id), None)
+                value = raw.get("scope") or raw.get("in_scope")
+                if linked and not value:
+                    value = linked.content.get("content", {}).get("scope_in")
+                check(config, "@draft", value, lambda: "pass" if value else "pending")
+            else:
+                present(config, "@draft", raw.get(field))
+
+    primary = {"module", "flow", "requirement", "nonfunctional_requirement"}
+    evidence_rule = rule("evidence", "traceability", tuple(sorted(primary)), "主要设计对象",
+                         "structured", "important", "UNTRACED", "缺少有效来源",
+                         "引用明确支持该条目的会话消息。")
+    vague_rule = rule("ambiguity", "requirements", tuple(sorted(primary)), "主要设计对象",
+                      "structured", "important", "AMBIGUOUS", "用词缺少可验证的具体含义",
+                      "明确触发条件及用户可以观察到的结果。")
+    reqs = {item.requirement_id: item for item in DraftSpec.parse(raw).requirements} if not working else {}
+    for obj in objects.values():
+        if obj.kind not in primary:
+            continue
+        key = obj.object_id
+        value = obj.description or obj.title
+        present(evidence_rule, key, bool(obj.source_seqs) and set(obj.source_seqs) <= known,
+                targets=(key,), evidence=obj.source_seqs, details=obj.title)
+        match = VAGUE.search(value)
+        present(vague_rule, key, not bool(match), targets=(key,), evidence=obj.source_seqs,
+                details=f"{obj.title}（{match[0]}）" if match else "")
+        if key in reqs:
+            criteria = reqs[key].acceptance_criteria
+            config = rule("acceptance.observable", "acceptance", ("requirement", "nonfunctional_requirement"),
+                          "候选需求", "detailed", "important", "UNTESTABLE", "缺少可观察的验收条件",
+                          "给出前置条件、触发操作和可观察结果；指标须由用户确认。", ("product", "reviewer"))
+            def acceptance():
+                if not criteria or not any(OBSERVABLE.search(line) and not VAGUE.search(line) for line in criteria):
+                    return "fail"
+                if obj.kind == "nonfunctional_requirement" and not any(re.search(r"\d", line) for line in criteria):
+                    return "pending"
+                return "pass"
+            check(config, key, [obj.kind, criteria], acceptance, targets=(key,), evidence=obj.source_seqs,
+                  details=obj.title)
+
+    for relation in sorted(index.unknown):
+        if relation.startswith("基线未记录"):
+            continue
+        config = rule("relations.invalid", "relations", ("draft",), "基线结构化引用",
+                      "outline", "blocking", "INVALID_REFERENCE", "存在失效引用",
+                      "核对关系两端的稳定 ID、类型及归属。", ("architect",))
+        present(config, relation, False, details=relation)
+    if not any(not rel.startswith("基线未记录") for rel in index.unknown):
+        config = rule("relations.invalid", "relations", ("draft",), "基线结构化引用",
+                      "outline", "blocking", "INVALID_REFERENCE", "存在失效引用",
+                      "核对关系两端的稳定 ID、类型及归属。", ("architect",))
+        present(config, "@draft", True)
+
+    if working:
+        def normalized(section):
+            return {re.sub(r"[\W_]+", "", item["text"]).casefold(): item for item in raw.get(section, ())}
+        within, excluded = normalized("scope_in"), normalized("scope_out")
+        conflicts = sorted((within.keys() & excluded.keys()) - {""})
+        config = rule("scope.overlap", "constraints", ("scope",), "首版范围内外存在完全相同的条目",
+                      "structured", "blocking", "CONFLICT", "同一条目同时列入范围内和范围外",
+                      "确认该能力是否在首版范围内。")
+        if not conflicts:
+            present(config, "@draft", True)
+        for key in conflicts:
+            pair = (within[key], excluded[key])
+            present(config, pair[0]["id"], False, targets=tuple(item["id"] for item in pair),
+                    evidence=tuple(seq for item in pair for seq in item.get("source_seqs", ())), details=pair[0]["text"])
+        for item in normalized("suggestions").values():
+            if item["text"] not in {entry["text"] for entry in excluded.values()}:
+                continue
+            config = rule("scope.excluded_suggestion", "constraints", ("suggestion",), "建议命中已排除的范围",
+                          "structured", "optional", "SCOPE_DRIFT", "建议超出首版范围",
+                          "如需调整产品范围，请另行确认范围变更。")
+            present(config, item["id"], False, targets=(item["id"],), evidence=item.get("source_seqs", ()),
+                    details=item["text"])
+
+    scenarios = [obj for obj in objects.values() if obj.kind in {"flow", "flow_step", "scenario", "requirement"}]
+    def coverage(key, condition, pattern, message, action, kinds, dimension="scenarios", gap_type="UNCOVERED_SCENARIO"):
+        config = rule(key, dimension, kinds, condition, "detailed", "important", gap_type, message,
+                      action, ("product", "architect"))
+        matching = [obj.object_id for obj in scenarios if re.search(pattern, f"{obj.title} {obj.description}", re.I)]
+        eligible = [obj for obj in scenarios if obj.kind in {"flow", "requirement"}]
+        target = tuple(obj.object_id for obj in eligible) if len(eligible) == 1 else ()
+        present(config, "@draft", matching, active=(condition == "存在核心业务行为" and bool(eligible)) or condition in traits,
+                targets=target)
+    coverage("scenarios.exception", "存在核心业务行为", EXCEPTION.pattern, "未记录核心异常路径",
+             "确认核心操作失败、取消或重试后的状态和可观察结果。", ("flow", "requirement"))
+    coverage("trade.retry", "trade", r"重复|幂等|重试|duplicate|idempot",
+             "缺少交易重复提交规则", "明确重复请求是否复用已有交易以及失败后的恢复方式。", ("flow", "requirement"))
+    coverage("multiuser.access", "multiuser", r"权限|归属|仅.*本人|仅.*自己的|permission|owner|access control",
+             "缺少操作权限和数据归属", "确认哪个角色可以读取或修改哪些记录。", ("flow", "requirement"),
+             "constraints", "UNDERSPECIFIED")
+    coverage("realtime.recovery", "realtime", r"重连|断开|冲突|reconnect|conflict",
+             "缺少实时同步异常规则", "明确冲突修改和连接恢复时如何处理共享状态。", ("flow", "requirement"))
+    coverage("personal.persistence", "personal", r"保存|恢复|持久化|persist|save",
+             "缺少保存和恢复行为", "说明数据在退出、重启或写入失败后如何处理。", ("flow", "requirement"),
+             "requirements", "UNDERSPECIFIED")
+
+    for obj in objects.values():
+        if obj.kind not in {"risk", "external_dependency", "open_question", "review_finding"}:
+            continue
+        config = rule("risk.unresolved", "risks", (obj.kind,), "已记录风险、依赖、问题或独立评审发现",
+                      "structured", "important", "FEASIBILITY_RISK", "存在待确认的风险或依赖",
+                      "复核原记录的责任人、处理方案和关闭条件。", ("product", "architect"))
+        present(config, obj.object_id, obj.status in {"confirmed", "closed"}, targets=(obj.object_id,),
+                evidence=obj.source_seqs, details=obj.title)
+
+    review = session.review_of(draft.draft_id)
+    verdict = getattr(getattr(review, "verdict", None), "value", getattr(review, "verdict", None))
+    reviewed = bool(review and review.input_version == draft.input_version and verdict == "pass"
+                    and (not draft.patch_metadata or review.reviewed_content_hash == digest))
+    open_blockers = [issue.issue_id for issue in session.issues.values()
+                     if issue.input_version == draft.input_version and issue.status.value != "closed"
+                     and (getattr(issue, "blocking", False) or getattr(getattr(issue, "severity", None), "value", None) == "blocking")]
+    delivery = None if working or kind != "candidate" else build_report(
+        DraftSpec.parse(raw), session=session, parent=parent_draft(session.drafts, draft))
+    gate = rule("handoff.contract", "handoff", ("candidate",), "交付就绪目标", "handoff_ready",
+                "blocking", "HANDOFF_GAP", "交付契约存在阻断项", "查看既有交付校验并完成候选规格。", ("reviewer",))
+    check(gate, "@draft", delivery.as_dict() if delivery else None,
+          lambda: "pending" if delivery is None else "pass" if delivery.ok else "fail",
+          details="；".join(item.message for item in delivery.errors[:6]) if delivery else "")
+    gate = rule("handoff.review", "handoff", ("candidate",), "交付就绪目标", "handoff_ready",
+                "blocking", "HANDOFF_GAP", "缺少通过的独立评审", "对当前候选版本完成独立评审。", ("reviewer",))
+    check(gate, "@draft", reviewed, lambda: "pass" if reviewed else "pending")
+    gate = rule("handoff.issues", "handoff", ("draft",), "交付就绪目标", "handoff_ready",
+                "blocking", "HANDOFF_GAP", "存在未解决的阻断问题", "处理当前输入版本中的正式阻断问题。", ("reviewer",))
+    present(gate, "@draft", not open_blockers, details="、".join(open_blockers))
+    observations.extend(semantic)
+
+    old_gaps = {item.gap_id: item for item in previous.gaps} if previous else {}
+    checks = {change_identity(session.session_id, f"gap:{kind}:{item.rule.rule_id}", item.scope): item
+              for item in observations}
+    gaps = []
+    for gap_id, item in checks.items():
+        if item.outcome != "fail":
+            continue
+        config = item.rule
+        prior = old_gaps.pop(gap_id, None)
+        status = "deferred" if gap_id in deferred else (
+            "reopened" if prior and prior.status in {"closed", "reopened"} else "open")
+        gaps.append(SpecGap(gap_id=gap_id, session_id=session.session_id, draft_id=draft.draft_id,
+                            base_revision=revision, content_hash=digest, rule_id=config.rule_id,
+                            gap_type=config.gap_type, severity=config.severity, target_object_refs=item.targets,
+                            confidence="medium" if config.detection_method == "semantic" else "high",
+                            description=f"{config.description} · {item.details}" if item.details else config.description,
+                            evidence_refs=item.evidence, impact=config.category,
+                            recommended_action=config.remediation_guidance, responsible_capabilities=config.capabilities,
+                            resolution_criteria=config.remediation_guidance, status=status))
+    for gap_id, prior in old_gaps.items():
+        checked = checks.get(gap_id)
+        resolved = checked and checked.outcome == "pass"
+        if prior.rule_id.startswith("semantic.") and semantic_usage and semantic_usage.get("semantic_status") == "complete":
+            inspected = {key for item in semantic if item.scope == "@semantic" and item.outcome == "pass"
+                         for key in item.targets}
+            resolved = bool(prior.target_object_refs and prior.target_object_refs[0] in inspected)
+        if prior.rule_id in {"scope.overlap", "scope.excluded_suggestion"} and working:
+            resolved = DEPTHS.index(depth) >= DEPTHS.index("structured") and not checked
+        if prior.rule_id == "relations.invalid":
+            resolved = any(item.rule.rule_id == prior.rule_id for item in observations) and not any(
+                item.rule.rule_id == prior.rule_id and item.details == prior.description.split(" · ")[-1]
+                and item.outcome == "fail" for item in observations)
+        if prior.rule_id == "risk.unresolved" and prior.target_object_refs:
+            resolved = prior.target_object_refs[0] not in objects
+        status = "closed" if resolved or prior.status == "closed" else "stale"
+        gaps.append(prior.model_copy(update={"status": status}))
+    gaps.sort(key=lambda item: (("blocking", "important", "optional").index(item.severity), item.rule_id, item.gap_id))
+    suggestions = []
+    questions = []
+    active = [gap for gap in gaps if gap.status in {"open", "deferred", "reopened"}]
+    for gap in active:
+        editable = tuple(key for key in gap.target_object_refs if objects[key].kind in primary and not objects[key].protected)
+        question = gap.gap_type in {"AMBIGUOUS", "CONFLICT", "UNTESTABLE"}
+        priority = ("OUT_OF_SCOPE" if gap.gap_type == "SCOPE_DRIFT" else "NEEDS_USER" if question else
+                    "REQUIRED" if gap.severity == "blocking" else "OPTIONAL" if gap.severity == "optional" else "RECOMMENDED")
+        suggestions.append(EnrichmentSuggestion(
+            suggestion_id=change_identity(session.session_id, "enrichment", gap.gap_id), related_gap_ids=(gap.gap_id,),
+            objective=gap.description, target_object_refs=editable, estimated_scope="local" if editable else "review",
+            required_roles=gap.responsible_capabilities, expected_improvement=gap.recommended_action, priority=priority))
+        if question and gap.gap_id not in answered and gap.status != "deferred":
+            label = objects[editable[0]].title[:100] if editable else gap.description[:100]
+            questions.append(ClarificationQuestion(question_id=f"gap-{gap.gap_id}",
+                              question=f"针对「{label}」，{gap.recommended_action.rstrip('。')}？",
+                              category="blocking" if gap.severity == "blocking" else "important",
+                              reason=gap.description, source_seqs=gap.evidence_refs))
+    policy = DEFAULT_DRAFT_POLICY.model_copy(update={"max_initial_questions": max_questions})
+    plan = policy.clarification_policy().plan(questions)
+    quality = {}
+    for dimension in DIMENSIONS:
+        applicable = [item for item in observations if item.rule.category == dimension]
+        outcomes = Counter(item.outcome for item in applicable)
+        quality[dimension] = QualityDimension(
+            applicable=len(applicable) - outcomes["not_applicable"], passed=outcomes["pass"], failed=outcomes["fail"],
+            pending=outcomes["pending"], not_applicable=outcomes["not_applicable"],
+            key_gaps=tuple(gap.gap_id for gap in active if gap.impact == dimension),
+            basis=tuple(sorted({item.rule.rule_id for item in applicable})))
+    blockers = any(gap.severity == "blocking" for gap in active) or bool(open_blockers)
+    pending = any(item.outcome == "pending" for item in observations)
+    fields_ready = not any(item.outcome == "fail" and item.rule.rule_id.startswith("candidate.") for item in observations)
+    readiness = ("discussion" if delivery is None else "review" if not delivery.ok or blockers or not fields_ready
+                 else "signoff_ready" if reviewed and not pending else "decomposition_preview")
+    required = any(gap.severity != "optional" and gap.status != "deferred" for gap in active)
+    usage = semantic_usage or {}
+    reused += usage.get("semantic_reused", 0)
+    displayed = (*plan.ask_now, *plan.after_draft)[:max_questions]
+    progress = ("blocked" if blockers else "budget_exhausted" if usage.get("semantic_status") == "budget_exhausted"
+                else "paused" if paused else "waiting_user" if displayed else "target_reached"
+                if not required and not pending and not any(gap.status == "deferred" for gap in active) else "ready")
+    return GapReport(report_id=report_id, session_id=session.session_id, draft_id=draft.draft_id,
+                     base_revision=revision, input_version=draft.input_version, content_hash=digest, kind=kind,
+                     depth=depth, traits=traits, observations=tuple(observations), gaps=tuple(gaps),
+                     suggestions=tuple(suggestions), questions=displayed, quality=quality,
+                     readiness=readiness, signed=signed, paused=paused, progress=progress, evaluated=len(observations) - reused,
+                     reused=reused, created_at=created_at, **usage)

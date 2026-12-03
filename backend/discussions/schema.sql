@@ -196,3 +196,50 @@ CREATE TABLE IF NOT EXISTS discussion_role_token_budget (
   session_id TEXT PRIMARY KEY REFERENCES discussion_sessions(id),
   charged_tokens INTEGER NOT NULL CHECK (charged_tokens >= 0)
 ) WITHOUT ROWID;
+
+-- Change proposals are independent of the current discussion snapshot.
+CREATE TABLE IF NOT EXISTS change_requests (
+  session_id TEXT NOT NULL REFERENCES discussion_sessions(id),
+  change_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  record TEXT NOT NULL,
+  PRIMARY KEY (session_id, change_id)
+);
+
+CREATE TABLE IF NOT EXISTS impact_reports (
+  session_id TEXT NOT NULL,
+  change_id TEXT NOT NULL,
+  report_id TEXT NOT NULL,
+  record TEXT NOT NULL,
+  PRIMARY KEY (session_id, change_id, report_id),
+  FOREIGN KEY (session_id, change_id) REFERENCES change_requests(session_id, change_id)
+);
+
+CREATE TABLE IF NOT EXISTS spec_patches (
+  session_id TEXT NOT NULL,
+  change_id TEXT NOT NULL,
+  patch_id TEXT NOT NULL,
+  record TEXT NOT NULL,
+  PRIMARY KEY (session_id, change_id, patch_id),
+  FOREIGN KEY (session_id, change_id) REFERENCES change_requests(session_id, change_id)
+);
+
+CREATE TABLE IF NOT EXISTS change_executions (
+  session_id TEXT NOT NULL,
+  change_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  record TEXT NOT NULL,
+  owner TEXT,
+  expires_at REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (session_id, change_id),
+  FOREIGN KEY (session_id, change_id) REFERENCES change_requests(session_id, change_id)
+);
+CREATE TABLE IF NOT EXISTS spec_gap_reports (
+  session_id TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  report_id TEXT NOT NULL,
+  record TEXT NOT NULL,
+  PRIMARY KEY (session_id, report_id)
+);
+CREATE INDEX IF NOT EXISTS idx_gap_reports_session_kind ON spec_gap_reports(session_id, kind);

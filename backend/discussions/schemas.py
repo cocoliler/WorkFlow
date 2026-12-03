@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from discussion_orchestration.models import InitialOutline
 
+from .changes import ChangeRequest
+
 ActionType = Literal[
     "request_analysis",
     "cancel_directed",
@@ -149,6 +151,7 @@ class DraftSummary(_Strict):
     chosen_option_id: str | None = None
     parent_id: str | None = None
     based_on_working_draft_id: str | None = None
+    patch_metadata: dict[str, Any] | None = None
 
 
 class DraftHistoryItem(_Strict):
@@ -167,6 +170,7 @@ class ReviewSummary(_Strict):
     verdict: str
     findings: list[dict[str, Any]] = Field(default_factory=list)
     verified_findings: list[dict[str, Any]] = Field(default_factory=list)
+    reviewed_content_hash: str | None = None
 
 
 class ScoredOptionView(_Strict):
@@ -259,6 +263,7 @@ class InitialDraftView(_Strict):
     quality_gate_result: dict[str, Any] | None = None
     discussion_seq: int | None = None
     working_changes: dict[str, Any] | None = None
+    patch_metadata: dict[str, Any] | None = None
     generation_strategy: Literal["single", "staged", "incremental"] = "single"
     professional_reviewed: bool = False
     formal_review: Literal["pending", "pass", "revise", "needs_input"] | None = None
@@ -370,6 +375,7 @@ class SessionView(_Strict):
     usage: SessionUsage = Field(default_factory=SessionUsage)
     active_draft: DraftDetail | None = None
     initial_draft: InitialDraftView | None = None
+    awaiting_draft_direction: bool = False
     working_draft_checkpoint: WorkingDraftCheckpoint | None = None
     adaptive_draft: AdaptiveDraftProgress | None = None
     has_working_draft_history: bool = False
@@ -423,6 +429,10 @@ class DecisionEnvelope(_Strict):
     new_messages: list[MessageView] = Field(default_factory=list)
     tasks: list[dict[str, Any]] = Field(default_factory=list)
     result: dict[str, Any] | None = None
+
+
+class ChangeDecisionEnvelope(DecisionEnvelope):
+    change: ChangeRequest | None = None
 
 
 class HandoffView(_Strict):

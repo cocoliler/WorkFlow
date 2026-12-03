@@ -600,15 +600,15 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "其余情况选 CREATE_OUTLINE，填写 content、source_seqs、discussion_focus 和需要参加的 target_roles。"
             "content 采用 WorkingDraftContent，直接填写 product_name、goals、actors、modules、business_flows 等已定义字段。"
             "不嵌套额外的 content 或完整草稿信封，不写 draft_id、schema_version、requirements 或 acceptance_criteria。"
-            "plain_summary 用自然语句说明已完成的框架、最重要的模块或业务流程，以及接下来交谁核对什么。"
             "discussion_targets 可省略。若填写，只复制本次 content 中实际存在的条目 ID，优先定位关键模块、流程、边界、风险和待确认事项。"
             "important/deferred 问题写入 content.open_questions。为模块与角色指定唯一稳定 ID，流程逐步引用实际 ID。",
             "原样复制 evidence.required_constraints。引用用户原话时写入当前可见消息序号。"
             "硬约束只写可核对的已知规则或用户原话。推断出的限制放进 assumptions 或 boundaries 待确认。"
             "仅有明确的用户确认依据时使用 confirmed，并给出对应 source_seqs。推断的场景、模块和步骤按实际情况标为建议、假设或待确认。"
             "affected_modules 仅填写本次 content.modules 中的实际 ID。工作草稿身份与版本由服务端生成。",
-            "覆盖 template.fields 的必填内容。每个条目简洁表达一个要点，优先保留硬约束、核心流程、风险与依据。"
-            "text 概述整体设计与下一步，避免复述全部结构化条目。",
+            "覆盖模板必填内容。text 只需一句发布或澄清说明，省略 plain_summary。"
+            "内容以约 2000–3500 token 的简洁骨架为默认目标，明确需求多时以覆盖所有用户要点为先。"
+            "用户明确给出的业务规则、设计细节和验收条件以有来源的条目记录，没有给出的详细设计留空。",
             "同时遵循 _task_constraints.initial_requirements。",
         ]
         if request.initial_task.strategy == "staged":

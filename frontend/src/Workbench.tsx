@@ -16,6 +16,9 @@ import { agentTeam, sessionTitle, teamStatuses } from './sidebarModel';
 import { ReviewConclusion, ReviewFindings } from './ReviewFindings';
 import { ArtifactCard, ProgressEvents, SpeechCard } from './DiscussionCards';
 import { WorkingDraftCard } from './WorkingDraftCard';
+import { SpecGapCard } from './SpecGapCard';
+import { ChangeImpactCard, type ImpactProposal, type ImpactReport } from './ChangeImpactCard';
+import { SpecPatchCard } from './SpecPatchCard';
 import { DiscussionActivity } from './DiscussionActivity';
 import { DirectedMessageActions, DirectedTaskState } from './DirectedInteraction';
 import { ComposerIcon, ComposerMenu, type Command } from './ComposerMenu';
@@ -167,6 +170,11 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const [directedContext, setDirectedContext] = useState(emptyContext);
   const [interactionMode, setInteractionMode] = useState<UserInteractionType>('question');
   const [changeScope, setChangeScope] = useState<ChangeScope>('global');
+  const [gapStatus, setGapStatus] = useState('');
+  const [impactRefresh, setImpactRefresh] = useState(0);
+  const [impactData, setImpactData] = useState<{ id: string; proposals: ImpactProposal[]; reports: ImpactReport[] }>();
+  const [analyzingChange, setAnalyzingChange] = useState<string>();
+  const canceledAnalyses = useRef(new Set<string>());
   const [showProgress, setShowProgress] = useState(false);
   const [highlight, setHighlight] = useState<number | null>(null);
   const [mode, setMode] = useState<DisplayMode>(() => {
@@ -243,6 +251,21 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     }
     setActiveRound(visible);
   }, [roundStarts]);
+
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    const path = discussionPath(id);
+    void Promise.all([
+      api<{ items: ImpactProposal[] }>(path + '/changes', undefined, undefined, controller.signal),
+      api<{ items: ImpactReport[] }>(path + '/impact-reports', undefined, undefined, controller.signal),
+    ]).then(([proposals, reports]) => {
+      if (!controller.signal.aborted) setImpactData({ id, proposals: proposals.items, reports: reports.items });
+    }).catch(cause => {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '读取影响报告失败');
+    });
+    return () => controller.abort();
+  }, [id, session?.state_version, impactRefresh]);
 
   useEffect(() => {
     if (!id) return;
@@ -447,7 +470,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     setSpecVisibility(false);
   }
 
-  async function write<T>(path: string, body: object, onResult: (result: T) => void) {
+  async function write<T>(path: string, body: object, onResult: (result: T) => void, ignoreError = () => false) {
     if (writing.current) return;
     const token = Symbol();
     writing.current = token;
@@ -469,7 +492,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
       }
     } catch (cause) {
       if (cause instanceof ApiError && cause.status < 500) pending.current.delete(signature);
-      if (writing.current !== token) return;
+      if (writing.current !== token || ignoreError()) return;
       if (cause instanceof ApiError && (cause.code === 'REVISION_CONFLICT' || cause.status === 409)) await refresh.current();
       if (writing.current !== token) return;
       setError(describeError(cause));
@@ -517,6 +540,62 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
       success?.();
       void refresh.current();
     });
+  }
+
+  async function runImpact(changeId: string, scope: ChangeScope, supplement = '') {
+    if (!session || writing.current) return;
+    setAnalyzingChange(changeId);
+    try {
+      await write<ImpactReport>(discussionPath(session.id) + `/changes/${changeId}/impact`, {
+        expected_state_version: session.state_version, requested_scope: scope, supplement,
+      }, () => setImpactRefresh(value => value + 1), () => canceledAnalyses.current.has(changeId));
+    } finally {
+      setAnalyzingChange(current => current === changeId ? undefined : current);
+      canceledAnalyses.current.delete(changeId);
+    }
+  }
+
+  async function prepareImpact(description: string, scope: ChangeScope, kind: 'working_draft' | 'candidate',
+    source: ImpactProposal['source'], sourceSeqs: number[], supplement = '', afterPrepare?: () => void,
+    reviewId?: string) {
+    if (!session) return;
+    const draft = kind === 'working_draft' ? session.initial_draft : session.active_draft;
+    const revision = kind === 'working_draft' ? session.initial_draft?.revision : session.active_draft?.version;
+    if (!draft || revision === undefined) return;
+    let proposalId: string | undefined;
+    await write<ImpactProposal>(discussionPath(session.id) + '/changes', {
+      source, description, scope, target: { kind }, base_draft_id: draft.draft_id, base_revision: revision,
+      input_version: session.input_version, expected_state_version: session.state_version,
+      analysis_required: true, source_seqs: sourceSeqs, ...(reviewId ? { review_id: reviewId } : {}),
+    }, proposal => {
+      proposalId = proposal.change_id;
+      setImpactRefresh(value => value + 1);
+      afterPrepare?.();
+    });
+    if (proposalId) await runImpact(proposalId, scope, supplement);
+  }
+
+  function commandImpact(proposal: ImpactProposal, report: ImpactReport | undefined, action: 'confirm' | 'cancel',
+    constraintIds?: string[]) {
+    if (!session) return;
+    const path = discussionPath(session.id) + `/changes/${proposal.change_id}`;
+    const refreshImpact = () => setImpactRefresh(value => value + 1);
+    if (action === 'cancel' && analyzingChange === proposal.change_id) {
+      if (canceledAnalyses.current.has(proposal.change_id)) return;
+      canceledAnalyses.current.add(proposal.change_id);
+      // Withdraw the proposal itself so a result racing the cancellation cannot become actionable.
+      void api(path + '/actions', { action: 'withdraw', expected_state_version: session.state_version }, crypto.randomUUID())
+        .then(refreshImpact).catch(cause => {
+          canceledAnalyses.current.delete(proposal.change_id);
+          setError(describeError(cause));
+          refreshImpact();
+        });
+      return;
+    }
+    void write(path + (report ? `/impact/${report.report_id}/actions` : '/actions'), {
+      action: report ? action : 'withdraw', expected_state_version: session.state_version,
+      ...(constraintIds ? { approve_constraint_ids: constraintIds } : {}),
+    }, refreshImpact);
   }
 
   function act(type: Action, data: object = {}, success?: () => void) {
@@ -690,10 +769,12 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const workingDraftSeq = session?.initial_draft?.discussion_seq;
   const hasDraftAnchor = workingDraftSeq != null && messages.some(message => message.seq === workingDraftSeq && message.kind !== 'system');
   const canConfirm = session?.status === 'awaiting_confirmation' && activeDraft != null
-    && (activeDraft.review_verdict === 'pass' || activeDraft.review_verdict === 'revise')
+    && (activeDraft.review_verdict === 'pass' || !activeDraft.patch_metadata && activeDraft.review_verdict === 'revise')
     && activeDraft.input_version === session.input_version;
+  const canRevise = canConfirm || (session?.status === 'awaiting_confirmation' && activeDraft?.review_verdict === 'revise'
+    && activeDraft.input_version === session.input_version);
   const currentReview = reviews?.filter((review) => review.draft_id === activeDraft?.draft_id).at(-1);
-  const currentReviewSeq = activeDraft && (canConfirm || session?.status === 'completed')
+  const currentReviewSeq = activeDraft && (canRevise || session?.status === 'completed')
     ? [...reviewsByMessage].find(([, review]) => review === currentReview)?.[0] : undefined;
   const canReopen = session?.status === 'completed' && activeDraft != null;
   const revisionDraft = revision?.draftId === activeDraft?.draft_id ? revision : null;
@@ -717,6 +798,8 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const selectedRole = allowedRoles.find((role) => role.role === analysisRole);
   const directedById = new Map(session?.directed_tasks?.map((task) => [task.interaction_id, task]));
   const activeWork = session?.initial_draft;
+  const impactDraft = activeDraft && activeDraft.input_version === session?.input_version && !showWorking ? 'candidate'
+    : activeWork && activeWork.input_version === session?.input_version ? 'working_draft' : undefined;
   const draftVersion = directedContext.draft === activeDraft?.draft_id ? activeDraft?.version
     : directedContext.draft === activeWork?.draft_id ? activeWork?.revision ?? 1 : undefined;
   const effectiveTopic = directedContext.topic
@@ -811,7 +894,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     || (!!directedContext.topic && !selectedContext.some(choice => choice.id.startsWith('topic/')))
     || (isDirected && !!directedContext.issue && !selectedContext.some(choice => choice.id.startsWith('issue/')))
     || (isDirected && !!directedContext.item && !selectedContext.some(choice => choice.id.startsWith('item/')))));
-  const revisionTarget = revisionDraft && (canConfirm || reopening) ? activeDraft : null;
+  const revisionTarget = revisionDraft && (canRevise || reopening) ? activeDraft : null;
   const revisionText = revisionDraft?.text ?? '';
   const collectedReason = revisionReason(revisionText, revisionDraft?.notes ?? []);
   const staleRevision = !!revision && (!revisionTarget || revision.inputVersion !== session?.input_version || revision.version !== revisionTarget.version);
@@ -827,7 +910,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   }
 
   function openRevision(notes?: RevisionNote[]) {
-    if ((!canConfirm && !canReopen) || !activeDraft || !session || busy) return;
+    if ((!canRevise && !canReopen) || !activeDraft || !session || busy) return;
     const saved = savedRevisions.current.get(activeDraft.draft_id);
     const previous = saved?.version === activeDraft.version && saved.inputVersion === session.input_version ? saved : undefined;
     editRevision({ draftId: activeDraft.draft_id, version: activeDraft.version, inputVersion: session.input_version,
@@ -940,6 +1023,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     }, () => setAgendaDraft(null));
   };
   const nextStep = paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
+    : session?.awaiting_draft_direction ? '工作草稿已就绪'
     : waitingForAgenda && agentRunning ? '主持人正在生成初稿'
     : draftBudgetReached ? '初稿生成已达到预算上限'
     : discussionBudgetReached ? '讨论已达到模型用量上限'
@@ -957,7 +1041,13 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     ? <WorkingDraftCard key={session.id} sessionId={session.id} draft={session.initial_draft}
         hasHistory={session.has_working_draft_history} checkpoint={session.working_draft_checkpoint} inputVersion={session.input_version}
         status={workingDraftStatus(session)} locate={locate} open={() => openWorking()}
-        discuss={!terminal && !paused && !busy ? beginReply : undefined} />
+        modify={session.initial_draft?.input_version === session.input_version && !terminal && !paused && !busy
+          ? () => {
+            setShowWorking(true);
+            setChangeScope('local');
+            changeInteractionMode('requirement_change');
+          } : undefined}
+        enrich={session.awaiting_draft_direction && !paused && !busy && agentsEnabled ? () => act('run_agents') : undefined} />
     : null;
 
   const draftName = (session?.initial_draft?.input_version === session?.input_version
@@ -1173,7 +1263,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                   {!review && !usesAgentPreview(message) && linkedSources}
                   {review && <div className="references">
                     <button type="button" onClick={() => showReference(null, review.draft_id, 'reviews')}>查看该版本评审</button>
-                    {(canReopen || canConfirm) && message.seq === currentReviewSeq &&
+                    {(canReopen || canRevise) && message.seq === currentReviewSeq &&
                       <button type="button" disabled={busy} onClick={() => openRevision()}>填写修订意见</button>}
                   </div>}
                   {directedTask && <DirectedTaskState task={directedTask}
@@ -1212,6 +1302,44 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 ...(session.superseded_answer_seqs && clarificationSeq ? { clarification_answers: answers } : {}),
               })} />}
             {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)} />}
+            {session && impactDraft && (impactDraft === 'candidate' ? activeDraft?.draft_id : activeWork?.working_draft) && <SpecGapCard
+              key={`${session.id}:${impactDraft}`} session={session} kind={impactDraft}
+              draftId={(impactDraft === 'candidate' ? activeDraft : activeWork)!.draft_id}
+              busy={busy} roleLabels={roleLabels} locate={locate} onStatus={setGapStatus}
+              onSelected={async proposal => {
+                setImpactRefresh(value => value + 1);
+                await runImpact(proposal.change_id, proposal.scope);
+              }} />}
+            {session && impactData?.id === session.id && impactData.proposals.map(proposal => {
+              const report = impactData.reports.find(item => item.change_id === proposal.change_id);
+              if (!report && (!proposal.analysis_required || proposal.status !== 'proposed')) return null;
+              return <ChangeImpactCard key={report?.report_id ?? proposal.change_id} proposal={proposal}
+                report={report} busy={busy} analyzing={analyzingChange === proposal.change_id}
+                canRebase={!proposal.enrichment && (proposal.source === 'requirement_change' ? !!impactDraft : !!activeDraft)}
+                roleLabels={roleLabels} locate={locate}
+                objectAction={(objectId, kind) => {
+                  if (!report) return undefined;
+                  if (proposal.target.kind === 'candidate' && ['requirement', 'nonfunctional_requirement'].includes(kind))
+                    return () => showReference(objectId, report.base_draft_id);
+                  if (report.base_draft_id === activeWork?.draft_id && (!objectId.startsWith('@') || objectId === '@product_name'))
+                    return () => openWorking(objectId === '@product_name' ? null : objectId);
+                  return undefined;
+                }}
+                analyze={(scope, supplement) => {
+                  if (report?.analysis_status === 'stale') {
+                    const kind = proposal.source === 'requirement_change' ? impactDraft : 'candidate';
+                    if (!kind) return;
+                    const source = proposal.source === 'review_remediation' ? 'candidate_revision' : proposal.source;
+                    void prepareImpact(proposal.description, scope, kind, source,
+                      proposal.source_seqs.filter(seq => !supersededAnswers.has(seq)), supplement);
+                  } else void runImpact(proposal.change_id, scope, supplement);
+                }}
+                command={(action, constraints) => commandImpact(proposal, report, action, constraints)}
+                footer={report && ['confirmed', 'stale'].includes(report.analysis_status) && <SpecPatchCard
+                  sessionId={session.id} changeId={proposal.change_id} version={session.state_version}
+                  confirmed={report.analysis_status === 'confirmed'} busy={busy} locate={locate}
+                  refresh={() => { void refresh.current(); setImpactRefresh(value => value + 1); }} />} />;
+            })}
             {session && nextStep && !clarificationKey && !editMessage && <section className="next-step" data-attention={failedAgent ? 'failure' : paused || session.status === 'awaiting_confirmation' ? 'waiting' : undefined} aria-labelledby="next-step-title">
               <div className="next-step-heading"><span className="step-symbol" aria-hidden="true"><SidebarIcon kind={failedAgent ? 'alert' : terminal ? 'check' : agentRunning ? 'progress' : 'clock'} /></span><div>
                 <h2 id="next-step-title" role="status">{nextStep}</h2>
@@ -1230,7 +1358,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                 {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
                 {session.waiting_for === 'role_results' && !paused && !autoExchange && <p>收到角色结果后，会显示在讨论中。</p>}
               </div></div>
-              {!paused && agentsEnabled && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? '重试 Agent' : '继续执行 Agent'}</button>}
+              {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? '重试 Agent' : '继续执行 Agent'}</button>}
               {!paused && pendingAnalysis && <button disabled={busy} onClick={() =>
                 act('abandon_task', { task_id: pendingAnalysis.task_id })}>取消问答或分析</button>}
               {session.status === 'awaiting_confirmation' && !artifact && <a href="#live-spec-title" onClick={(event) => { event.preventDefault(); showSpec(); }}>查看待审阅规格</a>}
@@ -1270,11 +1398,24 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             if (revisionTarget) {
               const reason = collectedReason;
               if (reason.length <= 8000 && (canUseReviewReasons || reason)) {
-                act('require_changes', { reason, draft_id: revisionTarget.draft_id }, () => { discardSubmittedNotes(revisionDraft?.notes ?? []); savedRevisions.current.delete(revisionTarget.draft_id); setRevision(null); });
+                void prepareImpact(reason || '按本版评审意见修订', 'global', 'candidate',
+                  reason ? 'candidate_revision' : 'review_remediation',
+                  currentReviewSeq === undefined ? [] : [currentReviewSeq], '', () => {
+                    discardSubmittedNotes(revisionDraft?.notes ?? []);
+                    savedRevisions.current.delete(revisionTarget.draft_id);
+                    setRevision(null);
+                  }, reason ? undefined : currentReview?.review_id);
               }
               return;
             }
             if (terminal || staleContext || !text.trim() || !sendAllowed) return;
+            if (changingRequirements && impactDraft) {
+              void prepareImpact(text.trim(), changeScope, impactDraft, 'requirement_change', reply === null ? [] : [reply], '', () => {
+                setText(''); setReply(null); setOptionText(''); setDirectedContext(emptyContext);
+                setInteractionMode('question'); setAnalysisRole('');
+              });
+              return;
+            }
             const interaction: UserInteraction = {
               interaction_type: interactionMode, content: text.trim(), expected_input_version: session.input_version,
               ...(!changingRequirements && reply !== null ? { target_message_seq: reply } : {}),
@@ -1314,7 +1455,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               {collectedReason.length > 8000 && <small role="status">修订理由超过 8000 字，请精简后再提交。</small>}
               <ComposerToolbar action={<button type="submit" className="composer-revision-submit"
                 disabled={busy || staleRevision || collectedReason.length > 8000 || (!canUseReviewReasons && !collectedReason)}>
-                {busy ? '提交中…' : '确认退回'}</button>}>
+                {busy ? '分析中…' : '分析修订影响'}</button>}>
                 <span className="revision-mode"><span aria-hidden="true">↶</span>退回修订</span>
               </ComposerToolbar>
             </div> : paused ? <div className="composer-toolbar composer-actions">
@@ -1327,7 +1468,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
               reply={referencedMessage} clearReply={() => {
                 setReply(null);
               }} locate={locate}
-              canSend={sendAllowed && !staleContext} busy={busy}
+              canSend={sendAllowed && !staleContext} busy={busy} analyzingChange={changingRequirements && !!impactDraft}
               describedBy={changingRequirements ? 'composer-change-impact' : undefined}
               modeOptions={changingRequirements && <ComposerMenu label="需求变更范围" disabled={busy}
                 trigger={<>{changeScope === 'local' ? '局部修改' : '全局变更'}<ComposerIcon kind="chevron" /></>}
@@ -1382,15 +1523,15 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
                   }))]} />} />}
           </form>
           {revision && !paused && <p className="composer-change-impact revision-impact" id="revision-impact" role="status">
-            {staleRevision ? '目标规格或会话状态已变更。请保留需要的意见，退出后重新选择候选规格。' : '退回后将进入规格修订流程。'}
+            {staleRevision ? '目标规格或会话状态已变更。请保留需要的意见，退出后重新选择候选规格。' : '先查看修订范围和影响，再确认计划。'}
           </p>}
           {changingRequirements && !paused && !revision && <details className="composer-change-impact">
-            <summary id="composer-change-impact"><SidebarIcon kind="alert" />提交将更新需求版本，旧版任务将失效。</summary>
-            <p>全局变更和局部修改都会升级输入版本并重建会话快照。</p>
+            <summary id="composer-change-impact"><SidebarIcon kind="alert" />{impactDraft ? '先分析变更影响' : '提交将更新需求版本'}</summary>
+            <p>{impactDraft ? '影响报告将标明相关对象、风险和待确认问题。' : '当前没有草稿基线，提交会重建讨论快照。'}</p>
           </details>}
         </footer>}
       </main>
-      <DiscussionSpec key={id} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
+      <DiscussionSpec key={id} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
         confirm={canConfirm ? () => command('/confirm', {
           draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,
         }) : undefined}
@@ -1401,8 +1542,8 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
           draft={session.initial_draft} hasHistory={session.has_working_draft_history} checkpoint={session.working_draft_checkpoint} inputVersion={session.input_version}
           status={workingDraftStatus(session)} locate={seq => { setSpecVisibility(true); requestAnimationFrame(() => locate(seq)); }}
           itemRef={workingRef} inPanel />}
-        collectRevision={canConfirm || canReopen ? collectRevision : undefined} revisionLength={revisionText.length}
-        requestChanges={canConfirm || canReopen ? openRevision : undefined} />
+        collectRevision={canRevise || canReopen ? collectRevision : undefined} revisionLength={revisionText.length}
+        requestChanges={canRevise || canReopen ? openRevision : undefined} />
     </div>
     {session && taskSelection && <dialog className="task-dialog role-detail" ref={taskDialog} aria-labelledby="task-dialog-title"
       onClose={() => {

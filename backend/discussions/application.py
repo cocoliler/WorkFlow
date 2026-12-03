@@ -26,9 +26,13 @@ from backend.initial_drafts.generation import outline_preview
 
 from .codec import CodecError, decode, encode
 from . import directed
+from .changes import (
+    ChangeCommand, ChangeProposal, ChangeTarget, change_identity, draft_revision, new_change, validate_baseline,
+)
 from .errors import ApiError, decision_error_code, decision_status
 from .repository import IdempotencyRecorded, DiscussionRepository, NotFound, ReviewIdentityConflict, VersionConflict, utcnow
 from .schemas import UserInteraction
+from .spec_patch import content_hash as patch_content_hash
 
 
 def _configured_limit(name: str, default: int | None) -> int | None:
@@ -180,6 +184,7 @@ class DiscussionService:
                 "quality_gate_result": draft.quality_gate_result,
                 "discussion_seq": draft.publication_seq,
                 "working_changes": draft.working_changes,
+                "patch_metadata": draft.patch_metadata,
                 **review_state,
             }
         return {
@@ -319,6 +324,96 @@ class DiscussionService:
 
     # ------------------------------------------------------------------ 写
 
+    def changes(self, session_id, change_id=None):
+        self._meta(session_id)
+        records = self.repo.read_changes(session_id, change_id)
+        if change_id is None:
+            return {"items": records}
+        if not records:
+            raise ApiError("NOT_FOUND", "找不到该会话的变更提案", status=404)
+        return records[0]
+
+    def prepare_change(self, session_id, proposal: ChangeProposal, *, replay, enrichment=None):
+        if recorded := self._replay(*replay):
+            return recorded
+        session, meta = self._load(session_id)
+        if recorded := self._check_version(session_id, proposal.expected_state_version, meta, replay=replay):
+            return recorded
+        if proposal.target.kind == "input":
+            raise ApiError("VALIDATION_FAILED", "提案必须指定工作草稿或候选稿", status=422)
+        fields = proposal.model_dump(exclude={"expected_state_version", "review_id"}, round_trip=True)
+        fields["target"] = proposal.target
+        fields["source_ref"] = proposal.review_id
+        self._validate_change(session, fields)
+        change = new_change(change_id=change_identity(session_id, "proposal", replay[1]),
+                            session_id=session_id, at=utcnow(), enrichment=enrichment, **fields)
+        return self._save_change_record(change, meta, 201, replay)
+
+    def change_command(self, session_id, change_id, command: ChangeCommand, *, replay, request_id):
+        if recorded := self._replay(*replay):
+            return recorded
+        session, meta = self._load(session_id)
+        if recorded := self._check_version(session_id, command.expected_state_version, meta, replay=replay):
+            return recorded
+        change = self.changes(session_id, change_id)
+        if recorded := self._replay(*replay):
+            return recorded
+        if command.action == "submit" and (change.analysis_required or self.repo.has_impact(session_id, change_id)):
+            raise ApiError("REVISION_CONFLICT", "此变更使用影响分析流程，请在报告中确认计划", status=409)
+        status = "withdrawn" if command.action == "withdraw" else "submitted"
+        # Check the transition before invoking any orchestration.
+        updated = change.transition(status, utcnow())
+        if command.action == "withdraw":
+            return self._save_change_record(updated, meta, 200, replay)
+
+        self._validate_change(session, {
+            name: getattr(change, name) for name in (
+                "base_draft_id", "base_revision", "input_version", "target", "scope", "source", "source_ref", "source_seqs",
+            )
+        })
+        registered = None
+        if change.source == "requirement_change":
+            action = "post_message"
+            payload = {"substantive": True}
+            decision = self.engine.note_user_input(
+                session, change.description, substantive=True, interaction_id=change.change_id, change_scope=change.scope,
+            )
+        else:
+            action = "require_changes"
+            payload = {"draft_id": change.base_draft_id}
+            review = session.review_of(change.base_draft_id)
+            registered = self._registered_review_change(session.session_id, review)
+            reason = "" if registered and registered.change_id == change_id else change.description
+            decision = self.engine.require_changes(session, reason, draft_id=change.base_draft_id)
+        related_changes = ()
+        if decision.ok:
+            submission_seq = session.messages[meta["last_seq"]].seq
+            updated = change.transition(status, utcnow(), (submission_seq,))
+            if registered and registered.change_id != change_id and registered.status == "proposed":
+                related_changes = (registered.transition("submitted", utcnow(), (submission_seq,)),)
+        return self._commit(session, meta, decision, action=action, payload={**payload, "change_id": change_id},
+                            request_id=request_id, idempotency=replay, changes=(updated, *related_changes),
+                            include_change=True)
+
+    @staticmethod
+    def _validate_change(session, fields):
+        validate_baseline(session, **{key: value for key, value in fields.items()
+                                     if key in {"base_draft_id", "base_revision", "input_version", "target",
+                                                "scope", "source", "source_ref", "analysis_required"}})
+        visible = {message.seq for message in session.messages}
+        superseded = {message.replaces_answer_seq for message in session.messages}
+        seqs = fields["source_seqs"]
+        if len(set(seqs)) != len(seqs) or not set(seqs) <= visible - superseded:
+            raise ApiError("VALIDATION_FAILED", "变更依据必须是本会话中仍有效且不重复的消息", status=422)
+
+    def _save_change_record(self, change, meta, status, replay):
+        body = change.model_dump(mode="json")
+        try:
+            self.repo.save_change(change, meta["state_version"], (*replay, status, json.dumps(body, ensure_ascii=False)))
+        except IdempotencyRecorded:
+            return self._replay(*replay)
+        return status, body
+
     def post_message(
         self,
         session_id: str,
@@ -371,10 +466,25 @@ class DiscussionService:
         if interaction_id is not None:
             clarification["interaction_id"] = interaction_id
             clarification["change_scope"] = change_scope
+        input_before = session.input_version
+        base = None
+        working_base = False
+        if interaction_id is not None:
+            base = session.current_draft or session.initial_draft
+            working_base = base is not None and base is session.initial_draft
         decision = self.engine.note_user_input(session, text, reply_to_seq=reply_to_seq, substantive=substantive, **clarification)
         audit = {"text_len": len(text), "reply_to_seq": reply_to_seq, "substantive": substantive}
+        changes = ()
         if interaction_id is not None:
             audit.update(interaction_id=interaction_id, interaction_type="requirement_change", change_scope=change_scope)
+            if decision.ok:
+                seq = session.messages[meta["last_seq"]].seq
+                changes = (self._submitted_change(
+                    session, base, input_before, "requirement_change", text, seq,
+                    source_seqs=(seq,) if reply_to_seq is None else (reply_to_seq, seq), scope=change_scope or "global",
+                    target=ChangeTarget(kind="working_draft" if working_base else
+                                        "candidate" if base is not None else "input"),
+                ),)
         return self._commit(
             session,
             meta,
@@ -383,6 +493,7 @@ class DiscussionService:
             payload=audit,
             request_id=request_id,
             idempotency=(scope, idempotency_key, request_hash) if idempotency_key else None,
+            changes=changes,
         )
 
     def interact(self, session_id: str, interaction: UserInteraction, *, key: str, request_hash: str,
@@ -448,7 +559,7 @@ class DiscussionService:
                            detail={"input_version": session.input_version, "expected_input_version": expected_input_version})
         if action == "submit_agenda" and lease_owner is None and any(payload.get(key) for key in (
                 "working_draft", "initial_questions", "asked_initial_ids", "initial_pause_reason",
-                "resolved_initial_questions")):
+                "resolved_initial_questions", "defer_specialists")):
             raise ApiError("VALIDATION_FAILED", "新版初始草稿和澄清只能由当前 Host 任务提交", status=422)
         if action == "submit_output" and lease_owner is None and any(payload.get(key) for key in ("draft_suggestions", "draft_decisions")):
             raise ApiError("VALIDATION_FAILED", "草稿修改建议与处理结论必须来自当前 Agent 任务", status=422)
@@ -463,6 +574,7 @@ class DiscussionService:
             if payload.get("reply_to_seq") is not None:
                 self._assert_local_reference(session_id, [payload["reply_to_seq"]], meta)
         decision = self._dispatch(session, action, dict(payload), typed_interaction=typed_interaction)
+        changes = self._capture_changes(session, meta["last_seq"], action, payload) if decision.ok else ()
         return self._commit(
             session,
             meta,
@@ -473,6 +585,7 @@ class DiscussionService:
                      if key not in {"request", "output"} and (key != "focus" or not typed_interaction)},
             request_id=request_id,
             idempotency=(scope, idempotency_key, request_hash) if idempotency_key else None,
+            changes=changes,
         )
 
     def confirm(
@@ -503,6 +616,10 @@ class DiscussionService:
 
         # 签收门禁以 spec_handoff.sign_off 为权威（纯读，不改状态）。
         # 先判门禁再调引擎：否则引擎已推进、交接却说不可签收，就成了半提交。
+        current_draft = getattr(session, "current_draft", None)
+        metadata = getattr(current_draft, "patch_metadata", None)
+        if metadata and current_draft.draft_id == draft_id and patch_content_hash(current_draft.content) != metadata["content_hash"]:
+            raise ApiError("REVISION_CONFLICT", "签收正文与补丁评审哈希不一致", status=409)
         signoff = self._sign_off(session, draft_id=draft_id, input_version=input_version)
         if not signoff.ok:
             return 200, self._signoff_rejected(session, meta, signoff)
@@ -613,8 +730,82 @@ class DiscussionService:
             if self.directed_authorizer is not None and not self.directed_authorizer(session_id, action):
                 raise ApiError("FORBIDDEN", "当前调用方无权操作该专项任务", status=403)
 
+    @staticmethod
+    def _submitted_change(session, base, input_version, source, description, seq, *, target,
+                          source_seqs, scope="global", source_ref=None):
+        return new_change(
+            change_id=change_identity(session.session_id, source, f"message:{seq}"), session_id=session.session_id,
+            base_draft_id=base.draft_id if base else None, base_revision=draft_revision(base) if base else None,
+            input_version=input_version, source=source, source_ref=source_ref, change_type="revise",
+            target=target, scope=scope, description=description, source_seqs=source_seqs, status="submitted", at=utcnow(),
+        )
+
+    def _capture_changes(self, session, after_seq, action, payload):
+        if action not in {"require_changes", "submit_output", "submit_review"}:
+            return ()
+        records = []
+        candidate = getattr(session, "current_draft", None)
+        messages = [message for message in session.messages if message.seq > after_seq]
+        if action == "require_changes" and candidate:
+            message = messages[0]
+            review = session.review_of(candidate.draft_id)
+            remediation = review.verdict.value == "revise"
+            review_id = review.review_id if remediation else None
+            registered = self._registered_review_change(session.session_id, review)
+            if registered and registered.status == "proposed":
+                records.append(registered.transition("submitted", utcnow(), (message.seq,)))
+                if not str(payload.get("reason") or "").strip():
+                    return tuple(records)
+            records.append(self._submitted_change(
+                session, candidate, session.input_version, "review_remediation" if remediation else "candidate_revision",
+                message.text, message.seq, target=ChangeTarget(kind="candidate"), source_ref=review_id,
+                source_seqs=tuple(dict.fromkeys((*review.source_seqs, message.seq))),
+            ))
+        if action == "submit_review" and candidate:
+            review = session.review_of(candidate.draft_id)
+            if review and review.verdict.value == "revise":
+                message = next(message for message in messages if message.kind.value == "review")
+                records.append(new_change(
+                    change_id=change_identity(session.session_id, "review_remediation", review.review_id),
+                    session_id=session.session_id, base_draft_id=candidate.draft_id, base_revision=candidate.version,
+                    input_version=session.input_version, source="review_remediation", source_ref=review.review_id,
+                    change_type="revise", target=ChangeTarget(kind="candidate"), scope="global",
+                    description="\n".join(f"{item.target_item} · {item.summary} · {item.close_condition}" for item in review.findings),
+                    source_seqs=tuple(dict.fromkeys((*message.source_seqs, message.seq))), at=utcnow(),
+                ))
+        if action == "submit_output":
+            for message in messages:
+                for suggestion in message.draft_suggestions:
+                    records.append(new_change(
+                        change_id=change_identity(session.session_id, "agent_suggestion", suggestion["suggestion_id"]),
+                        session_id=session.session_id, base_draft_id=suggestion["draft_id"],
+                        base_revision=suggestion["base_revision"], input_version=message.input_version,
+                        source="agent_suggestion", source_ref=suggestion["suggestion_id"],
+                        change_type=suggestion["operation"], target=ChangeTarget(kind="working_draft", item_id=suggestion["target_id"]),
+                        scope="local", description=suggestion["proposed_change"],
+                        source_seqs=tuple(dict.fromkeys((*suggestion["source_seqs"], message.seq))), at=utcnow(),
+                    ))
+            outline = session.initial_draft
+            if outline and outline.working_changes and (outline.publication_seq or 0) > after_seq:
+                for edit in outline.working_changes["edits"]:
+                    if edit["decision"] not in {"accept", "reject"}:
+                        continue
+                    identity = change_identity(session.session_id, "agent_suggestion", edit["suggestion"]["suggestion_id"])
+                    previous = self.repo.read_changes(session.session_id, identity)
+                    if previous and previous[0].status == "proposed":
+                        status = "accepted" if edit["decision"] == "accept" else "rejected"
+                        records.append(previous[0].transition(status, utcnow(), (outline.publication_seq,)))
+        return tuple(records)
+
+    def _registered_review_change(self, session_id, review):
+        if review is None or review.verdict.value != "revise":
+            return None
+        identity = change_identity(session_id, "review_remediation", review.review_id)
+        return next(iter(self.repo.read_changes(session_id, identity)), None)
+
     def _dispatch(self, session: Any, action: str, payload: dict[str, Any], *, typed_interaction: bool = False) -> Any:
         engine = self.engine
+        defer_specialists = bool(payload.pop("defer_specialists", False)) if action == "submit_agenda" else False
 
         def decode_payload(model: str) -> Any:
             try:
@@ -650,6 +841,13 @@ class DiscussionService:
                     raise ApiError("VALIDATION_FAILED", "候选稿未通过下游导入预检", status=422,
                                    issues=[item.as_dict() for item in report.errors])
             result = engine.submit_output(session, output)
+            if (result.ok and output.kind.value == "draft" and session.initial_draft
+                    and session.initial_draft.patch_metadata and session.current_draft
+                    and session.current_draft.based_on_working_draft_id == session.initial_draft.draft_id):
+                candidate = session.current_draft
+                candidate.patch_metadata = {**session.initial_draft.patch_metadata,
+                                            "content_hash": patch_content_hash(candidate.content),
+                                            "working_mapping": "unmapped"}
             if (result.ok and output.kind.value == "integration" and task.working_draft_id
                     and session.messages[-1].task_id == task.task_id):
                 rejected = revise_working_draft(session, output, task, session.last_seq)
@@ -683,6 +881,18 @@ class DiscussionService:
         if action in {"enqueue_directed", "cancel_directed", "retry_directed", "submit_directed_to_host", "complete_directed"}:
             return directed_action()
 
+        def submit_review():
+            review = decode_payload("ReviewResult")
+            draft = session.current_draft
+            if draft and draft.patch_metadata and draft.draft_id == review.draft_id:
+                digest = patch_content_hash(draft.content)
+                if digest != draft.patch_metadata["content_hash"]:
+                    raise ApiError("REVISION_CONFLICT", "候选稿正文已变化", status=409)
+                review = replace(review, reviewed_content_hash=digest)
+            else:
+                review = replace(review, reviewed_content_hash=None)
+            return engine.submit_review(session, review)
+
         handler = {
             "request_analysis": request_analysis,
             "pause": lambda: engine.pause(session, payload.get("reason", "")),
@@ -693,16 +903,16 @@ class DiscussionService:
                 session, payload.get("task_id", ""), payload.get("reason", "")
             ),
             "submit_output": submit_output,
-            "submit_review": lambda: engine.submit_review(
-                session, decode_payload("ReviewResult")
-            ),
+            "submit_review": submit_review,
             "submit_agenda": lambda: engine.submit_agenda(
-                session, decode_payload("Agenda")
+                session, decode_payload("Agenda"), **({"defer_specialists": True} if defer_specialists else {})
             ),
             "propose": lambda: engine.propose(
                 session, decode_payload("HostProposal")
             ),
         }
+        if action == "run_agents" and getattr(session, "awaiting_draft_direction", False):
+            return engine.start_draft_discussion(session)
         if action in {"retry", "run_agents"}:
             # 重试由成员 2 的 runner 执行；本层只把待重试任务原样返回，用于统一审计。
             task_ids = payload.get("task_ids") or []
@@ -723,11 +933,16 @@ class DiscussionService:
         request_id: str,
         idempotency: tuple[str, str, str] | None,
         lease_owner: str | None = None,
+        changes=(),
+        include_change: bool = False,
+        patch_write=None,
     ) -> tuple[int, dict[str, Any]]:
         if not decision.ok:
             return self._reject(decision)
 
         body = {"decision": self._decision_view(decision)}
+        if include_change:
+            body["change"] = changes[0].model_dump(mode="json")
         if lease_owner is None:
             previous_last_seq = meta["last_seq"]
             new_messages = [m for m in getattr(session, "messages", ()) if m.seq > previous_last_seq]
@@ -742,7 +957,7 @@ class DiscussionService:
             key_tuple = (scope, key, request_hash, 200, json.dumps(body, ensure_ascii=False))
         schedule = lease_owner is None and (
             action in {"run_agents", "submit_agenda", "submit_output", "submit_review", "propose", "require_changes",
-                       "resume", "request_analysis", "enqueue_directed", "retry_directed"}
+                       "resume", "request_analysis", "enqueue_directed", "retry_directed", "apply_spec_patch"}
             or (action == "abandon_task" and session.status.value == "discussing")
             or (action == "post_message" and payload["substantive"])
         )
@@ -756,6 +971,8 @@ class DiscussionService:
             idempotency=key_tuple,
             agent_mode=self.agent_mode if schedule else "off",
             lease_owner=lease_owner,
+            changes=changes,
+            patch_write=patch_write,
         )
         return replayed if replayed is not None else (200, body)
 
@@ -954,6 +1171,7 @@ class DiscussionService:
             "agent_mode": self.agent_mode,
             "active_draft": self._draft_view(session, draft) if draft else None,
             "initial_draft": self._outline_view(initial_draft, session) if initial_draft else None,
+            "awaiting_draft_direction": getattr(session, "awaiting_draft_direction", False),
             "adaptive_draft": self.repo.adaptive_draft_progress(session.session_id, session.input_version),
             "working_draft_checkpoint": {
                 "input_version": checkpoint.input_version,
@@ -982,6 +1200,7 @@ class DiscussionService:
                     "verdict": getattr(item.verdict, "value", item.verdict),
                     "findings": [encode(finding) for finding in getattr(item, "findings", ()) or ()],
                     "verified_findings": [encode(finding) for finding in getattr(item, "verified_findings", ()) or ()],
+                    "reviewed_content_hash": getattr(item, "reviewed_content_hash", None),
                 }
                 for item in getattr(session, "reviews", ()) or ()
             ],
@@ -1000,6 +1219,8 @@ class DiscussionService:
         elif review:
             blocked = verdict == "needs_input" or any(getattr(finding.severity, "value", finding.severity) == "blocking"
                                                      for finding in review.findings)
+            if draft.patch_metadata:
+                blocked = blocked or verdict != "pass" or review.reviewed_content_hash != draft.patch_metadata["content_hash"]
             delivery_status = "blocked_review" if blocked else "ready"
         return {
             "draft_id": draft.draft_id,
@@ -1007,6 +1228,7 @@ class DiscussionService:
             "input_version": draft.input_version,
             "parent_id": getattr(draft, "parent_id", None),
             "based_on_working_draft_id": draft.based_on_working_draft_id,
+            "patch_metadata": draft.patch_metadata,
             "open_issue_ids": list(draft.open_issue_ids),
             "review_verdict": verdict,
             "delivery_status": delivery_status,

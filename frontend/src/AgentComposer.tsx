@@ -23,6 +23,7 @@ type Props = {
   locate: (seq: number) => void;
   canSend: boolean;
   busy: boolean;
+  analyzingChange?: boolean;
   helper?: string;
   fields?: ReactNode; chips?: ReactNode;
   controls: ReactNode;
@@ -32,7 +33,7 @@ type Props = {
 
 export function AgentComposer({
   composer, text, setText, mode, setMode, roles, selectedRole, selectRole, clearRole,
-  reply, clearReply, locate, canSend, busy, helper, fields, chips, controls, modeOptions, describedBy,
+  reply, clearReply, locate, canSend, busy, analyzingChange, helper, fields, chips, controls, modeOptions, describedBy,
 }: Props) {
   const [picker, setPicker] = useState<'mention' | 'search' | null>(null);
   const [search, setSearch] = useState('');
@@ -54,7 +55,7 @@ export function AgentComposer({
   const canPickRole = roles.length > 0 && !changing;
   const open = !!picker && canPickRole;
   const label = isQuestion ? '设计提问' : changing ? '需求变更' : '专项问题';
-  const sendLabel = isQuestion ? '发送提问' : changing ? '提交需求变更' : '提交专项';
+  const sendLabel = isQuestion ? '发送提问' : changing ? (analyzingChange ? '分析需求变更' : '提交需求变更') : '提交专项';
   const mainMode = composerMode(mode);
   const modeLabel = {question:'提问', analysis:'专业分析', change:'修改需求'}[mainMode];
 

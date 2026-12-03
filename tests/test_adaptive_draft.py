@@ -46,9 +46,6 @@ class DraftModel:
             return Completion(json.dumps(seed), {
                 "prompt_tokens": 120, "completion_tokens": 80, "total_tokens": 200,
             })
-        if unit == "summary":
-            text = "并保留有效约束。" if prefix else "已整理主要目标、边界和异常路径。"
-            return Completion(text, {"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140})
         if unit == "plan":
             seed.pop("content", None)
             seed.pop("changes", None)
@@ -80,7 +77,7 @@ def draft_setup(tmp_path, monkeypatch):
     def create(*, long=False, idea=IDEA):
         service = build_service(database)
         service.agent_mode = "real"
-        _, public = service.create(str(uuid4()), idea + ("每个分支需验证业务场景与异常情况。" * 136 if long else ""))
+        _, public = service.create(str(uuid4()), idea + (("\n" + "\n".join(f"FR-{i} 登记并查阅业务记录 {i}" for i in range(16))) if long else ""))
         session, _ = service._load(public["id"])
         job, = AgentExecution()._jobs(session)
         generation = service.repo.claim_run(session.session_id, "real", "first", 120)
@@ -122,7 +119,7 @@ def test_over_16000_tokens_at_8046_limit_and_programmatic_merge(draft_setup, cap
     count = len(re.findall(r"[\u3400-\u9fff]|[A-Za-z0-9]+", final_body))
     assert count > 16_000
     assert max(call[1] for call in model.calls) == 8046
-    assert model.count == {"plan": 1, "foundation": 1, "flows": 1, "scope": 1, "verification": 1, "summary": 1}
+    assert model.count == {"plan": 1, "foundation": 1, "flows": 1, "scope": 1, "verification": 1}
     stats = progress(service, request)
     assert stats["status"] == "complete" and stats["recoveries"] == 0
     with capsys.disabled():
@@ -159,48 +156,48 @@ def test_timeouts_and_json_truncation_resume_unfinished_sections_after_restart(d
     next_model = DraftModel(request)
     output = run(next_model, restarted, request, "second")
     assert validate_output(request, output.content).action == "CREATE_OUTLINE"
-    assert next_model.count == {"business_flows": 1, "scope": 1, "verification": 1, "summary": 1}
+    assert next_model.count == {"business_flows": 1, "scope": 1, "verification": 1}
     assert progress(restarted, request)["calls"] == sum(first.count.values()) + sum(next_model.count.values())
 
 
-def test_reasoning_only_then_continuation_preserves_prose(draft_setup):
-    service, job, owner, _, _ = draft_setup(long=True)
+def test_malformed_whole_gets_one_diagnostic_retry(draft_setup):
+    service, job, owner, _, _ = draft_setup()
+
+    def bad_json(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole" and attempt == 1:
+            return Completion('{"action":')
+
+    model = DraftModel(job.request, bad_json)
+    output = run(model, service, job.request, owner)
+    assert validate_output(job.request, output.content).action == "CREATE_OUTLINE"
+    assert model.count == {"whole": 2}
+    assert [entry[1] for entry in model.calls] == [3500, 6144]
+
+
+def test_resume_old_fingerprint_and_skip_unfinished_summary(draft_setup, monkeypatch):
+    from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
+    from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
+
+    background = "\n普通背景材料用于给用户提供说明。" * 160
+    service, job, owner, _, _ = draft_setup(idea=IDEA + background)
     request = job.request
-
-    def faults(unit, attempt, prefix, thinking, seed, data):
-        if unit != "summary":
-            return
-        if attempt == 1:
-            assert thinking and prefix is None
-            raise ProviderError("reasoning_exhausted", usage={"reasoning_tokens": 2048})
-        if attempt == 2:
-            assert not thinking and prefix is None
-            raise ProviderError("output_truncated", partial="已有概览与必要例外，")
-        assert not thinking and prefix == "已有概览与必要例外，"
-
-    model = DraftModel(request, faults)
-    result = validate_output(request, run(model, service, request, owner).content)
-    assert result.plain_summary == "已有概览与必要例外，并保留有效约束。"
-    assert progress(service, request)["recoveries"] == 2
-
-
-def test_repeat_is_paused_and_saved_prefix_survives_resume(draft_setup):
-    service, job, owner, _, _ = draft_setup(long=True)
-    request = job.request
-    fragment = "已有概览与必要例外，"
-
-    def faults(unit, attempt, prefix, thinking, seed, data):
-        if unit == "summary":
-            raise ProviderError("stream_interrupted", partial=fragment)
-
-    with pytest.raises(ProviderError, match="draft_no_progress"):
-        run(DraftModel(request, faults), service, request, owner)
-    state = progress(service, request)
-    assert state["status"] == "paused" and "summary" not in state["completed"]
+    assert request.initial_task.strategy == "single"
+    old_task = request.initial_task.model_copy(update={"strategy": "staged", "policy": DEFAULT_DRAFT_POLICY,
+                                                      "template": DEFAULT_SOFTWARE_TEMPLATE})
+    legacy = request.model_copy(update={"initial_task": old_task})
+    monkeypatch.setattr(adaptive, "CALLS_PER_RUN", 4)
+    with pytest.raises(ProviderError, match="draft_resume_required"):
+        run(DraftModel(legacy), service, legacy, owner)
+    with service.repo.connect() as conn:
+        key, = conn.execute("SELECT snapshot_key FROM adaptive_drafts WHERE task_id=?",
+                            (request.logical_task_id,)).fetchone()
+    state = service.repo.read_adaptive_draft(request.session_id, request.logical_task_id, key)
+    state["plan"]["summary"] = []
+    state["partial"] = "旧版尚未完成的概览"
+    service.repo.write_adaptive_draft(request.session_id, request.logical_task_id, request.input_version, key, owner, state)
     model = DraftModel(request)
-    result = validate_output(request, run(model, service, request, owner).content)
-    assert model.calls == [("summary", 2048, True, fragment, False)]
-    assert result.plain_summary == fragment + "并保留有效约束。"
+    validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"verification": 1}
 
 
 def test_consistency_failure_recomputes_only_offending_chapter(draft_setup):
@@ -254,7 +251,7 @@ def test_resume_after_repeated_consistency_failure_repairs_only_bad_unit(draft_s
     healthy = DraftModel(request)
     output = run(healthy, restarted, request, "next")
     assert validate_output(request, output.content).action == "CREATE_OUTLINE"
-    assert healthy.count == {"flows": 1, "summary": 1}
+    assert healthy.count == {"flows": 1}
 
 
 def test_budget_exhaustion_preserves_completed_units_and_blocks_review(draft_setup, monkeypatch):
@@ -321,8 +318,8 @@ def test_recovery_quantum_can_continue_without_resetting_lifetime_budget(draft_s
         run(model, service, request, owner)
     assert progress(service, request)["status"] == "paused"
     validate_output(request, run(model, service, request, owner).content)
-    assert model.count == {"plan": 1, "foundation": 1, "flows": 1, "scope": 1, "verification": 1, "summary": 1}
-    assert progress(service, request)["calls"] == 6
+    assert model.count == {"plan": 1, "foundation": 1, "flows": 1, "scope": 1, "verification": 1}
+    assert progress(service, request)["calls"] == 5
 
 
 @pytest.mark.parametrize("stale_change", ["none", "response", "checkpoint", "flow_shape", "flow_reference"])

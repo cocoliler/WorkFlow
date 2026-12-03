@@ -1,5 +1,7 @@
 # Adaptive Draft Engine
 
+本报告记录轻量化重构前的实现与测量。当前默认流程和兼容策略见[初稿轻量化交付报告](minimal-viable-draft.md)。
+
 ## 问题定位
 
 真实模式下，工作台先创建 `initial_outline` 主持人任务。角色请求由 `AgentExecution._jobs` 组装，`RoleRunner` 调用模型，`validate_output` 校验输出与来源，`AgentExecution._apply` 将通过检查的 `WorkingDraft` 与议题一起提交。审阅、收敛与签收继续使用现有协议。

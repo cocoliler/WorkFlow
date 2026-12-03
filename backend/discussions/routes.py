@@ -30,11 +30,22 @@ from spec_handoff import check_export, content_hash, dump_text
 
 from .application import DiscussionService
 from .agent_execution import AgentExecution
+from .changes import ChangeCommand, ChangeProposal, ChangeRequest
+from .change_execution import ExecutionCommand
+from .execution_service import control as control_execution, execution_view
 from .errors import ApiError, error_body
+from .impact import ImpactCommand, ImpactReport, ImpactRequest
+from .gap_service import GapAction, GapAnalysisRequest, analyze_gaps, handle_gap_action, read_gap_reports
+from .spec_gaps import GapReport, Kind
+from .impact_service import command_report, read_reports, run_analysis
+from .patch_generation import generate_patch
+from .patch_service import patch_command, preview_patch, read_patches
+from .spec_patch import PatchCommand, PatchGeneration, PatchProposal, SpecPatch
 from .repository import DiscussionRepository, StorageBusy, VersionConflict
 from .schemas import (
     ActionRequest,
     ActivityPage,
+    ChangeDecisionEnvelope,
     ConfirmEnvelope,
     ConfirmRequest,
     CreateDiscussionRequest,
@@ -349,6 +360,166 @@ def create_router(
             request_id=_request_id(request),
         )
         if agents is not None and body.substantive and payload["decision"]["ok"]:
+            background_tasks.add_task(agents.run, service, sid)
+        return JSONResponse(payload, status_code=status)
+
+    @router.get("/discussions/{session_id}/changes")
+    def list_changes(session_id: str, service: DiscussionService = service_dep) -> dict[str, list[ChangeRequest]]:
+        return service.changes(_uuid(session_id, "session_id"))
+
+    @router.get("/discussions/{session_id}/impact-reports")
+    def list_impacts(session_id: str, service: DiscussionService = service_dep) -> dict[str, list[ImpactReport]]:
+        return read_reports(service, _uuid(session_id, "session_id"))
+
+    @router.get("/discussions/{session_id}/changes/{change_id}/impact")
+    def read_impact(session_id: str, change_id: str,
+                    service: DiscussionService = service_dep) -> dict[str, list[ImpactReport]]:
+        return read_reports(service, _uuid(session_id, "session_id"), _uuid(change_id, "change_id"))
+
+    @router.get("/discussions/{session_id}/changes/{change_id}/patches")
+    def list_patches(session_id: str, change_id: str,
+                     service: DiscussionService = service_dep) -> dict[str, list[SpecPatch]]:
+        return read_patches(service, _uuid(session_id, "session_id"), _uuid(change_id, "change_id"))
+
+    @router.get("/discussions/{session_id}/changes/{change_id}/execution")
+    def get_execution(session_id: str, change_id: str, service: DiscussionService = service_dep) -> Any:
+        return execution_view(service, _uuid(session_id, "session_id"), _uuid(change_id, "change_id"))
+
+    @router.post("/discussions/{session_id}/changes/{change_id}/execution/actions")
+    async def post_execution(
+        session_id: str, change_id: str, body: ExecutionCommand, request: Request,
+        background_tasks: BackgroundTasks,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid, cid = _uuid(session_id, "session_id"), _uuid(change_id, "change_id")
+        scope = f"POST /api/v1/discussions/{sid}/changes/{cid}/execution/actions"
+        replay = (scope, _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = await control_execution(service, sid, cid, body, _request_id(request), replay)
+        if agents is not None and body.action == "start_full_discussion" and payload["decision"]["ok"]:
+            background_tasks.add_task(agents.run, service, sid)
+        return JSONResponse(payload, status_code=status)
+
+    @router.post("/discussions/{session_id}/changes/{change_id}/patches", response_model=SpecPatch, status_code=201)
+    def create_patch(
+        session_id: str, change_id: str, body: PatchProposal,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid, cid = _uuid(session_id, "session_id"), _uuid(change_id, "change_id")
+        replay = (f"POST /api/v1/discussions/{sid}/changes/{cid}/patches", _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = preview_patch(service, sid, cid, body.expected_state_version, body.operations, replay)
+        return JSONResponse(payload, status_code=status)
+
+    @router.post("/discussions/{session_id}/changes/{change_id}/patches/generate", response_model=SpecPatch, status_code=201)
+    async def propose_patch(
+        session_id: str, change_id: str, body: PatchGeneration,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid, cid = _uuid(session_id, "session_id"), _uuid(change_id, "change_id")
+        replay = (f"POST /api/v1/discussions/{sid}/changes/{cid}/patches/generate",
+                  _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = await generate_patch(service, sid, cid, body.expected_state_version, replay)
+        return JSONResponse(payload, status_code=status)
+
+    @router.post("/discussions/{session_id}/changes/{change_id}/patches/{patch_id}/actions")
+    def control_patch(
+        session_id: str, change_id: str, patch_id: str, body: PatchCommand, request: Request,
+        background_tasks: BackgroundTasks,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid, cid, pid = (_uuid(session_id, "session_id"), _uuid(change_id, "change_id"), _uuid(patch_id, "patch_id"))
+        replay = (f"POST /api/v1/discussions/{sid}/changes/{cid}/patches/{pid}/actions",
+                  _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = patch_command(service, sid, cid, pid, body, replay, _request_id(request))
+        if agents is not None and body.action == "apply" and payload["decision"]["ok"]:
+            background_tasks.add_task(agents.run, service, sid)
+        return JSONResponse(payload, status_code=status)
+
+    @router.get("/discussions/{session_id}/spec-gaps")
+    def get_gap_reports(session_id: str, kind: Kind, service: DiscussionService = service_dep) -> Any:
+        return read_gap_reports(service, _uuid(session_id, "session_id"), kind)
+
+    @router.post("/discussions/{session_id}/spec-gaps", response_model=GapReport)
+    async def post_gap_report(
+        session_id: str, body: GapAnalysisRequest,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid = _uuid(session_id, "session_id")
+        replay = (f"POST /api/v1/discussions/{sid}/spec-gaps", _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = await analyze_gaps(service, sid, body, replay)
+        return JSONResponse(payload, status_code=status)
+
+    @router.post("/discussions/{session_id}/spec-gaps/{report_id}/actions", response_model=GapReport | ChangeRequest)
+    def act_on_gap_report(
+        session_id: str, report_id: str, body: GapAction,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid, rid = _uuid(session_id, "session_id"), _uuid(report_id, "report_id")
+        replay = (f"POST /api/v1/discussions/{sid}/spec-gaps/{rid}/actions",
+                  _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = handle_gap_action(service, sid, rid, body, replay)
+        return JSONResponse(payload, status_code=status)
+
+    @router.post("/discussions/{session_id}/changes/{change_id}/impact", response_model=ImpactReport)
+    async def analyze_impact(
+        session_id: str, change_id: str, body: ImpactRequest,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid, cid = _uuid(session_id, "session_id"), _uuid(change_id, "change_id")
+        replay = (f"POST /api/v1/discussions/{sid}/changes/{cid}/impact", _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = await run_analysis(service, sid, cid, body, replay, service.agent_mode)
+        return JSONResponse(payload, status_code=status)
+
+    @router.post("/discussions/{session_id}/changes/{change_id}/impact/{report_id}/actions", response_model=ImpactReport)
+    def impact_command(
+        session_id: str, change_id: str, report_id: str, body: ImpactCommand,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid, cid, rid = (_uuid(session_id, "session_id"), _uuid(change_id, "change_id"), _uuid(report_id, "report_id"))
+        scope = f"POST /api/v1/discussions/{sid}/changes/{cid}/impact/{rid}/actions"
+        status, payload = command_report(service, sid, cid, rid, body,
+                                         (scope, _require_key(idempotency_key), _canonical_hash(body)))
+        return JSONResponse(payload, status_code=status)
+
+    @router.get("/discussions/{session_id}/changes/{change_id}")
+    def get_change(session_id: str, change_id: str, service: DiscussionService = service_dep) -> ChangeRequest:
+        return service.changes(_uuid(session_id, "session_id"), _uuid(change_id, "change_id"))
+
+    @router.post("/discussions/{session_id}/changes", response_model=ChangeRequest, status_code=201)
+    def prepare_change(
+        session_id: str,
+        body: ChangeProposal,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid = _uuid(session_id, "session_id")
+        replay = (f"POST /api/v1/discussions/{sid}/changes", _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = service.prepare_change(sid, body, replay=replay)
+        return JSONResponse(payload, status_code=status)
+
+    @router.post("/discussions/{session_id}/changes/{change_id}/actions",
+                 response_model=ChangeRequest | ChangeDecisionEnvelope)
+    def change_command(
+        session_id: str,
+        change_id: str,
+        body: ChangeCommand,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        service: DiscussionService = service_dep,
+    ) -> Any:
+        sid = _uuid(session_id, "session_id")
+        cid = _uuid(change_id, "change_id")
+        replay = (f"POST /api/v1/discussions/{sid}/changes/{cid}/actions", _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = service.change_command(sid, cid, body, replay=replay, request_id=_request_id(request))
+        if agents is not None and body.action == "submit" and payload["decision"]["ok"]:
             background_tasks.add_task(agents.run, service, sid)
         return JSONResponse(payload, status_code=status)
 

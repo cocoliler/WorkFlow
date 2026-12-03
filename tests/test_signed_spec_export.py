@@ -50,6 +50,12 @@ class SignedSpecExportTests(unittest.TestCase):
         deadline = monotonic() + 12
         while monotonic() < deadline:
             state = self.workbench.get(path).json()
+            if state["awaiting_draft_direction"]:
+                started = self.embedded.post(path + "/actions", headers={"Idempotency-Key": str(uuid4())}, json={
+                    "type": "run_agents", "expected_state_version": state["state_version"],
+                })
+                self.assertTrue(started.json()["decision"]["ok"], started.text)
+                continue
             draft = state.get("active_draft") or {}
             if state["status"] == "awaiting_confirmation" and draft.get("draft_id") != parent_id:
                 return state
@@ -148,7 +154,7 @@ class SignedSpecExportTests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 201, created.text)
         path = f"/api/v1/discussions/{created.json()['id']}"
-        first = self.workbench.get(path).json()
+        first = self.wait_for_new_review(path, None)
         self.assertEqual(first["active_draft"]["review_verdict"], "revise")
         old_id = first["active_draft"]["draft_id"]
         first_body = {"draft_id": old_id, "input_version": first["input_version"],

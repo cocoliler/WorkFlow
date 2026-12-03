@@ -20,7 +20,12 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from backend.roles.telemetry import USAGE_FIELDS, summarize_usage
 
+from .changes import ChangeRequest
+from .change_execution import ChangeExecutionPlan
 from .codec import dump_message_row, dump_session, encode, load_session
+from .errors import ApiError
+from .impact import ImpactReport
+from .spec_patch import SpecPatch
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
@@ -387,12 +392,22 @@ class DiscussionRepository:
         handoff: Mapping[str, Any] | None = None,
         agent_mode: str = "off",
         lease_owner: str | None = None,
+        changes: Sequence[ChangeRequest] = (),
+        patch_write: tuple[SpecPatch, SpecPatch] | None = None,
     ) -> dict[str, Any]:
         """CAS 更新会话 + 追加投影 + 审计 + 幂等键，单事务完成。"""
         now = utcnow()
         with self._write() as conn:
             self._check_lease(conn, session.session_id, lease_owner)
             self._assert_new_idempotency(conn, idempotency)
+            if patch_write is not None:
+                self._write_patch(conn, patch_write[1], patch_write[0])
+            change_id = (payload or {}).get("change_id")
+            if change_id and conn.execute(
+                "SELECT 1 FROM impact_reports WHERE session_id = ? AND change_id = ?",
+                (session.session_id, change_id),
+            ).fetchone():
+                raise ApiError("REVISION_CONFLICT", "此变更已有影响报告，请在报告中确认计划", status=409)
             cursor = conn.execute(
                 """
                 UPDATE discussion_sessions
@@ -425,6 +440,8 @@ class DiscussionRepository:
             high_water = self._high_water(conn, session.session_id)
             self._insert_messages(conn, session, after_seq=high_water, created_at=now)
             self._sync_derived(conn, session, now)
+            for change in changes:
+                self._write_change(conn, change)
             new_kinds = {m.kind.value for m in session.messages[high_water:]
                          if m.input_version == session.input_version}
             if action == "post_message" and (payload or {}).get("substantive"):
@@ -461,13 +478,7 @@ class DiscussionRepository:
                         now,
                     ),
                 )
-            if idempotency is not None:
-                scope, key, request_hash, status_code, body = idempotency
-                conn.execute(
-                    "INSERT INTO idempotency_keys(scope, key, request_hash, status_code, response_body, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
-                    (scope, key, request_hash, status_code, body, now),
-                )
+            self._write_idempotency(conn, idempotency, now)
             if handoff is not None:
                 conn.execute(
                     "INSERT OR IGNORE INTO spec_handoff_versions VALUES (?,?,?,?,?,?,?)",
@@ -1027,6 +1038,285 @@ class DiscussionRepository:
         }
 
     # ------------------------------------------------------------------ 幂等
+
+    def read_gap_reports(self, session_id, kind, limit=25):
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT record FROM spec_gap_reports WHERE session_id=? AND kind=? ORDER BY rowid DESC LIMIT ?",
+                (session_id, kind, limit),
+            ).fetchall()
+        return [json.loads(row["record"]) for row in rows]
+
+    def latest_gap_report(self, session_id, kind):
+        return next(iter(self.read_gap_reports(session_id, kind, limit=1)), None)
+
+    def get_gap_report(self, session_id, report_id):
+        with self.connect() as conn:
+            row = conn.execute("SELECT record FROM spec_gap_reports WHERE session_id=? AND report_id=?",
+                               (session_id, report_id)).fetchone()
+        return json.loads(row["record"]) if row else None
+
+    @staticmethod
+    def _assert_gap_head(conn, session_id, kind, expected):
+        row = conn.execute(
+            "SELECT report_id FROM spec_gap_reports WHERE session_id=? AND kind=? ORDER BY rowid DESC LIMIT 1",
+            (session_id, kind),
+        ).fetchone()
+        if (row["report_id"] if row else None) != expected:
+            raise ApiError("REVISION_CONFLICT", "缺口报告已有更新，请刷新后重试", status=409)
+
+    @staticmethod
+    def _active_gap_ids(conn, session_id, kind, draft_id):
+        rows = conn.execute(
+            "SELECT record FROM change_requests WHERE session_id=?"
+            " AND json_extract(record, '$.status') != 'withdrawn'"
+            " AND json_extract(record, '$.target.kind') = ?"
+            " AND json_extract(record, '$.base_draft_id') = ?"
+            " AND json_type(record, '$.enrichment') = 'object'",
+            (session_id, kind, draft_id),
+        )
+        return {gap_id for row in rows for gap_id in json.loads(row["record"])["enrichment"]["gap_ids"]}
+
+    def save_gap_report(self, session_id, expected, record, version, idempotency):
+        report = record["report"]
+        with self._write() as conn:
+            self._assert_new_idempotency(conn, idempotency)
+            self._check_change_version(conn, session_id, version)
+            self._assert_gap_head(conn, session_id, report["kind"], expected)
+            edits = {gap_id for gap_id, answer in record["answers"].items() if answer["report_id"] == report["report_id"]}
+            if edits and edits & self._active_gap_ids(conn, session_id, report["kind"], report["draft_id"]):
+                raise ApiError("REVISION_CONFLICT", "此回答已用于当前变更，请先撤回提案", status=409)
+            conn.execute("INSERT INTO spec_gap_reports(session_id,kind,report_id,record) VALUES (?,?,?,?)",
+                         (session_id, report["kind"], report["report_id"], json.dumps(record, ensure_ascii=False)))
+            self._write_idempotency(conn, idempotency, utcnow())
+
+    def gap_links(self, session_id, kind):
+        return [{"change_id": change.change_id, "status": change.status, "base_draft_id": change.base_draft_id,
+                 **change.enrichment.model_dump(
+            mode="json", exclude={"clauses"})} for change in self.read_changes(session_id)
+                if change.enrichment and change.target.kind == kind]
+
+
+    def read_changes(self, session_id: str, change_id: str | None = None) -> list[ChangeRequest]:
+        with self.connect() as conn:
+            if change_id is None:
+                rows = conn.execute(
+                    "SELECT record FROM change_requests WHERE session_id = ? ORDER BY rowid DESC",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT record FROM change_requests WHERE session_id = ? AND change_id = ?",
+                    (session_id, change_id),
+                ).fetchall()
+        return [ChangeRequest.model_validate_json(row["record"]) for row in rows]
+
+    def save_change(self, change: ChangeRequest, expected_version: int, idempotency: tuple) -> None:
+        with self._write() as conn:
+            self._assert_new_idempotency(conn, idempotency)
+            self._check_change_version(conn, change.session_id, expected_version)
+            if change.status == "withdrawn" and conn.execute(
+                "SELECT 1 FROM (SELECT record FROM impact_reports"
+                " WHERE session_id=? AND change_id=? ORDER BY rowid DESC LIMIT 1)"
+                " WHERE json_extract(record, '$.analysis_status') = 'confirmed'",
+                (change.session_id, change.change_id),
+            ).fetchone():
+                raise ApiError("REVISION_CONFLICT", "已确认计划不可取消", status=409)
+            if change.enrichment and change.status == "proposed":
+                self._assert_gap_head(conn, change.session_id, change.target.kind, change.enrichment.report_id)
+                selected = set(change.enrichment.gap_ids)
+                occupied = self._active_gap_ids(conn, change.session_id, change.target.kind, change.base_draft_id)
+                if selected & occupied:
+                    raise ApiError("REVISION_CONFLICT", "所选缺口已有变更提案", status=409)
+            self._write_change(conn, change)
+            self._write_idempotency(conn, idempotency, utcnow())
+
+    @staticmethod
+    def _check_change_version(conn, session_id, expected_version):
+        row = conn.execute(
+            "SELECT state_version FROM discussion_sessions WHERE id = ? AND deleted_at IS NULL", (session_id,),
+        ).fetchone()
+        if row is None or row["state_version"] != expected_version:
+            raise VersionConflict(session_id, expected_version, row["state_version"] if row else 0)
+
+    def has_impact(self, session_id, change_id):
+        with self.connect() as conn:
+            return conn.execute("SELECT 1 FROM impact_reports WHERE session_id=? AND change_id=? LIMIT 1",
+                                (session_id, change_id)).fetchone() is not None
+
+    def read_patches(self, session_id, change_id):
+        with self.connect() as conn:
+            rows = conn.execute("SELECT record FROM spec_patches WHERE session_id=? AND change_id=? ORDER BY rowid DESC",
+                                (session_id, change_id)).fetchall()
+        return [SpecPatch.model_validate_json(row["record"]) for row in rows]
+
+    def save_patch_preview(self, patch, expected_version, idempotency, *, previous=None, execution_owner=None):
+        with self._write() as conn:
+            self._assert_new_idempotency(conn, idempotency)
+            self._check_change_version(conn, patch.session_id, expected_version)
+            if execution_owner is not None:
+                self._check_execution_owner(conn, patch.session_id, patch.change_id, execution_owner)
+            self._write_patch(conn, patch, previous)
+            self._write_idempotency(conn, idempotency, utcnow())
+
+    @staticmethod
+    def _check_execution_owner(conn, session_id, change_id, owner):
+        if not conn.execute(
+            "SELECT 1 FROM change_executions WHERE session_id=? AND change_id=? AND owner=? AND expires_at>?",
+            (session_id, change_id, owner, time()),
+        ).fetchone():
+            raise LeaseLost(change_id)
+
+    def read_execution(self, session_id, change_id):
+        with self.connect() as conn:
+            row = conn.execute("SELECT record FROM change_executions WHERE session_id=? AND change_id=?",
+                               (session_id, change_id)).fetchone()
+        return ChangeExecutionPlan.model_validate_json(row["record"]) if row else None
+
+    def insert_execution(self, plan, expected_version):
+        with self._write() as conn:
+            self._check_change_version(conn, plan.session_id, expected_version)
+            conn.execute("INSERT OR IGNORE INTO change_executions(session_id,change_id,mode,status,record)"
+                         " VALUES (?,?,?,?,?)", (plan.session_id, plan.change_id, plan.mode, plan.status, plan.model_dump_json()))
+
+    def claim_execution(self, session_id, change_id, owner, mode, ttl):
+        with self._write() as conn:
+            row = conn.execute(
+                "UPDATE change_executions SET owner=?, expires_at=? WHERE session_id=? AND change_id=?"
+                " AND mode=? AND expires_at<=? AND status IN ('queued','running') RETURNING record",
+                (owner, time() + ttl, session_id, change_id, mode, time()),
+            ).fetchone()
+        return ChangeExecutionPlan.model_validate_json(row["record"]) if row else None
+
+    def pending_executions(self, mode, limit):
+        with self.connect() as conn:
+            return [(row["session_id"], row["change_id"]) for row in conn.execute(
+                "SELECT c.session_id,c.change_id FROM change_executions c JOIN discussion_sessions s ON s.id=c.session_id"
+                " WHERE c.mode=? AND c.expires_at<=? AND c.status IN ('queued','running') AND s.deleted_at IS NULL"
+                " ORDER BY c.expires_at,c.rowid LIMIT ?", (mode, time(), limit))]
+
+    def save_execution(self, plan, owner, ttl=0, *, expected_version=None):
+        with self._write() as conn:
+            self._check_execution_owner(conn, plan.session_id, plan.change_id, owner)
+            if expected_version is not None:
+                self._check_change_version(conn, plan.session_id, expected_version)
+            conn.execute("UPDATE change_executions SET status=?, record=?, owner=?, expires_at=?"
+                         " WHERE session_id=? AND change_id=?",
+                         (plan.status, plan.model_dump_json(), owner if ttl else None, time() + ttl if ttl else 0,
+                          plan.session_id, plan.change_id))
+
+    def control_execution(self, previous, plan, *, interrupt=False, idempotency=None):
+        with self._write() as conn:
+            self._assert_new_idempotency(conn, idempotency)
+            row = conn.execute("SELECT record,expires_at FROM change_executions WHERE session_id=? AND change_id=?",
+                               (plan.session_id, plan.change_id)).fetchone()
+            if not row or ChangeExecutionPlan.model_validate_json(row["record"]) != previous or (
+                row["expires_at"] > time() and not interrupt
+            ):
+                raise ApiError("REVISION_CONFLICT", "执行计划已更新，请刷新", status=409)
+            conn.execute("UPDATE change_executions SET status=?,record=?,owner=NULL,expires_at=0"
+                         " WHERE session_id=? AND change_id=?",
+                         (plan.status, plan.model_dump_json(), plan.session_id, plan.change_id))
+            self._write_idempotency(conn, idempotency, utcnow())
+
+    def reusable_change_tasks(self, session_id, change_id, role, fingerprint):
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT t.value FROM change_executions c, json_each(c.record,'$.tasks') t"
+                " WHERE c.session_id=? AND c.change_id<>? AND json_extract(t.value,'$.role')=?"
+                " AND json_extract(t.value,'$.input_fingerprint')=?"
+                " AND json_extract(t.value,'$.status') IN ('succeeded','reused')"
+                " ORDER BY c.rowid DESC LIMIT 8", (session_id, change_id, role, fingerprint),
+            ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    @staticmethod
+    def _write_patch(conn, patch, previous):
+        key = (patch.session_id, patch.change_id)
+        change = conn.execute("SELECT status FROM change_requests WHERE session_id=? AND change_id=?", key).fetchone()
+        latest_report = conn.execute("SELECT report_id,record FROM impact_reports WHERE session_id=? AND change_id=?"
+                                     " ORDER BY rowid DESC LIMIT 1", key).fetchone()
+        if (not change or change["status"] != "proposed" or not latest_report or latest_report["report_id"] != patch.report_id
+                or ImpactReport.model_validate_json(latest_report["record"]).analysis_status != "confirmed"):
+            raise ApiError("REVISION_CONFLICT", "补丁授权已变更", status=409)
+        latest = conn.execute("SELECT record FROM spec_patches WHERE session_id=? AND change_id=? ORDER BY rowid DESC LIMIT 1",
+                              key).fetchone()
+        if previous is not None:
+            if not latest or SpecPatch.model_validate_json(latest["record"]) != previous:
+                raise ApiError("REVISION_CONFLICT", "补丁预览已变更", status=409)
+            if patch.status == "applied" and patch.generation_usage:
+                execution = conn.execute("SELECT status, json_extract(record,'$.patch_id') AS patch_id"
+                                         " FROM change_executions WHERE session_id=? AND change_id=?", key).fetchone()
+                if execution and (execution["status"] != "ready" or execution["patch_id"] != patch.patch_id):
+                    raise ApiError("REVISION_CONFLICT", "当前补丁仍有执行任务或未解决问题", status=409)
+            conn.execute("UPDATE spec_patches SET record=? WHERE session_id=? AND change_id=? AND patch_id=?",
+                         (patch.model_dump_json(), *key, patch.patch_id))
+        else:
+            conn.execute("INSERT INTO spec_patches(session_id,change_id,patch_id,record) VALUES (?,?,?,?)",
+                         (*key, patch.patch_id, patch.model_dump_json()))
+
+    def read_impacts(self, session_id, change_id=None):
+        with self.connect() as conn:
+            if change_id is None:
+                rows = conn.execute(
+                    "SELECT record FROM impact_reports WHERE session_id=? AND rowid IN"
+                    " (SELECT MAX(rowid) FROM impact_reports WHERE session_id=? GROUP BY change_id) ORDER BY rowid",
+                    (session_id, session_id),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT record FROM impact_reports WHERE session_id=? AND change_id=? ORDER BY rowid DESC",
+                                    (session_id, change_id)).fetchall()
+        return [ImpactReport.model_validate_json(row["record"]) for row in rows]
+
+    def save_impact(self, report, previous, expected_version, idempotency, *, withdrawal=None):
+        with self._write() as conn:
+            self._assert_new_idempotency(conn, idempotency)
+            self._check_change_version(conn, report.session_id, expected_version)
+            key = (report.session_id, report.change_id)
+            current = conn.execute(
+                "SELECT record FROM impact_reports WHERE session_id=? AND change_id=? ORDER BY rowid DESC LIMIT 1", key,
+            ).fetchone()
+            if (current["record"] if current else None) != (previous.model_dump_json() if previous else None):
+                raise ApiError("REVISION_CONFLICT", "影响报告已更新，请刷新后重试", status=409)
+            change = conn.execute("SELECT status FROM change_requests WHERE session_id=? AND change_id=?", key).fetchone()
+            if change is None or change["status"] != "proposed":
+                raise ApiError("REVISION_CONFLICT", "当前变更不再接受分析操作", status=409)
+            if withdrawal:
+                self._write_change(conn, withdrawal)
+            if previous and report.report_id == previous.report_id:
+                conn.execute("UPDATE impact_reports SET record=? WHERE session_id=? AND change_id=? AND report_id=?",
+                             (report.model_dump_json(), *key, report.report_id))
+            else:
+                conn.execute("INSERT INTO impact_reports(session_id,change_id,report_id,record) VALUES (?,?,?,?)",
+                             (*key, report.report_id, report.model_dump_json()))
+            self._write_idempotency(conn, idempotency, utcnow())
+
+    @staticmethod
+    def _write_change(conn, change):
+        record = change.model_dump_json()
+        if len(change.history) == 1:
+            cursor = conn.execute(
+                "INSERT INTO change_requests(session_id, change_id, status, record) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(session_id, change_id) DO NOTHING",
+                (change.session_id, change.change_id, change.status, record),
+            )
+        else:
+            cursor = conn.execute(
+                "UPDATE change_requests SET status = ?, record = ?"
+                " WHERE session_id = ? AND change_id = ? AND status = ?",
+                (change.status, record, change.session_id, change.change_id, change.history[-2].status),
+            )
+        if cursor.rowcount != 1:
+            raise ApiError("REVISION_CONFLICT", "变更记录已更新，请刷新后重试", status=409)
+
+    @staticmethod
+    def _write_idempotency(conn, record, now):
+        if record is not None:
+            conn.execute(
+                "INSERT INTO idempotency_keys(scope, key, request_hash, status_code, response_body, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (*record, now),
+            )
 
     @staticmethod
     def _assert_new_idempotency(conn: sqlite3.Connection, record: tuple | None) -> None:

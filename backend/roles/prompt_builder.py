@@ -88,9 +88,18 @@ def encode_task(request):
             initial["base_draft"] = _draft_context(base, new_text)
             data["user_input"] = new_text
             for message in data["messages"]:
-                if message["seq"] not in new_seqs:
+                if message["seq"] not in new_seqs and message["role"] != "user":
                     message["text"] = message["text"][:240]
                     message.pop("analysis", None)
+        elif task.template.ref.version >= 2:
+            # The messages already carry every user entry and its citation ID.
+            data.pop("user_input", None)
+            for field in ("draft_excerpt", "discussion_state", "initial_outline", "latest_specification"):
+                data.pop(field, None)
+            initial["template"] = {
+                "ref": initial["template"]["ref"],
+                "required_fields": [field.id for field in task.template.fields if field.required],
+            }
         nested["initial_task"] = _ordered_object(initial, ("template", "policy", "evidence"), {
             "evidence": _ordered_object(initial["evidence"], ("required_constraints",)),
         })

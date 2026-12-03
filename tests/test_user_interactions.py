@@ -29,7 +29,7 @@ class UserInteractionTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {
             "DISCUSSION_AGENT_MODE": "simulation",
-            "DISCUSSION_INITIAL_DRAFT_MODE": "draft_first",
+            "DISCUSSION_INITIAL_DRAFT_MODE": "draft_first", "DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT": "1",
             "DISCUSSION_INITIAL_CONSTRAINTS": "[]",
             "DISCUSSION_ROUTING_MODE": "shadow",
         }))
@@ -152,6 +152,11 @@ class UserInteractionTests(unittest.TestCase):
         changed.raise_for_status()
         self.assertIn("在途任务已失效", changed.json()["decision"]["message"])
         self.assertEqual(changed.json()["new_messages"][0]["change_scope"], "local")
+        recorded = self.client.get(f"{path}/changes").json()["items"]
+        change = next(item for item in recorded if item["source"] == "requirement_change")
+        self.assertEqual(change["status"], "submitted")
+        self.assertEqual(change["input_version"], pre["input_version"])
+        self.assertEqual(change["source_seqs"], [changed.json()["new_messages"][0]["seq"]])
         state = self.get(path)
         self.assertEqual(state["input_version"], pre["input_version"] + 1)
         self.assertNotEqual(state["initial_draft"]["draft_id"], pre["initial_draft"]["draft_id"])

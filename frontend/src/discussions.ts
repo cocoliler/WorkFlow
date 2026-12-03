@@ -167,6 +167,7 @@ export type Draft = DraftVersion & {
   scorecard_id?: string | null;
   parent_id?: string | null;
   based_on_working_draft_id?: string | null;
+  patch_metadata?: { patch_id: string; content_hash: string } | null;
   scorecard?: Scorecard | null;
   chosen_option_id?: string | null;
 };
@@ -252,6 +253,7 @@ export type Session = {
   phase: string | null;
   topic_id: string | null;
   waiting_for: string;
+  awaiting_draft_direction?: boolean;
   last_seq: number;
   participants: { role: string; status: string; attempt_no: number | null; error_code?: string | null; diagnostic?: string | null }[];
   pending_tasks?: Task[];

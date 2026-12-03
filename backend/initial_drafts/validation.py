@@ -8,8 +8,8 @@ from typing import Literal
 from pydantic import Field, ValidationError, computed_field, model_validator
 
 from .contracts import ClarificationQuestion, DraftItem, DraftModel, HardConstraint, Sources, Text, WorkingDraft
-from .policy import DEFAULT_DRAFT_POLICY, STRUCTURE_GATE_REF, DraftPolicy
-from .template import CORE_FIELD_KINDS, DEFAULT_SOFTWARE_TEMPLATE, DraftTemplate
+from .policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY, STRUCTURE_GATE_REF, DraftPolicy
+from .template import CORE_FIELD_KINDS, DEFAULT_SOFTWARE_TEMPLATE, MINIMAL_SOFTWARE_TEMPLATE, DraftTemplate
 
 SEMANTIC_CHECKLIST = {
     "core_goal": "是否回应用户核心目标",
@@ -125,7 +125,7 @@ class InitialDraftQualityGate:
 
     def evaluate(
         self, raw: WorkingDraft | Mapping, context: EvidenceContext, *,
-        template: DraftTemplate = DEFAULT_SOFTWARE_TEMPLATE, policy: DraftPolicy = DEFAULT_DRAFT_POLICY,
+        template: DraftTemplate | None = None, policy: DraftPolicy | None = None,
         asked_ids: Iterable[str] = (), semantic_findings: Iterable[SemanticFinding] = (),
     ) -> GateResult:
         findings = []
@@ -141,6 +141,9 @@ class InitialDraftQualityGate:
                 add(f"contract.{error['type']}", _pointer(*error["loc"]), error["msg"], "按工作草稿字段定义修正。")
             return GateResult(findings=tuple(findings))
 
+        template = template or (MINIMAL_SOFTWARE_TEMPLATE if draft.template_ref == MINIMAL_SOFTWARE_TEMPLATE.ref
+                                else DEFAULT_SOFTWARE_TEMPLATE)
+        policy = policy or (MINIMAL_DRAFT_POLICY if draft.policy_ref == MINIMAL_DRAFT_POLICY.ref else DEFAULT_DRAFT_POLICY)
         content = draft.content
         if draft.session_id != context.session_id:
             add("draft.session", "/session_id", "草稿属于其他会话。", "使用当前会话的输入和来源重新生成。")

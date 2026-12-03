@@ -1,0 +1,227 @@
+"""Stage 05 API contracts and the existing patch integration."""
+import pytest
+
+from backend.roles.provider import ProviderError
+from test_spec_patch import apply, generate, key, live
+
+
+def analyze(client, path, state, *, kind="working_draft", depth="detailed", headers=None, **kwargs):
+    response = client.post(path + "/spec-gaps", headers=headers or key(), json={
+        "kind": kind, "depth": depth, "expected_state_version": state["state_version"], **kwargs})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def action(client, path, state, report, what, ids=(), headers=None, **kwargs):
+    return client.post(path + f"/spec-gaps/{report['report_id']}/actions", headers=headers or key(), json={
+        "expected_state_version": state["state_version"], "action": what, "suggestion_ids": list(ids), **kwargs})
+
+
+@pytest.mark.parametrize("depth", ["outline", "structured", "detailed", "handoff_ready"])
+def test_depth_counters_history_and_reuse(live, depth):
+    client, service, db, path, state, _ = live
+    headers = key()
+    report = analyze(client, path, state, depth=depth, headers=headers)
+    assert report == analyze(client, path, state, depth=depth, headers=headers)
+    repeated = analyze(client, path, state, depth=depth)
+    assert repeated["reused"] and repeated["evaluated"] == 0
+    assert {gap["gap_id"] for gap in report["gaps"]} == {gap["gap_id"] for gap in repeated["gaps"]}
+    assert report["model_calls"] == 0 and len(report["questions"]) <= 3
+    for count in report["quality"].values():
+        assert count["applicable"] == count["passed"] + count["failed"] + count["pending"]
+    assert report["quality"]["scenarios"]["not_applicable"]
+    if depth == "handoff_ready":
+        assert report["quality"]["handoff"]["pending"]
+    assert report["readiness"] == "discussion"
+    assert client.get(path).json()["initial_draft"] == state["initial_draft"]
+    items = client.get(path + "/spec-gaps", params={"kind": "working_draft"}).json()["items"]
+    assert items[1]["stale"] and not items[0]["stale"]
+    stale = action(client, path, state, report, "pause")
+    assert stale.status_code == 409
+    from backend.discussions.routes import build_service
+    assert build_service(db).repo.latest_gap_report(state["id"], "working_draft")["report"] == repeated
+
+
+def _ambiguous_fixture(live):
+    client, service, db, path, state, verdict = live
+    session, meta = service._load(state["id"])
+    draft = session.current_draft
+    item = draft.content["requirements"][0]
+    item["acceptance_criteria"] = ["操作及时且友好"]
+    service.repo.save_after_decision(session, meta["state_version"])
+    return client, service, path, client.get(path).json(), item["id"]
+
+
+def test_select_answer_impact_patch_and_recheck(live):
+    client, service, path, state, target = _ambiguous_fixture(live)
+    report = analyze(client, path, state, kind="candidate")
+    suggestion = next(item for item in report["suggestions"] if item["target_object_refs"] == [target]
+                      and "验收条件" in item["objective"])
+    selected = [suggestion["suggestion_id"]]
+    assert action(client, path, state, report, "select", selected).status_code == 422
+    first = action(client, path, state, report, "answer", selected, answer="提交后显示状态。")
+    assert first.status_code == 200, first.text
+    answer = "Given 已登录，When 提交预约，Then 显示预约编号并保存记录。"
+    saved = action(client, path, state, first.json(), "answer", selected, answer=answer)
+    assert saved.status_code == 200, saved.text
+    report = saved.json()
+    history = client.get(path + "/spec-gaps", params={"kind": "candidate"}).json()
+    gap_id = suggestion["related_gap_ids"][0]
+    assert history["answers"][gap_id]["replaces"] == first.json()["report_id"]
+    headers = key()
+    chosen = action(client, path, state, report, "select", selected, headers=headers)
+    assert chosen.status_code == 201, chosen.text
+    assert chosen.json() == action(client, path, state, report, "select", selected, headers=headers).json()
+    assert action(client, path, state, report, "select", selected).status_code == 409
+    assert action(client, path, state, report, "answer", selected, answer="提交后显示替代目标。").status_code == 409
+    assert client.get(path).json()["active_draft"] == state["active_draft"]
+    change = chosen.json()
+    assert change["enrichment"]["gap_ids"] == [gap_id]
+    url = path + "/changes/" + change["change_id"]
+    version = {"expected_state_version": state["state_version"]}
+    impact = client.post(url + "/impact", headers=key(), json=version).json()
+    assert impact["analysis_status"] == "ready"
+    assert [item["object_id"] for item in impact["directly_affected"]] == [target]
+    approved = client.post(url + f"/impact/{impact['report_id']}/actions", headers=key(), json={"action": "confirm", **version})
+    assert approved.status_code == 200, approved.text
+    patch = generate(client, url, state)
+    assert patch["preview"]["can_merge"], patch
+    applied = apply(client, url, state, patch)
+    assert applied.status_code == 200 and applied.json()["decision"]["ok"], applied.text
+    new_state = client.get(path).json()
+    assert new_state["active_draft"]["draft_id"] != state["active_draft"]["draft_id"]
+    unchanged = lambda data: [item for item in data["active_draft"]["content"]["requirements"] if item["id"] != target]
+    assert unchanged(new_state) == unchanged(state)
+    recheck = analyze(client, path, new_state, kind="candidate")
+    assert next(item for item in recheck["gaps"] if item["gap_id"] == gap_id)["status"] == "closed"
+    assert recheck["reused"] > 0
+    assert not any(gap_id in item["related_gap_ids"] for item in recheck["suggestions"])
+
+
+def test_pause_and_budget_exhaustion_preserve_checks(live, monkeypatch):
+    client, service, db, path, state, _ = live
+    service.agent_mode = "real"
+
+    async def exhausted(*args, **kwargs):
+        raise ProviderError("discussion_budget_exhausted")
+
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", exhausted)
+    import asyncio
+    from backend.discussions.gap_service import GapAnalysisRequest, analyze_gaps
+    body = GapAnalysisRequest(expected_state_version=state["state_version"], kind="working_draft",
+                              depth="detailed", semantic=True)
+    _, report = asyncio.run(analyze_gaps(service, state["id"], body, ("test", key()["Idempotency-Key"], "request")))
+    assert report["semantic_status"] == "budget_exhausted"
+    assert any(item["outcome"] == "pending" for item in report["observations"])
+    assert report["model_calls"] == 0
+    assert any(item["rule"]["detection_method"] == "deterministic" for item in report["observations"])
+    plain = analyze(client, path, state, depth="outline")
+    paused = action(client, path, state, plain, "pause")
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["progress"] == "paused"
+    assert client.get(path).json()["input_version"] == state["input_version"]
+
+@pytest.mark.parametrize("name,role,process,improvement,trait", [
+    ("个人待办工具", "个人", "便捷完成待办", "完成后显示状态，重启后恢复；无效输入提示错误。", "personal"),
+    ("校园二手交易", "买家和卖家", "及时完成支付", "仅本人可操作自己的订单，重复请求返回原订单，支付失败保持原状态。", "trade"),
+    ("多人预约管理", "多用户和管理员", "快速预约", "仅本人可取消自己的预约，冲突时拒绝提交。", "multiuser"),
+    ("内容分享社区", "社区会员", "友好发布内容", "会员仅可修改自己的内容，提交失败时保留输入并提示重试。", "multiuser"),
+])
+def test_project_rule_profiles(live, name, role, process, improvement, trait):
+    from copy import deepcopy
+    from dataclasses import replace
+    from backend.discussions.spec_gaps import assess
+
+    client, service, db, path, state, _ = live
+    session, _ = service._load(state["id"])
+    draft = session.initial_draft
+    original = deepcopy(draft.content)
+    raw = original["content"]
+    raw["product_name"] = name
+    raw["actors"][0]["text"] = role
+    module_id = raw["modules"][0]["id"]
+    raw["modules"][0]["text"] = process
+    raw["business_flows"] = []
+    raw["scope_out"] = [{"id": "excluded", "status": "confirmed", "text": "直播带货", "source_seqs": [1]}]
+    raw["suggestions"] = [{"id": "proposed", "status": "proposed", "text": "直播带货", "source_seqs": [1]}]
+    initial = replace(draft, content=original)
+    parameters = {"kind": "working_draft", "depth": "detailed", "created_at": "2026-01-01T00:00:00Z"}
+    before = assess(session, initial, report_id="before", previous=None, **parameters)
+    assert trait in before.traits and before.progress == "blocked"
+    assert any(item.rule_id == "template.business_flows" for item in before.gaps)
+    assert next(item for item in before.suggestions if "超出首版" in item.objective).priority == "OUT_OF_SCOPE"
+    if trait == "personal":
+        outline = assess(session, draft, report_id="outline", previous=None, **{**parameters, "depth": "outline"})
+        assert all(item.rule.target_depth == "outline" or item.outcome == "not_applicable" for item in outline.observations)
+        assert outline.progress == "target_reached"
+        for key in ("trade.retry", "multiuser.access", "realtime.recovery"):
+            assert next(item for item in before.observations if item.rule.rule_id == key).outcome == "not_applicable"
+    second = deepcopy(original)
+    revised = second["content"]
+    revised["modules"][0]["text"] = improvement
+    revised["business_flows"] = [{
+        "id": "flow-core", "text": improvement, "status": "proposed", "source_seqs": [1],
+        "steps": [{"id": "step-core", "module_id": module_id, "actor_id": revised["actors"][0]["id"],
+                   "outcome": improvement, "text": "提交操作", "status": "proposed", "source_seqs": [1]}],
+    }]
+    revised["suggestions"] = []
+    after = assess(session, replace(draft, content=second), report_id="after", previous=before, **parameters)
+    assert after.reused > 0 and before.model_calls == after.model_calls == 0
+    assert next(item for item in after.gaps if item.rule_id == "template.business_flows").status == "closed"
+    assert any(gap.rule_id == "ambiguity" and gap.status == "closed" for gap in after.gaps)
+    assert not any(item.priority == "OUT_OF_SCOPE" for item in after.suggestions)
+    observed = {"goals", "requirements", "flows", "scenarios", "acceptance", "constraints"}
+    def counts(report):
+        return {key: (entry.passed, entry.failed, entry.pending) for key, entry in report.quality.items()
+                if key in observed}
+    print(name, counts(before), "->", counts(after), "questions", len(before.questions), len(after.questions),
+          "checks reused", after.reused, "readiness", before.readiness, after.readiness)
+    broken = deepcopy(second)
+    broken["content"]["modules"][0]["depends_on"] = ("outside-module",)
+    invalid = assess(session, replace(draft, content=broken), report_id="invalid", previous=after, **parameters)
+    assert invalid.progress == "blocked"
+    assert any(gap.gap_type == "INVALID_REFERENCE" for gap in invalid.gaps)
+    reopened = assess(session, initial, report_id="reopened", previous=invalid, **parameters)
+    assert next(item for item in reopened.gaps if item.rule_id == "template.business_flows").status == "reopened"
+
+
+def test_scope_conflict_and_defer_status_are_distinct(live):
+    client, service, db, path, state, _ = live
+    session, meta = service._load(state["id"])
+    raw = session.initial_draft.content["content"]
+    raw["scope_out"] = [{**raw["scope_in"][0], "id": "scope-excluded"}]
+    service.repo.save_after_decision(session, meta["state_version"])
+    state = client.get(path).json()
+    report = analyze(client, path, state)
+    conflict = next(item for item in report["gaps"] if item["rule_id"] == "scope.overlap")
+    suggestion = next(item for item in report["suggestions"] if conflict["gap_id"] in item["related_gap_ids"])
+    assert report["progress"] == "blocked"
+    assert action(client, path, state, report, "defer", [suggestion["suggestion_id"]]).status_code == 422
+    advisory = next(item for item in report["suggestions"] if item["priority"] == "RECOMMENDED")
+    deferred = action(client, path, state, report, "defer", [advisory["suggestion_id"]])
+    assert deferred.status_code == 200, deferred.text
+    gap = next(item for item in deferred.json()["gaps"] if item["gap_id"] in advisory["related_gap_ids"])
+    assert gap["status"] == "deferred" and deferred.json()["progress"] == "blocked"
+    repeated = analyze(client, path, state)
+    assert next(item for item in repeated["gaps"] if item["gap_id"] == gap["gap_id"])["status"] == "deferred"
+    resumed = action(client, path, state, repeated, "resume", [advisory["suggestion_id"]])
+    assert resumed.status_code == 200, resumed.text
+    assert next(item for item in resumed.json()["gaps"] if item["gap_id"] == gap["gap_id"])["status"] == "open"
+
+
+def test_reject_foreign_report_and_stale_baseline(live):
+    from uuid import uuid4
+
+    client, service, path, state, target = _ambiguous_fixture(live)
+    report = analyze(client, path, state, kind="candidate")
+    second = client.post(f"/api/v1/projects/{uuid4()}/discussions", headers=key(),
+                         json={"idea": "名称：方案乙。用户：个人。目标：记录待办。"}).json()
+    other = f"/api/v1/discussions/{second['id']}"
+    other_state = client.get(other).json()
+    assert action(client, other, other_state, report, "pause").status_code == 404
+    assert action(client, path, state, report, "select", [str(uuid4())]).status_code == 422
+    session, meta = service._load(state["id"])
+    session.current_draft.content["goals"].append("重新确定目标")
+    service.repo.save_after_decision(session, meta["state_version"])
+    state = client.get(path).json()
+    assert action(client, path, state, report, "pause").status_code == 409

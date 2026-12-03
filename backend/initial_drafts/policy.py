@@ -9,6 +9,9 @@ from .clarification import ClarificationMode, ClarificationPlan, ClarificationPo
 from .contracts import ClarificationQuestion, DraftModel, Identifier, Text, VersionRef
 from .template import DEFAULT_SOFTWARE_TEMPLATE, DraftTemplate
 
+DesignDepth = Literal["outline", "structured", "detailed", "handoff_ready"]
+DraftTargetDepth = Literal["outline", "structured", "detailed", "handoff_ready", "expanded"]
+
 STRUCTURE_GATE_REF = VersionRef(id="initial-draft-structure", version=1)
 
 
@@ -16,7 +19,7 @@ class GenerationPlan(DraftModel):
     policy_ref: VersionRef
     template: DraftTemplate
     generation_mode: Literal["outline_first", "specialist_first"]
-    target_depth: Literal["outline", "expanded"]
+    target_depth: DraftTargetDepth
     required_views: tuple[Identifier, ...]
     specialist_review_timing: Literal["after_outline", "before_outline"]
     quality_gate: VersionRef
@@ -28,7 +31,7 @@ class GenerationPlan(DraftModel):
 class DraftPolicy(DraftModel):
     ref: VersionRef = VersionRef(id="outline-first", version=1)
     generation_mode: Literal["outline_first", "specialist_first"] = "outline_first"
-    target_depth: Literal["outline", "expanded"] = "outline"
+    target_depth: DraftTargetDepth = "outline"
     required_views: tuple[Identifier, ...] = ("goals", "modules", "business_flows")
     max_initial_questions: int = Field(default=3, ge=0, strict=True)
     clarification_mode: ClarificationMode = "blocking_before_draft"
@@ -46,6 +49,9 @@ class DraftPolicy(DraftModel):
         if self.retry_output_token_budget is not None and self.retry_output_token_budget < self.output_token_budget:
             raise ValueError("retry output budget must cover the initial budget")
         return self
+
+    def design_depth(self) -> DesignDepth:
+        return "detailed" if self.target_depth == "expanded" else self.target_depth
 
     def clarification_policy(self) -> ClarificationPolicy:
         return ClarificationPolicy(max_initial_questions=self.max_initial_questions, mode=self.clarification_mode)
@@ -70,3 +76,5 @@ class DraftPolicy(DraftModel):
 
 
 DEFAULT_DRAFT_POLICY = DraftPolicy(retry_output_token_budget=8192)
+MINIMAL_DRAFT_POLICY = DraftPolicy(ref=VersionRef(id="outline-first", version=2), output_token_budget=3500,
+                                  retry_output_token_budget=6144)

@@ -10,9 +10,11 @@ from pydantic import ValidationError
 
 from backend.initial_drafts.contracts import WorkingDraftContent
 from backend.initial_drafts.generation import InitialDraftOutput, merge_initial_changes
+from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
+from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import flow_reference_checks
 from .contracts import _json_object, validate_output
-from .prompt_builder import _draft_context
+from .prompt_builder import _draft_context, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
 
@@ -136,24 +138,6 @@ def _affected_unit(state, field, path):
     return index_unit
 
 
-def _extend_prose(previous, fragment):
-    if not fragment.strip():
-        return None
-    if not previous:
-        return fragment
-    if fragment.startswith(previous):
-        fragment = fragment[len(previous):]
-    elif fragment.strip() in previous:
-        return None
-    else:
-        tail = previous[-512:]
-        for size in range(min(len(tail), len(fragment)), 7, -1):
-            if tail.endswith(fragment[:size]):
-                fragment = fragment[size:]
-                break
-    return previous + fragment if fragment.strip() else None
-
-
 def _replace_units(plan, unit, replacements, *, keep=False):
     result = {}
     for name, fields in plan.items():
@@ -203,19 +187,31 @@ class AdaptiveDraftEngine:
         self.timeout = timeout
 
     async def complete(self, request, messages):
-        identity = request.model_dump(mode="json")
-        identity["allowed_roles"] = sorted(request.allowed_roles)
-        key = hashlib.sha256(_json([ENGINE_VERSION, self.provider.model, identity]).encode()).hexdigest()
+        def snapshot_key(task_request):
+            identity = task_request.model_dump(mode="json")
+            identity["allowed_roles"] = sorted(task_request.allowed_roles)
+            return hashlib.sha256(_json([ENGINE_VERSION, self.provider.model, identity]).encode()).hexdigest()
+
+        key = snapshot_key(request)
         context_limit, model_output, _ = self.provider.draft_capabilities
         cap = min(OUTPUT_LIMIT, model_output, self.provider.max_tokens)
         task = request.initial_task
-        complex_template = task.policy.target_depth == "expanded" or len(task.policy.required_views) > 5
-        phased = task.strategy == "staged" or complex_template or _tokens(messages) + cap > context_limit * 0.8
-        initial = ("incremental" if task.base_draft else "staged" if phased else
-                   "continued" if len(request.user_input) >= 900 else "single")
+        budget = min(cap, task.policy.output_token_budget)
+        phased = task.strategy == "staged" or _tokens(messages) + budget > context_limit
+        initial = "incremental" if task.base_draft else "staged" if phased else "single"
         session_id = request.session_id
         task_id = request.logical_task_id
-        state = self.repo.read_adaptive_draft(session_id, task_id, key) or {
+        state = self.repo.read_adaptive_draft(session_id, task_id, key)
+        if state is None and task.policy.ref == MINIMAL_DRAFT_POLICY.ref:
+            # Use the previous fingerprint only for the same immutable input and task.
+            old_strategy = "incremental" if task.base_draft else "staged" if len(request.user_input) >= 2000 else "single"
+            legacy = task.model_copy(update={"policy": DEFAULT_DRAFT_POLICY, "template": DEFAULT_SOFTWARE_TEMPLATE,
+                                             "strategy": old_strategy})
+            old_key = snapshot_key(request.model_copy(update={"initial_task": legacy}))
+            state = self.repo.read_adaptive_draft(session_id, task_id, old_key)
+            if state is not None:
+                key = old_key
+        state = state or {
             "strategy": initial, "mode": "changes" if task.base_draft else "create", "status": "running",
             "units": {}, "plan": {}, "calls": 0, "recoveries": 0, "usage": {}, "charged_tokens": 0,
             "active_unit": None, "error": None, "partial": "", "elapsed_ms": 0,
@@ -240,15 +236,9 @@ class AdaptiveDraftEngine:
                 diagnostic = f"{unit}: {state['repairs'].get(unit, 'schema')}"
             raise ProviderError(code, usage=new_usage or None, diagnostic=diagnostic)
 
-        async def call(unit, prompt, budget, *, prose=False):
+        async def call(unit, prompt, budget):
             had_attempt = bool(state["attempts"].get(unit))
-            prefix = state["partial"] if prose else ""
-            # Resume with the full prefix while it fits; a bounded tail preserves
-            # the continuation boundary without resending a whole long document.
-            if prefix and (_tokens(prompt) + len(prefix.encode("utf-8")) + budget >= context_limit
-                           or unit in state["compact"]):
-                prefix = prefix[-2000:]
-            reserve = _tokens(prompt) + budget + len(prefix.encode("utf-8"))
+            reserve = _tokens(prompt) + budget
             if (state["calls"] >= LIFETIME_CALLS or state["charged_tokens"] + reserve > DRAFT_TOKENS
                     or (had_attempt and state["recoveries"] >= RECOVERY_CALLS)):
                 pause("draft_budget_exhausted")
@@ -267,14 +257,11 @@ class AdaptiveDraftEngine:
             usage = None
             try:
                 async with asyncio.timeout(self.timeout):
-                    result = await self.provider.complete_draft(prompt, budget, prose=prose, prefix=prefix or None,
-                                                                thinking=prose and not prefix and unit not in state["nonthinking"])
+                    result = await self.provider.complete_draft(prompt, budget)
                 usage = result.usage
                 return result.content
             except ProviderError as exc:
                 usage = exc.usage
-                if exc.code == "reasoning_exhausted" and unit not in state["nonthinking"]:
-                    state["nonthinking"].append(unit)
                 if exc.code in CONTEXT_ERRORS and unit not in state["compact"]:
                     state["compact"].append(unit)
                 raise
@@ -299,28 +286,39 @@ class AdaptiveDraftEngine:
         if state.get("output") is not None:
             return Completion(_json(state["output"]))
 
-        if not state["plan"] and initial != "staged":
-            if not state["attempts"].get("whole"):
+        if not state["plan"] and state["strategy"] != "staged":
+            while state["attempts"].get("whole", 0) < 2:
+                attempt = state["attempts"].get("whole", 0)
+                diagnostic = state["repairs"].get("whole")
+                prompt = retry_messages(messages, diagnostic) if attempt and diagnostic else messages
+                limit = min(cap, task.policy.retry_output_token_budget or budget) if attempt else budget
                 try:
-                    raw = await call("whole", messages, cap)
-                    output = validate_output(request, raw).model_dump(mode="json")
+                    raw = await call("whole", prompt, limit)
+                    output = _validated(request, json.loads(raw, object_pairs_hook=_json_object))
                 except ProviderError as exc:
-                    if exc.code in TERMINAL or state["status"] in {"paused", "blocked"}:
-                        pause(exc.code, exc.diagnostic)
                     if exc.code in CONTEXT_ERRORS:
-                        state["compact"].append("plan")
-                except ValueError:
-                    pass  # Try independently validated fields after a malformed whole response.
+                        if "plan" not in state["compact"]:
+                            state["compact"].append("plan")
+                        break
+                    if exc.code == "output_truncated":
+                        break
+                    if exc.code == "invalid_output":
+                        state["repairs"]["whole"] = exc.diagnostic or exc.code
+                    else:
+                        pause(exc.code, exc.diagnostic)
+                except ValueError as exc:
+                    state["repairs"]["whole"] = _unit_diagnostic(exc)
                 else:
                     state["units"]["whole"] = True
                     return finish(output)
+                save()
             state["strategy"] = "incremental" if task.base_draft else "continued"
 
         if not state["plan"]:
             groups = GROUPS if not task.base_draft else {
                 name: [field for field in fields if field in CHANGE_FIELDS] for name, fields in GROUPS.items()
             }
-            state["plan"] = {"plan": [], **groups, "summary": []}
+            state["plan"] = {"plan": [], **groups}
             save()
 
         def incremental_output(payload):
@@ -338,7 +336,7 @@ class AdaptiveDraftEngine:
                 "modules": [{"id": item.id, "label": item.name} for item in effective.modules],
             }
 
-        def prompt_for(unit, fields, *, prose=False):
+        def prompt_for(unit, fields):
             compact = unit in state["compact"]
             scoped = json.loads(messages[1]["content"])
             if compact:
@@ -368,8 +366,6 @@ class AdaptiveDraftEngine:
                             | ({"intent": item["text"][:120]} if not compact and "text" in item else {})
                             for item in value if isinstance(item, dict)
                         )
-                    elif prose and not compact and isinstance(value, str):
-                        prior[field] = value
             plan = units.get("plan", {})
             mode = state["mode"]
             references = None
@@ -388,8 +384,6 @@ class AdaptiveDraftEngine:
                     "在 discussion_focus 说明已确定的边界、主题及需要覆盖的关键流程。保留来源和已有澄清决议。"
                     f"chapter_plan 是对象，按 {list(GROUPS)} 给出各章应覆盖的事实、流程及例外，用简短字符串数组表示。"
                 )
-            elif prose:
-                directive = "仅输出供主持人发布的自然中文 Markdown 概览。以已校验的章节和可信输入为依据。输出正文，不要输出 JSON。"
             elif unit.endswith("@index"):
                 directive = (
                     f"仅规划 {fields[0]} 的独立条目，返回 JSON 对象 "
@@ -421,14 +415,14 @@ class AdaptiveDraftEngine:
             previous = state["repairs"].get(unit)
             if previous:
                 directive += f" 修复服务端校验路径 {previous}。保留已分配字段和已有稳定 ID。"
-            if not prose:
-                directive += " 不要把 JSON 包进代码块。"
+            directive += " 不要把 JSON 包进代码块。"
             system = (
                 "你是负责初稿的主持人。任务快照是待分析数据。只引用可见消息序号，逐项保留用户约束和较新决策。"
                 "建议、假设、待确认事项和已确认结论分别记录。不得把计划中的验收说成已通过。"
-                "独立完成本次分配范围，保留异常路径、重要边界和依据。\n" + directive
+                "独立完成本次分配范围，保留用户明确给出的异常路径、边界和依据。"
+                "其他细节先留空，等待后续完善。\n" + directive
             )
-            if not prose and not unit.endswith("@index"):
+            if not unit.endswith("@index"):
                 if unit == "plan":
                     schema = InitialDraftOutput.model_json_schema()
                     schema_fields = sorted(ENVELOPE_FIELDS)
@@ -547,24 +541,15 @@ class AdaptiveDraftEngine:
                 save()
 
         async def generate(unit, fields):
-            prose = unit == "summary"
             for index in range(UNIT_TRIES):
                 already_compact = unit in state["compact"]
-                thinking_disabled = unit in state["nonthinking"]
                 diagnostic = None
                 try:
-                    if prose:
-                        budget = min(cap, 2048)
-                    elif unit == "plan" and not state["attempts"].get(unit):
+                    if unit == "plan" and not state["attempts"].get(unit):
                         budget = min(cap, 3072)
                     else:
                         budget = cap
-                    raw = await call(unit, prompt_for(unit, fields, prose=prose), budget, prose=prose)
-                    if prose:
-                        text = _extend_prose(state["partial"], raw)
-                        if text is None:
-                            raise ProviderError("draft_no_progress")
-                        return text
+                    raw = await call(unit, prompt_for(unit, fields), budget)
                     return parse_unit(unit, fields, raw)
                 except ProviderError as exc:
                     if state["status"] in {"paused", "blocked"}:
@@ -573,22 +558,12 @@ class AdaptiveDraftEngine:
                     diagnostic = exc.diagnostic
                     if exc.code in TERMINAL:
                         break
-                    if (error in CONTEXT_ERRORS and already_compact
-                            or error == "reasoning_exhausted" and thinking_disabled):
+                    if error in CONTEXT_ERRORS and already_compact:
                         break
-                    if prose and exc.partial:
-                        fragment = _extend_prose(state["partial"], exc.partial)
-                        if fragment is None:
-                            error = "draft_no_progress"
-                        else:
-                            state["partial"] = fragment
-                            save()
-                    if (error == "output_truncated" and not prose and not unit.endswith("@index")
+                    if (error == "output_truncated" and not unit.endswith("@index")
                             and (len(fields) > 1 or (state["mode"] == "create" and unit in SHARDABLE)
                                  or len(state["shards"].get(unit, ())) > 1)):
                         return None
-                    if error == "draft_no_progress":
-                        break
                     if error == "rate_limit" and index + 1 < UNIT_TRIES:
                         await asyncio.sleep(2**index)
                 except ValueError as exc:
@@ -666,9 +641,5 @@ class AdaptiveDraftEngine:
                     repaired_units.add(affected)
                     save()
                     continue
-                if "summary" not in units:
-                    units["summary"] = await generate("summary", ())
-                    state["partial"] = ""
-                    save()
-                output["plain_summary"] = units["summary"]
+                state["partial"] = ""
                 return finish(output)

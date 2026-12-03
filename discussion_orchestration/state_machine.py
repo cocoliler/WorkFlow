@@ -19,6 +19,8 @@ ALLOWED_TRANSITIONS: dict[tuple[SessionStatus, SessionStatus], str] = {
     (SessionStatus.AWAITING_CONFIRMATION, SessionStatus.DISCUSSING): "user_requires_changes",
     (SessionStatus.AWAITING_CONFIRMATION, SessionStatus.CLARIFYING): "user_new_input",
     (SessionStatus.COMPLETED, SessionStatus.DISCUSSING): "user_reopens_signed_spec",
+    (SessionStatus.AWAITING_CONFIRMATION, SessionStatus.REVIEWING): "patched_candidate_frozen",
+    (SessionStatus.COMPLETED, SessionStatus.REVIEWING): "patched_candidate_frozen",
 }
 
 TERMINAL_STATUSES: frozenset[SessionStatus] = frozenset(

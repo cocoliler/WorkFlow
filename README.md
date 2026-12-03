@@ -1,16 +1,108 @@
 # Design Room · 多 Agent 需求讨论工作台
 
-这是 FlowStudio 的上游需求工作台。用户提交项目想法后，多个专业 Agent 在同一个项目群聊中讨论范围、约束和风险，主持人分阶段整合讨论并更新共识稿。独立评审检查需求依据与验收条件，用户审阅并签收满足交付条件的版本，生成可直接导入 FlowStudio 的结构化设计规格。
+这是 FlowStudio 的上游需求工作台。用户提交项目想法后，主持人先发布可讨论的工作草稿。用户可修改草稿，也可启动专业讨论并形成候选规格。独立评审检查需求依据与验收条件，用户审阅并签收满足交付条件的版本，生成可直接导入 FlowStudio 的结构化设计规格。
 
 ## 从想法到设计规格
 
 1. 主持人依据项目想法生成工作草稿，登记目标、模块、流程与暂定边界。缺少影响工作草稿的关键事实时，先请用户澄清。
-2. 产品经理评估范围、价值与成本，用户体验设计师梳理场景与交互，技术架构师核对可行性，三者并行发言。质疑者引用具体消息提出反例，由被点名角色回应；核对后无新增异议可直接进入整合。
+2. 用户点击「开始完善」后，产品经理评估范围、价值与成本，用户体验设计师梳理场景与交互，技术架构师核对可行性，三者并行发言。质疑者引用具体消息提出反例，由被点名角色回应；核对后无新增异议可直接进入整合。
 3. 主持人将共识、分歧和风险落实到工作草稿，再冻结带版本的候选规格。每条需求可追溯到对应发言。
 4. 独立评审给出通过、退回修订或需要补充的结论。修订保留需求 ID，并将新版本重新送审。
 5. 用户可退回修订，或在当前冻结稿满足签收门禁时签收并导出 UTF-8 JSON。
 
-新建会话由六个 Agent 参与。主持人的调度、整合和成稿任务分别校验；已有会话保留历史消息作者、来源编号和已派发任务。
+新建会话先由主持人处理。进入专业讨论后，由六种角色按当前议题分工。主持人的调度、整合和成稿任务分别校验；已有会话保留历史消息作者、来源编号和已派发任务。
+
+## 状态机与子系统循环
+
+### 会话主线
+
+工作草稿和冻结候选稿各有版本历史。默认的「工作草稿已就绪」是讨论阶段内的等待状态，用户点击「开始完善」后才开始专业轮次。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Clarifying
+    state "澄清 clarifying" as Clarifying
+    state "讨论 discussing" as Discussing
+    state "独立评审 reviewing" as Reviewing
+    state "待签收决定 awaiting_confirmation" as Confirm
+    state "已签收 completed" as Completed
+    Clarifying --> Discussing: 发布工作草稿或确认议题
+    Discussing --> Clarifying: 需要用户补充关键事实
+    Discussing --> Reviewing: 冻结候选规格
+    Reviewing --> Clarifying: 评审需要输入
+    Reviewing --> Confirm: 评审结论可交用户处理
+    Confirm --> Discussing: 退回定向修订
+    Confirm --> Clarifying: 用户补充实质输入
+    Confirm --> Reviewing: 应用候选规格补丁
+    Confirm --> Completed: 用户确认且签收门禁通过
+    Completed --> Discussing: 重新打开已签收规格
+    Completed --> Reviewing: 应用候选规格补丁
+```
+
+澄清、讨论、评审和待确认阶段可暂停，恢复时返回原阶段。取消后结束当前会话执行。重开签收稿会保留原签收记录。 [合法状态迁移](discussion_orchestration/state_machine.py) · [讨论编排](discussion_orchestration/README.md)
+
+### 初稿生成与恢复
+
+```mermaid
+flowchart LR
+    Input["当前输入及可信证据"] --> Host["Host 单次结构化生成"]
+    Input -->|显式需求规模或模型上下文需要| Sections["章节或分片生成"]
+    Host --> Gate{"工作草稿发布检查"}
+    Gate -->|可修复格式错误| Retry["带诊断整稿重试一次"]
+    Retry --> Gate
+    Gate -->|仍异常或截断| Sections
+    Sections --> Checkpoint["保存已通过的章节"]
+    Checkpoint -->|组装完成| Gate
+    Checkpoint -->|达到预算或故障| Pause["暂停并保留检查点"]
+    Pause -->|用户继续且额度允许| Sections
+    Gate -->|通过| Preview["发布草稿并等待用户操作"]
+    Host -->|核心目标或边界不明| Ask["请求必要澄清"]
+    Ask --> Input
+```
+
+检查点绑定会话、任务和输入快照。重启后复用已通过的章节，旧输入的结果不能覆盖当前版本。 [初稿策略与实测](docs/reports/minimal-viable-draft.md)
+
+### 专业讨论与评审收敛
+
+```mermaid
+flowchart LR
+    Begin["用户开始完善"] --> Speak["专业角色按议题并行发言"]
+    Speak --> Challenge["质疑者核查证据与反例"]
+    Challenge --> Choice{"主持人选择下一步"}
+    Choice -->|存在事实问题| Reply["点名回应或向用户澄清"]
+    Choice -->|存在方案取舍| Score["专业角色独立打分"]
+    Reply --> Choice
+    Score --> Choice
+    Choice -->|进入下一议题| Speak
+    Choice -->|具备成稿条件| Candidate["冻结候选规格"]
+    Candidate --> Review["独立评审"]
+    Review -->|必要整改与用户决定| Reply
+    Review -->|需要用户补充| Facts["补充输入并重建有效上下文"]
+    Facts --> Speak
+    Review -->|满足签收条件| Receipt["用户签收并导出 JSON"]
+```
+
+执行失败、预算耗尽和无进展会保留诊断及可恢复状态。候选规格经修改后，新的独立评审绑定新版本。 [收敛与停止条件](discussion_orchestration/README.md) · [签收与导出](spec_handoff/README.md)
+
+### 变更、缺口与补丁
+
+```mermaid
+flowchart LR
+    Source["需求变更、评审意见或已选完善建议"] --> Proposal["ChangeRequest 绑定基线与来源"]
+    Proposal --> Impact["ImpactReport 分析范围与影响对象"]
+    Impact -->|有待确认事实| Answer["用户补充或调整范围"]
+    Answer --> Impact
+    Impact -->|计划可确认| ConfirmPlan["用户确认执行计划"]
+    ConfirmPlan -->|局部或跨模块| Work["增量执行与任务进度"]
+    ConfirmPlan -->|全局| Full["用户确认后进入整轮讨论"]
+    Work --> Patch["SpecPatch 差异与冲突预览"]
+    Patch -->|修订补丁后重新校验| Patch
+    Patch -->|应用通过| Version["发布新草稿或新候选规格"]
+    Version --> Recheck["复查缺口，候选规格重新送审"]
+    Recheck -->|仍有缺口且用户再次选择| Proposal
+```
+
+分析、任务和预览是可追溯的中间结果。补丁应用时重新核对草稿版本、正文哈希、授权范围和质量门禁。缺口可暂缓或重开，只有有效的复查结果才会关闭缺口。 [变更与执行 API](backend/discussions/README.md) · [缺口分析](docs/reports/stage05-spec-gaps.md) · [工作台交互](docs/reports/stage06-workspace.md)
 
 ## 工作台与模块
 
@@ -46,7 +138,7 @@ npm.cmd --prefix frontend run build
 
 打开 [本地工作台](http://127.0.0.1:8000/)，输入项目想法并创建讨论。工作台通过 `/api/v1` 读取会话和新增消息，支持回复、补充关键信息、查看草稿与评审，以及签收当前版本。会话保存在 `backend/.data/discussions.sqlite3`，同一浏览器刷新可恢复最近打开的讨论。左侧「最近会话」可打开当前本地数据库里的其他会话，规格版本按钮可按需加载旧版正文、评审和评分。
 
-正式讨论默认使用模拟 Agent。主持人自动开题，专业角色发言和回应，质疑者提出问题，主持人分阶段整理和起草规格，独立评审检查草稿并按需启动修订轮。需要补充或签收时，由用户决定。`DISCUSSION_AGENT_MODE=off` 可切换为手动联调。工作台可比较本次打开期间加载过的草稿版本。
+正式讨论默认使用模拟 Agent。主持人先生成可讨论的工作草稿，用户可以修改或选择「开始完善」。开始完善后，专业角色参与讨论，主持人整合候选规格并交独立评审。需要补充或签收时，由用户决定。`DISCUSSION_AGENT_MODE=off` 可切换为手动联调。工作台可比较本次打开期间加载过的草稿版本。
 
 签收后，在「共识规格」选择已签收的当前版本，点击「导出签收 JSON」。在 FlowStudio 点击「导入规格 JSON」，直接选择下载的 `design-spec.json`。重新打开已签收的讨论也可以再次下载同一份正文。
 
@@ -72,7 +164,7 @@ Copy-Item .env.example .env
 
 初稿暂停时可用「继续生成」从已保存的章节恢复。「执行记录」显示已完成的章节、用量和模型错误类别。整合讨论明确遇到请求大小或上下文限制时，会精简可选历史发言后重试一次。模型账户余额恢复后，可继续原任务。 [模型故障处理](backend/roles/README.md#模型故障处理)
 
-真实模式通过 DeepSeek 处理项目输入、任务所需的消息和证据，部分任务还会发送草稿或待复核问题。模拟模式在本地运行。每版草稿经评审后等待人工处理。通过评审或建议修订的草稿都可由用户签收或退回。签收后也可以退回继续修订，旧版本的签收回执和下载地址仍可使用。角色按问题逐条回应，阻断问题需要独立评审记录复核。遇到权衡分歧时，专业角色会独立对各方案表态，然后主持人公布加权结果。讨论详情 API 的 `usage` 字段提供已记录的调用、Token、重试和按任务分类的耗时。单个执行进程同时处理最多四场讨论，其余会话等待空位。并行调用的耗时按调用累加，旧记录可能缺少用量或耗时。
+真实模式通过 DeepSeek 处理项目输入、任务所需的消息和证据，部分任务还会发送草稿或待复核问题。模拟模式在本地运行。每版草稿经评审后等待人工处理。待确认的候选稿可由用户退回。签收由服务端核对当前版本、关联评审和交付门禁。签收后也可以退回继续修订，旧版本的签收回执和下载地址仍可使用。角色按问题逐条回应，阻断问题需要独立评审记录复核。遇到权衡分歧时，专业角色会独立对各方案表态，然后主持人公布加权结果。讨论详情 API 的 `usage` 字段提供已记录的调用、Token、重试和按任务分类的耗时。单个执行进程同时处理最多四场讨论，其余会话等待空位。并行调用的耗时按调用累加，旧记录可能缺少用量或耗时。
 
 在讨论标题栏打开「更多操作」并选择「会议室演示」可使用 `/api/demo` 的固定模拟剧本。按底部操作逐阶段推进，可查看 v1 与 v2 的差异并下载签收 JSON。
 

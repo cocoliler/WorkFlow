@@ -18,7 +18,8 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft }: {
+export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft }: {
+  gapStatus?: string;
   session: Session | null;
   collapsed: boolean;
   onCollapse: () => void;
@@ -222,6 +223,7 @@ export function DiscussionSpec({ session, collapsed, onCollapse, handoff, locate
         {verdict && <span>独立评审 · {verdictLabels[verdict] ?? verdict}</span>}
         {!!selected.open_issue_ids.length && <span>{selected.open_issue_ids.length} 个待处理问题</span>}
         {draft && <span>{deliveryLabel}</span>}
+        {gapStatus && <span>{gapStatus}</span>}
       </div>
     </div>
     {oldNotes && <p className="draft-context spec-navigation-feedback">旧版本仍有暂存意见，可从版本菜单查看。</p>}
