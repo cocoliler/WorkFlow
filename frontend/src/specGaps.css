@@ -1,0 +1,11 @@
+.spec-gap-card { display: grid; gap: var(--room-space-between); grid-template-columns: minmax(0, 1fr); }
+.spec-gap-card .room-surface-header { align-items: end; }
+.spec-gap-card :is(.gap-title, .gap-meta, .gap-actions) { display: flex; align-items: center; gap: var(--room-space-sm); flex-wrap: wrap; }
+.spec-gap-card header > div, .spec-gap-card .gap-title > strong, .spec-gap-card .gap-actions > :first-child { margin-inline-end: auto; }
+.spec-gap-card p { margin: 4px 0; }
+.spec-gap-card ul { padding: 0; margin: 0; list-style: none; }
+.spec-gap-card li { padding-block: var(--room-space-sm); border-block-start: 1px solid var(--room-divider); overflow-wrap: anywhere; }
+.spec-gap-card input:not([type=checkbox]) { display: block; width: 100%; }
+.spec-gap-card .gap-answer { display: flex; flex-wrap: wrap; gap: var(--room-space-sm); align-items: end; }
+.spec-gap-card .gap-answer label { flex: 1 1 230px; }
+.spec-gap-card .gap-title > strong { flex: 1 1 240px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }

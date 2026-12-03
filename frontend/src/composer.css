@@ -1,0 +1,112 @@
+.workbench-shell .discussion-layout .workbench-controls:has(.composer-unified) {
+  --composer-body-width: min(100%, var(--discussion-width));
+  padding: 8px calc(var(--discussion-gutter) + 6px) 12px;
+  background: var(--discussion-canvas);
+}
+.workbench-shell .discussion-composer.composer-unified {
+  --composer-border: var(--discussion-line);
+  --composer-menu: var(--discussion-layer);
+  width: var(--composer-body-width);
+  min-height: 96px;
+  padding: 12px 14px;
+  border: 1px solid transparent;
+  border-radius: 18px;
+  background: var(--discussion-layer);
+  color: var(--discussion-text);
+  transition: border-color 140ms ease;
+}
+.workbench-shell .composer-unified:focus-within {
+  border-color: color-mix(in srgb, var(--discussion-muted) 52%, var(--discussion-line));
+}
+.workbench-shell .composer-unified .composer-text {
+  padding: 2px 0 6px;
+  min-height: 32px;
+  max-height: min(168px, 26dvh);
+  overflow-y: auto;
+  background: transparent;
+  color: var(--discussion-text);
+  font-size: 15px;
+  line-height: 1.6;
+}
+.workbench-shell .composer-unified .composer-text:focus-visible { outline: none; }
+.composer-unified .agent-composer { gap: 5px; }
+.composer-unified .composer-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  min-height: 34px;
+  gap: 6px;
+}
+.composer-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.workbench-shell .composer-unified .composer-tools > button {
+  min-height: 30px;
+  padding: 4px 6px;
+  color: var(--discussion-muted);
+  border: 0;
+  border-radius: 6px;
+}
+.workbench-shell .composer-unified .composer-tools > button:hover { color: var(--discussion-title); }
+.workbench-shell .composer-unified .composer-send {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--discussion-title);
+  color: var(--discussion-canvas);
+}
+.workbench-shell .composer-unified .composer-send:enabled:hover { background: var(--discussion-accent); }
+.workbench-shell .composer-unified .composer-send:disabled {
+  background: color-mix(in srgb, var(--discussion-muted) 20%, var(--discussion-layer));
+  color: var(--discussion-muted);
+  opacity: 1;
+}
+.workbench-shell .composer-unified .composer-chip,
+.workbench-shell .composer-unified .context-chips .composer-chip {
+  background: transparent;
+  color: var(--discussion-muted);
+  padding: 2px 5px;
+}
+.workbench-shell .composer-unified .composer-chip:hover { background: var(--hover); color: var(--discussion-title); }
+.composer-unified .composer-quote { flex: 0 1 auto; max-width: 100%; border: 0; }
+.composer-unified .composer-quote > button:first-child span:last-child { max-width: 26ch; }
+.composer-change-impact { width: var(--composer-body-width); margin: 6px auto 0; }
+.workbench-shell .composer-change-impact summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--discussion-muted);
+  font-size: 12px;
+}
+.composer-change-impact svg { width: 13px; height: 13px; color: var(--warning); }
+.composer-change-impact p { color: var(--discussion-muted); font-size: 12px; padding: 3px 0 0 18px; }
+@media (max-width: 600px) {
+  .workbench-shell .discussion-layout .workbench-controls:has(.composer-unified) { padding-inline: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workbench-shell .discussion-composer.composer-unified { transition: none; }
+}
+
+.composer-attachment {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(100%, 220px);
+  color: var(--discussion-muted);
+  font-size: 12px;
+}
+.composer-attachment .composer-attachment-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workbench-shell .composer-attachment button { padding: 3px 4px; font-size: 12px; }
+.composer-more-context { min-width: 0; }
+.workbench-shell .composer-more-context summary { color: var(--discussion-muted); font-size: 12px; }
+.composer-unified .revision-context { display: flex; align-items: center; gap: 4px; }
+.revision-context > span, .revision-mode { display: inline-flex; align-items: center; gap: 6px; color: var(--discussion-muted); font-size: 13px; }
+.revision-context .sidebar-icon { width: 15px; height: 15px; }
+.workbench-shell .revision-context .quiet-control { background: transparent; color: var(--discussion-muted); }
+.workbench-shell .revision-context .quiet-control:hover { background: var(--hover); color: var(--discussion-title); }
+.revision-context .revision-close { margin-inline-start: auto; display: grid; place-items: center; }
+.composer-unified .revision-mode { min-height: 30px; }
+.workbench-shell .composer-unified .composer-revision-submit {
+  min-height: 32px; padding: 4px 12px; border: 0; border-radius: 8px;
+  background: var(--discussion-title); color: var(--discussion-canvas); font-size: 13px;
+}
+.workbench-shell .composer-unified .composer-revision-submit:enabled:hover { background: color-mix(in srgb,var(--discussion-title) 86%,var(--discussion-canvas)); }
+.revision-impact { font-size: 12px; color: var(--discussion-muted); }

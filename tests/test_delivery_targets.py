@@ -1,0 +1,124 @@
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend.discussions.routes import build_service, install
+from backend.initial_drafts.delivery import delivery_values, merge_delivery_constraints
+from backend.initial_drafts.policy import DraftPolicy
+from spec_handoff.schema import check_content
+from test_spec_patch import app_plan, apply, generate, key, sign
+
+
+@pytest.fixture
+def delivery_room(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "0")
+    monkeypatch.setenv("DISCUSSION_INITIAL_CONSTRAINTS", "[]")
+    service = build_service(tmp_path / "delivery.sqlite3")
+    app = FastAPI()
+    install(app, service, with_agents=True, with_export=True)
+    with TestClient(app) as client:
+        yield client, service
+
+
+def open_room(client, idea):
+    response = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={"idea": idea}, headers=key())
+    assert response.status_code == 201, response.text
+    path = f"/api/v1/discussions/{response.json()['id']}"
+    return path, client.get(path).json()
+
+
+def start_discussion(client, path, state):
+    result = client.post(path + "/actions", headers=key(), json={
+        "type": "run_agents", "expected_state_version": state["state_version"], "payload": {},
+    })
+    assert result.status_code == 200, result.text
+    return client.get(path).json()
+
+
+@pytest.mark.parametrize(("idea", "expected"), [
+    ("我想开发一个能帮助大学生管理学习任务的软件。", {}),
+    ("开发一个离线运行的 Windows 个人记账软件，最终希望得到一个 EXE 文件。", {
+        "delivery-platform": "Windows", "delivery-artifact": "EXE", "delivery-environment": "离线运行",
+    }),
+    ("开发一个安卓手机上的课程表应用，最终生成 APK。", {"delivery-platform": "安卓", "delivery-artifact": "APK"}),
+    ("开发一个简单的桌面计算器。", {}),
+])
+def test_initial_outline_remains_optional_and_confirmed_values_have_evidence(delivery_room, idea, expected):
+    client, service = delivery_room
+    path, state = open_room(client, idea)
+    assert state["awaiting_draft_direction"]
+    assert state["active_draft"] is None
+    content = state["initial_draft"]["working_draft"]["content"]
+    actual = {item["id"]: item["text"] for item in content["constraints"] if item["id"].startswith("delivery-")}
+    assert actual == expected
+    for item in content["constraints"]:
+        if item["id"] in actual:
+            assert item["source_seqs"] == [1] and item["origin"] == "user"
+            assert item["text"] in idea
+    assert len(service.draft_metrics(state["id"])["attempts"]) == 1
+    state = start_discussion(client, path, state)
+    assert state["active_draft"], state
+    assert {row["role"] for row in service.draft_metrics(state["id"])["attempts"]} >= {"host", "architect"}
+    assert not content["external_dependencies"]
+    candidate = state["active_draft"]["content"]
+    if "delivery-artifact" in expected:
+        assert f"交付形式：{expected['delivery-artifact']}" in candidate["delivery_requirements"]
+    if expected.get("delivery-environment"):
+        assert "运行环境：离线运行" in candidate["technical_constraints"]
+
+
+@pytest.mark.parametrize("kind", ["working_draft", "candidate"])
+def test_platform_change_uses_existing_patch_and_preserves_baseline(delivery_room, kind):
+    client, _ = delivery_room
+    path, state = open_room(client, "名称：会议室预约。用户：行政人员。目标：预约不得冲突。开发 Windows 桌面软件，最终生成 EXE。")
+    assert state["awaiting_draft_direction"]
+    if kind == "candidate":
+        state = start_discussion(client, path, state)
+        receipt = sign(client, path, state)
+        assert receipt["decision"]["ok"], receipt["decision"]
+        state = client.get(path).json()
+        old_id = state["active_draft"]["draft_id"]
+        signed = client.get(path + "/export", params={"draft_id": old_id}).content
+    approval = ["delivery-platform", "delivery-artifact"] if kind == "working_draft" else []
+    url = app_plan(client, path, state, "将 Windows 应用改为 Android 应用，交付形式：APK", kind=kind, constraints=approval)
+    report = client.get(url + "/impact").json()["items"][0]
+    assert {item["object_id"] for item in report["directly_affected"]} == set(approval or ["delivery_requirements"])
+    patch = generate(client, url, state)
+    assert patch["preview"]["can_merge"], patch["preview"]
+    assert client.get(path).json()["active_draft"] == state["active_draft"]
+    result = apply(client, url, state, patch)
+    assert result.status_code == 200, result.text
+    updated = client.get(path).json()
+    if kind == "candidate":
+        previous = state["active_draft"]["content"]
+        current = updated["active_draft"]["content"]
+        assert updated["active_draft"]["parent_id"] == old_id
+        assert current["requirements"] == previous["requirements"]
+        assert current["delivery_requirements"][:2] == ["目标平台：Android 应用", "交付形式：APK"]
+        assert client.get(path + "/export", params={"draft_id": old_id}).content == signed
+        assert not check_content(client.get(path + "/export", params={"draft_id": old_id}).json())
+    else:
+        previous = state["initial_draft"]["working_draft"]["content"]
+        current = updated["initial_draft"]["working_draft"]["content"]
+        assert current["modules"] == previous["modules"]
+        assert current["business_flows"] == previous["business_flows"]
+        values = {item["id"]: item["text"] for item in current["constraints"]}
+        assert values["delivery-platform"] == "Android 应用" and values["delivery-artifact"] == "APK"
+
+
+def test_exploration_and_revised_evidence():
+    assert not delivery_values("比较 Android 应用与 Windows 桌面软件，是否需要 APK？")
+    assert delivery_values("目标平台：Linux；技术栈：Python + PySide；构建要求：无需管理员权限") == {
+        "platform": "Linux", "stack": "Python + PySide", "build": "无需管理员权限",
+    }
+    first = merge_delivery_constraints([SimpleNamespace(seq=1, text="目标平台：Windows；交付形式：EXE")], ())
+    second = merge_delivery_constraints([SimpleNamespace(seq=3, text="目标平台：Android；交付形式：待定")], first)
+    assert [(item.id, item.text, item.source_seqs) for item in second] == [("delivery-platform", "Android", (3,))]
+    assert [item.text for item in first] == ["Windows", "EXE"]
+    policies = [DraftPolicy(target_depth=depth) for depth in ("outline", "structured", "detailed", "handoff_ready")]
+    assert len({policy.plan().requirements for policy in policies}) == 4

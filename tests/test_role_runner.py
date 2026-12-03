@@ -1,0 +1,213 @@
+import asyncio
+import json
+import unittest
+
+import httpx
+
+from backend.roles.contracts import RoleRequest
+from backend.roles.provider import Completion, DeepSeekProvider, ProviderError
+from backend.roles.runner import RoleRunner
+
+
+def request(task="task-1", **changes):
+    fields = dict(role="product", logical_task_id=task, session_id="s",
+                  input_version=1, topic_id="scope", user_input="设计校园失物招领系统")
+    return RoleRequest.model_validate({**fields, **changes})
+
+
+class Fake:
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.calls = 0
+
+    async def complete(self, req, messages):
+        self.calls += 1
+        result = next(self.responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_integration_retries_http_size_rejection_with_smaller_optional_history(self):
+        def message(seq, role, text):
+            return dict(seq=seq, role=role, text=text, session_id="s", input_version=1)
+
+        reports = [message(1, "user", "必要的用户要求" * 200),
+                   message(2, "architect", "需要完整保留的问题来源" * 200),
+                   message(3, "product", "可节选的历史发言" * 450)]
+        issue = dict(issue_id="issue-1", severity="blocking", target_item="scope", description="核对范围",
+                     owner_role="architect", closure_condition="确认范围", source_seqs=[2])
+        task = request(role="host", kind="integration", messages=reports, issues=[issue])
+        attempts = []
+
+        def respond(http_request):
+            attempts.append(json.loads(http_request.content)["messages"])
+            if len(attempts) == 1:
+                return httpx.Response(413)
+            payload = dict(text="已整合", source_seqs=[1, 2, 3], agreements=["保留现有约束"],
+                           alternatives=[], disagreements=[], assumptions=[], risks=[])
+            return httpx.Response(200, json={"choices": [
+                {"finish_reason": "stop", "message": {"content": json.dumps(payload)}},
+            ]})
+
+        provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash", transport=httpx.MockTransport(respond))
+        result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.attempts[0].error, "request_too_large")
+        self.assertEqual(result.attempts[0].diagnostic, "HTTP 413")
+        self.assertEqual(result.output["source_seqs"], [1, 2, 3])
+        original, compacted = [json.loads(prompt[1]["content"]) for prompt in attempts]
+        self.assertEqual(compacted["issues"], original["issues"])
+        self.assertEqual(compacted["messages"][:2], original["messages"][:2])
+        self.assertLess(len(attempts[1][1]["content"]), len(attempts[0][1]["content"]))
+        self.assertEqual(compacted["messages"][2]["seq"], 3)
+
+    async def test_integration_reports_balance_failure_without_resending(self):
+        provider = Fake(ProviderError("insufficient_balance", diagnostic="HTTP 402"))
+        result = await RoleRunner("s", provider, mode="real").run(request(role="host", kind="integration"))
+        self.assertEqual(result.error, "insufficient_balance")
+        self.assertEqual(result.attempts[0].diagnostic, "HTTP 402")
+        self.assertEqual(provider.calls, 1)
+
+    async def test_invalid_json_retry_requests_complete_escaped_object(self):
+        prompts = []
+
+        class MalformedThenValid:
+            async def complete(self, req, messages):
+                prompts.append(messages)
+                if len(prompts) == 1:
+                    return Completion('{"text": "未转义\n换行"}')
+                return Completion(json.dumps({"text": "已修正", "source_seqs": [], "basis": "assumption"}))
+
+        result = await RoleRunner("s", MalformedThenValid(), mode="real").run(request())
+        self.assertIsNone(result.error)
+        self.assertEqual(prompts[1][:-1], prompts[0])
+        feedback = json.loads(prompts[1][-1]["content"])
+        self.assertTrue(feedback["previous_validation_error"].startswith("invalid_json at "))
+        self.assertIn("转义", feedback["format_instruction"])
+
+    async def test_retry_reports_exact_nested_objection_field_without_echoing_model_value(self):
+        source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
+        objection = dict(description="核实预约边界", owner_role="architect", source_seqs=[1],
+                         verification="提交并发请求查看记录数", divergence="provider-supplied-value")
+        payload = dict(text="需要核实并发冲突。", basis="evidence", objections=[objection])
+        bad = Completion(json.dumps(payload))
+        objection["divergence"] = "fact"
+        provider = Fake(bad, Completion(json.dumps(payload)))
+        result = await RoleRunner("s", provider, mode="simulation").run(request(kind="statement", messages=[source]))
+        self.assertIsNone(result.error)
+        self.assertEqual(result.attempts[0].diagnostic, "literal_error at objections/0/divergence")
+        self.assertEqual(result.output["disposition"], "objection")
+        self.assertEqual(provider.calls, 2)
+
+    async def test_scoring_retries_missing_dimensions_before_submission(self):
+        scores = dict(user_value=4, feasibility=3, cost=3, differentiation=2, risk=4)
+        card = dict(text="比较方案", source_seqs=[], action="SCORE", topic_id="scope", scorecard={"options": [
+            dict(option_id="A", title="方案 A", scores={key: value for key, value in scores.items() if key != "risk"}),
+            dict(option_id="B", title="方案 B", scores=scores),
+        ]})
+        bad = Completion(json.dumps(card))
+        card["scorecard"]["options"][0]["scores"] = scores
+        provider = Fake(bad, Completion(json.dumps(card)))
+        result = await RoleRunner("s", provider, mode="real").run(request(role="host", kind="scoring"))
+        self.assertIsNone(result.error)
+        self.assertEqual(result.attempts[0].diagnostic, "missing at scorecard/options/0/scores/risk")
+        self.assertEqual(provider.calls, 2)
+
+    async def test_challenger_retries_the_second_objections_unknown_severity(self):
+        source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
+        common = dict(owner_role="architect", source_seqs=[1], verification="核对并发写入与冲突提示")
+        payload = dict(text="核对并发与提示", source_seqs=[1], objections=[
+            dict(common, description="并发操作不能同时生效", severity="blocking"),
+            dict(common, description="提示语需要明确", severity="provider-only-value"),
+        ])
+        prompts = []
+
+        class Model:
+            async def complete(self, req, messages):
+                prompts.append(messages)
+                if len(prompts) == 2:
+                    payload["objections"][1]["severity"] = "advisory"
+                return Completion(json.dumps(payload))
+
+        result = await RoleRunner("s", Model(), mode="real").run(
+            request(role="critic", kind="challenge", allowed_roles=["architect"], messages=[source]),
+        )
+        self.assertIsNone(result.error)
+        self.assertEqual(result.attempts[0].diagnostic, "literal_error at objections/1/severity")
+        self.assertIn("minor", json.loads(prompts[1][-1]["content"])["format_instruction"])
+        self.assertNotIn("provider-only-value", prompts[1][-1]["content"])
+        self.assertEqual([item["severity"] for item in result.output["objections"]], ["blocking", "minor"])
+
+    async def test_research_can_correct_a_missing_or_out_of_scope_source(self):
+        bad = {"text": "建议核实", "basis": "evidence", "source_seqs": [17]}
+        good = {"text": "建议核实", "basis": "assumption", "source_seqs": []}
+        provider = Fake(Completion(json.dumps(bad)), Completion(json.dumps(good)))
+        result = await RoleRunner("s", provider, mode="real").run(request(role="research"))
+        self.assertIsNone(result.error)
+        self.assertEqual(len(result.attempts), 2)
+        self.assertIn("17", result.attempts[0].diagnostic)
+
+    async def test_invalid_source_is_diagnosable_with_usage(self):
+        output = {"text": "test", "source_seqs": [999], "basis": "evidence"}
+        runner = RoleRunner("s", Fake(Completion(json.dumps(output), {"total_tokens": 7})), mode="real", call_limit=1)
+        result = await runner.run(request())
+        self.assertEqual(result.error, "invalid_output")
+        self.assertIn("source_seqs", result.attempts[0].diagnostic)
+        self.assertEqual(result.attempts[0].usage["total_tokens"], 7)
+
+    async def test_retry_budget_and_usage_on_malformed_output(self):
+        provider = Fake(ProviderError("timeout", True), Completion("{}", {"total_tokens": 20}))
+        runner = RoleRunner("s", provider, mode="real", call_limit=2)
+        result = await runner.run(request())
+        self.assertEqual(result.error, "invalid_output")
+        self.assertEqual([a.error for a in result.attempts], ["timeout", "invalid_output"])
+        self.assertEqual([a.attempt_no for a in result.attempts], [1, 2])
+        self.assertEqual(result.attempts[1].usage, {"total_tokens": 20})
+        self.assertIsNone(result.attempts[0].usage)
+        self.assertEqual((await runner.run(request("task-2"))).error, "call_limit")
+        self.assertEqual(provider.calls, 2)
+
+    async def test_parallel_limit_counts_before_dispatch(self):
+        class Slow:
+            calls = 0
+            async def complete(self, req, messages):
+                self.calls += 1
+                await asyncio.sleep(0.03)
+                raise ProviderError("auth")
+        provider = Slow()
+        runner = RoleRunner("s", provider, mode="real", call_limit=1)
+        results = await asyncio.gather(runner.run(request("a")), runner.run(request("b")))
+        self.assertCountEqual([r.error for r in results], ["call_limit", "auth"])
+        self.assertEqual(provider.calls, 1)
+
+    async def test_wall_clock_timeout_and_retry_limit(self):
+        class Slow:
+            async def complete(self, req, messages):
+                await asyncio.sleep(10)
+        runner = RoleRunner("s", Slow(), mode="real", timeout_seconds=0.01)
+        result = await runner.run(request())
+        self.assertEqual(result.error, "timeout")
+        self.assertEqual(len(result.attempts), 2)
+
+    async def test_no_cross_session_dispatch(self):
+        provider = Fake()
+        runner = RoleRunner("s", provider, mode="simulation")
+        with self.assertRaises(ValueError):
+            await runner.run(request(session_id="different"))
+        self.assertEqual(provider.calls, 0)
+
+    async def test_resume_reserved_retry_after_authorized_budget_increase(self):
+        ok = {"text": "确认范围", "source_seqs": [], "basis": "assumption"}
+        provider = Fake(ProviderError("server", True), Completion(json.dumps(ok), {"total_tokens": 12}))
+        runner = RoleRunner("s", provider, mode="real", call_limit=1)
+        self.assertEqual((await runner.run(request())).error, "call_limit")
+        self.assertEqual((await runner.run(request())).error, "call_limit")
+        runner.extend_budget(1)
+        self.assertEqual((await runner.run(request(user_input="另一个快照"))).error, "task_snapshot_conflict")
+        result = await runner.run(request())
+        self.assertIsNone(result.error)
+        self.assertEqual([a.attempt_no for a in result.attempts], [1, 2])
+        self.assertEqual([a.error for a in result.attempts], ["server", None])
+        self.assertEqual(runner.calls_used, 2)
