@@ -24,8 +24,9 @@ function visibleControl(control: HTMLElement) {
   return true;
 }
 
-export function DiscussionSidebar({ activeId, activeDiscussion, draftName, session, roleLabels, statusLabels, busy,
+export function DiscussionSidebar({ projectId, activeId, activeDiscussion, draftName, session, roleLabels, statusLabels, busy,
   onOpen, onNew, onDelete, onAgent, settings, children }: {
+  projectId: string;
   activeId: string | null;
   activeDiscussion?: LocalDiscussion;
   draftName?: string;
@@ -103,7 +104,7 @@ export function DiscussionSidebar({ activeId, activeDiscussion, draftName, sessi
     {mobileOpen && <button className="sidebar-backdrop" type="button" aria-label="关闭会话侧栏" tabIndex={-1} onClick={() => dismissMobile()} />}
     <aside id={id} className="discussion-sidebar" aria-label="会话与协作团队">
       <header className="sidebar-header">
-        <div className="sidebar-brand"><SidebarIcon kind="brand" /><span>Design Room</span></div>
+        <div className="sidebar-brand"><SidebarIcon kind="brand" /><span>FlowStudio</span></div>
         <div className="sidebar-header-actions">
           <button type="button" className="quiet-control sidebar-icon-button sidebar-desktop-toggle"
             title={collapsed ? '展开左侧栏' : '折叠左侧栏'} aria-label={collapsed ? '展开左侧栏' : '折叠左侧栏'}
@@ -133,9 +134,9 @@ export function DiscussionSidebar({ activeId, activeDiscussion, draftName, sessi
               if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); endSearch(); }
             }} />
         </div>
-        <LocalDiscussionHistory activeId={activeId} activeDiscussion={activeDiscussion} activeDraftName={draftName}
+        <LocalDiscussionHistory projectId={projectId} activeId={activeId} activeDiscussion={activeDiscussion} activeDraftName={draftName}
           labels={statusLabels} disabled={busy} query={query} onDelete={onDelete} onOpen={discussion => {
-            if (discussion.id !== activeId) onOpen(discussion);
+            onOpen(discussion);
             if (mobileOpen) dismissMobile();
           }} />
         <details className="sidebar-team" open={!teamCollapsed} onToggle={event => {

@@ -16,7 +16,8 @@ function readTitles(): Record<string, string> {
   catch { return {}; }
 }
 
-export function LocalDiscussionHistory({ activeId, activeDiscussion, activeDraftName, query, labels, disabled, onOpen, onDelete }: {
+export function LocalDiscussionHistory({ projectId, activeId, activeDiscussion, activeDraftName, query, labels, disabled, onOpen, onDelete }: {
+  projectId: string;
   activeId: string | null;
   activeDiscussion?: LocalDiscussion;
   activeDraftName?: string;
@@ -108,9 +109,18 @@ export function LocalDiscussionHistory({ activeId, activeDiscussion, activeDraft
     item, title: sessionTitle(item.title, (item.id === activeId ? activeDraftName : undefined) ?? names[item.id]),
   })).filter(({ item, title }) => !needle || `${title} ${item.title}`.toLocaleLowerCase().includes(needle));
 
-  return <section className="local-discussions" aria-label="会话列表">
-    <h3>{needle ? '搜索结果' : '最近会话'}</h3>
-    {!!rows.length && <ul>{rows.map(({ item, title }) => {
+  const groups = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const id = row.item.project_id;
+    const group = groups.get(id);
+    if (group) group.push(row);
+    else groups.set(id, [row]);
+  }
+  return <section className="local-discussions" aria-label="项目历史">
+    <h3>{needle ? '搜索结果' : '项目历史'}</h3>
+    {[...groups].map(([id, group]) => <section key={id} className="project-history-group" data-project-id={id}>
+      {(groups.size > 1 || group.length > 1) && <h4 title={id}>{id === projectId ? '当前项目' : group[0].title}</h4>}
+      <ul>{group.map(({ item, title }) => {
       const current = activeId === item.id;
       const status = labels[item.status] ?? item.status;
       return <li className="history-row" key={item.id}>
@@ -129,7 +139,8 @@ export function LocalDiscussionHistory({ activeId, activeDiscussion, activeDraft
             { id: 'delete', label: '删除会话', danger: true, run: () => void remove(item, title) },
           ]} />
       </li>;
-    })}</ul>}
+      })}</ul>
+    </section>)}
     {loading && <p role="status">{needle ? '正在搜索会话…' : '正在读取会话…'}</p>}
     {!loading && !error && !rows.length && <p>{needle ? '没有匹配的会话。' : '还没有协作会话。'}</p>}
     {feedback && <p role={feedback.kind}>{feedback.text}</p>}

@@ -2,14 +2,19 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ApiError, api, deleteDiscussion, discussionPath, readMessages } from './discussions';
 import type { Action, ChangeScope, ClarificationAnswer, Decision, DirectedType, Finding, Handoff, Message, Session, Task,
   UserInteraction, UserInteractionType } from './discussions';
-import { DiscussionSpec, type SpecReference } from './DiscussionSpec';
+import type { SpecReference } from './DiscussionSpec';
+import { DiscussionSpecInspector } from './InspectorPanel';
+import { WorkspaceContent } from './WorkspaceContent';
+import type { WorkspaceStage } from './WorkspaceHeader';
+import { useProject } from './ProjectContext';
+import { useTheme } from './ThemeProvider';
 import { ClarificationForm } from './ClarificationForm';
 import { AgentMessageText, DiscussionMessageText, IssueLinkContext, MessageOriginal, MessageReferenceContext } from './DiscussionMessageText';
 import { IssueReferenceDialog } from './IssueReferenceDialog';
 import { ChallengeIssues, useChallengeIssues } from './ChallengeIssues';
 import { ClarificationRecord } from './ClarificationRecord';
 import { legacyClarificationAnswers, legacyClarificationQuestions } from './clarificationReading';
-import { DiscussionSidebar } from './DiscussionSidebar';
+import { ProjectSidebar } from './ProjectSidebar';
 import { DiscussionAvatar } from './DiscussionAvatar';
 import { SidebarIcon } from './SidebarIcon';
 import { agentTeam, sessionTitle, teamStatuses } from './sidebarModel';
@@ -78,8 +83,6 @@ const kindLabels: Record<string, string> = {
 const taskLabels = { ...kindLabels, ...directedLabels, statement: '专业角色发言', integration: '整合讨论结果',
   scoring: '方案比较与评分', draft: '撰写规格草稿' } as Record<string, string>;
 const storageKey = 'design-room.discussion';
-const projectKey = 'design-room.project';
-const themeKey = 'design-room.workbench-theme';
 const specVisibilityKey = 'design-room.spec-visibility';
 const displayModeKey = 'design-room.discussion-display';
 const defaultActions = [
@@ -151,9 +154,14 @@ function discussionRoundStarts(messages: Message[]) {
   return [...starts.entries()];
 }
 
-export function Workbench({ openDemo }: { openDemo: () => void }) {
+export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
+  openDemo: () => void;
+  openDiscussion: () => void;
+  stage: WorkspaceStage;
+}) {
+  const { projectId, setProjectId } = useProject();
+  const { theme, changeTheme } = useTheme();
   const [id, setId] = useState(() => readStorage(storageKey));
-  const [projectId, setProjectId] = useState(() => readStorage(projectKey) ?? crypto.randomUUID());
   const [session, setSession] = useState<Session | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -166,7 +174,6 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
   const [text, setText] = useState('');
   const [reply, setReply] = useState<number | null>(null);
   const [analysisRole, setAnalysisRole] = useState('');
-  const [theme, setTheme] = useState(() => readStorage(themeKey) === 'light' ? 'light' : 'dark');
   const [optionText, setOptionText] = useState('');
   const [directedContext, setDirectedContext] = useState(emptyContext);
   const [interactionMode, setInteractionMode] = useState<UserInteractionType>('question');
@@ -288,6 +295,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             JSON.stringify(current.participants) === JSON.stringify(next.participants) &&
             JSON.stringify(current.adaptive_draft) === JSON.stringify(next.adaptive_draft)
           )) ? current : next);
+          setProjectId(next.project_id);
           // The working draft is present in the snapshot and can render while history is loading.
           const batch = next.last_seq > cursor ? await readMessages(id!, cursor, controller.signal) : [];
           if (controller.signal.aborted) return;
@@ -515,7 +523,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
       setIdea('');
       setReadError('');
       saveStorage(storageKey, next.id);
-      saveStorage(projectKey, next.project_id);
+      setProjectId(next.project_id);
     });
   }
 
@@ -1057,14 +1065,9 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
     || (activeDraft?.input_version === session?.input_version ? activeDraft?.content.product_name?.trim() : undefined);
   const projectTitle = id ? sessionTitle(projectIdea ?? (session ? '项目讨论' : '正在打开会话'), draftName) : '新建协作';
 
-  function changeTheme(next: 'dark' | 'light') {
-    setTheme(next);
-    saveStorage(themeKey, next);
-  }
-
-  return <IssueLinkContext.Provider value={setSelectedIssue}><div className="shell workbench-shell" data-workbench-theme={theme}>
-    <div className={`workspace live-workspace${specCollapsed ? ' spec-collapsed' : ''}`}>
-      <DiscussionSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy}
+  return <IssueLinkContext.Provider value={setSelectedIssue}>
+    <WorkspaceContent stage={stage} specCollapsed={specCollapsed}>
+      <ProjectSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy}
         draftName={draftName}
         settings={<ComposerMenu label="设置" className="sidebar-settings-button"
           trigger={<><SidebarIcon kind="settings" /><span>设置</span></>}
@@ -1076,10 +1079,15 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
           id: session.id, project_id: session.project_id, title: projectIdea || '项目讨论',
           status: session.status, round_no: session.round_no, updated_at: '',
         } : undefined}
-        onNew={() => id ? selectSession(null) : projectIdeaField.current?.focus()}
+        onNew={() => {
+          openDiscussion();
+          if (id) selectSession(null);
+          else requestAnimationFrame(() => projectIdeaField.current?.focus());
+        }}
         onOpen={discussion => {
+          openDiscussion();
+          if (discussion.id === id) return;
           setProjectId(discussion.project_id);
-          saveStorage(projectKey, discussion.project_id);
           selectSession(discussion.id);
         }}
         onDelete={async discussion => {
@@ -1091,7 +1099,10 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             setBusy(false);
           }
         }}
-        onAgent={role => setTaskSelection({ role })}>
+        onAgent={role => {
+          openDiscussion();
+          setTaskSelection({ role });
+        }}>
         {session && !terminal && !paused && <div className="sidebar-tools">
           {!paused && <details><summary>编排联调</summary>
             <div className="live-form"><p>{agentsEnabled ? '角色任务由 Agent 执行。联调时也可在这里手动提交结果。' : '可在这里手动提交议题和角色结果。'}</p>
@@ -1122,8 +1133,8 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             </div>
           </details>}
         </div>}
-      </DiscussionSidebar>
-      <main className="discussion discussion-layout">
+      </ProjectSidebar>
+      <main className="discussion discussion-layout" inert={stage !== 'discussion'}>
         <header className="pane-title">
           <h1 title={projectTitle}>{projectTitle}</h1>
           <div className="pane-actions">
@@ -1291,7 +1302,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
             })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
               <h2>你想做什么产品？</h2>
               <label>项目想法<textarea ref={projectIdeaField} required maxLength={4000} rows={4} placeholder="例如：做一个内部会议室预约工具，首版支持查空闲和预约。" value={idea} onChange={(event) => setIdea(event.target.value)} /></label>
-              <details className="project-settings"><summary>项目设置</summary><label>项目 ID（UUID）<input value={projectId} onChange={(event) => setProjectId(event.target.value)} /></label></details>
+              <details className="project-settings"><summary>项目设置</summary><label>项目 ID（UUID）<input value={projectId} onChange={(event) => setProjectId(event.target.value, false)} /></label><button type="button" onClick={() => setProjectId(crypto.randomUUID(), false)}>使用新项目 ID</button></details>
               <p className="model-disclosure">真实模型模式会将项目输入和任务所需的讨论内容发送给 DeepSeek。请勿填写密钥或未经授权的客户资料。</p>
               <button className="primary" disabled={busy || !idea.trim() || !projectId.trim()}>创建讨论</button>
             </form>}
@@ -1537,7 +1548,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
           </details>}
         </footer>}
       </main>
-      <DiscussionSpec key={id} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
+      <DiscussionSpecInspector key={id} inactive={stage !== 'discussion'} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
         onGapCheck={() => setEngineeringCheck(value => value + 1)}
         confirm={canConfirm ? () => command('/confirm', {
           draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,
@@ -1551,7 +1562,7 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
           itemRef={workingRef} inPanel />}
         collectRevision={canRevise || canReopen ? collectRevision : undefined} revisionLength={revisionText.length}
         requestChanges={canRevise || canReopen ? openRevision : undefined} />
-    </div>
+    </WorkspaceContent>
     {session && taskSelection && <dialog className="task-dialog role-detail" ref={taskDialog} aria-labelledby="task-dialog-title"
       onClose={() => {
         setTaskSelection(null);
@@ -1606,5 +1617,5 @@ export function Workbench({ openDemo }: { openDemo: () => void }) {
       issueId={selectedIssue} related={[...new Set(messages.filter((message) => message.issue_ids?.includes(selectedIssue))
         .flatMap((message) => [message.seq, ...message.source_seqs]))]}
       locate={locate} label={sourceLabel} onClose={() => setSelectedIssue(null)} />}
-  </div></IssueLinkContext.Provider>;
+  </IssueLinkContext.Provider>;
 }

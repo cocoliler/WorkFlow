@@ -19,11 +19,12 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck }: {
+export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck }: {
   gapStatus?: string;
   onGapCheck?: () => void;
   session: Session | null;
   collapsed: boolean;
+  inactive?: boolean;
   onCollapse: () => void;
   handoff: Handoff | null;
   locate: (seq: number) => void;
@@ -53,7 +54,7 @@ export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, hand
   const [view, setView] = useState<'overview' | 'requirements' | 'changes' | 'reviews'>('overview');
   const [focused, setFocused] = useState(false);
   useEffect(() => {
-    if (!focused) return;
+    if (!focused || inactive) return;
     function exit(event: KeyboardEvent) {
       if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector(':popover-open')) {
         preserveReading(() => setFocused(false));
@@ -61,7 +62,7 @@ export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, hand
     }
     window.addEventListener('keydown', exit);
     return () => window.removeEventListener('keydown', exit);
-  }, [focused, preserveReading]);
+  }, [focused, inactive, preserveReading]);
 
   function inDiscussion(action: () => void) {
     if (!focused) return action();
@@ -196,7 +197,7 @@ export function DiscussionSpec({ gapStatus, session, collapsed, onCollapse, hand
     }
   }
 
-  return <aside id="live-spec-panel" className="spec" data-focused={focused || undefined} aria-label="共识规格" hidden={collapsed}>
+  return <aside id="live-spec-panel" className="spec" data-focused={focused && !inactive ? true : undefined} aria-label="共识规格" hidden={collapsed} inert={inactive}>
     <header className="review-toolbar">
       <h2 id="live-spec-title" tabIndex={-1}>{workingView ? '工作草稿' : '共识规格'}</h2>
       {workingView && selected && <button className="quiet-control" type="button" onClick={showConsensus}>查看共识规格</button>}
