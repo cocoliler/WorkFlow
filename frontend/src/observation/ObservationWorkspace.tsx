@@ -5,20 +5,21 @@ import { InspectorPanel } from '../InspectorPanel';
 import { paneCss, usePaneSize } from '../PaneResize';
 import { useProject } from '../ProjectContext';
 import { useWorkspaceState } from '../workspaceMemory';
+import { RunView, type RunViewKey } from './RunView';
 import './observation.css';
 
 const sections = [
-  ['overview', '运行总览', '执行模块接入后，这里将显示实际 Run、绑定的规格与计划版本，以及需要处理的任务。'],
-  ['workflow', '实时工作流', '等待已绑定冻结计划的实际 Run。'],
-  ['agents', 'Agent 协作', '执行实例开始记录活动后，可以在这里查看任务归属与调用关系。'],
-  ['events', '事件时间线', '此列表读取当前项目及规划事件。'],
-  ['analysis', '运行分析', '当前尚未采集执行耗时、Token 和工具用量。'],
-  ['replay', '历史回放', '等待带有连续执行事件序号的历史 Run。'],
-  ['postmortem', '事后复盘', '完成实际执行并生成证据后，可以在这里查看复盘。'],
-  ['history', 'Run 历史', '此项目暂时没有接入的执行运行记录。'],
+  ['overview', '运行总览'],
+  ['workflow', '实时工作流'],
+  ['agents', 'Agent 协作'],
+  ['events', '事件时间线'],
+  ['analysis', '运行分析'],
+  ['replay', '历史回放'],
+  ['postmortem', '事后复盘'],
+  ['history', 'Run 历史'],
 ] as const;
 
-type View = typeof sections[number][0];
+type View = RunViewKey | 'events';
 type Source = 'projects' | 'discussion' | 'specs' | 'planning';
 type ProjectEvent = {
   event_id: string; project_id: string; source: string; event_type: string;
@@ -55,7 +56,7 @@ export function ObservationWorkspace() {
   const [view, setView] = useWorkspaceState<View>('observation.view', () => 'overview');
   const [collapsed, setCollapsed] = useWorkspaceState('observation.context.collapsed', () => false);
   const size = usePaneSize('workflow.width.observation', 258, 210, 390, 'right');
-  const [, title, description] = sections.find(([key]) => key === view) ?? sections[0];
+  const [, title] = sections.find(([key]) => key === view) ?? sections[0];
 
   return <div className="observation-workspace-root deferred-workspace" data-collapsed={collapsed}
     style={paneCss('--context-width', size.width)}>
@@ -67,10 +68,7 @@ export function ObservationWorkspace() {
         </button>)}</nav>
     </ContextSidebar>
     {view === 'events' ? <ProjectActivity key={projectId} projectId={projectId} /> :
-      <main className="deferred-empty observation-empty">
-        <h1>{title}</h1><p>{description}</p>
-        {view === 'overview' && <button type="button" onClick={() => setView('events')}>查看项目事件</button>}
-      </main>}
+      <RunView view={view} title={title} openEvents={() => setView('events')} />}
   </div>;
 }
 

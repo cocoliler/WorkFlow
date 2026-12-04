@@ -71,5 +71,9 @@ Windows Chromium 以独立测试库运行正常产品界面。样例规格来自
 - [运行总览空状态](observability-screenshots/01-overview.png)
 - [真实规划事件和检查器](observability-screenshots/02-project-events-dark.png)
 - [浅色主题的项目事件](observability-screenshots/03-project-events-light.png)
+- [实时工作流画布区域](observability-screenshots/04-workflow.png)
+- [Agent 协作列表区域](observability-screenshots/05-agents.png)
+- [运行分析区域](observability-screenshots/06-analysis.png)
+- [历史回放画布区域](observability-screenshots/07-replay.png)
 
 执行 `npm.cmd --prefix frontend run build` 通过；前端 24 项测试通过；项目、归档与规划冻结专项 pytest 5 项通过。浏览器入口沿用 `scripts/check_project_workspace_browser.mjs` 和 R2 的临时数据库生成方法。当前 S4 仍需接入执行绑定、真实 Run、持续事件流、审批、Attempt/工具证据、回放及报告，执行权限和后端业务契约未在本阶段变更。

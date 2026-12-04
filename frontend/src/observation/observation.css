@@ -15,6 +15,31 @@
   }
   .observation-nav button[aria-current] > span { background: currentColor; }
   .observation-nav button:last-child { margin-block-start: 14px; }
+  .observation-run { min-width: 0; min-height: 0; overflow: auto; }
+  .observation-view-header {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding: 12px clamp(16px, 3vw, 36px); border-bottom: 1px solid var(--home-border);
+  }
+  .observation-view-header h1 { margin: 0; font-size: 16px; }
+  .observation-view-header span, .observation-run p, .observation-run dt { color: var(--home-muted); }
+  .observation-view-header span { font-size: 13px; }
+  .observation-run-body { padding: 20px clamp(16px, 3vw, 36px); }
+  .observation-run h2 { margin: 0 0 8px; font-size: 15px; }
+  .observation-run p { margin: 0; font-size: 14px; }
+  .observation-run-summary h2 { font-size: 19px; }
+  .observation-run-summary dl {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 12px; margin: 18px 0 12px;
+  }
+  .observation-run-summary dt { font-size: 13px; }
+  .observation-run-summary dd { margin: 2px 0 0; font-size: 23px; }
+  .observation-run-section { padding: 16px 0; border-top: 1px solid var(--home-border); }
+  .observation-canvas-slot {
+    display: grid; min-height: clamp(160px, 38vh, 360px); place-items: center; padding: 16px;
+    border: 1px solid var(--home-border); border-radius: 8px; text-align: center;
+    background-image: radial-gradient(var(--home-border) 1px, transparent 1px); background-size: 16px 16px;
+  }
+  .observation-canvas-slot p { padding: 8px 12px; background: var(--home-bg); border-radius: 6px; }
+  .observation-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .observation-activity { display: grid; align-items: stretch; min-height: 0; min-width: 0; grid-template-columns: minmax(0, 1fr); }
   .observation-activity[data-inspector-open='true'] {
     grid-template-columns: minmax(0, 1fr) minmax(240px, var(--observation-inspector-width, 380px));

@@ -269,6 +269,16 @@ try {
   await check("document.querySelector('.observation-empty h1')?.textContent==='运行总览' && !document.querySelector('.react-flow')",
     'observation overview has an honest pre-execution state');
   await capture('observation-overview-dark');
+  for (const [view, expected, evidence] of [
+    ['实时工作流', '冻结计划工作流', 'observation-workflow-dark'],
+    ['Agent 协作', 'Agent 工作状态', 'observation-agents-dark'],
+    ['运行分析', 'Token 使用构成', 'observation-analysis-dark'],
+  ]) {
+    await textButton(view, '.observation-workspace-root nav');
+    await check("document.querySelector('.observation-run')?.textContent.includes("+JSON.stringify(expected)+") && !document.querySelector('.react-flow__node')", view + ' shows its empty layout');
+    await capture(evidence);
+  }
+  await textButton('运行总览', '.observation-workspace-root nav');
   await textButton('查看项目事件', '.observation-workspace-root');
   await check("!!document.querySelector('.observation-events')", 'read genuine project events');
   await evaluate("(()=>{const field=document.querySelector('.observation-filter select');field.value='planning';field.dispatchEvent(new Event('change',{bubbles:true}));})()");
@@ -298,6 +308,7 @@ try {
   await textButton('历史回放', '.observation-workspace-root nav');
   await check("document.querySelector('.observation-empty')?.textContent.includes('连续执行事件序号')",
     'history replay waits for real run sequence');
+  await capture('observation-replay-dark');
   await evaluate("localStorage.setItem('design-room.workbench-theme', 'light')");
   await command('Page.reload');
   await check("document.querySelector('.workflow-app')?.dataset.workbenchTheme==='light'", 'observation restores light theme');
