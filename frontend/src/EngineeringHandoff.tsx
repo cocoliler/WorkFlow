@@ -4,7 +4,7 @@ import { api, discussionPath } from './discussions';
 type Gap = { gap_id: string; description: string; target_object_refs: string[] };
 type Submission = {
   submission_id: string; status: string; error_code: string | null; project_id: string; expected_revision: number;
-  spec_revision: number | null; planning?: { url?: string; spec_revision_id: string };
+  spec_revision: number | null; planning?: { url?: string; input_path?: string; spec_revision_id: string };
 };
 type Status = {
   state_version: number; current: boolean; planning_preview: boolean; review_verdict: string | null;
@@ -95,7 +95,9 @@ export function EngineeringHandoff({ sessionId, draftId, stateVersion, busy, onR
       {receipt && (receipt.status === 'SUCCEEDED'
         ? <p>{status.local_project_id ? '项目规划模块' : 'SE-lib'}已接收 v{receipt.spec_revision}。{receipt.planning?.url
           ? <a href={receipt.planning.url} target="_blank" rel="noreferrer">进入任务规划</a>
-          : <>规划规格 ID <code>{receipt.planning?.spec_revision_id}</code></>}</p>
+          : receipt.planning?.input_path && status.local_project_id
+            ? <a href={receipt.planning.input_path} target="_blank" rel="noreferrer">读取规划输入</a>
+            : <>规划规格 ID <code>{receipt.planning?.spec_revision_id}</code></>}</p>
         : <p role="status">{failure(receipt)} {receipt.error_code && <code>{receipt.error_code}</code>} 本地签收与交接包已保存。</p>)}
       {status.handoff_ready && status.destination_configured && receipt?.status !== 'SUCCEEDED' &&
         <details><summary>{status.local_project_id ? '正式交接至项目规划' : '正式交接至 SE-lib'}</summary>

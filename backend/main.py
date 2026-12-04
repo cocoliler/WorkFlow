@@ -126,7 +126,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         return JSONResponse(error_body(code, message, request_id=request.state.request_id),
                             status_code=error.status_code, headers=error.headers)
 
-    app.include_router(create_project_router(services, spec_handoff))
+    app.include_router(create_project_router(services, spec_handoff, discussion))
     app.include_router(create_planning_router(planning))
     app.include_router(create_review_router(review))
     app.include_router(create_observation_router(observation))

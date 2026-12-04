@@ -95,7 +95,7 @@ export type WorkingDraftContent = {
   goals: DraftEntry[];
   actors: DraftEntry[];
   scenarios: (DraftEntry & { trigger: string; outcome: string })[];
-  modules: (DraftEntry & { name: string; parent_id: string | null; depends_on: string[] })[];
+  modules: (DraftEntry & { name: string; parent_id: string | null; depends_on: string[]; acceptance_criteria?: string[] })[];
   business_flows: (DraftEntry & { steps: (DraftEntry & { module_id: string; actor_id: string; outcome: string })[] })[];
   scope_in: DraftEntry[];
   scope_out: DraftEntry[];

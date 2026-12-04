@@ -46,6 +46,7 @@ from .impact_service import command_report, read_reports, run_analysis
 from .observability import RunLinkAction, artifacts, event_page, link_run, metrics, run_links, snapshot
 from .patch_generation import generate_patch
 from .patch_service import patch_command, preview_patch, read_patches
+from .project_design import archive, design_view, module_view, read as read_design
 from .spec_patch import PatchCommand, PatchGeneration, PatchProposal, SpecPatch
 from .repository import DiscussionRepository, StorageBusy, VersionConflict
 from .schemas import (
@@ -254,6 +255,28 @@ def create_router(
                 operation_id="getDiscussionDraft")
     def get_draft(session_id: str, draft_id: str, service: DiscussionService = service_dep) -> Any:
         return service.draft(_uuid(session_id, "session_id"), draft_id)
+
+    design_path = "/discussions/{session_id}/drafts/{draft_id}/design-package"
+
+    @router.get(design_path)
+    def get_design_package(session_id: str, draft_id: str, service: DiscussionService = service_dep):
+        package, status = read_design(service, _uuid(session_id, "session_id"), draft_id)
+        return {"status": status, **(design_view(package) if package else {})}
+
+    @router.get(design_path + "/modules/{module_id}")
+    def get_design_module(session_id: str, draft_id: str, module_id: str, service: DiscussionService = service_dep):
+        package, status = read_design(service, _uuid(session_id, "session_id"), draft_id)
+        if package is None:
+            raise ApiError("NOT_FOUND", "此历史签收版本没有结构化模块视图", status=404)
+        return {"status": status, **module_view(package, module_id)}
+
+    @router.get(design_path + "/archive")
+    def export_design_package(session_id: str, draft_id: str, service: DiscussionService = service_dep):
+        package, status = read_design(service, _uuid(session_id, "session_id"), draft_id)
+        if status != "signed":
+            raise ApiError("NOT_FOUND", "此版本没有已签收的项目设计包", status=404)
+        return Response(archive(package), media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="design-package.zip"'})
 
     @router.get("/discussions/{session_id}/working-drafts", response_model=WorkingDraftHistory)
     def get_working_draft_history(session_id: str, service: DiscussionService = service_dep) -> Any:

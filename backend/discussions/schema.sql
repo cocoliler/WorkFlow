@@ -252,6 +252,15 @@ CREATE TABLE IF NOT EXISTS engineering_handoff_bundles (
   FOREIGN KEY (session_id, draft_id) REFERENCES spec_handoff_versions(session_id, draft_id)
 );
 
+CREATE TABLE IF NOT EXISTS project_design_packages (
+  session_id TEXT NOT NULL,
+  draft_id TEXT NOT NULL,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  PRIMARY KEY (session_id, draft_id),
+  FOREIGN KEY (session_id, draft_id) REFERENCES spec_handoff_versions(session_id, draft_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS engineering_handoff_submissions (
   submission_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

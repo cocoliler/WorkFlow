@@ -470,6 +470,11 @@ class DiscussionRepository(SQLiteStore):
                     (session.session_id, handoff["draft_id"], handoff["review_id"], handoff["input_version"],
                      handoff["confirmed_at"], handoff.get("content_hash"), handoff.get("content_json")),
                 )
+                if package := handoff.get("design_package"):
+                    conn.execute(
+                        "INSERT INTO project_design_packages(session_id, draft_id, content, content_hash) VALUES (?,?,?,?)",
+                        (session.session_id, handoff["draft_id"], package["content"], package["content_hash"]),
+                    )
                 # 签收与状态更新同事务，避免"已签收但会话未推进"的半提交
                 conn.execute(
                     "INSERT INTO spec_handoffs(session_id, draft_id, review_id, input_version,"
@@ -969,6 +974,12 @@ class DiscussionRepository(SQLiteStore):
             if row is None:
                 row = conn.execute("SELECT * FROM spec_handoffs WHERE session_id = ? AND draft_id = ?",
                                    (session_id, draft_id)).fetchone()
+        return dict(row) if row else None
+
+    def read_design_package(self, session_id: str, draft_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT content, content_hash FROM project_design_packages WHERE session_id=? AND draft_id=?",
+                               (session_id, draft_id)).fetchone()
         return dict(row) if row else None
 
     def signed_draft_ids(self, session_id: str) -> set[str]:

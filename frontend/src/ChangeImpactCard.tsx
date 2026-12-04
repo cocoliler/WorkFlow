@@ -6,7 +6,7 @@ import './changeImpact.css';
 export type ImpactProposal = {
   change_id: string; enrichment?: { report_id: string } | null; session_id: string; description: string; scope: ChangeScope;
   status: string; analysis_required: boolean;
-  target: { kind: 'input' | 'working_draft' | 'candidate' };
+  target: { kind: 'input' | 'working_draft' | 'candidate'; item_id?: string | null };
   source: 'requirement_change' | 'candidate_revision' | 'review_remediation' | 'agent_suggestion' | 'execution_feedback';
   source_ref?: string; source_seqs: number[];
 };

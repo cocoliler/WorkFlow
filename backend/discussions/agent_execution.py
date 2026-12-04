@@ -39,6 +39,7 @@ from backend.roles.simulation import SimulationProvider
 from backend.roles.telemetry import PriceBook, PromptMeter
 from .codec import encode
 from .observation_store import provider_context
+from .project_design import parse_scope, review_context, working_base
 from . import directed
 from .errors import ApiError
 from .repository import LeaseLost, VersionConflict
@@ -340,8 +341,9 @@ class AgentExecution:
         excerpt = ()
         constraints = tuple(item.text for item in self.initial_constraints)
         role = ROLE_ALIASES.get(task.role.value, task.role.value)
-        if draft and draft.working_schema_version == 2:
-            working = WorkingDraft.model_validate(draft.content)
+        linked = draft if draft and draft.working_schema_version == 2 else working_base(session, draft) if draft else None
+        if linked:
+            working = WorkingDraft.model_validate(linked.content)
             refs = (entry.draft_item_id,) if entry.draft_item_id else agenda_item.draft_refs if agenda_item else ()
             review = build_review(working, role, refs, explicit=True)
             # The projection must not introduce evidence newer than the pinned source set.
@@ -350,10 +352,14 @@ class AgentExecution:
                     seq for seq in item.content.get("source_seqs", ()) if seq in scoped
                 ]}}) for item in getattr(review, key)
             ) for key in ("goals", "entries", "constraints", "assumptions")})
-        elif draft and not draft.working_schema_version:
+        if draft and not draft.working_schema_version:
             spec = DraftSpec.parse(draft.content)
             constraints = (*constraints, *spec.technical_constraints, *spec.development_constraints)
-            excerpt = self._draft_excerpt(draft, reference, entry.draft_item_id or focus.text)
+            local = [item for item in draft.content.get("requirements", ())
+                     if entry.draft_item_id in parse_scope(item).module_ids]
+            excerpt = (tuple(f"{item['id']} {item['text']} · 验收 {' / '.join(item.get('acceptance_criteria', ()))}"
+                             for item in local[:8]) if local else
+                       self._draft_excerpt(draft, reference, entry.draft_item_id or focus.text))
         issue_summary = entry.issue_summary
         job = self._job(
             session, messages, "有效项目目标及用户需求见 messages 中的用户输入。", task.role.value, "statement", task.topic_id,
@@ -624,7 +630,8 @@ class AgentExecution:
             snapshot = DraftSnapshot(id=draft.draft_id, session_id=session.session_id, input_version=draft.input_version,
                                      revision=draft.version, content=spec.to_content(),
                                      source_map={req.requirement_id: list(req.source_seqs) for req in spec.requirements},
-                                     analysis=AgentExecution._message_analysis(draft))
+                                     analysis=AgentExecution._message_analysis(draft),
+                                     design_context=review_context(session, draft) if kind == "review" else None)
         initial = getattr(session, "initial_draft", None)
         targets_frozen = focus and task and task.focus_draft_id and task.focus_draft_id != task.working_draft_id
         if (kind in {"agenda", "initial_outline", "review"} or targets_frozen or directed_prompt
@@ -650,6 +657,10 @@ class AgentExecution:
                 cited.update(m.reply_to_seq for m in messages if m.seq == task.focus_seq and m.reply_to_seq is not None)
             if snapshot:
                 cited.update(seq for seqs in snapshot.source_map.values() for seq in seqs)
+                if snapshot.design_context:
+                    cited.update(seq for item in (*snapshot.design_context["module_details"],
+                                                  *snapshot.design_context["design_decisions"])
+                                 for seq in item.get("source_seqs", ()))
                 if draft.patch_metadata and draft.patch_metadata.get("user_approval_seq"):
                     cited.add(draft.patch_metadata["user_approval_seq"])
             if review:

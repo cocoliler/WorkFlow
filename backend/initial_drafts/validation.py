@@ -232,8 +232,14 @@ class InitialDraftQualityGate:
         module_ids = set(modules)
         for index, module in enumerate(content.modules):
             check_refs(module.depends_on, module_ids, _pointer("content", "modules", index, "depends_on"))
+            check_refs(module.interacts_with, module_ids - {module.id},
+                       _pointer("content", "modules", index, "interacts_with"))
             if module.parent_id:
                 check_refs((module.parent_id,), module_ids, _pointer("content", "modules", index, "parent_id"))
+            for field, section in (("scenario_ids", "scenarios"), ("boundary_ids", "boundaries"),
+                                   ("external_dependency_ids", "external_dependencies"), ("risk_ids", "risks")):
+                check_refs(getattr(module, field), {item.id for item in getattr(content, section)},
+                           _pointer("content", "modules", index, field))
         for field, graph in (
             ("depends_on", {mid: module_ids.intersection(module.depends_on) for mid, module in modules.items()}),
             ("parent_id", {mid: (module.parent_id,) if module.parent_id in modules else () for mid, module in modules.items()}),

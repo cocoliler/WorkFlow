@@ -10,6 +10,7 @@ import { requirementTarget } from './specDiff';
 import { hasRevisionNotes, type RevisionNote } from './specRevisionNotes';
 import { ReviewConclusion, ReviewFindings, verdictLabels } from './ReviewFindings';
 import { EngineeringHandoff } from './EngineeringHandoff';
+import { ProjectDesignPanel } from './ProjectDesignPanel';
 
 
 
@@ -19,7 +20,7 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, resize }: {
+export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, discussModule, editModule, resize }: {
   gapStatus?: string;
   onGapCheck?: () => void;
   resize?: ReactNode;
@@ -40,6 +41,8 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
   roleLabels: Record<string, string>;
   historyErrorMessage: string;
   askItem?: (id: string, mode?: 'ask_agent' | 'focused_analysis') => void;
+  discussModule?: (id: string) => void;
+  editModule?: (id: string, text: string) => void;
   collectRevision?: (notes: RevisionNote[]) => void;
   revisionLength: number;
   requestChanges?: () => void;
@@ -52,7 +55,10 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
   const [navigation, setNavigation] = useState<SpecReference | null>(null);
   const [navigationError, setNavigationError] = useState('');
   const [highlighted, setHighlighted] = useState<string | null>(null);
-  const [view, setView] = useState<'overview' | 'requirements' | 'changes' | 'reviews'>('overview');
+  const defaultView = workingDraft?.generation_strategy === 'staged' ||
+    (workingDraft?.working_draft?.content.modules.length ?? 0) >= 5 ? 'design' : 'overview';
+  const [selectedView, setView] = useState<'overview' | 'design' | 'requirements' | 'changes' | 'reviews'>();
+  const view = selectedView ?? defaultView;
   const [focused, setFocused] = useState(false);
   useEffect(() => {
     if (!focused || inactive) return;
@@ -99,6 +105,10 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
   const draftToLoad = !draft ? selected?.draft_id : view === 'changes' && !priorDraft ? priorId : undefined;
   const sessionId = session?.id;
   const viewingWorking = !!workingView;
+  const [requirementsOpened, setRequirementsOpened] = useState<string>();
+  useEffect(() => {
+    if (draft && view === 'requirements') setRequirementsOpened(draft.draft_id);
+  }, [draft, view]);
   const oldNotes = !!(current && sessionId && drafts.some(item => item.draft_id !== selected?.draft_id &&
     hasRevisionNotes({ session_id: sessionId, draft_id: item.draft_id, base_revision: item.version })));
   const workingId = draft?.based_on_working_draft_id;
@@ -140,9 +150,9 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
     setHighlighted(null);
     if (!itemRef.unavailable) {
       select(itemRef.draftId ?? null);
-      setView(itemRef.view ?? (itemRef.value ? 'requirements' : 'overview'));
+      setView(itemRef.view ?? (itemRef.value ? 'requirements' : defaultView));
     }
-  }, [itemRef]);
+  }, [itemRef, defaultView]);
 
   useEffect(() => {
     if (!navigation || workingView) return;
@@ -234,6 +244,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
     <div className="spec-navigation">
       <div className="spec-tabs" aria-label="规格视图">
         <button aria-pressed={view === 'overview'} onClick={() => setView('overview')}>总览</button>
+        <button aria-pressed={view === 'design'} onClick={() => setView('design')}>设计包</button>
         <button aria-pressed={view === 'requirements'} onClick={() => setView('requirements')}>需求 {draft && <span>{items.length}</span>}</button>
         <button aria-pressed={view === 'changes'} onClick={() => setView('changes')}>变更</button>
         <button aria-pressed={view === 'reviews'} onClick={() => setView('reviews')}>评审记录 <span>{reviews.length}</span></button>
@@ -243,6 +254,13 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
     {exportError && <p className="review-export-error" role="alert">{exportError}</p>}
     <div className="spec-content">
       {receipt?.content_hash && <details className="draft-context"><summary>签收记录</summary><code>{receipt.content_hash}</code></details>}
+      {view === 'design' && draft && session && !collapsed && !inactive && <ProjectDesignPanel
+        key={draft.draft_id} sessionId={session.id} draftId={draft.draft_id}
+        refresh={`${latestReview?.review_id ?? ''}:${signed}`} busy={busy}
+        locate={seq => inDiscussion(() => locate(seq))} showRequirement={showRequirement}
+        onDiscuss={current && discussModule ? id => inDiscussion(() => discussModule(id)) : undefined}
+        onEdit={current && draft.based_on_working_draft_id === workingDraft?.draft_id && editModule
+          ? (id, text) => inDiscussion(() => editModule(id, text)) : undefined} />}
       {view === 'reviews' && openIssues.length > 0 && <details className="draft-context">
         <summary>此版本待处理问题 · {openIssues.length}</summary>
         <ul>{openIssues.map(id => {
@@ -261,7 +279,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
         ? <p className="draft-context" role="alert">暂时无法读取历史版本。 <button type="button"
             onClick={() => retryHistory((attempt) => attempt + 1)}>重试</button></p>
         : <p className="draft-context" role="status">正在读取{draft ? '对比版本' : '历史规格'}…</p>)}
-      {draft && <div hidden={view !== 'requirements'}>
+      {draft && (view === 'requirements' || draft.draft_id === requirementsOpened) && <div hidden={view !== 'requirements'}>
         <SpecRequirements key={draft.draft_id} items={items} highlighted={highlighted}
           scope={{ session_id: session!.id, draft_id: draft.draft_id, base_revision: draft.version }}
           current={current && draft.input_version === session!.input_version}

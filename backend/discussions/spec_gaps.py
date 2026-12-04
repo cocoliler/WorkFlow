@@ -14,6 +14,7 @@ from spec_handoff.validation import build_report, parent_draft
 
 from .changes import change_identity, draft_revision
 from .design_objects import build_index
+from .project_design import working_base
 from .spec_patch import content_hash
 
 Depth = DesignDepth
@@ -157,9 +158,7 @@ def engineering_acceptance(line):
 
 
 def linked_working_draft(session, draft):
-    return next((item for item in (session.initial_draft, *session.previous_outlines)
-                 if item and item.draft_id == draft.based_on_working_draft_id
-                 and item.working_schema_version == 2 and item.input_version == draft.input_version), None)
+    return working_base(session, draft)
 
 
 def _engineering_checks(session, draft, raw, reqs, present):

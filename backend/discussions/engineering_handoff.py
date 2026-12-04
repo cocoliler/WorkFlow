@@ -20,6 +20,7 @@ from .changes import change_identity
 from .errors import ApiError
 from .execution_feedback import lineage
 from .gap_service import is_current
+from .project_design import frozen as frozen_design
 from .repository import utcnow
 from .spec_gaps import ENGINEERING_RULESET, GapReport, linked_working_draft
 from .spec_patch import content_hash
@@ -66,7 +67,8 @@ def _valid_report(session, draft, report, signed):
 def _review_status(draft, review, signed):
     if (not review or review.review_id != draft.review_id or review.input_version != draft.input_version
             or signed and signed["review_id"] != review.review_id
-            or draft.patch_metadata and review.reviewed_content_hash != content_hash(draft.content)):
+            or (draft.patch_metadata or review.reviewed_content_hash)
+            and review.reviewed_content_hash != content_hash(draft.content)):
         return None, False
     verdict = review.verdict.value
     return verdict, verdict in {"pass", "revise"} and all(item.severity.value != "blocking" for item in review.findings)
@@ -156,16 +158,39 @@ def _build_bundle(service, session, draft, signed, report, review):
         "checked_content_hash": report.content_hash,
         "requirement_sources": {item.requirement_id: list(item.source_seqs) for item in DraftSpec.parse(draft.content).requirements},
     }
+    if package := frozen_design(service, session.session_id, draft.draft_id):
+        context["design_package"] = {key: value for key, value in package.items() if key != "spec"}
+        manifest["design_package_hash"] = signed_hash(package)
+        manifest["engineering_context_hash"] = signed_hash(context)
     if feedback := lineage(service, session.session_id, draft):
         manifest["revision_feedback"] = feedback
     return export_handoff_bundle(handoff, engineering_context=context, manifest=manifest)
 
 
 def read_bundle(service, sid, draft_id):
-    _, _, _, _, _, bundle, _, _ = _snapshot(service, sid, draft_id)
+    session, _, _, signed, _, bundle, _, _ = _snapshot(service, sid, draft_id)
     if not bundle:
         raise ApiError("NOT_FOUND", "此签收版本尚未生成工程交接包", status=404)
+    _verified_bundle(bundle, session, draft_id, signed)
     return bundle
+
+
+def _verified_bundle(bundle, session, draft_id, signed):
+    try:
+        data = json.loads(bundle)
+        manifest, context = data["manifest"], data["engineering_context"]
+        spec = data["spec_content"]
+        valid = (signed and manifest["content_hash"] == signed["content_hash"] == signed_hash(spec)
+                 and signed_hash(context) == manifest["engineering_context_hash"]
+                 and (manifest["discussion_id"], manifest["project_id"], manifest["draft_id"], manifest["review_id"])
+                 == (session.session_id, session.project_id, draft_id, signed["review_id"]))
+        if "design_package" in context or "design_package_hash" in manifest:
+            valid = valid and signed_hash({**context["design_package"], "spec": spec}) == manifest["design_package_hash"]
+        if valid:
+            return data
+    except (ValueError, TypeError, KeyError):
+        pass
+    raise ApiError("REVISION_CONFLICT", "工程交接包的完整性校验失败", status=409)
 
 
 def act_on_engineering_handoff(service, sid, draft_id, body, request_id):
@@ -184,7 +209,7 @@ def act_on_engineering_handoff(service, sid, draft_id, body, request_id):
         bundle = service.repo.freeze_engineering_bundle(
             sid, draft_id, body.expected_state_version, report.report_id,
             _build_bundle(service, session, draft, signed, report, review), request_id)
-    frozen = json.loads(bundle)
+    frozen = _verified_bundle(bundle, session, draft_id, signed)
     if body.action == "prepare":
         return {"manifest": frozen["manifest"]}
     if body.project_id is None or body.expected_revision is None:
@@ -246,7 +271,9 @@ def _submit(service, sid, draft_id, body, request_id, endpoint, bundle):
                   spec_revision_id=sent.spec_revision_id, spec_revision=sent.spec_revision, spec_hash=sent.spec_hash)
     if status == "SUCCEEDED":
         record["planning"] = {"spec_revision_id": sent.spec_revision_id}
-        if not service.engineering:
+        if service.engineering:
+            record["planning"]["input_path"] = f"/api/v1/projects/{project}/spec-revisions/{sent.spec_revision_id}/planning-input"
+        else:
             record["planning"]["api_path"] = "/api/v1/planning-runs"
             planning_url = os.getenv("SE_LIB_PLANNING_URL", "").strip()
             if urlsplit(planning_url).scheme in {"http", "https"}:

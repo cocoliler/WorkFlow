@@ -71,6 +71,10 @@ class SpecHandoffService:
                 or bundle["spec_content"] != content
                 or content_hash(context) != manifest.get("engineering_context_hash")):
             raise ApiError("REVISION_CONFLICT", "交接包与已签收版本不一致")
+        if "design_package" in context or "design_package_hash" in manifest:
+            design = context.get("design_package")
+            if not isinstance(design, dict) or content_hash({**design, "spec": content}) != manifest.get("design_package_hash"):
+                raise ApiError("REVISION_CONFLICT", "工程包的设计内容摘要不一致")
         sources = manifest.get("requirement_sources", {})
         if set(sources) != set(model.requirement_ids):
             raise ApiError("REVISION_CONFLICT", "工程包需求来源与签收需求 ID 不一致")
@@ -80,12 +84,13 @@ class SpecHandoffService:
     def read(self, project_id, revision_id):
         prepared, receipts = self.prepare(project_id, revision_id)
         revision = prepared["revision"]
+        local_path = f"/api/v1/projects/{project_id}/spec-revisions/{revision_id}/planning-input"
         for receipt in receipts:
             if (receipt["status"] == "SUCCEEDED" and receipt["project_id"] == project_id
                     and receipt["spec_revision_id"] == revision_id
                     and receipt.get("spec_hash") == revision["content_hash"]
                     and receipt.get("spec_revision") == revision["revision"]
                     and receipt["bundle_id"] == prepared["manifest"]["bundle_id"]
-                    and not receipt.get("planning", {}).get("api_path")):
+                    and receipt.get("planning", {}).get("api_path") in (None, local_path)):
                 return {**prepared, "submission": receipt}
         raise ApiError("PLANNING_HANDOFF_REQUIRED", "规格尚未交接到项目规划", status=409)

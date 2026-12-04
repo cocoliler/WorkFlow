@@ -14,6 +14,8 @@ from .prompt_builder import PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, prepare_working_draft
 from backend.initial_drafts.delivery import candidate_delivery_fields, delivery_kind
 from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
+from backend.initial_drafts.contracts import DesignDecision, RequirementScope
+from backend.discussions.project_design import validate_design
 from spec_handoff.draft import DraftSpec
 from spec_handoff.validation import build_report
 
@@ -155,6 +157,7 @@ class DraftSnapshot(Contract):
     content: dict[str, Any]
     source_map: dict[Text, Seqs]
     analysis: dict[str, str | list[Text]] | None = None
+    design_context: dict[str, Any] | None = None
 
 
 class CandidateOption(Contract):
@@ -454,6 +457,8 @@ class ScribeOutput(IntegrationOutput):
     content: dict[str, Any]
     source_map: dict[Text, Seqs]
     requirement_changes: list[RequirementChange] = Field(default_factory=list)
+    requirement_scopes: dict[Text, RequirementScope] = Field(default_factory=dict)
+    design_decisions: list[DesignDecision] = Field(default_factory=list)
 
 
 HISTORICAL_FINDING_FIELDS = {"target_item", "severity", "closure_condition", "owner_role", "kind"}
@@ -608,6 +613,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "沿用尚未解决问题的 ID，不得将一般未知事项当成阻断。由服务端按预算筛选提问。",
             "previous_questions 中已经解决的阻断问题，需要在 resolved_questions 逐项给出原因和 clarification_seq 之后的用户依据。"
             "若仍有旧问题没有依据，继续选择 ASK_USER。",
+            "按实际复杂度划分模块。单一目标可只保留一个模块。复杂项目先确定职责、层级和边界，"
+            "有证据时再补局部约束、接口、验收和场景关联。depends_on 表示有向依赖，"
+            "interacts_with 表示可双向的业务交互，引用只使用当前草稿条目 ID。",
             "其余情况选 CREATE_OUTLINE，填写 content、source_seqs、discussion_focus 和需要参加的 target_roles。"
             "content 采用 WorkingDraftContent，直接填写 product_name、goals、actors、modules、business_flows 等已定义字段。"
             "不嵌套额外的 content 或完整草稿信封，不写 draft_id、schema_version、requirements 或 acceptance_criteria。"
@@ -766,6 +774,13 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "新增需求和普通改写无需登记。若只提供 previous_requirement_ids，根据当前快照重建。"
             "没有旧需求基线时，输出 requirement_changes: []。"
         )
+        if request.working_review:
+            instructions.append(
+                "对于有明确归属的需求，在独立的 requirement_scopes 对象中按需求 ID 绑定现有模块与约束 ID。"
+                "可关联多个模块，scope 填 modules。全局需求可明确标为 global，依据不足时省略。"
+                "在 design_decisions 只记录有依据的重要取舍，保留原 ID、理由、备选、影响和来源；"
+                "仅以 proposed 或 deferred 记录新建议。省略仍适用的已确认决定，由服务端保留。"
+            )
         spec_schema_index = len(instructions)
         instructions.append("content 必须符合此 FlowStudio Schema：" + _SPEC_SCHEMA_JSON)
     if role == "reviewer":
@@ -774,7 +789,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "可以把相关发现合在一个段落里。若需要用户决定，最后直接问他需要确认的具体事项。"
             "draft_id 原样复制 draft.id。每条记录的 source_seqs 至少填一个当前 messages 中的整数 seq。"
             "新增问题放入 new_findings，系统将登记为开放。填写全新的 issue_id、target_item、severity 和可验证的 closure_condition。"
-            "新发现的 target_item 只用 draft.source_map 的需求 ID 或 draft.content 的顶层字段名，severity 仅 blocking/advisory。"
+            "新发现的 target_item 使用 draft.source_map 的需求 ID、draft.content 的顶层字段名，"
+            "或 draft.design_context 的模块和决策 ID。核对跨模块职责、数据边界与依赖，缺少依据的细节应留待验证。"
+            "severity 仅 blocking/advisory。"
             "历史项只放入 reassessments，逐项复制 issues 中的 issue_id，按原关闭条件填 open 或 closed，"
             "在 description 说明复核结果并引用证据。若目标已移除，核对移除是否实际解决问题。"
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
@@ -865,17 +882,24 @@ def check_draft_changes(request, output):
 def build_draft_content(output: dict) -> dict:
     content = output["content"]
     source_map = output["source_map"]
+    scopes = output.get("requirement_scopes", {})
+    changes = output["requirement_changes"]
     return {**content, "requirements": [
-        {**item, "source_seqs": source_map[item["id"]]} for item in content["requirements"]
-    ], "removed_requirement_ids": [change["previous_id"] for change in output["requirement_changes"]
-                                    if change["previous_id"] not in source_map]}
+        {**item, **scopes.get(item["id"], {}), "source_seqs": source_map[item["id"]]}
+        for item in content["requirements"]
+    ], "removed_requirement_ids": [change["previous_id"] for change in changes if change["previous_id"] not in source_map],
+        **({"requirement_changes": changes} if changes else {}),
+        **({"design_decisions": output["design_decisions"]} if output.get("design_decisions") else {})}
 
 
 def check_review(request, output, visible):
     draft = request.draft
     if output.draft_id != draft.id:
         raise RoleRuleError("review must identify the frozen draft")
-    targets = draft.source_map.keys() | draft.content.keys()
+    design = draft.design_context or {}
+    targets = draft.source_map.keys() | draft.content.keys() | {
+        item["id"] for item in (*design.get("module_index", ()), *design.get("design_decisions", ()))
+    }
     previous = {issue.issue_id: issue for issue in request.issues}
     ids = [finding.issue_id for finding in output.findings]
     unique(ids, "finding IDs")
@@ -1216,7 +1240,16 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         output.content = split_technical_constraints(output.content)
         check_source_map(output.content, output.source_map, visible)
         check_draft_changes(request, output)
-        draft = DraftSpec.parse(build_draft_content(output.model_dump()))
+        if output.requirement_scopes.keys() - output.source_map.keys():
+            raise RoleRuleError("requirement_scopes contains an unknown requirement ID")
+        working = request.working_review
+        candidate = build_draft_content(output.model_dump())
+        try:
+            validate_design(candidate, (item.target_id for item in working.entries if item.section == "modules") if working else (),
+                            (item.target_id for item in working.constraints) if working else (), visible)
+        except ValueError as exc:
+            raise RoleRuleError(str(exc)) from None
+        draft = DraftSpec.parse(candidate)
         parent = DraftSpec.parse(request.draft.content) if request.draft else None
         report = build_report(draft, known_seqs=sorted(visible), parent=parent)
         if not report.ok:

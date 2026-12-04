@@ -50,6 +50,11 @@
           }
         },
         "interface_refs": { "type": "array", "items": { "type": "object" } },
+        "design_package": {
+          "type": "object",
+          "required": ["schema_version", "source", "design", "modules", "decisions", "traceability", "review"],
+          "properties": { "schema_version": { "const": "1.0" } }
+        },
         "decisions": {
           "type": "object",
           "required": ["agreements", "scorecard_id", "chosen_option_id", "source_seqs"],
@@ -93,6 +98,7 @@
         "review_id": { "type": "string" }, "signed_at": { "type": "string", "format": "date-time" },
         "created_at": { "type": "string", "format": "date-time" },
         "content_hash": { "$ref": "#/$defs/hash" }, "engineering_context_hash": { "$ref": "#/$defs/hash" },
+        "design_package_hash": { "$ref": "#/$defs/hash" },
         "checked_content_hash": { "$ref": "#/$defs/hash" }, "check_report_id": { "type": "string", "format": "uuid" },
         "requirement_sources": { "type": "object", "additionalProperties": { "$ref": "#/$defs/sources" } },
         "revision_feedback": {
