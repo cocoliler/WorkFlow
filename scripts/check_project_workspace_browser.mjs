@@ -266,16 +266,16 @@ try {
   await check(listRuns+".then(rows=>rows.length==="+(countBefore+1)+" && !['QUEUED','RUNNING','CANCELED'].includes(rows[0].status))",
     'one fixture request continues after unmount without duplicate submission');
   await command('Page.navigate', { url: after + '/projects/' + planned + '/observation' });
-  await check("document.querySelector('.observation-empty h1')?.textContent==='运行总览' && !document.querySelector('.react-flow')",
+  await check("document.querySelector('.observation-view-header h1')?.textContent==='运行总览' && document.querySelector('.observation-run-empty h2')?.textContent==='暂无执行 Run' && !document.querySelector('.react-flow')",
     'observation overview has an honest pre-execution state');
   await capture('observation-overview-dark');
-  for (const [view, expected, evidence] of [
-    ['实时工作流', '冻结计划工作流', 'observation-workflow-dark'],
-    ['Agent 协作', 'Agent 工作状态', 'observation-agents-dark'],
-    ['运行分析', 'Token 使用构成', 'observation-analysis-dark'],
+  for (const [view, evidence] of [
+    ['实时工作流', 'observation-workflow-dark'],
+    ['Agent 协作', 'observation-agents-dark'],
+    ['运行分析', 'observation-analysis-dark'],
   ]) {
     await textButton(view, '.observation-workspace-root nav');
-    await check("document.querySelector('.observation-run')?.textContent.includes("+JSON.stringify(expected)+") && !document.querySelector('.react-flow__node')", view + ' shows its empty layout');
+    await check("document.querySelector('.observation-view-header h1')?.textContent==="+JSON.stringify(view)+" && document.querySelector('.observation-run-empty h2')?.textContent==='暂无执行 Run' && !document.querySelector('.react-flow__node')", view + ' shows its empty state');
     await capture(evidence);
   }
   await textButton('运行总览', '.observation-workspace-root nav');
@@ -306,17 +306,17 @@ try {
   await capture('observation-events-dark');
   await click('#workspace-inspector button[aria-label="关闭检查器"]');
   await textButton('历史回放', '.observation-workspace-root nav');
-  await check("document.querySelector('.observation-empty')?.textContent.includes('连续执行事件序号')",
-    'history replay waits for real run sequence');
+  await check("document.querySelector('.observation-run-empty h2')?.textContent==='暂无执行 Run' && !document.querySelector('.observation-replay-controls')",
+    'history replay waits for a registered run');
   await capture('observation-replay-dark');
   await evaluate("localStorage.setItem('design-room.workbench-theme', 'light')");
   await command('Page.reload');
   await check("document.querySelector('.workflow-app')?.dataset.workbenchTheme==='light'", 'observation restores light theme');
-  await textButton('事件时间线', '.observation-workspace-root nav');
+  await textButton('项目事件', '.observation-workspace-root nav');
   await check("document.querySelector('.observation-events')?.textContent.includes('planning.frozen')", 'project events load in light theme');
   await capture('observation-events-light');
   await command('Page.navigate', { url: after + '/projects/' + engineering + '/observation' });
-  await textButton('事件时间线', '.observation-workspace-root nav');
+  await textButton('项目事件', '.observation-workspace-root nav');
   await check("!!document.querySelector('.observation-events') && !document.querySelector('.observation-events').textContent.includes('planning.frozen')",
     'changing project cannot carry over a frozen plan event');
   console.log('PASS: project workspaces, qualified handoff, planning and project-scoped observation, source filter, provenance and inspector');

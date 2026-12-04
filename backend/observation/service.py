@@ -18,6 +18,19 @@ _SUMMARY_FIELDS = ("status", "profile_id", "created_at", "started_at", "ended_at
                    "correlation_id", "snapshot_seq", "progress", "counters")
 
 
+def binding_state(link: dict, run: dict | None) -> str:
+    if not run:
+        return "pending"
+    plan_id, plan_hash = run.get("plan_revision_id"), run.get("plan_hash")
+    if ((plan_id and plan_id != link["plan_revision_id"])
+            or (isinstance(plan_hash, str) and plan_hash
+                and plan_hash.removeprefix("sha256:") != link["plan_hash"])):
+        return "mismatch"
+    if not plan_id or not isinstance(plan_hash, str) or not plan_hash:
+        return "pending"
+    return "verified"
+
+
 class ObservationService:
     def __init__(self, store, projects, execution, client: ObservatoryClient | None = None) -> None:
         self.store = store
@@ -50,9 +63,12 @@ class ObservationService:
             return self._link(conn, project_id, run_id)
 
     def _item(self, link: dict, summary: dict | None) -> dict:
-        item = {**link, "observed": summary is not None}
+        binding = binding_state(link, summary)
+        item = {**link, "observed": binding == "verified", "binding_status": binding,
+                "source": summary.get("source") if summary else None,
+                "mode": summary.get("mode") if summary else None}
         for field in _SUMMARY_FIELDS:
-            item[field] = summary.get(field) if summary else None
+            item[field] = summary.get(field) if binding == "verified" else None
         return item
 
     # 读操作 -------------------------------------------------------------
@@ -94,10 +110,16 @@ class ObservationService:
 
     def snapshot(self, project_id: str, run_id: str, at_seq: int | None = None) -> dict:
         link = self._require_run(project_id, run_id)
+        return self._snapshot(link, at_seq)
+
+    def _snapshot(self, link: dict, at_seq: int | None = None) -> dict:
+        run_id = link["run_id"]
         snapshot = self.client.snapshot(quote(run_id, safe=""), at_seq)
         run = snapshot.get("run") if isinstance(snapshot, dict) else None
         if not isinstance(run, dict) or run.get("id") != run_id or type(run.get("snapshot_seq")) is not int:
             raise ApiError("INTERNAL_ERROR", "观测服务返回的快照不符合契约", status=502)
+        if binding_state(link, run) != "verified":
+            raise ApiError("REVISION_CONFLICT", "运行的计划版本或摘要与项目冻结计划不一致，或尚未提供可校验的绑定。")
         if at_seq is not None and run["snapshot_seq"] > at_seq:
             raise ApiError("INTERNAL_ERROR", "观测服务返回了超出回放位置的快照", status=502)
         if at_seq is not None and at_seq > run["snapshot_seq"]:
@@ -107,7 +129,7 @@ class ObservationService:
         return snapshot
 
     def events(self, project_id: str, run_id: str, after_seq: int = 0, limit: int = 200) -> dict:
-        self._require_run(project_id, run_id)
+        self.snapshot(project_id, run_id)
         raw = self.client.events(quote(run_id, safe=""), after_seq, limit + 1)
         previous_seq = after_seq
         seen_ids: set[str] = set()
@@ -128,6 +150,7 @@ class ObservationService:
 
     def report(self, project_id: str, run_id: str) -> dict:
         link = self._require_run(project_id, run_id)
+        self._snapshot(link)
         report = self.client.report(quote(run_id, safe=""))
         if not isinstance(report, dict) or report.get("run_id") != run_id:
             raise ApiError("INTERNAL_ERROR", "观测服务返回的复盘不符合契约", status=502)
@@ -135,10 +158,11 @@ class ObservationService:
 
     def evidence(self, project_id: str, run_id: str, at_seq: int | None = None) -> dict:
         link = self._require_run(project_id, run_id)
+        snapshot = self._snapshot(link, at_seq)
         bundle = self.client.evidence(quote(run_id, safe=""), at_seq)
         evidence = bundle.get("evidence") if isinstance(bundle, dict) else None
         if (not isinstance(bundle, dict) or bundle.get("run_id") != run_id
-                or not isinstance(evidence, dict)):
+                or not isinstance(evidence, dict) or (at_seq is not None and bundle.get("at_seq") != snapshot["at_seq"])):
             raise ApiError("INTERNAL_ERROR", "观测服务返回的证据不符合契约", status=502)
         return {"schema_version": "observation.run-evidence/v1", "run_id": run_id,
                 "at_seq": bundle.get("at_seq"), "generated_at": bundle.get("generated_at"),
@@ -166,10 +190,11 @@ class ObservationService:
                     raise ApiError("IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 携带了不同请求体", status=409)
                 self._link(conn, project_id, str(run_id))
                 return json.loads(existing["response_body"])
-            if conn.execute(
-                "SELECT 1 FROM plan_revision_refs WHERE project_id=? AND id=?",
+            plan = conn.execute(
+                "SELECT id AS plan_revision_id, plan_hash FROM plan_revision_refs WHERE project_id=? AND id=?",
                 (project_id, str(plan_revision_id)),
-            ).fetchone() is None:
+            ).fetchone()
+            if plan is None:
                 raise ApiError("NOT_FOUND", "找不到同一项目内的冻结计划", status=404)
 
         summary = None
@@ -178,6 +203,8 @@ class ObservationService:
         except ApiError as error:
             if error.code != "OBSERVATORY_UNAVAILABLE":
                 raise
+        if binding_state(dict(plan), summary) == "mismatch":
+            raise ApiError("REVISION_CONFLICT", "运行的计划版本或摘要与项目冻结计划不一致。")
 
         with self.store._write() as conn:
             self.projects.require_in(conn, project_id)

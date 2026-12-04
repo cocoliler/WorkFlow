@@ -90,17 +90,20 @@ class FakeObservation:
         return dict(self._evidence)
 
 
-def summary(run_id):
+def summary(run_id, plan_id):
     return {"id": run_id, "status": "RUNNING", "profile_id": "profile.v1", "created_at": "2026-01-02T00:00:00Z",
+            "plan_revision_id": plan_id, "plan_hash": "sha256:" + "b" * 64,
+            "source": "execution", "mode": "MOCK",
             "started_at": "2026-01-02T00:00:01Z", "ended_at": None, "correlation_id": "prj-1",
             "snapshot_seq": 7, "progress": 50,
             "counters": {"total": 4, "pending": 0, "running": 2, "waiting_approval": 0,
                          "completed": 2, "failed": 0, "blocked": 0, "retrying": 0}}
 
 
-def snapshot(run_id):
+def snapshot(run_id, plan_id):
     return {"schema_version": "1.0",
-            "run": {"id": run_id, "status": "RUNNING", "snapshot_seq": 7, "created_at": "2026-01-02T00:00:00Z"},
+            "run": {"id": run_id, "status": "RUNNING", "snapshot_seq": 7, "created_at": "2026-01-02T00:00:00Z",
+                    "plan_revision_id": plan_id, "plan_hash": "b" * 64},
             "tasks": [{"task_id": "prepare", "name": "准备", "status": "SUCCEEDED", "dependencies": [],
                        "attempt_count": 1, "artifact_ids": []}],
             "attempts": [], "tools": [], "approvals": [], "artifacts": [],
@@ -111,7 +114,7 @@ def snapshot(run_id):
 def test_registered_run_is_scoped_to_project(tmp_path):
     seeded = seed(tmp_path / "db.sqlite3")
     app, project_id, plan_id, run_id = (seeded[key] for key in ("app", "project_id", "plan_id", "run_id"))
-    app.state.observation.client = FakeObservation(runs=[summary(run_id)], snapshot=snapshot(run_id),
+    app.state.observation.client = FakeObservation(runs=[summary(run_id, plan_id)], snapshot=snapshot(run_id, plan_id),
                                                    report={"run_id": run_id, "facts": []})
     with TestClient(app) as client:
         created = client.post(f"/api/v1/projects/{project_id}/runs",
@@ -136,7 +139,7 @@ def test_registered_run_is_scoped_to_project(tmp_path):
 def test_snapshot_events_and_report_passthrough(tmp_path):
     seeded = seed(tmp_path / "db.sqlite3")
     app, project_id, plan_id, run_id = (seeded[key] for key in ("app", "project_id", "plan_id", "run_id"))
-    fake = FakeObservation(runs=[summary(run_id)], snapshot=snapshot(run_id),
+    fake = FakeObservation(runs=[summary(run_id, plan_id)], snapshot=snapshot(run_id, plan_id),
                            events=[{"run_id": run_id, "event_id": f"event-{index}", "seq": index,
                                     "type": "task.started", "payload": {}} for index in range(1, 4)],
                            report={"run_id": run_id, "completion": {"total": 1}})
@@ -167,7 +170,7 @@ def test_evidence_is_project_scoped_and_keeps_replay_position(tmp_path):
     seeded = seed(tmp_path / "db.sqlite3")
     app, project_id, plan_id, run_id = (seeded[key] for key in ("app", "project_id", "plan_id", "run_id"))
     app.state.observation.client = FakeObservation(
-        runs=[summary(run_id)], snapshot=snapshot(run_id),
+        runs=[summary(run_id, plan_id)], snapshot=snapshot(run_id, plan_id),
         evidence={"run_id": run_id, "at_seq": 3, "generated_at": "2026-01-02T00:00:02Z",
                   "evidence": {"summary": {"replay_matches_snapshot": True}, "bottlenecks": {},
                                "failure_tree": [], "artifact_lineage": []}},
@@ -190,7 +193,7 @@ def test_evidence_rejects_an_upstream_run_mismatch(tmp_path):
     seeded = seed(tmp_path / "db.sqlite3")
     app, project_id, plan_id, run_id = (seeded[key] for key in ("app", "project_id", "plan_id", "run_id"))
     app.state.observation.client = FakeObservation(
-        runs=[summary(run_id)], snapshot=snapshot(run_id),
+        runs=[summary(run_id, plan_id)], snapshot=snapshot(run_id, plan_id),
         evidence={"run_id": "another-run", "evidence": {}},
     )
     with TestClient(app) as client:
@@ -201,7 +204,16 @@ def test_evidence_rejects_an_upstream_run_mismatch(tmp_path):
 
 
 def test_flowstudio_reads_real_observatory_snapshot_events_report_and_evidence(tmp_path):
-    observatory = Application(data_dir=tmp_path / "observatory", step_delay=0)
+    seeded = seed(tmp_path / "flowstudio.sqlite3")
+    app, project_id, plan_id = (seeded[key] for key in ("app", "project_id", "plan_id"))
+    original = Application(data_dir=tmp_path / "original", step_delay=0)
+    original_run = original.list_runs()[0]["id"]
+    data = tmp_path / "observatory"
+    data.mkdir()
+    events = [json.loads(line) for line in (tmp_path / "original" / f"{original_run}.jsonl").read_text(encoding="utf-8").splitlines()]
+    events[0]["payload"].update(plan_revision_id=plan_id, plan_hash="sha256:" + "b" * 64)
+    (data / f"{original_run}.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    observatory = Application(data_dir=data, step_delay=0)
     run_id = observatory.list_runs()[0]["id"]
     handler = type("BoundObservatoryHandler", (ApiHandler,), {
         "app": observatory,
@@ -210,14 +222,14 @@ def test_flowstudio_reads_real_observatory_snapshot_events_report_and_evidence(t
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    seeded = seed(tmp_path / "flowstudio.sqlite3")
-    app, project_id, plan_id = (seeded[key] for key in ("app", "project_id", "plan_id"))
     app.state.observation.client = ObservatoryClient(f"http://127.0.0.1:{server.server_port}")
     try:
         with TestClient(app) as client:
             created = client.post(f"/api/v1/projects/{project_id}/runs",
                                   json={"run_id": run_id, "plan_revision_id": plan_id}, headers=headers())
             assert created.status_code == 201, created.text
+            assert created.json()["source"] == "simulation"
+            assert created.json()["binding_status"] == "verified"
 
             snapshot_response = client.get(f"/api/v1/projects/{project_id}/runs/{run_id}")
             assert snapshot_response.status_code == 200, snapshot_response.text
@@ -243,11 +255,35 @@ def test_flowstudio_reads_real_observatory_snapshot_events_report_and_evidence(t
         thread.join(timeout=2)
 
 
+def test_mismatched_run_cannot_be_registered_or_read_under_frozen_plan(tmp_path):
+    seeded = seed(tmp_path / "db.sqlite3")
+    app, project_id, plan_id, run_id = (seeded[key] for key in ("app", "project_id", "plan_id", "run_id"))
+    wrong_plan = str(uuid4())
+    fake = FakeObservation(runs=[summary(run_id, wrong_plan)], snapshot=snapshot(run_id, wrong_plan))
+    app.state.observation.client = fake
+    base = f"/api/v1/projects/{project_id}/runs"
+    body = {"run_id": run_id, "plan_revision_id": plan_id}
+    with TestClient(app) as client:
+        rejected = client.post(base, json=body, headers=headers())
+        assert rejected.status_code == 409
+        assert client.get(base).json()["items"] == []
+        app.state.services.execution.register({"id": run_id, "project_id": project_id, "plan_revision_id": plan_id})
+        item = client.get(base).json()["items"][0]
+        assert item["binding_status"] == "mismatch" and not item["observed"]
+        for suffix in ("", "/events", "/report", "/evidence"):
+            assert client.get(f"{base}/{run_id}{suffix}").status_code == 409
+        fake.runs[0] = {**summary(run_id, plan_id), "plan_hash": "c" * 64}
+        fake._snapshot = snapshot(run_id, plan_id)
+        fake._snapshot["run"]["plan_hash"] = "c" * 64
+        assert client.get(base).json()["items"][0]["binding_status"] == "mismatch"
+        assert client.get(f"{base}/{run_id}").status_code == 409
+
+
 def test_run_list_cursor_and_registration_idempotency(tmp_path):
     seeded = seed(tmp_path / "db.sqlite3")
     app, project_id, plan_id = (seeded[key] for key in ("app", "project_id", "plan_id"))
     run_ids = ["run_page_a", "run_page_b", "run_page_c"]
-    fake = FakeObservation(runs=[summary(run_id) for run_id in run_ids])
+    fake = FakeObservation(runs=[summary(run_id, plan_id) for run_id in run_ids])
     app.state.observation.client = fake
     with TestClient(app) as client:
         for index, run_id in enumerate(run_ids):
@@ -265,7 +301,7 @@ def test_run_list_cursor_and_registration_idempotency(tmp_path):
         key = str(uuid4())
         path = f"/api/v1/projects/{project_id}/runs"
         one = client.post(path, json=body, headers={"Idempotency-Key": key})
-        fake.runs.append({**summary(new_run_id), "status": "SUCCEEDED"})
+        fake.runs.append({**summary(new_run_id, plan_id), "status": "SUCCEEDED"})
         two = client.post(path, json=body, headers={"Idempotency-Key": key})
         assert one.status_code == two.status_code == 201
         assert one.json()["run_id"] == two.json()["run_id"] == new_run_id
@@ -306,7 +342,7 @@ def test_observatory_style_run_id_is_accepted(tmp_path):
     seeded = seed(tmp_path / "db.sqlite3")
     app, project_id, plan_id = (seeded[key] for key in ("app", "project_id", "plan_id"))
     run_id = "run_20261204T120000_ab12cd"
-    app.state.observation.client = FakeObservation(runs=[summary(run_id)], snapshot=snapshot(run_id),
+    app.state.observation.client = FakeObservation(runs=[summary(run_id, plan_id)], snapshot=snapshot(run_id, plan_id),
                                                    report={"run_id": run_id})
     with TestClient(app) as client:
         created = client.post(f"/api/v1/projects/{project_id}/runs",

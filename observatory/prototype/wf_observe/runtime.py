@@ -53,6 +53,7 @@ def summarize_run(snapshot: dict[str, Any]) -> dict[str, Any]:
     finished = counters["completed"] + counters["failed"] + counters["blocked"]
     return {
         "id": run["id"], "status": run["status"], "profile_id": run["profile_id"],
+        "plan_revision_id": run["plan_revision_id"], "plan_hash": run["plan_hash"],
         "created_at": run["created_at"], "started_at": run.get("started_at"),
         "ended_at": run.get("ended_at"), "correlation_id": run["correlation_id"],
         "snapshot_seq": run["snapshot_seq"],

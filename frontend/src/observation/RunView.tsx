@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import '@xyflow/react/dist/style.css';
 import {
   Background, Controls, MarkerType, MiniMap, ReactFlow, ReactFlowProvider, type Edge, type Node,
 } from '@xyflow/react';
 import { InspectorPanel } from '../InspectorPanel';
+import { ApiError } from '../apiClient';
 import { paneCss, usePaneSize } from '../PaneResize';
 import { useProject } from '../ProjectContext';
 import { useTheme } from '../ThemeProvider';
 import {
-  completion, formatDuration, formatTime, loadEvents, loadEvidence, loadReport, loadRuns, loadSnapshot, runLabel,
+  completion, formatDuration, formatTime, loadEvents, loadEvidence, loadReport, loadRuns, loadSnapshot,
+  runBindingLabel, runLabel, runSourceLabel,
   statusLabel, statusTone, taskLayers, wallClock,
   type RunAttempt, type RunEvent, type RunEventPage, type RunEvidence, type RunPage, type RunReport,
   type RunSnapshot, type RunTask, type RunTool,
@@ -22,6 +25,8 @@ type Props = {
 
 const ATTENTION = new Set(['FAILED', 'BLOCKED', 'WAITING_APPROVAL']);
 const PENDING_APPROVAL = new Set(['REQUESTED', 'PROPOSED', 'PENDING']);
+const TERMINAL_RUN = new Set(['SUCCEEDED', 'FAILED', 'CANCELED']);
+const SNAPSHOT_REFRESH_MS = 4000;
 const TASK_STATUS_ORDER = ['PENDING', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'SUCCEEDED', 'FAILED', 'BLOCKED', 'SKIPPED', 'CANCELED'];
 
 function message(cause: unknown, fallback: string) {
@@ -56,9 +61,12 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   const [refresh, setRefresh] = useState(0);
   const [runId, setRunId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<RunSnapshot | null>(null);
+  const [livePosition, setLivePosition] = useState<{ projectId: string; runId: string; seq: number } | null>(null);
   const [snapshotError, setSnapshotError] = useState('');
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [events, setEvents] = useState<RunEventPage | null>(null);
+  const [recentEvents, setRecentEvents] = useState<RunEventPage | null>(null);
+  const [recentError, setRecentError] = useState('');
   const [eventsError, setEventsError] = useState('');
   const [eventsBusy, setEventsBusy] = useState(false);
   const [eventTypeFilter, setEventTypeFilter] = useState('');
@@ -110,20 +118,34 @@ export function RunView({ view, title, openEvents, openView }: Props) {
 
   useEffect(() => {
     if (!runId) { setSnapshot(null); return; }
+    const id = runId;
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
     setSnapshotBusy(true); setSnapshotError('');
-    loadSnapshot(projectId, runId, atSeq, controller.signal).then(result => {
-      if (controller.signal.aborted) return;
-      setSnapshot(result); setSnapshotBusy(false);
-    }).catch(cause => {
-      if (controller.signal.aborted) return;
-      setSnapshotError(message(cause, '读取运行快照失败。')); setSnapshotBusy(false);
-    });
-    return () => controller.abort();
+    async function readSnapshot() {
+      let keepPolling = false;
+      try {
+        const result = await loadSnapshot(projectId, id, atSeq, controller.signal);
+        if (controller.signal.aborted) return;
+        setSnapshot(result); setSnapshotError('');
+        if (atSeq === null) setLivePosition({ projectId, runId: result.link.run_id, seq: result.run.snapshot_seq });
+        keepPolling = atSeq === null && !TERMINAL_RUN.has(result.run.status);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        if (cause instanceof ApiError && cause.status === 409) setSnapshot(null);
+        setSnapshotError(message(cause, '读取运行快照失败。'));
+        keepPolling = atSeq === null && !(cause instanceof ApiError && cause.status === 409);
+      } finally {
+        if (!controller.signal.aborted) setSnapshotBusy(false);
+      }
+      if (keepPolling) timer = setTimeout(readSnapshot, SNAPSHOT_REFRESH_MS);
+    }
+    void readSnapshot();
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [projectId, runId, atSeq, refresh]);
 
   useEffect(() => {
-    if (!runId) { setEvents(null); setEventsBusy(false); return; }
+    if (!runId || view !== 'events') { setEventsBusy(false); return; }
     const controller = new AbortController();
     setEvents(null); setEventsBusy(true); setEventsError('');
     loadEvents(projectId, runId, 0, controller.signal).then(result => {
@@ -134,7 +156,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
       setEventsError(message(cause, '读取运行事件失败。')); setEventsBusy(false);
     });
     return () => { controller.abort(); eventAppendController.current?.abort(); };
-  }, [projectId, runId, refresh]);
+  }, [projectId, runId, refresh, view]);
 
   useEffect(() => {
     if (!runId || (view !== 'postmortem' && view !== 'analysis')) return;
@@ -158,7 +180,8 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     return () => controller.abort();
   }, [projectId, runId, view, refresh]);
 
-  const activeSnapshot = snapshot && snapshot.link?.run_id === runId && snapshot.link?.project_id === projectId ? snapshot : null;
+  const activeSnapshot = snapshot && snapshot.link?.run_id === runId && snapshot.link?.project_id === projectId
+    && snapshot.at_seq === atSeq ? snapshot : null;
   const activeReport = report && report.run_id === runId && report.link?.project_id === projectId ? report : null;
   const activeEvidence = evidence && evidence.run_id === runId && evidence.link.project_id === projectId ? evidence : null;
   const activeEvents = events && events.project_id === projectId && events.run_id === runId ? events : null;
@@ -169,9 +192,36 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   const approvals = activeSnapshot?.approvals ?? [];
   const artifacts = activeSnapshot?.artifacts ?? [];
   const counters = activeSnapshot?.counters ?? selectedItem?.counters ?? null;
-  const seqs = useMemo(() => (activeEvents?.items ?? []).map(event => event.seq).sort((left, right) => left - right), [activeEvents]);
-  const latestSeq = Math.max(activeSnapshot?.run.snapshot_seq ?? 0, selectedItem?.snapshot_seq ?? 0, atSeq ?? 0);
+  const liveSeq = livePosition?.projectId === projectId && livePosition.runId === runId ? livePosition.seq : 0;
+  const latestSeq = Math.max(liveSeq, selectedItem?.snapshot_seq ?? 0, atSeq ?? 0);
   const position = atSeq ?? latestSeq;
+
+  useEffect(() => {
+    if (view !== 'overview' || !runId || !liveSeq) return;
+    const controller = new AbortController();
+    setRecentError('');
+    void loadEvents(projectId, runId, Math.max(0, liveSeq - 5), controller.signal).then(result => {
+      if (!controller.signal.aborted) setRecentEvents(result);
+    }).catch(cause => {
+      if (!controller.signal.aborted) setRecentError(message(cause, '读取最近活动失败。'));
+    });
+    return () => controller.abort();
+  }, [view, projectId, runId, liveSeq, refresh]);
+
+  const tailCursor = view === 'events' && activeEvents && !activeEvents.has_more ? activeEvents.next_cursor : null;
+  useEffect(() => {
+    if (!runId || tailCursor === null || tailCursor >= liveSeq || eventAppendController.current) return;
+    const controller = new AbortController();
+    setEventsError('');
+    void loadEvents(projectId, runId, tailCursor, controller.signal).then(result => {
+      if (controller.signal.aborted || result.next_cursor <= tailCursor) return;
+      setEvents(current => current?.run_id === result.run_id && current.project_id === result.project_id
+        && current.next_cursor === tailCursor ? { ...result, items: [...current.items, ...result.items] } : current);
+    }).catch(cause => {
+      if (!controller.signal.aborted) setEventsError(message(cause, '读取最新运行事件失败。'));
+    });
+    return () => controller.abort();
+  }, [projectId, runId, liveSeq, tailCursor, refresh]);
 
   function refreshAll() {
     runAppendController.current?.abort(); eventAppendController.current?.abort();
@@ -181,6 +231,8 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   function selectRun(next: string | null) {
     eventAppendController.current?.abort();
     setRunId(next); setSelection(null); setReplaySeq(null); setReplayInput('');
+    setTaskFilter(''); setActorFilter(''); setSeverityFilter(''); setEventTypeFilter('');
+    setEventFrom(''); setEventTo(''); setEventQuery('');
   }
 
   function selectTask(taskId: string) {
@@ -234,7 +286,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   function matches(event: RunEvent) {
     const search = eventQuery.trim().toLowerCase();
     if (taskFilter && event.task_id !== taskFilter) return false;
-    if (actorFilter && event.actor?.kind !== actorFilter) return false;
+    if (actorFilter && (event.actor ? JSON.stringify([event.actor.kind, event.actor.id]) : '') !== actorFilter) return false;
     if (severityFilter && event.severity !== severityFilter) return false;
     if (eventTypeFilter && event.type !== eventTypeFilter) return false;
     const timestamp = new Date(event.occurred_at).getTime();
@@ -275,7 +327,8 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     if (!activeSnapshot) return <RunPlaceholder />;
     const attention = tasks.filter(task => ATTENTION.has(task.status));
     const waiting = approvals.filter(approval => PENDING_APPROVAL.has(approval.status));
-    const recent = [...(activeEvents?.items ?? [])].slice(-5).reverse();
+    const recent = recentEvents?.project_id === projectId && recentEvents.run_id === runId
+      ? recentEvents.items.filter(event => event.seq <= activeSnapshot.run.snapshot_seq).slice(-5).reverse() : [];
     const spec = activeSnapshot.link?.spec_revision;
     return <>
       <section className="observation-run-summary" aria-label="运行摘要">
@@ -319,7 +372,8 @@ export function RunView({ view, title, openEvents, openView }: Props) {
         </li>)}</ul>}
       </Section>
       <Section title="近期关键活动" actions={<button type="button" onClick={() => openView('events')}>查看运行事件</button>}>
-        {!recent.length && <Note>还没有记录运行事件。</Note>}
+        {recentError && <p role="alert">{recentError}</p>}
+        {!recent.length && !recentError && <Note>{activeSnapshot.run.snapshot_seq ? '正在读取近期活动…' : '还没有记录运行事件。'}</Note>}
         {!!recent.length && <ol className="observation-mini-events">{recent.map(event => <li key={event.event_id}>
           <button type="button" onClick={() => setSelection({ kind: 'event', id: event.event_id })}>
             <time dateTime={event.occurred_at}>{formatTime(event.occurred_at)}</time>
@@ -362,7 +416,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     return <Section title={label}>
       <div className="observation-topology">
         <ReactFlowProvider>
-          <ReactFlow key={`${runId}-${atSeq ?? 'live'}-${label}`} defaultNodes={nodes} defaultEdges={edges}
+          <ReactFlow nodes={nodes} edges={edges}
             colorMode={theme} fitView fitViewOptions={{ padding: 0.25, maxZoom: 1 }}
             minZoom={0.3} maxZoom={1.6} nodesDraggable={false} nodesConnectable={false} elementsSelectable={false}
             onNodeClick={(_, node) => selectTask(node.id)}>
@@ -414,7 +468,10 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   function renderEvents() {
     if (!activeSnapshot) return <RunPlaceholder />;
     const visible = (activeEvents?.items ?? []).filter(matches);
-    const actors = [...new Set((activeEvents?.items ?? []).map(event => event.actor?.kind).filter(Boolean))] as string[];
+    const actors = new Map<string, string>();
+    for (const event of activeEvents?.items ?? []) {
+      if (event.actor) actors.set(JSON.stringify([event.actor.kind, event.actor.id]), `${event.actor.kind} · ${event.actor.id}`);
+    }
     const severities = [...new Set((activeEvents?.items ?? []).map(event => event.severity).filter(Boolean))] as string[];
     const eventTypes = [...new Set((activeEvents?.items ?? []).map(event => event.type))];
     return <Section title="运行事件时间线" actions={<span className="observation-muted">#{position} · 共 {activeEvents?.items.length ?? 0} 条</span>}>
@@ -423,9 +480,9 @@ export function RunView({ view, title, openEvents, openView }: Props) {
           <option value="">全部任务</option>
           {tasks.map(task => <option key={task.task_id} value={task.task_id}>{task.name || task.task_id}</option>)}
         </select></label>
-        <label>来源<select value={actorFilter} onChange={event => setActorFilter(event.target.value)}>
+        <label>发起者<select value={actorFilter} onChange={event => setActorFilter(event.target.value)}>
           <option value="">全部来源</option>
-          {actors.map(actor => <option key={actor} value={actor}>{actor}</option>)}
+          {[...actors].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>
         <label>级别<select value={severityFilter} onChange={event => setSeverityFilter(event.target.value)}>
           <option value="">全部级别</option>
@@ -453,6 +510,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
         </button>
       </li>)}</ol>}
       <footer className="observation-run-links">
+        {activeEvents?.has_more && <small>筛选范围为已加载事件。</small>}
         {activeEvents?.has_more && <button type="button" disabled={eventsBusy} onClick={() => void loadMoreEvents()}>加载更多事件</button>}
         <button type="button" onClick={openEvents}>查看项目事件</button>
       </footer>
@@ -527,8 +585,8 @@ export function RunView({ view, title, openEvents, openView }: Props) {
 
   function renderReplay() {
     if (!activeSnapshot) return <RunPlaceholder />;
-    const previous = [...seqs].reverse().find(seq => seq < position) ?? null;
-    const next = seqs.find(seq => seq > position) ?? null;
+    const previous = position > 1 ? position - 1 : null;
+    const next = position < latestSeq ? position + 1 : null;
     return <>
       <Section title="历史位置" actions={<span className="observation-muted">{atSeq === null ? '最新状态' : `历史快照 #${atSeq}`}</span>}>
         <div className="observation-replay-controls">
@@ -546,7 +604,6 @@ export function RunView({ view, title, openEvents, openView }: Props) {
           </form>
         </div>
         <Note>当前显示序号 {position} 为止的状态；后续事件不会进入历史快照，跳转只读取数据。</Note>
-        {activeEvents?.has_more && <button type="button" disabled={eventsBusy} onClick={() => void loadMoreEvents()}>加载后续事件以继续回放</button>}
         {snapshotBusy && <p role="status">正在读取历史快照…</p>}
       </Section>
       {renderWorkflow(tasks, '历史快照工作流')}
@@ -631,10 +688,11 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     </>}>
       {!items.length && <Note>当前项目还没有登记任何运行。冻结计划后由执行模块登记引用。</Note>}
       {!!items.length && <table className="observation-runs">
-        <thead><tr><th>运行</th><th>状态</th><th>签收规格</th><th>计划版本</th><th>开始</th><th>结束</th><th>进度</th></tr></thead>
+        <thead><tr><th>运行</th><th>来源</th><th>状态</th><th>签收规格</th><th>计划版本</th><th>开始</th><th>结束</th><th>进度</th></tr></thead>
         <tbody>{items.map(item => <tr key={item.run_id} data-current={item.run_id === runId}>
           <td><button type="button" onClick={() => selectRun(item.run_id)}><code>{item.run_id}</code></button></td>
-          <td>{item.observed ? <Status status={item.status} /> : <span className="observation-muted">观测未提供</span>}</td>
+          <td>{runSourceLabel(item)}</td>
+          <td>{item.observed ? <Status status={item.status} /> : <span className="observation-muted">{runBindingLabel(item)}</span>}</td>
           <td>{item.spec_revision === null ? '—' : `v${item.spec_revision}`}</td>
           <td><code>{(item.plan_revision_id ?? '').slice(0, 8)}</code></td>
           <td>{formatTime(item.started_at)}</td>
@@ -649,8 +707,10 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     if (!selection) return null;
     const close = () => setSelection(null);
     if (selection.kind === 'event') {
-      const event = activeEvents?.items.find(item => item.event_id === selection.id);
-      if (!event) return <InspectorPanel title="运行事件" onClose={close}><Note>事件不在当前批次中。</Note></InspectorPanel>;
+      const recent = recentEvents?.project_id === projectId && recentEvents.run_id === runId ? recentEvents.items : [];
+      const event = activeEvents?.items.find(item => item.event_id === selection.id)
+        ?? recent.find(item => item.event_id === selection.id);
+      if (!event || (atSeq !== null && event.seq > atSeq)) return null;
       return <InspectorPanel title="运行事件" onClose={close} resize={inspectorSize.handle('调整观测检查器宽度')}>
         <h3>{event.type}</h3>
         <dl>
@@ -775,8 +835,9 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     <header className="observation-view-header">
       <div className="observation-run-heading">
         <h1>{title}</h1>
-        {selectedItem && <span>{selectedItem.observed ? statusLabel(selectedItem.status) : '观测未提供数据'}
-          {' · '}序号 {selectedItem.snapshot_seq ?? '—'}</span>}
+        {selectedItem && <span>{runSourceLabel(selectedItem)} · {activeSnapshot ? statusLabel(activeSnapshot.run.status)
+          : selectedItem.observed ? statusLabel(selectedItem.status) : runBindingLabel(selectedItem)}
+          {' · '}序号 {activeSnapshot?.run.snapshot_seq ?? (atSeq === null ? selectedItem.snapshot_seq : null) ?? '—'}</span>}
       </div>
       <div className="observation-run-actions">
         {!!page?.items.length && <label className="observation-run-picker">运行
@@ -791,6 +852,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
       观测服务不可用，已登记的运行仍会列出，但状态与快照无法读取。
     </p>}
     {listError && <p className="observation-banner" role="alert">{listError}</p>}
+    {activeSnapshot && snapshotError && <p className="observation-banner" role="status">当前显示上次读取的快照。{snapshotError}</p>}
     <div className="observation-run-layout" data-inspector-open={!!selection}
       style={paneCss('--observation-inspector-width', inspectorSize.width)}>
       <div className="observation-run-body">

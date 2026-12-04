@@ -11,6 +11,9 @@ export type RunItem = {
   created_at: string | null; started_at: string | null; ended_at: string | null;
   correlation_id: string | null; snapshot_seq: number | null; progress: number | null;
   counters: RunCounters | null;
+  binding_status: 'verified' | 'pending' | 'mismatch';
+  source: string | null;
+  mode: string | null;
 };
 
 export type RunPage = {
@@ -212,7 +215,18 @@ export function completion(counters?: RunCounters | null) {
 export function runLabel(item: RunItem) {
   const stamp = item.started_at ?? item.created_at;
   const head = item.run_id.length > 16 ? item.run_id.slice(0, 16) : item.run_id;
-  return `${head} · ${statusLabel(item.status)}${stamp ? ` · ${formatTime(stamp)}` : ''}`;
+  return `${head} · ${runSourceLabel(item)}${stamp ? ` · ${formatTime(stamp)}` : ''}`;
+}
+
+export function runSourceLabel(item: RunItem) {
+  if (item.source === 'simulation') return '仿真演示';
+  if (item.source === 'execution' && item.mode === 'MOCK') return '模拟执行';
+  if (item.source === 'execution' && item.mode === 'REAL') return '真实执行';
+  return '来源未确认';
+}
+
+export function runBindingLabel(item: RunItem) {
+  return item.binding_status === 'mismatch' ? '计划绑定不匹配' : '等待校验计划绑定';
 }
 
 function path(projectId: string, runId?: string, suffix = '') {

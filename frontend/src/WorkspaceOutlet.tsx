@@ -6,9 +6,9 @@ import { useProject } from './ProjectContext';
 import { projectPath, workspaceLabels, type WorkspaceStage } from './WorkspaceHeader';
 import { DiscussionWorkspace } from './Workbench';
 import { useWorkspaceState } from './workspaceMemory';
-import { ObservationWorkspace } from './observation/ObservationWorkspace';
 
 const PlanningWorkspace = lazy(() => import('./PlanningWorkspace').then(module => ({ default: module.PlanningWorkspace })));
+const ObservationWorkspace = lazy(() => import('./observation/ObservationWorkspace').then(module => ({ default: module.ObservationWorkspace })));
 type Reference = { sid: string; draftId: string; requirementId?: string };
 
 const sections = {
@@ -43,7 +43,7 @@ export function WorkspaceOutlet({ stage, navigate, openDemo }: {
         }} />
     </Suspense>
   </div>;
-  if (stage === 'observation') return <ObservationWorkspace />;
+  if (stage === 'observation') return <Suspense fallback={<p role="status">正在加载观测工作区…</p>}><ObservationWorkspace /></Suspense>;
   if (stage === 'overview') return <main className="project-overview">
     <h1>{project.name}</h1>{project.description && <p>{project.description}</p>}
     <p>当前阶段 · {workspaceLabels[project.stage]}</p>
