@@ -265,7 +265,50 @@ try {
   await click('.global-navigation a[aria-label="任务规划"]');
   await check(listRuns+".then(rows=>rows.length==="+(countBefore+1)+" && !['QUEUED','RUNNING','CANCELED'].includes(rows[0].status))",
     'one fixture request continues after unmount without duplicate submission');
-  console.log('PASS: home, scoped discussions, deep links, signed handoff, task editor, graph, layout, exports, freeze, archive and restore');
+  await command('Page.navigate', { url: after + '/projects/' + planned + '/observation' });
+  await check("document.querySelector('.observation-empty h1')?.textContent==='运行总览' && !document.querySelector('.react-flow')",
+    'observation overview has an honest pre-execution state');
+  await capture('observation-overview-dark');
+  await textButton('查看项目事件', '.observation-workspace-root');
+  await check("!!document.querySelector('.observation-events')", 'read genuine project events');
+  await evaluate("(()=>{const field=document.querySelector('.observation-filter select');field.value='planning';field.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  await check("[...document.querySelectorAll('.observation-events small')].every(e=>e.textContent.startsWith('规划'))",
+    'source filter applies only to project planning events');
+  const searchEvent = value => evaluate("(()=>{const field=document.querySelector('.observation-filters input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,"+JSON.stringify(value)+");field.dispatchEvent(new Event('input',{bubbles:true}));})()");
+  await searchEvent('planning.frozen');
+  await check("document.querySelectorAll('.observation-events li').length===1 && document.querySelector('.observation-events').textContent.includes('planning.frozen')",
+    'event type search narrows the current batch');
+  await searchEvent('');
+  await check("document.querySelectorAll('.observation-events li').length>1", 'clearing event search restores the source filter');
+  await evaluate("[...document.querySelectorAll('.observation-events button')].find(e=>e.textContent.includes('planning.frozen')).click()");
+  await check("document.querySelector('#workspace-inspector h3')?.textContent==='冻结计划'", 'event inspector reflects the selected event');
+  await evaluate("document.querySelector('#workspace-inspector details').open=true");
+  const selectedEvent = await evaluate("JSON.parse(document.querySelector('#workspace-inspector pre').textContent)");
+  const ledgerEvent = await evaluate(`(async()=>{const page=await (await fetch('/api/v1/projects/${planned}/events')).json();
+    return page.items.find(event=>event.event_id===${JSON.stringify(selectedEvent.event_id)});})()`);
+  if (!ledgerEvent || selectedEvent.project_id !== planned || JSON.stringify(ledgerEvent) !== JSON.stringify(selectedEvent))
+    throw Error('Inspector does not match the project ledger');
+  await evaluate("document.querySelector('[aria-label=调整观测检查器宽度]').focus()");
+  const beforeResize = Number(await evaluate("document.querySelector('[aria-label=调整观测检查器宽度]').getAttribute('aria-valuenow')"));
+  await command('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft' });
+  await check("Number(document.querySelector('[aria-label=调整观测检查器宽度]').getAttribute('aria-valuenow'))>"+beforeResize,
+    'observation inspector adjusts by keyboard');
+  await capture('observation-events-dark');
+  await click('#workspace-inspector button[aria-label="关闭检查器"]');
+  await textButton('历史回放', '.observation-workspace-root nav');
+  await check("document.querySelector('.observation-empty')?.textContent.includes('连续执行事件序号')",
+    'history replay waits for real run sequence');
+  await evaluate("localStorage.setItem('design-room.workbench-theme', 'light')");
+  await command('Page.reload');
+  await check("document.querySelector('.workflow-app')?.dataset.workbenchTheme==='light'", 'observation restores light theme');
+  await textButton('事件时间线', '.observation-workspace-root nav');
+  await check("document.querySelector('.observation-events')?.textContent.includes('planning.frozen')", 'project events load in light theme');
+  await capture('observation-events-light');
+  await command('Page.navigate', { url: after + '/projects/' + engineering + '/observation' });
+  await textButton('事件时间线', '.observation-workspace-root nav');
+  await check("!!document.querySelector('.observation-events') && !document.querySelector('.observation-events').textContent.includes('planning.frozen')",
+    'changing project cannot carry over a frozen plan event');
+  console.log('PASS: project workspaces, qualified handoff, planning and project-scoped observation, source filter, provenance and inspector');
 } finally {
   socket?.close();
   chrome.kill();

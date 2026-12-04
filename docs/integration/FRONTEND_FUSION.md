@@ -42,3 +42,9 @@ AppShell 持有当前注册项目、路由、主题与通用连接提示。服�
 切换阶段保留讨论和已打开的规划组件。讨论表单和 Composer 文本使用当前浏览器的项目级临时缓存。规划版本、布局和任务以服务端为准，未提交的编辑会触发离开提示。规划原始 CSS 用 `@scope (.planning-workspace-root)` 限定，版本控制的 Portal 也位于规划根内。可直接刷新项目链接。
 
 [同尺寸视觉对照和浏览器检查](PROJECT_WORKSPACE_REDESIGN.md)
+
+## S3-R3 全生命周期观测
+
+同项目的 `/projects/:projectId/observation` 使用现有双层侧栏与按需检查器。当前可读取项目、规格和规划活动，并用来源筛选和事件 ID 核验来源。运行总览、画布、协作、资源、回放、复盘及 Run 历史使用与当前接入状态一致的空状态。S4 通过同项目冻结版本和 wf-observability 的执行账本、归约器接入真实运行。
+
+[观测工作区设计、契约映射和截图](OBSERVABILITY_UI_DESIGN.md)

@@ -2,13 +2,14 @@ import { useId, type ComponentProps, type ReactNode } from 'react';
 import { DiscussionSpec } from './DiscussionSpec';
 import { SidebarIcon } from './SidebarIcon';
 
-export function InspectorPanel({ title, onClose, children }: {
+export function InspectorPanel({ title, onClose, children, resize }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
+  resize?: ReactNode;
 }) {
   const heading = useId();
-  return <aside id="workspace-inspector" className="workspace-inspector" aria-labelledby={heading}>
+  return <aside id="workspace-inspector" className="workspace-inspector" aria-labelledby={heading}>{resize}
     <header className="pane-title">
       <h2 id={heading}>{title}</h2>
       <button type="button" className="quiet-control" aria-label="关闭检查器" onClick={onClose}>
