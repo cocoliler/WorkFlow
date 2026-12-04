@@ -125,6 +125,14 @@ class SpecService:
             ).fetchall()
         return [self._record(row) for row in rows]
 
+    def latest(self, project_id):
+        with self.store.connect() as conn:
+            row = conn.execute("SELECT * FROM project_spec_revisions WHERE project_id=? ORDER BY revision DESC LIMIT 1",
+                               (project_id,)).fetchone()
+            if row is None:
+                raise ApiError("NOT_FOUND", "找不到项目规格版本")
+            return self._record(row)
+
     def get(self, project_id, revision_id):
         with self.store.connect() as conn:
             row = conn.execute("SELECT * FROM project_spec_revisions WHERE project_id=? AND id=?",

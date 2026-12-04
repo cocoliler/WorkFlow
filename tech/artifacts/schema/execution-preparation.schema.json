@@ -1,0 +1,457 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FlowStudio ExecutionPreparation 1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_id",
+    "spec_revision_id",
+    "spec_revision",
+    "spec_hash",
+    "plan_revision_id",
+    "plan_revision",
+    "plan_hash",
+    "signoff",
+    "requirement_sources",
+    "tasks",
+    "derivation",
+    "origin_mode",
+    "execution_binding",
+    "status",
+    "stale",
+    "superseded"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "project_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "spec_revision_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "spec_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "plan_revision_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "plan_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "signoff": {
+      "type": "object",
+      "required": [
+        "project_id",
+        "session_id",
+        "draft_id",
+        "review_id",
+        "draft_version",
+        "input_version",
+        "content_hash",
+        "confirmed_at"
+      ]
+    },
+    "requirement_sources": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "task_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+            "title": "Task Id",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "category": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+            "title": "Category",
+            "type": "string"
+          },
+          "stage": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+            "title": "Stage",
+            "type": "string"
+          },
+          "priority": {
+            "$ref": "#/$defs/TaskPriority"
+          },
+          "assigned_role": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+            "title": "Assigned Role",
+            "type": "string"
+          },
+          "dependencies": {
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+              "type": "string"
+            },
+            "maxItems": 99,
+            "title": "Dependencies",
+            "type": "array"
+          },
+          "inputs": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "spec": "#/$defs/SpecInput",
+                  "task": "#/$defs/TaskInput"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/SpecInput"
+                },
+                {
+                  "$ref": "#/$defs/TaskInput"
+                }
+              ]
+            },
+            "maxItems": 200,
+            "title": "Inputs",
+            "type": "array"
+          },
+          "deliverables": {
+            "items": {
+              "$ref": "#/$defs/Deliverable"
+            },
+            "maxItems": 30,
+            "minItems": 1,
+            "title": "Deliverables",
+            "type": "array"
+          },
+          "acceptance_criteria": {
+            "items": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 30,
+            "minItems": 1,
+            "title": "Acceptance Criteria",
+            "type": "array"
+          },
+          "source_requirement_ids": {
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Source Requirement Ids",
+            "type": "array"
+          },
+          "rationale": {
+            "maxLength": 2000,
+            "minLength": 0,
+            "title": "Rationale",
+            "type": "string"
+          },
+          "assumptions": {
+            "items": {
+              "$ref": "#/$defs/TaskAssumption"
+            },
+            "maxItems": 30,
+            "title": "Assumptions",
+            "type": "array"
+          },
+          "estimated_effort": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/EstimatedEffort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "task_id",
+          "name",
+          "description",
+          "category",
+          "stage",
+          "priority",
+          "assigned_role",
+          "dependencies",
+          "inputs",
+          "deliverables",
+          "acceptance_criteria",
+          "source_requirement_ids",
+          "rationale",
+          "assumptions",
+          "estimated_effort"
+        ],
+        "title": "Task",
+        "type": "object"
+      }
+    },
+    "derivation": {
+      "type": "object",
+      "required": [
+        "input_hash",
+        "ordered_task_ids",
+        "parallel_batches",
+        "edges",
+        "validation_report"
+      ]
+    },
+    "origin_mode": {
+      "enum": [
+        "REAL",
+        "TEST"
+      ]
+    },
+    "execution_binding": {
+      "type": "null"
+    },
+    "status": {
+      "enum": [
+        "AWAITING_EXECUTION_MODULE",
+        "PREVIEW_ONLY"
+      ]
+    },
+    "stale": {
+      "type": "boolean"
+    },
+    "superseded": {
+      "type": "boolean"
+    },
+    "spec_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "plan_revision": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "AWAITING_EXECUTION_MODULE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "stale": {
+            "const": false
+          },
+          "superseded": {
+            "const": false
+          },
+          "origin_mode": {
+            "const": "REAL"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "AssumptionImpact": {
+      "enum": [
+        "low",
+        "critical"
+      ],
+      "title": "AssumptionImpact",
+      "type": "string"
+    },
+    "Deliverable": {
+      "additionalProperties": false,
+      "description": "任务产出的可引用成果；id 在其所属任务内唯一。",
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "title": "Deliverable",
+      "type": "object"
+    },
+    "EstimatedEffort": {
+      "additionalProperties": false,
+      "description": "工时只能是估算：is_estimate 恒为 true，不表示真实排期承诺。",
+      "properties": {
+        "min_hours": {
+          "exclusiveMinimum": 0,
+          "title": "Min Hours",
+          "type": "number"
+        },
+        "max_hours": {
+          "exclusiveMinimum": 0,
+          "title": "Max Hours",
+          "type": "number"
+        },
+        "basis": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "title": "Basis",
+          "type": "string"
+        },
+        "is_estimate": {
+          "const": true,
+          "title": "Is Estimate",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "min_hours",
+        "max_hours",
+        "basis",
+        "is_estimate"
+      ],
+      "title": "EstimatedEffort",
+      "type": "object"
+    },
+    "SpecInput": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "spec",
+          "title": "Kind",
+          "type": "string"
+        },
+        "requirement_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+          "title": "Requirement Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "requirement_id"
+      ],
+      "title": "SpecInput",
+      "type": "object"
+    },
+    "TaskAssumption": {
+      "additionalProperties": false,
+      "description": "非关键假设随候选显示；critical 假设必须回到补规格流程。",
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "impact": {
+          "$ref": "#/$defs/AssumptionImpact"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "impact"
+      ],
+      "title": "TaskAssumption",
+      "type": "object"
+    },
+    "TaskInput": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "task",
+          "title": "Kind",
+          "type": "string"
+        },
+        "task_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+          "title": "Task Id",
+          "type": "string"
+        },
+        "deliverable_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+          "title": "Deliverable Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "task_id",
+        "deliverable_id"
+      ],
+      "title": "TaskInput",
+      "type": "object"
+    },
+    "TaskPriority": {
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "title": "TaskPriority",
+      "type": "string"
+    }
+  }
+}

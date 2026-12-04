@@ -46,7 +46,8 @@ def act(client, url, state, report, action="prepare", **kwargs):
     })
 
 
-def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=False, project_id=None):
+def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=False, project_id=None,
+         criteria="输入有效金额 20 元并保存后，界面显示包含该笔金额的余额。"):
     raw = SimulationProvider.complete
 
     async def complete(self, request, messages):
@@ -54,7 +55,7 @@ def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=Fal
         if request.kind == "draft" and acceptance:
             data = json.loads(result.content)
             for item in data["content"]["requirements"]:
-                item["acceptance_criteria"] = ["输入有效金额 20 元并保存后，界面显示包含该笔金额的余额。"]
+                item["acceptance_criteria"] = [criteria]
             return Completion(json.dumps(data, ensure_ascii=False), result.usage)
         if request.kind == "review":
             data = json.loads(result.content)

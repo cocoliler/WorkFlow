@@ -1,0 +1,109 @@
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Request
+from pydantic import Field, FiniteFloat, model_validator
+
+from backend.platform.contracts import Contract
+from .api import ApplyRequest
+from .se_contracts import TaskProposal
+
+
+class DraftSource(Contract):
+    run_id: UUID | None = None
+    parent_plan_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def one_source(self):
+        if (self.run_id is None) == (self.parent_plan_id is None):
+            raise ValueError("应提供一个规划运行或冻结计划")
+        return self
+
+
+class DraftUpdate(Contract):
+    expected_revision: int = Field(ge=1)
+    proposal: TaskProposal
+
+
+class FreezeRequest(ApplyRequest):
+    expected_draft_revision: int = Field(ge=1)
+
+
+class Point(Contract):
+    x: FiniteFloat = Field(ge=-100000, le=100000)
+    y: FiniteFloat = Field(ge=-100000, le=100000)
+
+
+class Viewport(Point):
+    zoom: FiniteFloat = Field(ge=0.25, le=2)
+
+
+class Note(Contract):
+    id: str = Field(pattern=r"^note_[a-zA-Z0-9_-]{1,80}$")
+    text: str = Field(max_length=500)
+    position: Point
+
+
+class LayoutRequest(Contract):
+    expected_revision: int = Field(ge=0)
+    positions: dict[Annotated[str, Field(max_length=64)], Point] = Field(max_length=128)
+    notes: list[Note] = Field(max_length=64)
+    viewport: Viewport | None = None
+
+
+def create_router(review):
+    router = APIRouter(prefix="/api/v1/projects/{project_id}", tags=["planning-review"])
+
+    def scope(request, project_id):
+        request.state.project_id = str(project_id)
+        return request.state.project_id
+
+    @router.get("/planning-drafts")
+    def drafts(project_id: UUID, request: Request):
+        return review.list(scope(request, project_id))
+
+    @router.post("/planning-drafts")
+    def create(project_id: UUID, body: DraftSource, request: Request):
+        return review.create(scope(request, project_id), str(body.run_id) if body.run_id else None,
+                             str(body.parent_plan_id) if body.parent_plan_id else None, request.state.request_id)
+
+    @router.get("/planning-drafts/{draft_id}")
+    def get(project_id: UUID, draft_id: UUID, request: Request):
+        return review.get(scope(request, project_id), str(draft_id))
+
+    @router.post("/planning-drafts/{draft_id}/tasks")
+    def save(project_id: UUID, draft_id: UUID, body: DraftUpdate, request: Request):
+        return review.save(scope(request, project_id), str(draft_id), body.expected_revision,
+                           body.proposal, request.state.request_id)
+
+    @router.post("/planning-drafts/{draft_id}/freeze")
+    def freeze(project_id: UUID, draft_id: UUID, body: FreezeRequest, request: Request):
+        return review.freeze(scope(request, project_id), str(draft_id), body.expected_draft_revision,
+                             body.expected_revision, body.confirmed_assumption_ids, request.state.request_id)
+
+    @router.get("/planning-plans/{plan_id}")
+    def get_plan(project_id: UUID, plan_id: UUID, request: Request):
+        return review.repo.get_plan(scope(request, project_id), str(plan_id))
+
+    @router.get("/planning-plans/{plan_id}/impact")
+    def impact(project_id: UUID, plan_id: UUID, request: Request):
+        return review.impact(scope(request, project_id), str(plan_id))
+
+    @router.get("/planning-layouts/{subject_id}")
+    def layout(project_id: UUID, subject_id: UUID, request: Request):
+        return review.layout(scope(request, project_id), str(subject_id))
+
+    @router.post("/planning-layouts/{subject_id}")
+    def save_layout(project_id: UUID, subject_id: UUID, body: LayoutRequest, request: Request):
+        return review.save_layout(scope(request, project_id), str(subject_id), body.expected_revision,
+                                  body.model_dump(mode="json", exclude={"expected_revision"}))
+
+    @router.get("/planning-plans/{plan_id}/execution-preparation")
+    def preview_preparation(project_id: UUID, plan_id: UUID, request: Request):
+        return review.preparation(scope(request, project_id), str(plan_id), request.state.request_id)
+
+    @router.post("/planning-plans/{plan_id}/execution-preparation")
+    def prepare(project_id: UUID, plan_id: UUID, request: Request):
+        return review.preparation(scope(request, project_id), str(plan_id), request.state.request_id, record=True)
+
+    return router

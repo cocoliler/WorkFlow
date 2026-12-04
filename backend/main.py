@@ -18,12 +18,14 @@ from .planning.api import create_router as create_planning_router
 from .planning.lock import InstanceLock
 from .planning.provider import open_provider
 from .planning.repository import PlanningRepository
+from .planning.review_api import create_router as create_review_router
+from .planning.review import PlanningReview
 from .planning.service import PlanningService
 from .planning.spec_handoff import SpecHandoffService
 from .platform.api import create_router as create_project_router
 from .platform.config import Settings
 from .platform.contracts import correlation_id
-from .platform.services import ApplicationServices, LocalEngineering
+from .platform.services import ApplicationServices, LocalEngineering, append_event
 from .platform.storage import SQLiteStore
 from .scenario import BACKEND
 
@@ -34,10 +36,20 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
     settings = Settings.from_environment(db_path)
     store = SQLiteStore(settings.db_path)
     services = ApplicationServices.bind(store)
+    def register_signed(conn, project_id, session_id, handoff, request_id):
+        saved = services.specs.register_signed(conn, project_id, session_id, handoff, request_id)
+        PlanningRepository.flag_stale(conn, saved, request_id)
+        return saved
+
+    def register_handoff(conn, record, request_id):
+        append_event(conn, record["project_id"], "specs", "spec.handed_off",
+                     {"spec_revision_id": record["spec_revision_id"], "submission_id": record["submission_id"]}, request_id)
+
     repository = DiscussionRepository(
         settings.db_path,
         register_discussion=services.projects.register_discussion,
-        register_signed=services.specs.register_signed,
+        register_signed=register_signed,
+        register_handoff=register_handoff,
     )
     spec_handoff = SpecHandoffService(services.specs, repository.engineering_state)
     discussion = DiscussionService(
@@ -48,6 +60,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         PlanningRepository(store, services.projects, services.planning),
         spec_handoff, settings.models, planning_provider_factory,
     )
+    review = PlanningReview(planning)
     owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
 
     @asynccontextmanager
@@ -111,6 +124,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
 
     app.include_router(create_project_router(services, spec_handoff))
     app.include_router(create_planning_router(planning))
+    app.include_router(create_review_router(review))
     install_discussions(app, discussion, with_agents=True, with_export=True, model_settings=settings.models)
     app.include_router(create_demo_router(store))
     app.middleware("http")(correlate)

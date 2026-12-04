@@ -1,0 +1,64 @@
+import { api } from '../apiClient';
+
+export async function listSpecs(root: string, signal?: AbortSignal): Promise<Spec[]> {
+  const specs: Spec[] = [];
+  let after = 0;
+  for (;;) {
+    const page = await api<Spec[]>(root + '/spec-revisions?limit=100&after=' + after, undefined, undefined, signal);
+    specs.push(...page);
+    if (page.length < 100) return specs;
+    after = page[page.length - 1].revision;
+  }
+}
+
+export type Assumption = { id: string; text: string; impact: 'low' | 'critical' };
+export type Task = {
+  task_id: string; name: string; description: string; assigned_role: string; priority: 'low' | 'medium' | 'high';
+  category: string; stage: string; source_requirement_ids: string[]; dependencies: string[];
+  inputs: ({ kind: 'spec'; requirement_id: string } | { kind: 'task'; task_id: string; deliverable_id: string })[];
+  acceptance_criteria: string[]; deliverables: { id: string; text: string }[]; assumptions: Assumption[];
+  rationale: string; estimated_effort: { min_hours: number; max_hours: number; basis: string; is_estimate: true } | null;
+};
+export type Plan = { schema_version: '1.0'; tasks: Task[]; blocking_questions: string[] };
+export type Point = { x: number; y: number };
+export type Layout = { revision: number; positions: Record<string, Point>;
+  notes: { id: string; text: string; position: Point }[]; viewport?: (Point & { zoom: number }) | null };
+export type Issue = { path: string; message: string };
+export type Derivation = { input_hash: string; parallel_batches: string[][]; validation_report: {
+  valid: boolean; errors: Issue[]; warnings: Issue[]; coverage: { covered_ids: string[]; uncovered_ids: string[] };
+} };
+export type Draft = { id: string; run_id: string; spec_revision_id: string; revision: number;
+  proposal: Plan; derivation: Derivation; frozen_plan_id: string | null; mode: 'REAL' | 'TEST' };
+export type Frozen = { id: string; run_id: string; spec_revision_id: string; revision: number;
+  proposal: Plan; derivation: Derivation; confirmed_assumption_ids: string[]; mode: 'REAL' | 'TEST' };
+export type Spec = { id: string; revision: number; session_id: string; draft_id: string; content: {
+  product_name: string; requirements: { id: string; text: string; acceptance_criteria: string[] }[];
+} };
+export const maxEdges = 1000;
+
+export function linkError(plan: Plan, source: string, target: string): string | undefined {
+  const tasks = new Map(plan.tasks.map((task) => [task.task_id, task]));
+  const destination = tasks.get(target);
+  if (!tasks.has(source) || !destination) return '找不到要连接的任务';
+  if (source === target) return '不能依赖自身';
+  if (destination.dependencies.includes(source)) return '该依赖已存在';
+  if (plan.tasks.reduce((count, task) => count + task.dependencies.length, 0) >= maxEdges) return '依赖连线最多支持 ' + maxEdges + ' 条';
+  const pending = [source], seen = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (id === target) return '此连接会形成循环依赖';
+    if (seen.has(id)) continue;
+    seen.add(id);
+    pending.push(...(tasks.get(id)?.dependencies ?? []));
+  }
+}
+
+export function removeTask(plan: Plan, id: string): Plan {
+  return {
+    ...plan,
+    tasks: plan.tasks.filter((task) => task.task_id !== id).map((task) => ({
+      ...task, dependencies: task.dependencies.filter((dependency) => dependency !== id),
+      inputs: task.inputs.filter((input) => input.kind !== 'task' || input.task_id !== id),
+    })),
+  };
+}

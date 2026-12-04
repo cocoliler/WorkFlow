@@ -72,12 +72,12 @@ class PlanningService:
         return {"real_configured": bool(self.settings.api_key), "model": self.settings.planning_model,
                 "fixtures": sorted(FIXTURES)}
 
-    def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id):
+    def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id, constraints=()):
         if mode == "TEST" and fixture_id not in FIXTURES:
             raise ApiError("VALIDATION_FAILED", "未登记的规划 fixture")
         spec = self.spec_handoff.read(pid, spec_id)["revision"]
         config = PlanningConfig(model=self.settings.planning_model if mode == "REAL" else "fixture",
-                                granularity=granularity, planning_constraints=[])
+                                granularity=granularity, planning_constraints=list(constraints))
         return self.repo.enqueue(pid, spec, mode, fixture_id, config, key, request_id)
 
     def get(self, pid, rid):

@@ -7,6 +7,8 @@ from pydantic import Field, model_validator
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import Contract
 from .se_contracts import Granularity
+from .se_contracts.base import BodyText
+from .se_contracts.constants import MAX_SPEC_CONSTRAINTS
 
 
 class PlanningRequest(Contract):
@@ -14,6 +16,7 @@ class PlanningRequest(Contract):
     mode: Literal["REAL", "TEST"] = "REAL"
     fixture_id: str | None = None
     granularity: Granularity = Granularity.STANDARD
+    planning_constraints: list[BodyText] = Field(default_factory=list, max_length=MAX_SPEC_CONSTRAINTS)
 
     @model_validator(mode="after")
     def explicit_fixture(self):
@@ -51,7 +54,7 @@ def create_router(planning):
               key: UUID | None = Header(alias="Idempotency-Key", default=None)):
         request.state.project_id = str(project_id)
         return planning.create(str(project_id), str(body.spec_revision_id), body.mode, body.fixture_id,
-                               body.granularity, require_key(key), request.state.request_id)
+                               body.granularity, require_key(key), request.state.request_id, body.planning_constraints)
 
     @router.get("/planning-runs/{run_id}")
     def get_run(project_id: UUID, run_id: UUID, request: Request):

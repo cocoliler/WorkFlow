@@ -80,13 +80,14 @@ class DiscussionRepository(SQLiteStore):
 
     def __init__(
         self, db_path: str | Path, *, busy_timeout_ms: int = 5000,
-        dumper: Any = None, loader: Any = None, register_discussion=None, register_signed=None,
+        dumper: Any = None, loader: Any = None, register_discussion=None, register_signed=None, register_handoff=None,
     ) -> None:
         super().__init__(db_path, busy_timeout_ms=busy_timeout_ms)
         self._dump = dumper or dump_session
         self._load = loader or load_session
         self._register_discussion = register_discussion
         self._register_signed = register_signed
+        self._register_handoff = register_handoff
 
     @staticmethod
     def iter_legacy_projects(conn):
@@ -1115,6 +1116,8 @@ class DiscussionRepository(SQLiteStore):
                 row = conn.execute("SELECT record FROM engineering_handoff_submissions WHERE submission_id=?",
                                    (submission_id,)).fetchone()
                 return json.loads(row["record"])
+            if self._register_handoff and record["status"] == "SUCCEEDED":
+                self._register_handoff(conn, record, request_id)
             self._engineering_event(conn, session_id, "engineering_submission_finished",
                                     {key: value for key, value in record.items() if key != "attempts"},
                                     record["status"].lower(), request_id)

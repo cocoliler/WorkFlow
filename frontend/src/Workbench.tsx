@@ -154,13 +154,18 @@ function discussionRoundStarts(messages: Message[]) {
   return [...starts.entries()];
 }
 
-export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
+export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, preferredDraft, stage }: {
   openDemo: () => void;
   openDiscussion: () => void;
+  openPlanning: (draftId: string) => void;
+  preferredDraft: string | null;
   stage: WorkspaceStage;
 }) {
   const { projectId, project, setProjectId, ensureProject } = useProject();
   const [projectName, setProjectName] = useState('');
+  const [pendingPlanningReference, setPendingPlanningReference] = useState<{
+    sid: string; draftId: string; requirementId?: string;
+  } | null>(null);
   const [creating, setCreating] = useState(false);
   const creatingDiscussion = useRef(false);
   const { theme, changeTheme } = useTheme();
@@ -470,6 +475,12 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
     setSpecVisibility(false);
     requestAnimationFrame(() => document.getElementById('live-spec-title')?.focus({ preventScroll: true }));
   }
+
+  useEffect(() => {
+    if (!pendingPlanningReference || session?.id !== pendingPlanningReference.sid) return;
+    showReference(pendingPlanningReference.requirementId ?? null, pendingPlanningReference.draftId);
+    setPendingPlanningReference(null);
+  }, [pendingPlanningReference, session?.id]);
 
   function showReference(value: string | null, draftId?: string, view?: SpecReference['view']) {
     setShowWorking(false);
@@ -1080,7 +1091,14 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
   const projectTitle = id ? sessionTitle(projectIdea ?? (session ? '项目讨论' : '正在打开会话'), draftName) : '新建协作';
 
   return <IssueLinkContext.Provider value={setSelectedIssue}>
-    <WorkspaceContent stage={stage} specCollapsed={specCollapsed}>
+    <WorkspaceContent stage={stage} specCollapsed={specCollapsed} preferredDraft={preferredDraft}
+      openSpec={(sid, draftId, requirementId) => {
+        openDiscussion();
+        if (sid !== id) {
+          selectSession(sid);
+          setPendingPlanningReference({ sid, draftId, requirementId });
+        } else showReference(requirementId ?? null, draftId);
+      }}>
       <ProjectSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy || creating}
         draftName={draftName}
         settings={<ComposerMenu label="设置" className="sidebar-settings-button"
@@ -1185,7 +1203,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
                 onClick={() => jumpToRound(message.seq)} />;
             })}
           </nav>}
-          <div ref={thread} id="discussion-thread" className="thread" role="region" aria-label="讨论消息" tabIndex={-1}
+          <div ref={thread} id="discussion-thread" data-session-id={id} className="thread" role="region" aria-label="讨论消息" tabIndex={-1}
             onScroll={(event) => {
               const list = event.currentTarget;
               shouldScroll.current = isAtThreadBottom(list);
@@ -1331,7 +1349,8 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
                 text: answer, reply_to_seq: clarificationSeq, substantive: true, input_version: session.input_version,
                 ...(session.superseded_answer_seqs && clarificationSeq ? { clarification_answers: answers } : {}),
               })} />}
-            {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)} />}
+            {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)}
+              plan={artifact.signed ? () => openPlanning(artifact.draft.draft_id) : undefined} />}
             {session && activeDraft && <ExecutionFeedback key={session.id} session={session} busy={busy}
               onLinked={() => setImpactRefresh(value => value + 1)} openDraft={id => showReference(null, id)} />}
             {session && impactDraft && (impactDraft === 'candidate' ? activeDraft?.draft_id : activeWork?.working_draft) && <SpecGapCard

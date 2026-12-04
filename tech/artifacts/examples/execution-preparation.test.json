@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.0",
+  "project_id": "9a0f6751-5e07-4b60-9ca8-9dda03f55b57",
+  "spec_revision_id": "1d6ad3d9-01d9-4ae6-a42b-5f2bbf1532de",
+  "spec_revision": 1,
+  "spec_hash": "cbd166129699f8734adb2476cec1d521e010dd0d52be5bf9e601e0d856f00081",
+  "plan_revision_id": "4e5e22c1-6085-4245-8e91-c2dbbe09d91b",
+  "plan_revision": 2,
+  "plan_hash": "9dea823dd1c871eaf3f42a79ce8aea0d5c67b8ed1907b716db5448ba13dda3a3",
+  "signoff": {
+    "session_id": "ba39b98e-461f-4fde-9a4c-ff74c819fc5a",
+    "project_id": "9a0f6751-5e07-4b60-9ca8-9dda03f55b57",
+    "draft_id": "sample-v1",
+    "draft_version": 1,
+    "review_id": "sample-review",
+    "review_verdict": "pass",
+    "input_version": 1,
+    "content_hash": "cbd166129699f8734adb2476cec1d521e010dd0d52be5bf9e601e0d856f00081",
+    "confirmed_at": "2026-12-04T02:35:41.458419Z",
+    "open_findings": []
+  },
+  "requirement_sources": {
+    "R1": [
+      1
+    ],
+    "R2": [
+      1
+    ]
+  },
+  "tasks": [
+    {
+      "acceptance_criteria": [
+        "同一学生第二次提交时返回已选课"
+      ],
+      "assigned_role": "backend",
+      "assumptions": [],
+      "category": "development",
+      "deliverables": [
+        {
+          "id": "enrollment",
+          "text": "选课服务和防重复提交测试"
+        }
+      ],
+      "dependencies": [],
+      "description": "实现学生选课写入，重复提交保留原记录。",
+      "estimated_effort": null,
+      "inputs": [
+        {
+          "kind": "spec",
+          "requirement_id": "R1"
+        }
+      ],
+      "name": "选课审阅回归任务",
+      "priority": "high",
+      "rationale": "先确保选课记录一致",
+      "source_requirement_ids": [
+        "R1"
+      ],
+      "stage": "implementation",
+      "task_id": "COURSE-1"
+    },
+    {
+      "acceptance_criteria": [
+        "退课后可用席位增加一"
+      ],
+      "assigned_role": "backend",
+      "assumptions": [],
+      "category": "development",
+      "deliverables": [
+        {
+          "id": "withdrawal",
+          "text": "退课服务和席位释放测试"
+        }
+      ],
+      "dependencies": [
+        "COURSE-1"
+      ],
+      "description": "校验已选状态，删除或注销记录并释放席位。",
+      "estimated_effort": null,
+      "inputs": [
+        {
+          "kind": "spec",
+          "requirement_id": "R2"
+        },
+        {
+          "deliverable_id": "enrollment",
+          "kind": "task",
+          "task_id": "COURSE-1"
+        }
+      ],
+      "name": "退课并释放课程席位",
+      "priority": "high",
+      "rationale": "先复用已选课程记录",
+      "source_requirement_ids": [
+        "R2"
+      ],
+      "stage": "implementation",
+      "task_id": "COURSE-2"
+    }
+  ],
+  "derivation": {
+    "input_hash": "a3c5ddf631295f1fbe6497b55354e9340de3f9aca2e830c55491741722c0ea0f",
+    "edges": [
+      {
+        "source": "COURSE-1",
+        "target": "COURSE-2"
+      }
+    ],
+    "execution_stages": [
+      {
+        "stage_id": "implementation",
+        "task_ids": [
+          "COURSE-1",
+          "COURSE-2"
+        ]
+      }
+    ],
+    "parallel_batches": [
+      [
+        "COURSE-1"
+      ],
+      [
+        "COURSE-2"
+      ]
+    ],
+    "ordered_task_ids": [
+      "COURSE-1",
+      "COURSE-2"
+    ],
+    "validation_report": {
+      "valid": true,
+      "errors": [],
+      "warnings": [],
+      "coverage": {
+        "covered_ids": [
+          "R1",
+          "R2"
+        ],
+        "uncovered_ids": []
+      },
+      "rules_version": "1.0",
+      "input_hash": "a3c5ddf631295f1fbe6497b55354e9340de3f9aca2e830c55491741722c0ea0f"
+    }
+  },
+  "origin_mode": "TEST",
+  "execution_binding": null,
+  "status": "PREVIEW_ONLY",
+  "stale": false,
+  "superseded": false
+}

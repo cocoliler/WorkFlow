@@ -1,0 +1,35 @@
+.planning-views { display: flex; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--border); }
+.flowstudio-shell .planning-views button[aria-pressed=true],
+.workflow-review .workflow-tasks button[aria-pressed=true] { background: var(--accent-surface); color: var(--ink); }
+.workflow-review { width: min(100%, 1120px); }
+.workflow-review .graph { position: relative; height: min(60dvh, 620px); min-height: 370px; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--room-paper); }
+.workflow-review.is-expanded { width: 100%; padding: 8px 12px; }
+.workflow-review.is-expanded .graph { height: calc(100dvh - 170px); }
+.workflow-review .flow { position: absolute; inset: 0; }
+.workflow-review .canvas-toolbar { position: absolute; z-index: 5; inset: 12px auto auto 12px; display: grid; gap: 3px;
+  background: var(--room-paper); padding: 5px; border: 1px solid var(--border); border-radius: 8px; }
+.workflow-review .canvas-toolbar button { inline-size: 34px; block-size: 34px; padding: 0; }
+.workflow-review .canvas-toolbar [aria-pressed=true] { color: var(--accent); }
+.workflow-review .placement-tip, .workflow-review .canvas-empty { position: absolute; z-index: 4; inset-block-start: 12px; inset-inline-end: 12px; }
+.workflow-review .placing .react-flow__pane { cursor: crosshair; }
+.workflow-review :is(.task-card,.note-card) { display: grid; align-content: center; gap: 6px; width: 100%; height: 100%;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--room-popover); overflow-wrap: anywhere; }
+.workflow-review .task-card strong { line-height: 1.4; max-height: 2.8em; overflow: hidden; }
+.workflow-review .node-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.workflow-review .task-card[data-tone] { border-inline-start: 3px solid color-mix(in srgb, var(--accent) 65%, var(--border)); }
+.workflow-review .task-card:is([data-tone='1'],[data-tone='3']) { border-inline-start-color: color-mix(in srgb, var(--success) 60%, var(--border)); }
+.workflow-review .react-flow__node.selected > :is(.task-card,.note-card) { outline: 2px solid var(--accent); outline-offset: -1px; }
+.workflow-review .note-card { grid-template-rows: auto 1fr; padding: 7px; }
+.workflow-review .note-heading { display: flex; justify-content: space-between; cursor: grab; }
+.workflow-review .note-input { min-height: 0; resize: none; }
+.workflow-review .workflow-validation { margin: 12px 0; }
+.workflow-review .workflow-tasks { display: grid; gap: 4px; margin-block: 12px; padding: 0; list-style: none; }
+.workflow-review .workflow-tasks button { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px;
+  inline-size: 100%; justify-content: space-between; text-align: left; background: var(--room-paper); border-color: var(--border); }
+.workflow-review .workflow-tasks span { color: var(--muted); font-size: 12px; }
+.workspace-inspector .workflow-details { overflow-wrap: anywhere; }
+.workspace-inspector .live-form fieldset { display: grid; gap: 6px; border: 1px solid var(--border); }
+.workspace-inspector .live-form fieldset label { display: flex; align-items: center; gap: 6px; }
+.planning-workspace pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 650px) { .workflow-review { padding: 12px; } .workflow-review .react-flow__minimap { display: none; } }

@@ -44,9 +44,10 @@ export const ProgressEvents = memo(function ProgressEvents({ event, author, high
   </details>;
 });
 
-export function ArtifactCard({ event, open }: {
+export function ArtifactCard({ event, open, plan }: {
   event: Extract<DiscussionEvent, { type: 'Artifact' }>;
   open: () => void;
+  plan?: () => void;
 }) {
   const { draft, signed } = event;
   return <section className="workbench-artifact" aria-label="规格成果">
@@ -56,6 +57,7 @@ export function ArtifactCard({ event, open }: {
       <strong>{draft.content.product_name || '共识规格'}</strong></div>
     <div className="action-row">
       <button type="button" onClick={open}>查看规格</button>
+      {plan && <button type="button" onClick={plan}>进入规划</button>}
     </div>
   </section>;
 }

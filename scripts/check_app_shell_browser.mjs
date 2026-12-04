@@ -183,6 +183,10 @@ try {
   await check("[...document.querySelectorAll('#live-spec-panel button')].some(b=>/^(?:直接)?签收 v/.test(b.textContent.trim())&&!b.disabled)", 'Sign-off command');
   await evaluate("[...document.querySelectorAll('#live-spec-panel button')].find(b=>/^(?:直接)?签收 v/.test(b.textContent.trim())).click()");
   await check(getState + ".then(s=>s.status==='completed')", 'Sign-off persists');
+  await textButton('进入规划', '.workbench-artifact');
+  await check("document.querySelector('.live-workspace').dataset.workspace==='planning'", 'Signed artifact opens planning');
+  await check("document.querySelector('.planning-workspace select')?.selectedOptions[0]?.textContent.includes('会议室预约')", 'Signed specification selected in the same project');
+  await textButton('讨论', '.workspace-header');
   await click('button[aria-label="新建协作"]');
   const second = await create('名称：总部访客登记。用户：前台。目标：登记当天到访。约束：仅保存必要字段。');
   if (second.id === initial.id || second.project_id !== initial.project_id) throw Error('New discussion did not stay in the project');

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './apiClient';
 import { useProject } from './ProjectContext';
+import { WorkflowReview, type OpenSpec, type Origin } from './planning/WorkflowReview';
 
 type Mode = 'REAL' | 'TEST';
-type Spec = { id: string; revision: number; content: { product_name: string } };
+import { listSpecs, type Spec } from './planning/plan';
 type Assumption = { id: string; text: string; impact: 'low' | 'critical' };
 type Task = {
   task_id: string; name: string; description: string; assigned_role: string; priority: string;
@@ -29,13 +30,30 @@ const labels: Record<string, string> = {
 const modeLabels = { REAL: '真实模型', TEST: '固定样例' };
 const active = (run: Run) => run.status === 'QUEUED' || run.status === 'RUNNING';
 
-export function PlanningWorkspace() {
+type ShellProps = { inspector: HTMLDivElement | null; showInspector: () => void; openSpec: OpenSpec; preferredDraft: string | null };
+export function PlanningWorkspace(props: ShellProps) {
   const { projectId } = useProject();
   if (!projectId) return <div className="stage-empty"><p>先在讨论中创建项目并交接签收规格。</p></div>;
-  return <ProjectPlanning key={projectId} projectId={projectId} />;
+  return <PlanningViews key={projectId} projectId={projectId} {...props} />;
 }
-
-function ProjectPlanning({ projectId }: { projectId: string }) {
+function PlanningViews({ projectId, inspector, showInspector, openSpec, preferredDraft }: ShellProps & { projectId: string }) {
+  const [view, setView] = useState<'activity' | 'canvas' | 'tasks'>('activity');
+  const [origin, setOrigin] = useState<Origin | null>(null);
+  const [useLatestSpec, setUseLatestSpec] = useState(false);
+  const views = { activity: '规划活动', canvas: '工作流画布', tasks: '任务列表' } as const;
+  return <>
+    <nav className="planning-views" aria-label="规划视图">{(Object.keys(views) as (keyof typeof views)[]).map(key =>
+      <button key={key} aria-pressed={view === key} onClick={() => { if (view === "activity") setOrigin(null); setView(key); }}>{views[key]}</button>)}</nav>
+    {view === 'activity' ? <ProjectPlanning projectId={projectId} preferredDraft={useLatestSpec ? null : preferredDraft}
+      onReview={runId => { setOrigin({ run_id: runId }); setView('tasks'); }} /> :
+      <WorkflowReview root={'/projects/' + projectId} projectId={projectId} origin={origin}
+        view={view} inspector={inspector} showInspector={showInspector} openSpec={openSpec}
+        openActivity={() => { setUseLatestSpec(true); setOrigin(null); setView('activity'); }} />}
+  </>;
+}
+function ProjectPlanning({ projectId, preferredDraft, onReview }: {
+  projectId: string; preferredDraft: string | null; onReview: (runId: string) => void;
+}) {
   const root = `/projects/${encodeURIComponent(projectId)}`;
   const [specs, setSpecs] = useState<Spec[]>([]);
   const [options, setOptions] = useState<Options | null>(null);
@@ -45,8 +63,7 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
   const [mode, setMode] = useState<Mode>('REAL');
   const [fixture, setFixture] = useState('');
   const [selected, selectRun] = useState('');
-  const [agreed, setAgreed] = useState<string[]>([]);
-  const [applying, setApplying] = useState(false);
+  const [constraints, setConstraints] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -54,9 +71,7 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
   const selectedRun = runs.find(run => run.id === selected);
   const selectedSpec = specs.find(spec => spec.id === selectedRun?.spec_revision_id);
   const proposal = selectedRun?.result?.proposal;
-  const assumptions = new Map(proposal?.tasks.flatMap(task => task.assumptions.map(item => [item.id, item] as const)));
   const applied = selectedRun && plans[selectedRun.mode].find(plan => plan.run_id === selectedRun.id);
-  const head = selectedRun ? plans[selectedRun.mode][0]?.revision ?? 0 : 0;
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const next = await api<Run[]>(root + '/planning-runs', undefined, undefined, signal);
@@ -66,7 +81,7 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
   const load = useCallback(async (signal?: AbortSignal) => {
     const [settings, revisions, real, test] = await Promise.all([
       api<Options>(root + '/planning-options', undefined, undefined, signal),
-      api<Spec[]>(root + '/spec-revisions?limit=100', undefined, undefined, signal),
+      listSpecs(root, signal),
       api<Plan[]>(root + '/planning-plans?mode=REAL', undefined, undefined, signal),
       api<Plan[]>(root + '/planning-plans?mode=TEST', undefined, undefined, signal),
       refresh(signal),
@@ -74,9 +89,9 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
     if (signal?.aborted) return;
     setOptions(settings);
     setSpecs(revisions);
-    selectSpec(current => current || revisions.at(-1)?.id || '');
+    selectSpec(current => current || revisions.find(item => item.draft_id === preferredDraft)?.id || revisions.at(-1)?.id || '');
     setPlans({ REAL: real, TEST: test });
-  }, [root, refresh]);
+  }, [root, refresh, preferredDraft]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -115,9 +130,7 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
 
   function openRun(id: string) {
     selectRun(id);
-    setAgreed([]);
     setNotice('');
-    setApplying(false);
   }
 
   return <div className="planning-workspace">
@@ -126,7 +139,7 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
     {!!specs.length ? <form className="live-form" onSubmit={event => {
       event.preventDefault();
       if (!specId || busy) return;
-      void command<Run>('/planning-runs', { spec_revision_id: specId, mode, ...(mode === 'TEST' ? { fixture_id: fixture } : {}) },
+      void command<Run>('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : {}) },
         run => openRun(run.id));
     }}>
       <label>签收规格<select value={specId} onChange={event => selectSpec(event.target.value)}>
@@ -139,7 +152,9 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
       {mode === 'TEST' && <label>固定样例<select value={fixture} onChange={event => setFixture(event.target.value)} required>
         <option value="">选择样例</option>{options?.fixtures.map(item => <option key={item}>{item}</option>)}
       </select></label>}
-      <p>规格需先在讨论中完成正式交接。</p>
+      <label>补充规划要求<textarea rows={2} maxLength={2000} value={constraints}
+        onChange={event => setConstraints(event.target.value)} /></label>
+      <p>规格需先在讨论中完成正式交接。每行输入一项补充要求。</p>
       <button type="submit" className="primary" disabled={busy || !options || (mode === 'REAL' ? !options.real_configured : !fixture)}>发起规划</button>
     </form> : <p>暂无计划。请在讨论中签收并交接规格。</p>}
     {!!runs.length && <section aria-label="规划历史"><h2>规划历史</h2><ul className="planning-history">
@@ -163,29 +178,14 @@ function ProjectPlanning({ projectId }: { projectId: string }) {
       {['FAILED', 'CANCELED'].includes(selectedRun.status) && <button disabled={busy}
         onClick={() => void command<Run>('/planning-runs/' + selectedRun.id + '/retry', {}, run => openRun(run.id))}>重试规划</button>}
       {!!proposal?.blocking_questions.length && <ul>{proposal.blocking_questions.map(question => <li key={question}>{question}</li>)}</ul>}
-      {proposal?.tasks.map(task => <details className="planning-task" key={task.task_id}>
-        <summary>{task.task_id} · {task.name}</summary>
-        <p>{task.description}</p><p>{task.assigned_role} · {task.priority}</p>
-        <p>需求 {task.source_requirement_ids.join('、') || '无'} · 前置任务 {task.dependencies.join('、') || '无'}</p>
-        <h3>预期产物</h3><ul>{task.deliverables.map(item => <li key={item.id}>{item.text}</li>)}</ul>
-        <h3>验收条件</h3><ul>{task.acceptance_criteria.map((item, index) => <li key={index}>{item}</li>)}</ul>
-        {task.assumptions.map(item => <p key={item.id}>假设 · {item.text}</p>)}
-      </details>)}
+      {proposal && <>
+        <p>{proposal.tasks.length} 个候选任务</p>
+        <details><summary>候选 JSON、校验诊断与用量</summary>
+          <pre>{JSON.stringify(selectedRun.result, null, 2)}</pre>
+        </details>
+        <button type="button" onClick={() => onReview(selectedRun.id)}>打开候选并审核</button>
+      </>}
       {applied && <p>已冻结计划 v{applied.revision}</p>}
-      {selectedRun.status === 'SUCCEEDED' && !applied && <div className="planning-review">
-        {Array.from(assumptions.values()).map(item => <label key={item.id}><input type="checkbox"
-          checked={agreed.includes(item.id)} onChange={event => {
-            const checked = event.target.checked;
-            setAgreed(current => checked ? [...current, item.id] : current.filter(id => id !== item.id));
-          }} />确认假设 · {item.text}</label>)}
-        {!applying ? <button disabled={busy || agreed.length !== assumptions.size} onClick={() => setApplying(true)}>审核并应用</button> :
-          <div className="action-row"><button type="button" className="primary" disabled={busy || agreed.length !== assumptions.size}
-            onClick={() => void command<Plan>('/planning-runs/' + selectedRun.id + '/apply',
-              { expected_revision: head, confirmed_assumption_ids: [...agreed].sort() },
-              plan => { setNotice(`已冻结${modeLabels[selectedRun.mode]}计划 v${plan.revision}`); setApplying(false); }, true)}>
-            确认冻结 v{head + 1}
-          </button><button type="button" onClick={() => setApplying(false)}>返回审核</button></div>}
-      </div>}
     </section>}
   </div>;
 }

@@ -24,8 +24,8 @@ export function DiscussionSpecInspector(props: ComponentProps<typeof DiscussionS
 }
 
 type CloseProps = { onClose: () => void };
-export function PlanningTaskInspector(props: CloseProps) {
-  return <InspectorPanel title="规划任务" {...props}><p>选择任务后可查看详情。</p></InspectorPanel>;
+export function PlanningTaskInspector({ onClose, children }: CloseProps & { children?: ReactNode }) {
+  return <InspectorPanel title="规划任务" onClose={onClose}>{children ?? <p>选择任务后可查看详情。</p>}</InspectorPanel>;
 }
 export function ExecutionInspector(props: CloseProps) {
   return <InspectorPanel title="执行详情" {...props}><p>选择运行后可查看详情。</p></InspectorPanel>;

@@ -37,3 +37,15 @@ A = muti-agent-discussion，B = SE-lib，C = wf-observability。路径均相对�
 ## S3.1 SE-lib 精确映射
 
 SE-lib 的固定 SHA、逐文件迁移路径和回归边界见 [SE-lib 逐文件矩阵](SE_LIB_MIGRATION_MATRIX.md)。本阶段已迁入规格模型及其两个依赖，其他规划代码按表中计划接入。
+
+
+## S3.3 实际落点
+
+| 源路径 | 目标与处理 | 回归 |
+| --- | --- | --- |
+| SE-lib `backend/flowstudio_pm/*`、`backend/app/application/planning.py`、`queue.py` | 延用 S3.2 `backend/planning/pm` 与 `service.py`，扩展补充规划约束。遵循原 Provider、预算、结构与队列边界 | PM 核心、无效输出、超时、取消、重启 |
+| SE-lib `backend/flowstudio_orchestration/{engine,graph,rules,issues}.py` | 直接沿用主工程中已迁入的确定性核心。人工修改的覆盖门禁由应用服务补充 | 迁入 53 个上游断言，覆盖排序、批次和校验 |
+| SE-lib `backend/app/application/plan_service.py`、`app/persistence`、`app/api/{orchestrations,plans}.py` | 适配版本、原子落库、并发校验思路至 `backend/planning/{review,review_api,repository}.py` 和 `schema_v2.sql`。目标库沿用 S2 表所有权 | 旧库升级、草稿 CAS、不可变计划、影响分析 |
+| SE-lib `frontend/src/{canvas.tsx,canvas-tools.ts,layout.ts,plan.ts}` | 适配至 `frontend/src/planning`，复用 XYFlow、布局层级、节点交互及导出。沿用主应用 InspectorPanel 与主题 | 浏览器与构建验证 |
+| SE-lib `frontend/src/{forms.tsx,storage.ts,workspace-panels.tsx,api/}` | 复用交互概念和契约字段。项目、API、时序和存储沿用主工程，画布视图以服务端记录为准 | 同项目来源、刷新和跨项目隔离 |
+| wf-observability `prototype/wf_observe/execution/sources.py`、`engineering_agent/contracts.py`、`contracts/`、`docs/main-control/` | 本阶段完成源解析与授权边界映射。执行适配接线留给 S4 | 输出通过 JSON Schema 检查，TEST 为 PREVIEW_ONLY |

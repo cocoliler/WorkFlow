@@ -28,6 +28,12 @@ class PlanningRepository:
                 if stmt.strip():
                     conn.execute(stmt)
             conn.execute("INSERT OR IGNORE INTO planning_schema_versions VALUES (1, ?)", (timestamp(),))
+            if not conn.execute("SELECT 1 FROM planning_schema_versions WHERE version=2").fetchone():
+                migration = Path(__file__).with_name("schema_v2.sql").read_text(encoding="utf-8")
+                for stmt in migration.split(";"):
+                    if stmt.strip():
+                        conn.execute(stmt)
+                conn.execute("INSERT INTO planning_schema_versions VALUES (2, ?)", (timestamp(),))
 
     @staticmethod
     def _row(conn, pid, rid):
@@ -58,8 +64,11 @@ class PlanningRepository:
     def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, retry_of=None):
         payload = {"project_id": project_id, "spec_revision_id": spec["id"], "spec_hash": spec["content_hash"],
                    "mode": mode, "fixture_id": fixture_id, "config_json": config.to_json(), "retry_of": retry_of}
-        digest = sha256_hex({**{name: value for name, value in payload.items() if name != "config_json"},
-                             "granularity": config.granularity.value})
+        intent = {**{name: value for name, value in payload.items() if name != "config_json"},
+                  "granularity": config.granularity.value}
+        if config.planning_constraints:
+            intent["constraints"] = config.planning_constraints
+        digest = sha256_hex(intent)
         with self.store._write() as conn:
             previous = conn.execute(
                 "SELECT * FROM planning_jobs WHERE project_id=? AND command_key=?", (project_id, key)).fetchone()
@@ -81,6 +90,20 @@ class PlanningRepository:
                          {"run_id": job["id"], "spec_revision_id": spec["id"], "mode": mode, "retry_of": retry_of}, request_id)
             return self._view(self._row(conn, project_id, job["id"]))
 
+    @staticmethod
+    def flag_stale(conn, signed, request_id):
+        previous = conn.execute("SELECT id FROM project_spec_revisions WHERE project_id=? AND revision=?",
+                                (signed["project_id"], signed["revision"] - 1)).fetchone()
+        if not previous:
+            return
+        rows = conn.execute("""SELECT f.id FROM planning_frozen_revisions f JOIN plan_revision_refs p ON p.id=f.id
+                              WHERE f.project_id=? AND p.spec_revision_id=?""",
+                            (signed["project_id"], previous["id"]))
+        for row in rows:
+            append_event(conn, signed["project_id"], "planning", "planning.stale",
+                         {"plan_revision_id": row["id"], "previous_spec_revision_id": previous["id"],
+                          "spec_revision_id": signed["id"]}, request_id)
+
     def ready(self):
         with self.store.connect() as conn:
             return [(row["project_id"], row["id"]) for row in conn.execute(
@@ -93,7 +116,7 @@ class PlanningRepository:
             if row["status"] != "QUEUED":
                 return None
             conn.execute("UPDATE planning_jobs SET status='RUNNING',started_at=? WHERE id=?", (timestamp(), rid))
-            append_event(conn, pid, "planning", "planning.started", {"run_id": rid}, row["request_id"])
+            append_event(conn, pid, "planning", "planning.started", {"run_id": rid, "spec_revision_id": row["spec_revision_id"]}, row["request_id"])
             return self._view(self._row(conn, pid, rid))
 
     @staticmethod
@@ -102,7 +125,7 @@ class PlanningRepository:
         elapsed = _elapsed_ms(row["started_at"], now)
         conn.execute("UPDATE planning_jobs SET status=?,finished_at=?,result_json=? WHERE id=?",
                      (status, now, json.dumps({**result, "elapsed_ms": elapsed}, ensure_ascii=False), row["id"]))
-        summary = {"run_id": row["id"], "status": status, "elapsed_ms": elapsed,
+        summary = {"run_id": row["id"], "spec_revision_id": row["spec_revision_id"], "status": status, "elapsed_ms": elapsed,
                    "attempt_count": len(result.get("attempts", [])), "error_code": (result.get("error") or {}).get("code"),
                    "attempts": [{name: item[name] for name in ("index", "elapsed_ms", "finish_reason", "error_code")}
                                 for item in result.get("attempts", [])]}
@@ -136,16 +159,51 @@ class PlanningRepository:
                 "SELECT plan_json FROM planning_frozen_revisions WHERE project_id=? AND mode=? ORDER BY revision DESC LIMIT ?",
                 (pid, mode, limit))]
 
-    def freeze(self, pid, rid, expected, assumptions, derivation, request_id):
-        command_hash = sha256_hex({"expected_revision": expected, "confirmed_assumption_ids": assumptions})
+    def get_plan(self, pid, plan_id):
+        with self.store.connect() as conn:
+            row = conn.execute("SELECT plan_json FROM planning_frozen_revisions WHERE project_id=? AND id=?",
+                               (pid, plan_id)).fetchone()
+            if row is None:
+                raise ApiError("NOT_FOUND", "找不到项目冻结计划")
+            return json.loads(row["plan_json"])
+
+    @staticmethod
+    def version_state(conn, plan):
+        pid = plan["project_id"]
+        latest = conn.execute("SELECT id FROM project_spec_revisions WHERE project_id=? ORDER BY revision DESC LIMIT 1",
+                              (pid,)).fetchone()
+        head = conn.execute("SELECT MAX(revision) FROM planning_frozen_revisions WHERE project_id=? AND mode=?",
+                            (pid, plan["mode"])).fetchone()[0]
+        return {"stale": latest is None or latest["id"] != plan["spec_revision_id"],
+                "superseded": head != plan["revision"]}
+
+    def freeze(self, pid, rid, expected, assumptions, derivation, request_id, *, draft=None, expected_draft=None):
+        payload = {"expected_revision": expected, "confirmed_assumption_ids": assumptions}
+        if draft:
+            payload["expected_draft_revision"] = expected_draft
+        command_hash = sha256_hex(payload)
         with self.store._write() as conn:
             row = self._row(conn, pid, rid)
-            existing = conn.execute("SELECT * FROM planning_frozen_revisions WHERE run_id=?", (rid,)).fetchone()
+            if draft:
+                existing = conn.execute("SELECT * FROM planning_frozen_revisions WHERE project_id=? AND draft_id=?",
+                                        (pid, draft["id"])).fetchone()
+            else:
+                existing = conn.execute("SELECT * FROM planning_frozen_revisions WHERE run_id=? AND draft_id IS NULL",
+                                        (rid,)).fetchone()
             if existing:
                 if existing["apply_hash"] != command_hash:
                     raise ApiError("IDEMPOTENCY_CONFLICT", "此候选已使用不同的审核参数应用")
                 return json.loads(existing["plan_json"])
-            if row["status"] != "SUCCEEDED":
+            latest = conn.execute("SELECT id FROM project_spec_revisions WHERE project_id=? ORDER BY revision DESC LIMIT 1",
+                                  (pid,)).fetchone()
+            if latest is None or latest["id"] != row["spec_revision_id"]:
+                raise ApiError("REVISION_CONFLICT", "输入规格已过期，请使用最新签收版本重新规划")
+            if draft:
+                saved = conn.execute("SELECT revision FROM planning_drafts WHERE project_id=? AND id=?",
+                                     (pid, draft["id"])).fetchone()
+                if not saved or saved["revision"] != expected_draft or draft["revision"] != expected_draft:
+                    raise ApiError("REVISION_CONFLICT", "草稿版本已改变，请重新审核")
+            elif row["status"] != "SUCCEEDED":
                 raise ApiError("RESULT_NOT_READY", "仅已通过校验的候选可应用", status=409)
             head = conn.execute("SELECT COALESCE(MAX(revision),0) FROM planning_frozen_revisions WHERE project_id=? AND mode=?",
                                 (pid, row["mode"])).fetchone()[0]
@@ -154,14 +212,24 @@ class PlanningRepository:
                                detail={"current_revision": head})
             plan = {"id": new_id(), "project_id": pid, "run_id": rid, "mode": row["mode"], "revision": head + 1,
                     "spec_revision_id": row["spec_revision_id"], "spec_hash": row["spec_hash"],
-                    "proposal": json.loads(row["result_json"])["proposal"], "derivation": derivation,
+                    "proposal": draft["proposal"] if draft else json.loads(row["result_json"])["proposal"], "derivation": derivation,
                     "confirmed_assumption_ids": assumptions, "created_at": timestamp()}
             plan["plan_hash"] = sha256_hex({name: plan[name] for name in (
                 "spec_revision_id", "spec_hash", "proposal", "derivation", "confirmed_assumption_ids", "mode")})
             self.plan_refs.register_in(conn, {name: plan[name] for name in (
                 "id", "project_id", "spec_revision_id", "plan_hash")}, request_id)
-            conn.execute("INSERT INTO planning_frozen_revisions VALUES (?,?,?,?,?,?,?)",
-                         (plan["id"], pid, rid, row["mode"], head + 1, command_hash, json.dumps(plan, ensure_ascii=False)))
+            if draft:
+                plan.update(draft_id=draft["id"], draft_revision=expected_draft, parent_plan_id=draft["parent_plan_id"])
+            conn.execute("INSERT INTO planning_frozen_revisions VALUES (?,?,?,?,?,?,?,?)",
+                         (plan["id"], pid, rid, row["mode"], head + 1, command_hash,
+                          json.dumps(plan, ensure_ascii=False), draft["id"] if draft else None))
+            if draft:
+                conn.execute("""INSERT INTO planning_layouts(project_id,subject_id,revision,layout_json)
+                    SELECT project_id,?,1,layout_json FROM planning_layouts WHERE project_id=? AND subject_id=?""",
+                             (plan["id"], pid, draft["id"]))
+            append_event(conn, pid, "planning", "planning.frozen",
+                         {"run_id": rid, "plan_revision_id": plan["id"], "spec_revision_id": plan["spec_revision_id"],
+                          "draft_id": plan.get("draft_id"), "input_hash": derivation["input_hash"]}, request_id)
             append_event(conn, pid, "planning", "planning.applied",
                          {"run_id": rid, "plan_revision_id": plan["id"], "revision": head + 1, "mode": row["mode"]}, request_id)
             return plan

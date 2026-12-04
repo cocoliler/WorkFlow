@@ -31,3 +31,16 @@ A 的消息 seq、SSE 变更、observation_events sequence 含义不同，保留
 ## S3.1 实施确认
 
 S2 签收版本继续保存原始正文。S3.1 复用 SE-lib DesignSpecContent 并验证规范化哈希不变，使用现有冻结工程包与成功回执提供规划只读输入。Python 接口为 `app.state.spec_handoff.read(project_id, revision_id)`，HTTP 只读接口和诊断见 [S3.1 报告](S3_1_REPORT.md)。
+
+
+## S3.3 审核、冻结与 S4 准备契约
+
+路径以 `/api/v1/projects/{project_id}` 开头。所有业务读写限定项目和版本。标准错误信封可携带当前审阅版本或布局版本。
+
+- `POST /planning-drafts` 接受 `run_id` 或 `parent_plan_id`。同源重试返回同一草稿。编辑通过 `POST /planning-drafts/{draft_id}/tasks`，使用 `expected_revision` 与完整 `TaskProposal` 重算并持久化编排。图不合法时保留编辑结果和诊断供修正。
+- `POST /planning-drafts/{draft_id}/freeze` 使用 `expected_draft_revision`、`expected_revision`（同模式冻结头）与全量低影响假设确认。规格须仍是项目最新签收版本，原工程交接门禁、需求覆盖和图校验全部通过后生成新冻结版本。旧 `planning-runs/{run_id}/apply` 保留 S3.2 兼容性。
+- `GET /planning-plans/{plan_id}/impact` 把需求变更和下游依赖传播映射到旧计划。规格全局字段变化将任务保守判为可能受影响；新签收规格立即使旧计划过期。
+- `GET/POST /planning-layouts/{subject_id}` 以独立 CAS 保存视图。冻结版本视图仍可调整。导出 PNG 由浏览器生成。
+- `GET/POST /planning-plans/{plan_id}/execution-preparation` 预览或登记准备事件。校验规格签收与冻结摘要；同计划、同准备状态重复登记返回同一结果并去重。历史、过期、TEST 计划仅返回 `PREVIEW_ONLY`。当前 REAL 版本返回 `AWAITING_EXECUTION_MODULE`。契约含签收凭证、需求来源、任务角色、目标、依赖、输入、验收、产物和编排结果。
+
+[S4 字段映射与执行边界](EXECUTION_PREPARATION.md) · [JSON Schema](../../tech/artifacts/schema/execution-preparation.schema.json) · [TEST 样例](../../tech/artifacts/examples/execution-preparation.test.json)。
