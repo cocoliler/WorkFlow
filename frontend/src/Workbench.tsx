@@ -161,7 +161,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
   preferredDraft: string | null;
   stage: WorkspaceStage;
 }) {
-  const { projectId, project, setProjectId, ensureProject } = useProject();
+  const { projectId, project, setProjectId, projectUnavailable, forgetProject, ensureProject } = useProject();
   const [projectName, setProjectName] = useState('');
   const [pendingPlanningReference, setPendingPlanningReference] = useState<{
     sid: string; draftId: string; requirementId?: string;
@@ -207,6 +207,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState('');
+  const [discussionUnavailable, setDiscussionUnavailable] = useState(false);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [answerToEdit, setAnswerToEdit] = useState<number | null>(null);
   const [revision, setRevision] = useState<{ draftId: string; version: number; inputVersion: number; reviewSeq?: number; text: string; reopen?: boolean; notes?: RevisionNote[] } | null>(null);
@@ -270,7 +271,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
   }, [roundStarts]);
 
   useEffect(() => {
-    if (!id) return;
+    if (!id || session?.id !== id) return;
     const controller = new AbortController();
     const path = discussionPath(id);
     void Promise.all([
@@ -282,7 +283,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '读取影响报告失败');
     });
     return () => controller.abort();
-  }, [id, session?.state_version, impactRefresh]);
+  }, [id, session?.id, session?.state_version, impactRefresh]);
 
   useEffect(() => {
     if (!id) return;
@@ -291,13 +292,20 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     let cursor = 0;
     let inflight: Promise<void> | null = null;
     let resync = false;
+    let stream: EventSource | null = null;
     function sync() {
       if (controller.signal.aborted) return Promise.resolve();
       if (inflight) { resync = true; return inflight; }
       inflight = (async () => {
+        let snapshotReceived = false;
         try {
           const next = await api<Session>(discussionPath(id!), undefined, undefined, controller.signal);
           if (controller.signal.aborted) return;
+          snapshotReceived = true;
+          if (!stream && typeof EventSource !== 'undefined') {
+            stream = new EventSource(`/api/v1${discussionPath(id!)}/events`);
+            stream.addEventListener('change', syncActivity);
+          }
           setSession((current) => current?.id === next.id && (current.state_version > next.state_version || (
             current.state_version === next.state_version && current.export_url === next.export_url &&
             JSON.stringify(current.participants) === JSON.stringify(next.participants) &&
@@ -314,13 +322,18 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
           setReadError('');
         } catch (cause) {
           if (controller.signal.aborted) return;
-          if (cause instanceof ApiError && cause.status === 404) {
+          if (!snapshotReceived && cause instanceof ApiError && cause.status === 404) {
             saveStorage(storageKey, null);
             setId(null);
             setSession(null);
             setMessages([]);
             setTaskSelection(null);
             setSelectedIssue(null);
+            setPendingPlanningReference(null);
+            setError('');
+            setReadError('');
+            setDiscussionUnavailable(true);
+            return;
           }
           setReadError(describeError(cause));
         }
@@ -332,12 +345,12 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     }
     refresh.current = sync;
     void sync();
-    const stream = typeof EventSource === 'undefined' ? null : new EventSource(`/api/v1${discussionPath(id)}/events`);
+
     function syncActivity() {
       setActivityRevision((value) => value + 1);
       void sync();
     }
-    stream?.addEventListener('change', syncActivity);
+
     let fallbackTicks = 0;
     const timer = window.setInterval(() => {
       if (!stream || stream.readyState !== EventSource.OPEN || ++fallbackTicks >= 6) {
@@ -404,6 +417,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     saveStorage(storageKey, nextId);
     setExpandedRounds(new Set());
     setId(nextId);
+    setDiscussionUnavailable(false);
     setSession(null);
     setMessages([]);
     setTasks([]);
@@ -494,7 +508,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     setSpecVisibility(false);
   }
 
-  async function write<T>(path: string, body: object, onResult: (result: T) => void, ignoreError = () => false) {
+  async function write<T>(path: string, body: object, onResult: (result: T) => void, ignoreError: (cause: unknown) => boolean = () => false) {
     if (writing.current) return;
     const token = Symbol();
     writing.current = token;
@@ -516,7 +530,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
       }
     } catch (cause) {
       if (cause instanceof ApiError && cause.status < 500) pending.current.delete(signature);
-      if (writing.current !== token || ignoreError()) return;
+      if (writing.current !== token || ignoreError(cause)) return;
       if (cause instanceof ApiError && (cause.code === 'REVISION_CONFLICT' || cause.status === 409)) await refresh.current();
       if (writing.current !== token) return;
       setError(describeError(cause));
@@ -536,14 +550,16 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     setError('');
     try {
       const pid = await ensureProject(projectName);
+      if (!pid) return;
       await write<Session>(`/projects/${encodeURIComponent(pid)}/discussions`, { idea: idea.trim() }, (next) => {
         setSession(next);
         setId(next.id);
+        setDiscussionUnavailable(false);
         setIdea('');
         setReadError('');
         saveStorage(storageKey, next.id);
         setProjectId(next.project_id);
-      });
+      }, cause => cause instanceof ApiError && cause.status === 404 && cause.code === 'NOT_FOUND' && forgetProject(pid));
     } catch (cause) {
       setError(describeError(cause));
     } finally {
@@ -1333,6 +1349,11 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
             })}</details>;
             })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
               <h2>你想做什么产品？</h2>
+              {(projectUnavailable || discussionUnavailable) && <p role="status">
+                {projectUnavailable
+                  ? '上次使用的项目在当前数据库中不可用。可以从左侧打开已有会话，或填写项目名称新建。'
+                  : '上次打开的讨论在当前数据库中不可用。可以从左侧打开已有会话，或创建讨论。'}
+              </p>}
               <label>项目想法<textarea ref={projectIdeaField} required maxLength={4000} rows={4} placeholder="例如：做一个内部会议室预约工具，首版支持查空闲和预约。" value={idea} onChange={(event) => setIdea(event.target.value)} /></label>
               {projectId ? <details className="project-settings"><summary>项目设置{project ? ' · ' + project.name : ''}</summary>
                 <button type="button" disabled={creating} onClick={() => { setProjectId(''); setProjectName(''); }}>新建项目</button>

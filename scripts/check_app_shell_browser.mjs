@@ -114,6 +114,39 @@ try {
 
   await command('Page.navigate', { url: after });
   await check("!!document.querySelector('.flowstudio-shell')", 'S1 shell');
+  const missingProject = '11111111-1111-4111-8111-111111111111';
+  const missingDiscussion = '22222222-2222-4222-8222-222222222222';
+  await evaluate(`localStorage.setItem('design-room.project', '${missingProject}');
+    localStorage.setItem('design-room.discussion', '${missingDiscussion}');`);
+  const { identifier: delayProject } = await command('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const fetchOriginal = window.fetch.bind(window);
+    const projectPath = '/api/v1/projects/${missingProject}';
+    window.staleRequests = [];
+    window.releaseProject = null;
+    const waitForProject = new Promise(resolve => { window.releaseProject = resolve; });
+    window.fetch = async (path, init) => {
+      window.staleRequests.push({ path: String(path), method: init?.method });
+      if (path === projectPath) await waitForProject;
+      return fetchOriginal(path, init);
+    };
+  ` });
+  await command('Page.reload');
+  await check("!!document.querySelector('form.welcome .project-settings') && !localStorage.getItem('design-room.discussion')",
+    'Stale discussion returns to the create form while the project is still loading');
+  await type('form.welcome textarea', idea);
+  await click('form.welcome button.primary');
+  await check(`staleRequests.filter(request=>request.path==='/api/v1/projects/${missingProject}').length >= 2`,
+    'Create verifies the saved project before posting');
+  await evaluate('window.releaseProject()');
+  await check("!!document.querySelector('form.welcome input[required]') && !localStorage.getItem('design-room.project')",
+    'Stale project is discarded and the project name field returns');
+  if (!await evaluate(`document.querySelector('form.welcome textarea').value===${JSON.stringify(idea)} &&
+      !document.querySelector('.workbench-error') &&
+      staleRequests.every(request => request.method !== 'POST' &&
+        !request.path.startsWith('/api/v1/discussions/${missingDiscussion}/'))`)) {
+    throw Error('Stale references lost the draft, leaked a write or showed a duplicate error');
+  }
+  await command('Page.removeScriptToEvaluateOnNewDocument', { identifier: delayProject });
   const initial = await create(idea);
   await check("!!document.querySelector('#working-draft-card')", 'S1 working draft');
   await click('button[aria-label="工作草稿"]');
@@ -149,6 +182,7 @@ try {
 
   await check("!!document.querySelector('.composer-text')", 'Composer');
   await type('.composer-text', '暂未发送的备注');
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
   await evaluate("window.keptThread=document.querySelector('#discussion-thread');" +
     "window.keptSpec=document.querySelector('#live-spec-panel');" +
     "keptThread.scrollTop=100; window.keptOffset=keptThread.scrollTop;");
@@ -157,7 +191,11 @@ try {
   if (!await evaluate("document.querySelector('.composer-text').value==='暂未发送的备注' &&" +
       "document.querySelector('#discussion-thread')===keptThread && keptThread.scrollTop===keptOffset &&" +
       "document.querySelector('#live-spec-panel')===keptSpec && !keptSpec.hidden")) {
-    throw Error('Draft, scroll or inspector state reset across stages');
+    const actual = await evaluate(`({value: document.querySelector('.composer-text').value,
+      sameThread: document.querySelector('#discussion-thread') === keptThread,
+      offset: keptThread.scrollTop, expectedOffset: keptOffset, inspectorHidden: keptSpec.hidden,
+      maxOffset: keptThread.scrollHeight - keptThread.clientHeight})`);
+    throw Error('Draft, scroll or inspector state reset across stages: ' + JSON.stringify(actual));
   }
   if ((await evaluate("localStorage.getItem('design-room.discussion')")) !== initial.id) throw Error('Session changed');
   await theme('浅色主题');
@@ -196,7 +234,33 @@ try {
   await click(oldDiscussion);
   await check("localStorage.getItem('design-room.discussion')===" + JSON.stringify(initial.id) +
     " && document.querySelector('.live-workspace').dataset.workspace==='discussion'", 'History restores project discussion');
-  console.log('PASS: simulated draft, background discussion, review/sign-off, workspace state, inspectors, multiple sessions per project, theme, keyboard and mobile drawer');
+  const { identifier: temporaryFailure } = await command('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const fetchOriginal = window.fetch.bind(window);
+    let failOnce = true;
+    window.fetch = (path, init) => {
+      if (failOnce && path === '/api/v1/discussions/${initial.id}') {
+        failOnce = false;
+        return Promise.resolve(new Response(JSON.stringify({ error: { message: '测试中的暂时故障' } }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return fetchOriginal(path, init);
+    };
+  ` });
+  await command('Page.reload');
+  await check(`document.querySelector('.workbench-error')?.textContent.includes('测试中的暂时故障') &&
+    localStorage.getItem('design-room.discussion')===${JSON.stringify(initial.id)}`, 'Transient failure preserves the cached discussion');
+  await textButton('重新读取', '.workbench-error');
+  await check("!!document.querySelector('.workbench-artifact') && !document.querySelector('.workbench-error')",
+    'Retry restores the same discussion');
+  await command('Page.removeScriptToEvaluateOnNewDocument', { identifier: temporaryFailure });
+
+  await evaluate(`localStorage.setItem('design-room.discussion', '${missingDiscussion}');`);
+  await command('Page.reload');
+  await check(`document.querySelector('form.welcome .project-settings')?.textContent.includes('工作台回归项目') &&
+    localStorage.getItem('design-room.project')===${JSON.stringify(initial.project_id)} &&
+    !localStorage.getItem('design-room.discussion') && !document.querySelector('.workbench-error')`,
+    'Missing discussion keeps a valid project selected');
+  console.log('PASS: stale selection recovery, transient retry, simulated draft, discussion, review/sign-off, workspace state, theme and mobile drawer');
 
 } finally {
   socket?.close();
