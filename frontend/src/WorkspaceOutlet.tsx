@@ -9,14 +9,10 @@ import { useWorkspaceState } from './workspaceMemory';
 import { ObservationWorkspace } from './observation/ObservationWorkspace';
 
 const PlanningWorkspace = lazy(() => import('./PlanningWorkspace').then(module => ({ default: module.PlanningWorkspace })));
+const ExecutionWorkspace = lazy(() => import('./execution/ExecutionWorkspace').then(module => ({ default: module.ExecutionWorkspace })));
 type Reference = { sid: string; draftId: string; requirementId?: string };
 
 const sections = {
-  execution: [
-    ['当前任务', '执行模块尚未接入。可在任务规划中为冻结版本生成执行准备信息。'],
-    ['运行历史', '接入执行模块并产生真实运行后，将在这里查看历史。'],
-    ['待审批', '需要用户审批的实际执行操作将在这里显示。'],
-  ],
   delivery: [
     ['构建历史', '暂无实际构建记录。'],
     ['交付物', '可验收的产物将在这里显示。'],
@@ -43,6 +39,9 @@ export function WorkspaceOutlet({ stage, navigate, openDemo }: {
         }} />
     </Suspense>
   </div>;
+  if (stage === 'execution') return <Suspense fallback={<p role="status">正在加载执行工作区…</p>}>
+    <ExecutionWorkspace key={project.id} openPlanning={() => navigate(projectPath(project.id, 'planning'))} />
+  </Suspense>;
   if (stage === 'observation') return <ObservationWorkspace />;
   if (stage === 'overview') return <main className="project-overview">
     <h1>{project.name}</h1>{project.description && <p>{project.description}</p>}

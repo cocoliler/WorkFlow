@@ -215,7 +215,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
           root + '/planning-plans/' + current + '/execution-preparation', {})))}>生成执行准备信息</button></div>}
       {impact && <p>最新规格 v{impact.current_spec_revision} · 变化需求 {impact.changed_requirement_ids.join('、') || '无'} ·
         可能影响 {impact.affected_task_ids.join('、') || '无'}{impact.global_change && '（全局规格有变化）'}</p>}
-      {prepared && <p role="status">{prepared.status === 'AWAITING_EXECUTION_MODULE' ? '规划已冻结，等待执行模块接入。' : '执行准备仅供预览。'}
+      {prepared && <p role="status">{prepared.status === 'AWAITING_EXECUTION_MODULE' ? '规划已冻结。可在执行工作区发起本地验证。' : '执行准备仅供预览。'}
         {' '}<a href={'/api/v1' + root + '/planning-plans/' + current + '/execution-preparation'}>查看契约 JSON</a></p>}
       <div className="plan-bar">
         {task && <button type="button" aria-expanded={inspecting} onClick={() => setInspecting(!inspecting)}>

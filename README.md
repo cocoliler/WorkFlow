@@ -11,7 +11,7 @@ FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个
 | 讨论 | 生成初稿，组织专业角色讨论、质疑与回应，支持定向修订、独立评审和用户签收。规格保留需求 ID、验收条件和来源 |
 | 规划 | 根据已交接的签收规格生成候选任务。规划活动、任务列表和工作流画布共享同一份计划。可审核、增删任务、调整依赖、保存布局、导出 PNG 和冻结版本 |
 | 观测 | 从项目左栏进入。总览、工作流、Agent、分析和回放提供页面框架。事件时间线读取当前项目记录，支持筛选、搜索和查看事件详情 |
-| 执行与交付 | 已冻结计划可以生成执行准备信息。实际工程代理、执行调度和交付工作区待 S4 接入 |
+| 执行与交付 | 已冻结的 REAL 计划可以在执行工作区启动本机文件验证，查看状态、活动和验证产物。在线工程 Agent 和构建交付待后续阶段 |
 
 编排器校验依赖、循环和需求覆盖，并计算拓扑顺序与并行批次。批次表示依赖允许的并行机会。新规格签收会将旧计划标为过期，可查看可能受影响的任务，并基于新规格重新规划。
 
@@ -47,9 +47,15 @@ Copy-Item .env.example .env
 2. 签收后可从成果卡直接进入规划。系统核对工程交接门禁；如有阻断项，可在规格面板的「开发就绪与工程交接」处理后重试。
 3. 从签收成果卡点「进入规划」，也可通过顶部「规划」进入。选择已交接的规格版本，补充规划要求并发起规划。有密钥时可选择「真实模型」。内置「固定样例」用于匹配规格的回归测试，任务来自预置数据。
 4. 点击「打开候选并审核」，在任务列表或画布上编辑任务，查看编排诊断。解决阻断项、确认假设后，显式冻结计划。
-5. 在冻结版本上选择「生成执行准备信息」。当前 REAL 计划显示等待执行模块接入。TEST、过期及被替代计划仅可预览。
+5. 在冻结版本上选择「生成执行准备信息」。当前 REAL 计划可用于本地执行绑定。TEST、过期及被替代计划仅可预览。
 
 规格继续使用 `DesignSpecContent` v1.0。需要跨工具交换时，可在规格面板下载「导出签收 JSON」。同项目规划直接读取已交接的规格版本。 [规格导出](spec_handoff/README.md) · [规划与执行准备契约](docs/integration/CONTRACTS.md)
+
+### 本机执行验证
+
+在启动服务的 PowerShell 中设置 `$env:FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE = '1'`，再按上面的命令启动。选取当前签收规格的最新 REAL 冻结计划，在「执行」页点击「开始验证运行」。这条链路由本地测试模型驱动，验证真实文件读写、证据和活动流。验证运行本身不调用在线模型。
+
+停服务后备份 SQLite 时，同时保存数据库相邻的 `<数据库文件名>.execution/` 目录，以便还原验证产物。 [执行接口与验收记录](docs/integration/S4_1_REPORT.md)
 
 ## 数据与升级
 
@@ -83,4 +89,5 @@ S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，
 - [S3-R2 项目工作区与截图](docs/integration/PROJECT_WORKSPACE_REDESIGN.md)
 - [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [路线图](docs/integration/ROADMAP.md)
 - [讨论编排](discussion_orchestration/README.md) · [初稿恢复](backend/initial_drafts/README.md) · [讨论 API](backend/discussions/README.md) · [前端开发](frontend/README.md)
+- [S4 实施状态](docs/integration/S4_IMPLEMENTATION_STATUS.md) · [S4.1 原生工程执行验证](docs/integration/S4_1_REPORT.md)
 - [S4 执行准备契约](docs/integration/EXECUTION_PREPARATION.md) · [JSON Schema](tech/artifacts/schema/execution-preparation.schema.json) · [固定样例](tech/artifacts/examples/execution-preparation.test.json)

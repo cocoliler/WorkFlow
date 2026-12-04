@@ -1,6 +1,7 @@
 """FlowStudio composition root. Run with uvicorn backend.main:app."""
 from contextlib import asynccontextmanager
 import logging
+import os
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -10,6 +11,8 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .demo import create_demo_router
+from .execution.api import create_router as create_execution_router
+from .execution.service import ExecutionService
 from .discussions.application import DiscussionService
 from .discussions.errors import error_body
 from .discussions.repository import DiscussionRepository
@@ -61,6 +64,8 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         spec_handoff, settings.models, planning_provider_factory,
     )
     review = PlanningReview(planning)
+    execution = ExecutionService(store, services, review,
+                                 enabled=os.getenv('FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE') == '1')
     owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
 
     @asynccontextmanager
@@ -72,11 +77,15 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
             repository.mark_interrupted_attempts()
             app.state.migration = migration
             logger.info("platform_schema version=%s skipped_sources=%s", migration["version"], migration["skipped_sources"])
-            planning.start()
+            execution.start_worker()
             try:
-                yield
+                planning.start()
+                try:
+                    yield
+                finally:
+                    await planning.stop()
             finally:
-                await planning.stop()
+                await execution.stop_worker()
         finally:
             owner.release()
 
@@ -125,6 +134,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
     app.include_router(create_project_router(services, spec_handoff))
     app.include_router(create_planning_router(planning))
     app.include_router(create_review_router(review))
+    app.include_router(create_execution_router(execution))
     install_discussions(app, discussion, with_agents=True, with_export=True, model_settings=settings.models)
     app.include_router(create_demo_router(store))
     app.middleware("http")(correlate)

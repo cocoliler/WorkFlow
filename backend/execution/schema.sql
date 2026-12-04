@@ -1,0 +1,65 @@
+CREATE TABLE IF NOT EXISTS execution_bindings (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    plan_revision_id TEXT NOT NULL,
+    ir_hash TEXT NOT NULL,
+    configuration_hash TEXT NOT NULL,
+    binding_json TEXT NOT NULL,
+    UNIQUE(project_id, id),
+    UNIQUE(project_id, plan_revision_id, ir_hash, configuration_hash),
+    FOREIGN KEY(project_id, plan_revision_id) REFERENCES plan_revision_refs(project_id, id)
+);
+CREATE TABLE IF NOT EXISTS execution_runs (
+    id TEXT PRIMARY KEY REFERENCES run_refs(id),
+    project_id TEXT NOT NULL,
+    binding_id TEXT NOT NULL,
+    plan_revision_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    correlation_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('QUEUED','RUNNING','SUCCEEDED','FAILED','INTERRUPTED')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    error_code TEXT,
+    seq INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(project_id, idempotency_key),
+    FOREIGN KEY(project_id, binding_id) REFERENCES execution_bindings(project_id, id)
+);
+CREATE INDEX IF NOT EXISTS execution_runs_status ON execution_runs(status, created_at, id);
+CREATE INDEX IF NOT EXISTS execution_runs_project ON execution_runs(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS execution_nodes (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    node_id TEXT NOT NULL,
+    stage_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING','RUNNING','SUCCEEDED','FAILED','BLOCKED')),
+    error_code TEXT,
+    PRIMARY KEY(run_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS execution_attempts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('RUNNING','SUCCEEDED','FAILED','INTERRUPTED')),
+    UNIQUE(run_id, node_id),
+    FOREIGN KEY(run_id, node_id) REFERENCES execution_nodes(run_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS run_events (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    seq INTEGER NOT NULL CHECK(seq > 0),
+    event_id TEXT NOT NULL UNIQUE,
+    body_json TEXT NOT NULL,
+    PRIMARY KEY(run_id, seq)
+);
+CREATE TABLE IF NOT EXISTS execution_evidence (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    deliverable_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+    UNIQUE(run_id, node_id, deliverable_id),
+    UNIQUE(run_id, path),
+    FOREIGN KEY(run_id, node_id) REFERENCES execution_nodes(run_id, node_id)
+);
