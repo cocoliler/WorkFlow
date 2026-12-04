@@ -6,7 +6,7 @@ import { WorkingDraftStructure } from './WorkingDraftStructure';
 
 const formalLabels = { pending: '候选稿待评审', pass: '关联候选稿评审通过', revise: '关联候选稿建议修订', needs_input: '关联候选稿待补充' };
 
-export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, status, hasHistory, checkpoint, inputVersion, itemRef, open, inPanel }: {
+export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, status, hasHistory, checkpoint, inputVersion, itemRef, open, inPanel, discussModule, editModule, busy }: {
   sessionId: string;
   draft?: InitialDraft | null;
   locate: (seq: number) => void;
@@ -19,6 +19,9 @@ export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, sta
   open?: () => void;
   inPanel?: boolean;
   itemRef?: { id: string | null } | null;
+  discussModule?: (id: string) => void;
+  editModule?: (id: string, text: string) => void;
+  busy?: boolean;
 }) {
   const card = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(!!inPanel);
@@ -130,7 +133,8 @@ export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, sta
           {' · '}{draft.professional_reviewed ? '已完成一轮专业审查' : '尚无专业审查完成记录'}
           {' · '}{draft.formal_review ? formalLabels[draft.formal_review] : '尚无正式评审记录'}</span>
       </summary>
-      {expanded && <DraftDetails key={draft.draft_id} draft={draft} locate={locate} />}
+      {expanded && <DraftDetails key={draft.draft_id} draft={draft} locate={locate}
+        discussModule={discussModule} editModule={editModule} busy={busy} />}
     </details> : <strong>工作草稿 · {status}</strong>}
     {!draft && checkpoint && <details className="draft-view">
       <summary>上一版已校验预览 · 输入 v{checkpoint.input_version}</summary>
@@ -147,7 +151,10 @@ function DraftBrief({ label, items }: { label: string; items?: string[] }) {
   return <div><dt>{label}</dt><dd>{items.slice(0, 3).join('、')}{items.length > 3 && `等 ${items.length} 项`}</dd></div>;
 }
 
-function DraftDetails({ draft, locate }: { draft: InitialDraft; locate: (seq: number) => void }) {
+function DraftDetails({ draft, locate, discussModule, editModule, busy }: {
+  draft: InitialDraft; locate: (seq: number) => void; discussModule?: (id: string) => void;
+  editModule?: (id: string, text: string) => void; busy?: boolean;
+}) {
   return <div className="initial-outline-body">
       <p tabIndex={-1} data-working-draft-item={draft.working_draft?.content.positioning?.id}>{draft.content.positioning}</p>
       {!!draft.quality_gate_result?.findings.length && <details className="draft-view">
@@ -155,7 +162,7 @@ function DraftDetails({ draft, locate }: { draft: InitialDraft; locate: (seq: nu
         <ul>{draft.quality_gate_result.findings.map((finding, index) =>
           <li key={`${finding.rule_id}:${finding.path}:${index}`}>{finding.message}</li>)}</ul>
       </details>}
-      <WorkingDraftStructure draft={draft} locate={locate} />
+      <WorkingDraftStructure draft={draft} locate={locate} discussModule={discussModule} editModule={editModule} busy={busy} />
       {draft.working_changes && <details>
         <summary>查看本轮修订意见（基于 v{draft.working_changes.base_revision}）</summary>
         <ul>{draft.working_changes.edits.map(({ suggestion, decision, reason, message_seq }) =>

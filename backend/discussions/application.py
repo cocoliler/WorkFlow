@@ -18,7 +18,7 @@ from typing import Any, Mapping
 from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, Role
 from discussion_orchestration.models import ClarificationAnswer
 from discussion_orchestration.scoring import rank_options
-from spec_handoff import DraftSpec
+from spec_handoff import DraftSpec, content_hash as signed_content_hash
 from spec_handoff.validation import build_report, parent_draft
 from backend.initial_drafts.contracts import WorkingDraft
 from backend.initial_drafts.collaboration import revise_working_draft
@@ -31,6 +31,7 @@ from .changes import (
 )
 from .errors import ApiError, decision_error_code, decision_status
 from .engineering_port import EngineeringModule
+from .project_design import assemble, retain_design_links, validate_design
 from .repository import IdempotencyRecorded, DiscussionRepository, NotFound, ReviewIdentityConflict, VersionConflict, utcnow
 from .schemas import UserInteraction
 from .spec_patch import content_hash as patch_content_hash
@@ -46,6 +47,10 @@ def _configured_limit(name: str, default: int | None) -> int | None:
     return value if 1 <= value <= 50 else default
 
 
+from backend.platform.config import ModelSettings
+from backend.platform.contracts import new_id
+
+
 class DiscussionService:
     def __init__(
         self,
@@ -56,11 +61,13 @@ class DiscussionService:
         export_enabled: bool = False,
         directed_authorizer=None,
         engineering: EngineeringModule | None = None,
+        model_settings: ModelSettings | None = None,
     ) -> None:
         self.repo = repository
         self.agent_mode = "off"
         self.directed_authorizer = directed_authorizer
         self.engineering = engineering
+        self.model_settings = model_settings
         #: 导出路由是否开启（决定 confirm 是否返回 export_url）
         self.export_enabled = export_enabled
         if engine is None or models is None:
@@ -82,6 +89,11 @@ class DiscussionService:
         self.engine = engine
         self.models = models
 
+    def _reject_model_credential(self, text: str) -> None:
+        secret = (self.model_settings or ModelSettings.from_environment()).api_key
+        if secret and secret in text:
+            raise ApiError("VALIDATION_FAILED", "输入包含服务端模型凭据，请移除后重试", status=422)
+
     # ------------------------------------------------------------------ 读
 
     def create(
@@ -94,15 +106,14 @@ class DiscussionService:
         scope: str = "",
         request_id: str = "",
     ) -> tuple[int, dict[str, Any]]:
-        from uuid import uuid4
-
+        self._reject_model_credential(idea)
         if idempotency_key:
             replayed = self._replay(scope, idempotency_key, request_hash)
             if replayed is not None:
                 return replayed
 
         session = self.engine.create_session(
-            session_id=str(uuid4()),
+            session_id=new_id(),
             project_id=project_id,
             idea=idea,
         )
@@ -117,6 +128,7 @@ class DiscussionService:
             self.repo.create_session(
                 session,
                 agent_mode=self.agent_mode,
+                request_id=request_id,
                 idempotency=(
                     (scope, idempotency_key, request_hash, 201, json.dumps(body, ensure_ascii=False))
                     if idempotency_key
@@ -337,6 +349,7 @@ class DiscussionService:
         return records[0]
 
     def prepare_change(self, session_id, proposal: ChangeProposal, *, replay, enrichment=None):
+        self._reject_model_credential(proposal.model_dump_json())
         if recorded := self._replay(*replay):
             return recorded
         session, meta = self._load(session_id)
@@ -435,6 +448,9 @@ class DiscussionService:
         scope: str,
         request_id: str = "",
     ) -> tuple[int, dict[str, Any]]:
+        self._reject_model_credential(text)
+        if clarification_answers:
+            self._reject_model_credential(json.dumps(clarification_answers, ensure_ascii=False))
         if idempotency_key:
             replayed = self._replay(scope, idempotency_key, request_hash)
             if replayed is not None:
@@ -502,6 +518,7 @@ class DiscussionService:
     def interact(self, session_id: str, interaction: UserInteraction, *, key: str, request_hash: str,
                  scope: str, request_id: str) -> tuple[int, dict[str, Any]]:
         content = interaction.content.strip()
+        self._reject_model_credential(interaction.model_dump_json())
         if not content:
             raise ApiError("VALIDATION_FAILED", "请输入内容", status=422)
         common = dict(expected_state_version=interaction.expected_state_version, idempotency_key=key,
@@ -620,9 +637,13 @@ class DiscussionService:
         # 签收门禁以 spec_handoff.sign_off 为权威（纯读，不改状态）。
         # 先判门禁再调引擎：否则引擎已推进、交接却说不可签收，就成了半提交。
         current_draft = getattr(session, "current_draft", None)
-        metadata = getattr(current_draft, "patch_metadata", None)
-        if metadata and current_draft.draft_id == draft_id and patch_content_hash(current_draft.content) != metadata["content_hash"]:
-            raise ApiError("REVISION_CONFLICT", "签收正文与补丁评审哈希不一致", status=409)
+        if current_draft is not None and current_draft.draft_id == draft_id:
+            review = session.review_of(draft_id)
+            review_hash = getattr(review, "reviewed_content_hash", None)
+            patch_hash = (getattr(current_draft, "patch_metadata", None) or {}).get("content_hash")
+            digest = patch_content_hash(current_draft.content)
+            if any(expected and expected != digest for expected in (review_hash, patch_hash)):
+                raise ApiError("REVISION_CONFLICT", "签收正文与独立评审版本不一致", status=409)
         signoff = self._sign_off(session, draft_id=draft_id, input_version=input_version)
         if not signoff.ok:
             return 200, self._signoff_rejected(session, meta, signoff)
@@ -649,6 +670,11 @@ class DiscussionService:
             "content_json": content_json,
             "idempotency_key": idempotency_key,
         }
+        if current_draft is not None and current_draft.version > 0:
+            package = assemble(session, current_draft, dict(record.content), signed_at=handoff["confirmed_at"],
+                               secret=(self.model_settings or ModelSettings.from_environment()).api_key)
+            handoff["design_package"] = {"content": json.dumps(package, ensure_ascii=False),
+                                         "content_hash": signed_content_hash(package)}
         body = {
             "decision": self._decision_view(decision),
             "handoff": {
@@ -843,6 +869,21 @@ class DiscussionService:
                 if not report.ok:
                     raise ApiError("VALIDATION_FAILED", "候选稿未通过下游导入预检", status=422,
                                    issues=[item.as_dict() for item in report.errors])
+                if session.drafts and session.drafts[-1].input_version == session.input_version:
+                    updated = retain_design_links(output.draft_content, session.drafts[-1].content)
+                    output = replace(output, draft_content=updated)
+                initial = session.initial_draft
+                working = (WorkingDraft.model_validate(initial.content).content
+                           if initial and initial.working_schema_version == 2 and initial.input_version == session.input_version
+                           else None)
+                try:
+                    validate_design(output.draft_content, (item.id for item in working.modules) if working else (),
+                                    (item.id for item in working.constraints) if working else (),
+                                    {item.seq for item in session.messages},
+                                    {item.seq for item in session.messages
+                                     if item.kind.value == "decision" and item.role == Role.USER})
+                except ValueError as exc:
+                    raise ApiError("VALIDATION_FAILED", "候选稿包含无效设计引用", status=422) from exc
             result = engine.submit_output(session, output)
             if (result.ok and output.kind.value == "draft" and session.initial_draft
                     and session.initial_draft.patch_metadata and session.current_draft
@@ -887,9 +928,9 @@ class DiscussionService:
         def submit_review():
             review = decode_payload("ReviewResult")
             draft = session.current_draft
-            if draft and draft.patch_metadata and draft.draft_id == review.draft_id:
+            if draft and draft.draft_id == review.draft_id:
                 digest = patch_content_hash(draft.content)
-                if digest != draft.patch_metadata["content_hash"]:
+                if draft.patch_metadata and digest != draft.patch_metadata["content_hash"]:
                     raise ApiError("REVISION_CONFLICT", "候选稿正文已变化", status=409)
                 review = replace(review, reviewed_content_hash=digest)
             else:

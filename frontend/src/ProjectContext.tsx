@@ -5,8 +5,8 @@ const ProjectContext = createContext<{ projectId: string; setProjectId: (id: str
 
 export function ProjectProvider({ children }: { children: ReactNode }) {
   const [projectId, setId] = useState(() => {
-    try { return localStorage.getItem(projectKey) ?? crypto.randomUUID(); }
-    catch { return crypto.randomUUID(); }
+    try { return localStorage.getItem(projectKey) ?? ''; }
+    catch { return ''; }
   });
   const setProjectId = useCallback((id: string, remember = true) => {
     setId(id);

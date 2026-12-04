@@ -24,7 +24,7 @@ class DesignObject(DraftModel):
 class DesignLink(DraftModel):
     source_id: str
     target_id: str
-    relation: Literal["depends_on", "contains", "actor", "permission", "scenario_flow",
+    relation: Literal["depends_on", "interacts_with", "contains", "actor", "permission", "scenario_flow",
                       "flow_module", "acceptance", "constraint", "review", "covers"]
     source_seqs: Sources = ()
 
@@ -137,6 +137,10 @@ def _working_objects(index, content):
             index.edge(module.parent_id, module.id, "contains")
         for dependency in module.depends_on:
             index.edge(module.id, dependency, "depends_on")
+        for neighbor in module.interacts_with:
+            index.edge(module.id, neighbor, "interacts_with")
+        for target in (*module.scenario_ids, *module.boundary_ids, *module.external_dependency_ids, *module.risk_ids):
+            index.edge(module.id, target, "covers")
     for flow in content.business_flows:
         for step in flow.steps:
             index.add(step.id, "flow_step", step.text, step.outcome, module_id=step.module_id,

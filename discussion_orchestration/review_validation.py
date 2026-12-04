@@ -58,6 +58,9 @@ def review_problem(session, draft, review):
         if isinstance(entry, Mapping) and isinstance(entry.get("id"), str)
     }
     targets = draft.content.keys() | requirements.keys()
+    if working := session.working_base_of(draft):
+        targets |= {item["id"] for item in working.content["content"].get("modules", ())}
+    targets |= {item["id"] for item in draft.content.get("design_decisions", ())}
     for item in findings:
         key = finding_key(item)
         original = historical.get(key)

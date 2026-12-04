@@ -122,7 +122,10 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
         if explicit or section in sections or role in {"host", "critic", "scribe"}:
             requested.add(ref)
             if section == "modules":
-                requested.update((*item.depends_on, item.parent_id))
+                requested.update((*item.depends_on, *item.interacts_with, item.parent_id, *item.scenario_ids,
+                                  *item.boundary_ids, *item.external_dependency_ids, *item.risk_ids))
+                flows = (flow for flow in draft.content.business_flows if any(step.module_id == ref for step in flow.steps))
+                requested.update(flow.id for flow in list(flows)[:3])
             elif section == "business_flows":
                 requested.update(step.module_id for step in item.steps)
             elif section == "open_questions":
@@ -130,7 +133,7 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
 
     def entry(key):
         section, item = index[key]
-        return DraftEntry(target_id=key, section=section, content=item.model_dump(mode="json"))
+        return DraftEntry(target_id=key, section=section, content=item.model_dump(mode="json", exclude_defaults=True))
 
     secondary = () if explicit else tuple(
         key for key, (section, _) in index.items() if section in sections and key not in requested)

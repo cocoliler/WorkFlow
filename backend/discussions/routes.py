@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+from backend.platform.config import ModelSettings
 from spec_handoff import check_export, content_hash, dump_text
 
 from .application import DiscussionService
@@ -45,6 +46,7 @@ from .impact_service import command_report, read_reports, run_analysis
 from .observability import RunLinkAction, artifacts, event_page, link_run, metrics, run_links, snapshot
 from .patch_generation import generate_patch
 from .patch_service import patch_command, preview_patch, read_patches
+from .project_design import archive, design_view, module_view, read as read_design
 from .spec_patch import PatchCommand, PatchGeneration, PatchProposal, SpecPatch
 from .repository import DiscussionRepository, StorageBusy, VersionConflict
 from .schemas import (
@@ -109,6 +111,8 @@ def _uuid(value: str, field: str) -> str:
 
 def _request_id(request: Request) -> str:
     """接口约定要求信封里的 request_id 非空；缺省时生成一个，便于日志串联。"""
+    if hasattr(request.state, "request_id"):
+        return request.state.request_id
     supplied = (request.headers.get("X-Request-Id") or "").strip()
     if supplied:
         return supplied[:200]
@@ -167,8 +171,9 @@ def create_router(
     *,
     with_export: bool = False,
     with_agents: bool = False,
+    model_settings: ModelSettings | None = None,
 ) -> APIRouter:
-    agents = AgentExecution() if with_agents else None
+    agents = AgentExecution(model_settings) if with_agents else None
 
     def configured_service() -> DiscussionService:
         service = provider()
@@ -212,6 +217,7 @@ def create_router(
         service: DiscussionService = service_dep,
     ) -> Any:
         pid = _uuid(project_id, "project_id")
+        request.state.project_id = pid
         key = _require_key(idempotency_key)
         status, payload = service.create(
             pid,
@@ -248,6 +254,28 @@ def create_router(
                 operation_id="getDiscussionDraft")
     def get_draft(session_id: str, draft_id: str, service: DiscussionService = service_dep) -> Any:
         return service.draft(_uuid(session_id, "session_id"), draft_id)
+
+    design_path = "/discussions/{session_id}/drafts/{draft_id}/design-package"
+
+    @router.get(design_path)
+    def get_design_package(session_id: str, draft_id: str, service: DiscussionService = service_dep):
+        package, status = read_design(service, _uuid(session_id, "session_id"), draft_id)
+        return {"status": status, **(design_view(package) if package else {})}
+
+    @router.get(design_path + "/modules/{module_id}")
+    def get_design_module(session_id: str, draft_id: str, module_id: str, service: DiscussionService = service_dep):
+        package, status = read_design(service, _uuid(session_id, "session_id"), draft_id)
+        if package is None:
+            raise ApiError("NOT_FOUND", "此历史签收版本没有结构化模块视图", status=404)
+        return {"status": status, **module_view(package, module_id)}
+
+    @router.get(design_path + "/archive")
+    def export_design_package(session_id: str, draft_id: str, service: DiscussionService = service_dep):
+        package, status = read_design(service, _uuid(session_id, "session_id"), draft_id)
+        if status != "signed":
+            raise ApiError("NOT_FOUND", "此版本没有已签收的项目设计包", status=404)
+        return Response(archive(package), media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="design-package.zip"'})
 
     @router.get("/discussions/{session_id}/working-drafts", response_model=WorkingDraftHistory)
     def get_working_draft_history(session_id: str, service: DiscussionService = service_dep) -> Any:
@@ -775,6 +803,7 @@ def install(
     *,
     with_export: bool = False,
     with_agents: bool = False,
+    model_settings: ModelSettings | None = None,
 ) -> None:
     """把讨论接口挂到既有 FastAPI 应用上（不改动 demo 路由）。
 
@@ -783,7 +812,8 @@ def install(
     provider: Callable[[], DiscussionService] = (lambda: service) if service is not None else get_service
     if service is not None:
         service.export_enabled = with_export
-    app.include_router(create_router(provider, with_export=with_export, with_agents=with_agents))
+    app.include_router(create_router(provider, with_export=with_export, with_agents=with_agents,
+                                     model_settings=model_settings))
     app.add_middleware(PayloadLimitMiddleware)
     app.add_exception_handler(ApiError, _api_error_handler)
     app.add_exception_handler(VersionConflict, _version_conflict_handler)

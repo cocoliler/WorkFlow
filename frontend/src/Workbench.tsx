@@ -515,9 +515,19 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
     }
   }
 
-  function create() {
-    const project = projectId.trim();
-    void write<Session>(`/projects/${encodeURIComponent(project)}/discussions`, { idea: idea.trim() }, (next) => {
+  async function create() {
+    const description = idea.trim();
+    if (!description || writing.current) return;
+    let project = projectId;
+    if (!project) {
+      const name = sessionTitle(description).slice(0, 120);
+      await write<{ id: string }>('/projects', { name }, next => {
+        project = next.id;
+        setProjectId(next.id);
+      });
+      if (!project) return;
+    }
+    await write<Session>(`/projects/${encodeURIComponent(project)}/discussions`, { idea: description }, (next) => {
       setSession(next);
       setId(next.id);
       setIdea('');
@@ -567,14 +577,14 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
 
   async function prepareImpact(description: string, scope: ChangeScope, kind: 'working_draft' | 'candidate',
     source: Exclude<ImpactProposal['source'], 'execution_feedback'>, sourceSeqs: number[], supplement = '', afterPrepare?: () => void,
-    reviewId?: string) {
+    reviewId?: string, itemId?: string) {
     if (!session) return;
     const draft = kind === 'working_draft' ? session.initial_draft : session.active_draft;
     const revision = kind === 'working_draft' ? session.initial_draft?.revision : session.active_draft?.version;
     if (!draft || revision === undefined) return;
     let proposalId: string | undefined;
     await write<ImpactProposal>(discussionPath(session.id) + '/changes', {
-      source, description, scope, target: { kind }, base_draft_id: draft.draft_id, base_revision: revision,
+      source, description, scope, target: { kind, ...(itemId ? { item_id: itemId } : {}) }, base_draft_id: draft.draft_id, base_revision: revision,
       input_version: session.input_version, expected_state_version: session.state_version,
       analysis_required: true, source_seqs: sourceSeqs, ...(reviewId ? { review_id: reviewId } : {}),
     }, proposal => {
@@ -778,12 +788,13 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
   const artifact = discussionArtifact(session);
   const workingDraftSeq = session?.initial_draft?.discussion_seq;
   const hasDraftAnchor = workingDraftSeq != null && messages.some(message => message.seq === workingDraftSeq && message.kind !== 'system');
+  const currentReview = reviews?.filter((review) => review.draft_id === activeDraft?.draft_id).at(-1);
   const canConfirm = session?.status === 'awaiting_confirmation' && activeDraft != null
     && (activeDraft.review_verdict === 'pass' || !activeDraft.patch_metadata && activeDraft.review_verdict === 'revise')
+    && !currentReview?.findings.some(item => item.severity === 'blocking')
     && activeDraft.input_version === session.input_version;
   const canRevise = canConfirm || (session?.status === 'awaiting_confirmation' && activeDraft?.review_verdict === 'revise'
     && activeDraft.input_version === session.input_version);
-  const currentReview = reviews?.filter((review) => review.draft_id === activeDraft?.draft_id).at(-1);
   const currentReviewSeq = activeDraft && (canRevise || session?.status === 'completed')
     ? [...reviewsByMessage].find(([, review]) => review === currentReview)?.[0] : undefined;
   const canReopen = session?.status === 'completed' && activeDraft != null;
@@ -882,6 +893,11 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
       if (isDirected) for (const req of activeDraft.content.requirements ?? []) {
         contextOption('候选稿需求', 'item', req.id, `${req.id} · ${req.text}`, activeDraft.draft_id);
       }
+      if (isDirected && activeDraft.based_on_working_draft_id === activeWork?.draft_id) {
+        for (const module of activeWork?.working_draft?.content.modules ?? []) {
+          contextOption('候选稿模块', 'item', module.id, module.name, activeDraft.draft_id);
+        }
+      }
     }
   }
   const selectedContext = contextChoices.filter(choice => choice.selected);
@@ -935,6 +951,22 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
     setInteractionMode(kind);
     setAnalysisRole('');
     requestAnimationFrame(() => composer.current?.focus());
+  }
+
+  function discussModule(item: string, candidate: boolean) {
+    const draft = candidate ? activeDraft : activeWork;
+    const version = candidate ? activeDraft?.version : activeWork?.revision;
+    if (!session || !draft || version === undefined || draft.input_version !== session.input_version) return;
+    setDirectedContext({ ...emptyContext, item, draft: draft.draft_id, revision: version, inputVersion: session.input_version });
+    setReply(null);
+    setInteractionMode('team_delegation');
+    setAnalysisRole('');
+    requestAnimationFrame(() => composer.current?.focus());
+  }
+
+  function editModule(item: string, description: string) {
+    if (!activeWork?.working_draft?.content.modules.some(module => module.id === item)) return;
+    void prepareImpact(description, 'local', 'working_draft', 'requirement_change', [], '', undefined, undefined, item);
   }
 
   function collectRevision(notes: RevisionNote[]) {
@@ -1045,7 +1077,8 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
           : session.waiting_for === 'host_decision' ? '等待下一步调度'
           : currentTasks.some((task) => task.kind === 'scoring') ? '主持人正在比较备选方案'
             : agentPhaseLabels[session.phase ?? ''] ?? 'Agent 正在处理')
-        : session?.status === 'awaiting_confirmation' ? (activeDraft?.review_verdict === 'revise' ? '建议修订，可签收或退回' : '待签收或退回')
+        : session?.status === 'awaiting_confirmation'
+          ? (canConfirm ? activeDraft?.review_verdict === 'revise' ? '建议修订，可签收或退回' : '待签收或退回' : '待处理评审问题')
           : session && waitingLabels[session.waiting_for];
   const workingDraftCard = session && (session.initial_draft || session.has_working_draft_history || waitingForAgenda)
     ? <WorkingDraftCard key={session.id} sessionId={session.id} draft={session.initial_draft}
@@ -1280,6 +1313,10 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
                       <button type="button" disabled={busy} onClick={() => openRevision()}>填写修订意见</button>}
                   </div>}
                   {directedTask && <DirectedTaskState task={directedTask}
+                    moduleName={directedTask.draft_id === activeWork?.draft_id ||
+                        (directedTask.draft_id === activeDraft?.draft_id && activeDraft?.based_on_working_draft_id === activeWork?.draft_id)
+                      ? activeWork?.working_draft?.content.modules.find(item => item.id === directedTask.draft_item_id)?.name
+                      : undefined}
                     original={directedTask.result_message_seq === message.seq
                       ? messages.find((item) => item.seq === directedTask.focus_seq) : undefined}
                     role={directedRoles.find((role) => role.role === directedTask.target_role)?.name ?? roleLabels[directedTask.target_role] ?? directedTask.target_role}
@@ -1302,9 +1339,12 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
             })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
               <h2>你想做什么产品？</h2>
               <label>项目想法<textarea ref={projectIdeaField} required maxLength={4000} rows={4} placeholder="例如：做一个内部会议室预约工具，首版支持查空闲和预约。" value={idea} onChange={(event) => setIdea(event.target.value)} /></label>
-              <details className="project-settings"><summary>项目设置</summary><label>项目 ID（UUID）<input value={projectId} onChange={(event) => setProjectId(event.target.value, false)} /></label><button type="button" onClick={() => setProjectId(crypto.randomUUID(), false)}>使用新项目 ID</button></details>
+              {projectId && <details className="project-settings"><summary>项目设置</summary>
+                <p>当前项目 ID <code>{projectId}</code></p>
+                <button type="button" disabled={busy} onClick={() => setProjectId('', false)}>使用新项目</button>
+              </details>}
               <p className="model-disclosure">真实模型模式会将项目输入和任务所需的讨论内容发送给 DeepSeek。请勿填写密钥或未经授权的客户资料。</p>
-              <button className="primary" disabled={busy || !idea.trim() || !projectId.trim()}>创建讨论</button>
+              <button className="primary" disabled={busy || !idea.trim()}>创建讨论</button>
             </form>}
             {id && !session && !readError && <p role="status">正在恢复讨论…</p>}
             {session && clarificationKey && <ClarificationForm key={clarificationKey}
@@ -1344,11 +1384,14 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
                 analyze={(scope, supplement) => {
                   if (report?.analysis_status === 'stale') {
                     if (proposal.source === 'execution_feedback') return;
-                    const kind = proposal.source === 'requirement_change' ? impactDraft : 'candidate';
+                    const kind = proposal.source === 'requirement_change'
+                      ? proposal.target.item_id && proposal.target.kind !== 'input' ? proposal.target.kind : impactDraft
+                      : 'candidate';
                     if (!kind) return;
                     const source = proposal.source === 'review_remediation' ? 'candidate_revision' : proposal.source;
                     void prepareImpact(proposal.description, scope, kind, source,
-                      proposal.source_seqs.filter(seq => !supersededAnswers.has(seq)), supplement);
+                      proposal.source_seqs.filter(seq => !supersededAnswers.has(seq)), supplement,
+                      undefined, undefined, proposal.target.item_id ?? undefined);
                   } else void runImpact(proposal.change_id, scope, supplement);
                 }}
                 command={(action, constraints) => commandImpact(proposal, report, action, constraints)}
@@ -1555,11 +1598,16 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
         }) : undefined}
         messages={messages} roleLabels={roleLabels} historyErrorMessage={readError}
         askItem={agentsEnabled && !paused && !terminal && !revisionTarget && !busy && allowedRoles.length ? askAboutRequirement : undefined}
+        discussModule={agentsEnabled && !paused && !terminal && !revisionTarget && activeDraft?.based_on_working_draft_id === activeWork?.draft_id
+          ? item => discussModule(item, true) : undefined}
+        editModule={!paused && !terminal && !revisionTarget ? editModule : undefined}
         workingDraft={session?.initial_draft} showConsensus={() => showReference(null)} preserveReading={preserveReading}
         workingView={showWorking && session && <WorkingDraftCard key={session.id + ':preview'} sessionId={session.id}
           draft={session.initial_draft} hasHistory={session.has_working_draft_history} checkpoint={session.working_draft_checkpoint} inputVersion={session.input_version}
           status={workingDraftStatus(session)} locate={seq => { setSpecVisibility(true); requestAnimationFrame(() => locate(seq)); }}
-          itemRef={workingRef} inPanel />}
+          itemRef={workingRef} inPanel busy={busy}
+          discussModule={agentsEnabled && !paused && !terminal && !revisionTarget ? item => discussModule(item, false) : undefined}
+          editModule={!paused && !terminal && !revisionTarget ? editModule : undefined} />}
         collectRevision={canRevise || canReopen ? collectRevision : undefined} revisionLength={revisionText.length}
         requestChanges={canRevise || canReopen ? openRevision : undefined} />
     </WorkspaceContent>

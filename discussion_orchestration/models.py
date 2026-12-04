@@ -504,6 +504,11 @@ class DiscussionSession:
     def messages_of_round(self) -> tuple[Message, ...]:
         return tuple(m for m in self.messages if m.round_no == self.round_no)
 
+    def working_base_of(self, draft: DraftRevision) -> DraftRevision | None:
+        return next((item for item in (self.initial_draft, *self.previous_outlines)
+                     if item and item.draft_id == draft.based_on_working_draft_id
+                     and item.working_schema_version == 2 and item.input_version == draft.input_version), None)
+
     def review_of(self, draft_id: str) -> ReviewResult | None:
         for review in reversed(self.reviews):
             if review.draft_id == draft_id:

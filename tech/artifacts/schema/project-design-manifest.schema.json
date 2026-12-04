@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FlowStudio Project Design Package archive manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source", "content_hash", "design_package_hash", "module_paths", "files"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_id", "session_id", "draft_id", "draft_version", "input_version", "parent_draft_id",
+        "working_draft_id", "working_revision", "signed_at"],
+      "properties": {
+        "project_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "draft_id": { "type": "string" },
+        "draft_version": { "type": "integer", "minimum": 1 },
+        "input_version": { "type": "integer", "minimum": 1 },
+        "parent_draft_id": { "type": ["string", "null"] },
+        "working_draft_id": { "type": ["string", "null"] },
+        "working_revision": { "type": ["integer", "null"], "minimum": 1 },
+        "signed_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "content_hash": { "$ref": "#/$defs/hash" },
+    "design_package_hash": { "$ref": "#/$defs/hash" },
+    "module_paths": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^modules/[0-9]{4,}\\.json$" }
+    },
+    "files": {
+      "type": "object",
+      "required": ["project-spec.json", "project-spec.md", "design.json", "decisions.json", "traceability.json", "review.json"],
+      "additionalProperties": { "$ref": "#/$defs/hash" }
+    }
+  },
+  "$defs": {
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

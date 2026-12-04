@@ -1,5 +1,12 @@
 import type { ReactNode } from 'react';
 import type { DraftEntry, InitialDraft, WorkingDraftContent } from './discussions';
+import { ModuleActions } from './ProjectDesignPanel';
+
+type ModuleControls = {
+  discussModule?: (id: string) => void;
+  editModule?: (id: string, text: string) => void;
+  busy?: boolean;
+};
 
 const states = { confirmed: '已确认', proposed: '建议', assumed: '假设', open: '待确认' };
 const deliveryLabels: Record<string, string> = {
@@ -20,7 +27,8 @@ function Entries({ title, items }: { title: string; items: DraftEntry[] }) {
     <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>{item.text} <small>{states[item.status]}</small></li>)}</ul></section>;
 }
 
-function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; locate: (seq: number) => void }) {
+function WorkingDraftViews({ content, locate, discussModule, editModule, busy }:
+  { content: WorkingDraftContent; locate: (seq: number) => void } & ModuleControls) {
   const delivery = content.constraints.filter(item => Object.hasOwn(deliveryLabels, item.id));
   const proposals = content.suggestions.filter(item => /^交付建议[：:]/.test(item.text));
   const assumptions = content.assumptions.filter(item => /^交付假设[：:]/.test(item.text));
@@ -37,7 +45,13 @@ function WorkingDraftViews({ content, locate }: { content: WorkingDraftContent; 
   function moduleTree(parent: string | null): ReactNode {
     const group = children.get(parent);
     return group?.length ? <ul>{group.map((item) => <li key={item.id} tabIndex={-1} data-working-draft-item={item.id}>
-      <strong>{item.name}</strong> · {item.text} <small>{states[item.status]}</small>
+      <details>
+        <summary>{item.name}</summary>
+        <p>{item.text} <small>{states[item.status]}</small></p>
+        {!!item.acceptance_criteria?.length && <ul>{item.acceptance_criteria.map((check, index) => <li key={index}>{check}</li>)}</ul>}
+        <ModuleActions name={item.name} busy={busy} onDiscuss={discussModule && (() => discussModule(item.id))}
+          onEdit={editModule && (text => editModule(item.id, text))} />
+      </details>
       {moduleTree(item.id)}
     </li>)}</ul> : null;
   }
@@ -105,8 +119,8 @@ const legacySections = [
   ['风险', 'risks'], ['待确认问题', 'open_questions'],
 ] as const;
 
-export function WorkingDraftStructure({ draft, locate }: { draft: InitialDraft; locate: (seq: number) => void }) {
-  if (draft.working_draft) return <WorkingDraftViews content={draft.working_draft.content} locate={locate} />;
+export function WorkingDraftStructure({ draft, locate, ...controls }: { draft: InitialDraft; locate: (seq: number) => void } & ModuleControls) {
+  if (draft.working_draft) return <WorkingDraftViews content={draft.working_draft.content} locate={locate} {...controls} />;
   return <div className="initial-outline-sections">{legacySections.map(([label, key]) => {
     const entries = draft.content[key];
     const List = key === 'business_flow' ? 'ol' : 'ul';

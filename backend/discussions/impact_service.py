@@ -136,9 +136,9 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
 
 async def _model_call(service, session_id, messages, size, *, output_tokens=COMPLETION_TOKENS):
     try:
-        provider = DeepSeekProvider(api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
-                                    model=os.getenv("DISCUSSION_MODEL", "deepseek-flash").strip(),
-                                    max_tokens=output_tokens)
+        from backend.platform.config import ModelSettings
+        settings = service.model_settings or ModelSettings.from_environment()
+        provider = settings.discussion_provider(max_tokens=output_tokens)
     except ValueError as exc:
         raise ProviderError("impact_model_config") from exc
     reserved = size + 64 + output_tokens

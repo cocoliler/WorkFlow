@@ -20,7 +20,9 @@ WORKING = {
     "positioning": ("positioning", {"text"}),
     "goal": ("goals", {"text"}), "actor": ("actors", {"text"}),
     "scenario": ("scenarios", {"text", "actor_ids", "trigger", "outcome"}),
-    "module": ("modules", {"name", "text", "parent_id", "depends_on"}),
+    "module": ("modules", {"name", "text", "parent_id", "depends_on", "interacts_with", "objective",
+                           "non_responsibilities", "interfaces", "local_constraints", "acceptance_criteria",
+                           "scenario_ids", "boundary_ids", "external_dependency_ids", "risk_ids"}),
     "flow": ("business_flows", {"text"}),
     "flow_step": ("steps", {"text", "outcome", "module_id", "actor_id"}),
     "scope_in": ("scope_in", {"text"}), "scope_out": ("scope_out", {"text"}),
@@ -29,8 +31,8 @@ WORKING = {
     "risk": ("risks", {"text"}), "constraint": ("constraints", {"text"}),
 }
 CANDIDATE = {
-    "requirement": ("requirements", {"text", "priority", "acceptance_criteria"}),
-    "nonfunctional_requirement": ("requirements", {"text", "priority", "acceptance_criteria"}),
+    "requirement": ("requirements", {"text", "priority", "acceptance_criteria", "module_ids", "constraint_ids", "scope"}),
+    "nonfunctional_requirement": ("requirements", {"text", "priority", "acceptance_criteria", "module_ids", "constraint_ids", "scope"}),
     "risk": ("risks", {"text", "must_handle"}),
 }
 CANDIDATE_SECTIONS = {"background", "goals", "target_users", "technical_constraints", "development_constraints",

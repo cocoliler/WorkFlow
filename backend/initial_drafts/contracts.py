@@ -47,6 +47,16 @@ class Module(DraftItem):
     name: Text
     parent_id: Identifier | None = None
     depends_on: tuple[Identifier, ...] = ()
+    interacts_with: tuple[Identifier, ...] = ()
+    objective: Text | None = None
+    non_responsibilities: tuple[Text, ...] = ()
+    interfaces: tuple[Text, ...] = ()
+    local_constraints: tuple[Text, ...] = ()
+    acceptance_criteria: tuple[Text, ...] = ()
+    scenario_ids: tuple[Identifier, ...] = ()
+    boundary_ids: tuple[Identifier, ...] = ()
+    external_dependency_ids: tuple[Identifier, ...] = ()
+    risk_ids: tuple[Identifier, ...] = ()
 
 
 class Scenario(DraftItem):
@@ -87,6 +97,32 @@ class HardConstraint(Evidence):
         if self.origin == "enterprise" and self.rule_ref is None:
             raise ValueError("enterprise constraints require a trusted rule reference")
         return self
+
+
+class RequirementScope(DraftModel):
+    module_ids: tuple[Identifier, ...] = ()
+    constraint_ids: tuple[Identifier, ...] = ()
+    scope: Literal["global", "modules", "unspecified"] = "unspecified"
+
+    @model_validator(mode="after")
+    def check_scope(self):
+        if (self.scope == "modules" and not self.module_ids) or (self.scope == "global" and self.module_ids):
+            raise ValueError("requirement scope must agree with its module references")
+        return self
+
+
+class DesignDecision(Evidence):
+    id: Identifier
+    topic: Text
+    conclusion: Text
+    rationale: Text
+    alternatives: tuple[Text, ...] = ()
+    tradeoffs: tuple[Text, ...] = ()
+    module_ids: tuple[Identifier, ...] = ()
+    requirement_ids: tuple[Identifier, ...] = ()
+    source_seqs: Sources = Field(min_length=1)
+    status: Literal["proposed", "accepted", "rejected", "superseded", "deferred"] = "proposed"
+    reconsiderable: bool = True
 
 
 class WorkingDraftContent(DraftModel):

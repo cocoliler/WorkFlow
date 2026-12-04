@@ -10,6 +10,8 @@ from discussion_orchestration.models import DirectedTask, SpeakerTask
 from spec_handoff import DraftSpec
 
 from .errors import ApiError
+from .changes import draft_revision
+from .project_design import parse_scope, working_content
 from .repository import utcnow
 from .routing import directed_role
 
@@ -50,7 +52,7 @@ def current(session, entry):
     if entry.draft_id is None:
         return True
     draft = bound_draft(session, entry.draft_id)
-    return draft is not None and draft.version == entry.base_revision
+    return draft is not None and entry.base_revision in {draft.version, draft_revision(draft)}
 
 
 def state(session, entry, attempt=None):
@@ -123,9 +125,11 @@ def enqueue(engine, session, request, interaction_id, attempts):
     draft = (bound_draft(session, request.target_draft_id) if request.target_draft_id else
              session.current_draft or session.initial_draft)
     if ((request.target_draft_id and draft is None) or
-            (request.base_revision is not None and (draft is None or draft.version != request.base_revision))):
+            (request.base_revision is not None and (draft is None
+             or request.base_revision not in {draft.version, draft_revision(draft)}))):
         raise ApiError("STALE_DRAFT", "请选择当前有效的草稿版本", status=409)
     sources = set(reference.source_seqs if reference else ()) | set(issue.source_seqs if issue else ())
+    module_focus = False
     if reference:
         sources.add(reference.seq)
     if request.draft_item_id:
@@ -133,10 +137,21 @@ def enqueue(engine, session, request, interaction_id, attempts):
             item = target_index(WorkingDraft.model_validate(draft.content).content, strict=False).get(request.draft_item_id)
             if item:
                 sources.update(item[1].source_seqs)
+                module_focus = item[0] == "modules"
         else:
             item = DraftSpec.parse(draft.content).requirement(request.draft_item_id) if draft else None
             if item:
                 sources.update(item.source_seqs)
+            elif draft:
+                content = working_content(session, draft)
+                item = next((module for module in content.modules if module.id == request.draft_item_id), None)
+                if item:
+                    module_focus = True
+                    sources.update(item.source_seqs)
+                    sources.update(seq for requirement in draft.content.get("requirements", ())
+                                   if item.id in parse_scope(requirement).module_ids
+                                   for seq in requirement.get("source_seqs", ()))
+                    sources.update(seq for entry in (*content.goals, *content.constraints) for seq in entry.source_seqs)
         if item is None:
             raise ApiError("VALIDATION_FAILED", "当前草稿中不存在该条目", status=422)
     if draft and draft.working_schema_version == 2:
@@ -151,7 +166,12 @@ def enqueue(engine, session, request, interaction_id, attempts):
             sources.update(message.source_seqs)
             break
     replaced = {message.replaces_answer_seq for message in session.messages if message.replaces_answer_seq is not None}
-    sources.update(message.seq for message in session.messages if message.kind == MessageKind.USER_INPUT and message.substantive)
+    user_evidence = [message.seq for message in session.messages
+                     if message.kind == MessageKind.USER_INPUT and message.substantive and message.seq not in replaced]
+    if module_focus and user_evidence:
+        sources.update((user_evidence[0], user_evidence[-1]))
+    else:
+        sources.update(user_evidence)
     sources = (sources & messages.keys()) - replaced
     if reference and reference.seq in replaced:
         raise ApiError("VALIDATION_FAILED", "引用的澄清回答已被替换", status=422)
@@ -187,7 +207,7 @@ def enqueue(engine, session, request, interaction_id, attempts):
                        session.round_no, topic_id, session.snapshot_ref, session.input_version,
                        tuple(sorted(sources | {message.seq})), focus_seq=message.seq)
     session.directed_tasks[interaction_id] = DirectedTask(
-        task, interaction_id, kind, utcnow(), draft.draft_id if draft else None, draft.version if draft else None,
+        task, interaction_id, kind, utcnow(), draft.draft_id if draft else None, draft_revision(draft) if draft else None,
         request.draft_item_id, request.issue_id, issue.summary if issue else None, options,
     )
     return engine._result(session, ReasonCode.OK, tasks=(task,), seq=message.seq)

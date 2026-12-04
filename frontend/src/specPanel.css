@@ -29,6 +29,14 @@
 .spec-overview section + section, .spec-req-list > section { border-top: 1px solid var(--border); }
 .spec-overview section, .spec-req-list > section { padding: 12px 0; overflow-wrap: anywhere; }
 .spec-overview h4 { margin: 0 0 5px; color: var(--muted); font-size: 12px; }
+.design-package { overflow-wrap: anywhere; }
+.design-package :is(h3, h4) { margin: 12px 0 6px; }
+.design-package p { margin: 6px 0; }
+.design-module-index ul { padding-inline-start: 16px; list-style: none; }
+.design-module-index > ul { padding-inline-start: 0; }
+.design-module-index button { border: 0; border-radius: 6px; text-align: start; }
+.design-module-index button[aria-pressed=true] { background: var(--raised); color: var(--ink); font-weight: 650; }
+.design-module-change textarea { width: 100%; }
 .spec-overview p, .spec-req-list section p { margin: 5px 0 8px; white-space: pre-line; font-size: 14px; line-height: 1.65; }
 .spec-overview ul, .spec-req-list ul { margin: 4px 0; padding-left: 20px; font-size: 14px; line-height: 1.65; }
 .spec-search-tools { display: flex; gap: 8px; margin: 12px 0 8px; }

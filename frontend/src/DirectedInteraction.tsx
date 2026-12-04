@@ -115,12 +115,14 @@ export function DirectedMessageActions({ message, busy, specialists, canAddressA
   </div>;
 }
 
-export function DirectedTaskState({ task, role, message, original, busy, allowChanges, locate, followUp, act }: {
+export function DirectedTaskState({ task, role, moduleName, message, original, busy, allowChanges, locate, followUp, act }: {
   task: DirectedTask; role: string; message: Message; original?: Message; busy: boolean; allowChanges: boolean;
+  moduleName?: string;
   locate: (seq: number) => void; followUp?: () => void; act: (action: Action, payload: object) => void;
 }) {
   if (task.result_message_seq === message.seq) {
     return <div className="directed-result-context">
+      {moduleName && <span>{moduleName}</span>}
       <button type="button" className="quiet-control" onClick={() => locate(task.focus_seq)}>原问题 #{task.focus_seq}</button>
       {original?.reply_to_seq != null && <button type="button" className="quiet-control" onClick={() => locate(original.reply_to_seq!)}>引用 #{original.reply_to_seq}</button>}
       {task.submitted_message_seq != null ? <button type="button" className="quiet-control" onClick={() => locate(task.submitted_message_seq!)}>已提交主持人核对</button>
@@ -137,6 +139,7 @@ export function DirectedTaskState({ task, role, message, original, busy, allowCh
   const status = task.execution_status;
   return <div className="directed-task-state" data-status={status} aria-label="专项任务状态">
     <span role="status"><span className="directed-status-mark" aria-hidden="true">{statusMarks[status]}</span>{role} · {statusLabels[status]}
+      {moduleName && ` · ${moduleName}`}
       {status === 'FAILED' && task.error_code && ` · ${failureHints[task.error_code] ?? '请稍后重试'}`}
       {status === 'CANCELING' && ' · 等待当前调用结束'}
     </span>

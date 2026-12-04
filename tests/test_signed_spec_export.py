@@ -10,7 +10,8 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from backend.discussions import routes
-from backend.main import app
+from backend.discussions.application import DiscussionService
+from backend.main import create_app
 from backend.roles.contracts import SPEC_VALIDATOR
 from spec_handoff import content_hash, dump_text
 
@@ -18,13 +19,18 @@ from spec_handoff import content_hash, dump_text
 class SignedSpecExportTests(unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(TemporaryDirectory())
-        self.service = routes.build_service(Path(temp) / "sessions.sqlite")
-        self.enterContext(patch.object(routes, "_service", self.service))
         self.enterContext(patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}))
-        self.embedded = self.enterContext(TestClient(routes.create_app(self.service, with_agents=True)))
+        app = create_app(Path(temp) / "sessions.sqlite")
         self.workbench = self.enterContext(TestClient(app))
+        self.service = app.state.discussion
+        embedded_service = DiscussionService(self.service.repo)
+        self.embedded = self.enterContext(TestClient(routes.create_app(embedded_service, with_agents=True)))
+        project = self.workbench.post("/api/v1/projects", json={"name": "签收导出测试"},
+                                      headers={"Idempotency-Key": str(uuid4())})
+        self.assertEqual(project.status_code, 201, project.text)
+        self.project_id = project.json()["id"]
         result = self.embedded.post(
-            f"/api/v1/projects/{uuid4()}/discussions",
+            f"/api/v1/projects/{self.project_id}/discussions",
             json={"idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。"},
             headers={"Idempotency-Key": str(uuid4())},
         )
@@ -148,7 +154,7 @@ class SignedSpecExportTests(unittest.TestCase):
 
     def test_sign_revise_reopen_and_keep_both_signed_downloads(self):
         created = self.embedded.post(
-            f"/api/v1/projects/{uuid4()}/discussions",
+            f"/api/v1/projects/{self.project_id}/discussions",
             json={"idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。"},
             headers={"Idempotency-Key": str(uuid4())},
         )

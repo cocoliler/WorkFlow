@@ -95,7 +95,16 @@ def initial_strategy(user_texts, base_draft=None) -> OutlineStrategy:
     if base_draft is not None:
         return "incremental"
     explicit_items = {match[0].strip() for text in user_texts for match in _REQUIREMENT_ITEM.finditer(text)}
-    return "staged" if len(explicit_items) >= 16 else "single"
+    specifications = {
+        label: {match[1].strip() for text in user_texts for match in re.finditer(pattern, text)}
+        for label, pattern in {
+            "module": r"(?im)^\s*(?:模块|module)\s*[:：]\s*([^\n]+)",
+            "flow": r"(?im)^\s*(?:业务流程|跨模块关系|flow|interaction)\s*[:：]\s*([^\n]+)",
+            "boundary": r"(?im)^\s*(?:外部依赖|技术风险|硬性约束|dependency|risk|constraint)\s*[:：]\s*([^\n]+)",
+        }.items()
+    }
+    complex_design = len(specifications["module"]) >= 4 and bool(specifications["flow"]) and bool(specifications["boundary"])
+    return "staged" if len(explicit_items) >= 16 or complex_design else "single"
 
 
 def merge_initial_changes(task: InitialDraftTask, output: InitialDraftOutput) -> WorkingDraftContent:
