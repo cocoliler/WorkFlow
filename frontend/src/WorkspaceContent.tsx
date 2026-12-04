@@ -1,5 +1,6 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { DeliveryInspector, ExecutionInspector, PlanningTaskInspector } from './InspectorPanel';
+import { PlanningWorkspace } from './PlanningWorkspace';
 import { SidebarIcon } from './SidebarIcon';
 import { workspaceLabels, type WorkspaceStage } from './WorkspaceHeader';
 
@@ -38,7 +39,7 @@ function StageContent({ stage, showInspector, setShowInspector }: {
           aria-expanded={showInspector} aria-label={showInspector ? '收起检查器' : '展开检查器'}
           onClick={() => setShowInspector(!showInspector)}><SidebarIcon kind="spec-panel" /></button>
       </header>
-      <div className="stage-empty"><p>{empty}</p></div>
+      {stage === 'planning' ? <PlanningWorkspace /> : <div className="stage-empty"><p>{empty}</p></div>}
     </main>
     {showInspector && <Inspector onClose={() => {
       setShowInspector(false);

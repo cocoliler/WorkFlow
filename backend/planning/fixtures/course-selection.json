@@ -1,0 +1,75 @@
+{
+  "schema_version": "1.0",
+  "tasks": [
+    {
+      "task_id": "COURSE-1",
+      "name": "选课记录与防重复提交",
+      "description": "实现学生选课写入，重复提交保留原记录。",
+      "category": "development",
+      "stage": "implementation",
+      "priority": "high",
+      "assigned_role": "backend",
+      "dependencies": [],
+      "inputs": [
+        {
+          "kind": "spec",
+          "requirement_id": "R1"
+        }
+      ],
+      "deliverables": [
+        {
+          "id": "enrollment",
+          "text": "选课服务和防重复提交测试"
+        }
+      ],
+      "acceptance_criteria": [
+        "同一学生第二次提交时返回已选课"
+      ],
+      "source_requirement_ids": [
+        "R1"
+      ],
+      "rationale": "先确保选课记录一致",
+      "assumptions": [],
+      "estimated_effort": null
+    },
+    {
+      "task_id": "COURSE-2",
+      "name": "退课并释放课程席位",
+      "description": "校验已选状态，删除或注销记录并释放席位。",
+      "category": "development",
+      "stage": "implementation",
+      "priority": "high",
+      "assigned_role": "backend",
+      "dependencies": [
+        "COURSE-1"
+      ],
+      "inputs": [
+        {
+          "kind": "spec",
+          "requirement_id": "R2"
+        },
+        {
+          "kind": "task",
+          "task_id": "COURSE-1",
+          "deliverable_id": "enrollment"
+        }
+      ],
+      "deliverables": [
+        {
+          "id": "withdrawal",
+          "text": "退课服务和席位释放测试"
+        }
+      ],
+      "acceptance_criteria": [
+        "退课后可用席位增加一"
+      ],
+      "source_requirement_ids": [
+        "R2"
+      ],
+      "rationale": "先复用已选课程记录",
+      "assumptions": [],
+      "estimated_effort": null
+    }
+  ],
+  "blocking_questions": []
+}

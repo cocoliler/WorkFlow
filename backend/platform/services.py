@@ -161,25 +161,28 @@ class ResourceRegistry:
         return dict(row) if row else None
 
     def register(self, registration, request_id=None):
+        with self.store._write() as conn:
+            return self.register_in(conn, registration, request_id)
+
+    def register_in(self, conn, registration, request_id=None):
         registration = self.contract.model_validate(registration)
         data = registration.model_dump(mode="json")
         pid = data["project_id"]
-        with self.store._write() as conn:
-            self.projects.require_in(conn, pid)
-            existing = conn.execute(f"SELECT * FROM {self.table} WHERE id=?", (data["id"],)).fetchone()
-            if existing:
-                if dict(existing) != data:
-                    raise ApiError("IDEMPOTENCY_CONFLICT", "资源 ID 已绑定到不同内容")
-                return data
-            parent = conn.execute(f"SELECT id FROM {self.parent} WHERE project_id=? AND id=?",
-                                  (pid, data[self.parent_id])).fetchone()
-            if not parent:
-                raise ApiError("NOT_FOUND", "找不到同一项目内的上游版本")
-            columns = ', '.join(data)
-            values = ', '.join(f":{field}" for field in data)
-            conn.execute(f"INSERT INTO {self.table} ({columns}) VALUES ({values})", data)
-            append_event(conn, pid, self.source, self.event_type, {"resource_id": data["id"]}, request_id)
+        self.projects.require_in(conn, pid)
+        existing = conn.execute(f"SELECT * FROM {self.table} WHERE id=?", (data["id"],)).fetchone()
+        if existing:
+            if dict(existing) != data:
+                raise ApiError("IDEMPOTENCY_CONFLICT", "资源 ID 已绑定到不同内容")
             return data
+        parent = conn.execute(f"SELECT id FROM {self.parent} WHERE project_id=? AND id=?",
+                              (pid, data[self.parent_id])).fetchone()
+        if not parent:
+            raise ApiError("NOT_FOUND", "找不到同一项目内的上游版本")
+        columns = ', '.join(data)
+        values = ', '.join(f":{field}" for field in data)
+        conn.execute(f"INSERT INTO {self.table} ({columns}) VALUES ({values})", data)
+        append_event(conn, pid, self.source, self.event_type, {"resource_id": data["id"]}, request_id)
+        return data
 
 
 @dataclass

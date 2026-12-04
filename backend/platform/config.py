@@ -8,6 +8,7 @@ class ModelSettings:
     mode: str
     model: str
     api_key: str = field(repr=False)
+    planning_model: str = "deepseek-flash"
 
     @classmethod
     def from_environment(cls):
@@ -18,6 +19,7 @@ class ModelSettings:
             mode=mode,
             model=os.getenv("DISCUSSION_MODEL", "deepseek-flash").strip(),
             api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+            planning_model=os.getenv("FLOWSTUDIO_PM_MODEL", "deepseek-flash").strip() or "deepseek-flash",
         )
 
     def discussion_provider(self, *, max_tokens: int = 8192):

@@ -8,6 +8,7 @@ __pycache__/
 *.sqlite3-shm
 *.sqlite-wal
 *.sqlite-shm
+*.planning.lock
 backend/.data/
 node_modules/
 frontend/dist/

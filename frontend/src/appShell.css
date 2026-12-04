@@ -82,3 +82,20 @@
   .workspace-inspector { grid-area: 1 / 1; border-inline-start: 0; }
   .stage-workspace[data-inspector-open='true'] .stage-main { visibility: hidden; grid-area: 1 / 1; }
 }
+
+.planning-workspace {
+  width: min(100%, 760px);
+  margin-inline: auto;
+  padding: 24px;
+  color: var(--ink);
+  font-size: var(--room-body-size);
+}
+.planning-workspace h2 { margin-block: 20px 8px; font-size: var(--room-section-size); }
+.planning-workspace h3 { font-size: 14px; }
+.planning-workspace p { overflow-wrap: anywhere; }
+.planning-workspace .live-form { max-width: 420px; }
+.planning-workspace .live-form > button { justify-self: start; }
+.planning-history { list-style: none; padding: 0; display: grid; gap: 6px; }
+.planning-history button[aria-pressed='true'] { background: var(--accent-surface); }
+.planning-task { padding: 10px 0; border-bottom: 1px solid var(--room-divider); }
+.planning-review { display: grid; justify-items: start; gap: 8px; margin-block: 16px; }

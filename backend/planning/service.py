@@ -1,0 +1,211 @@
+import asyncio
+from contextlib import suppress
+import logging
+from threading import Lock
+
+from backend.discussions.errors import ApiError
+from .orchestration import build_plan
+from .pm.planner import GraphFailure, ProposalKind, generate_validated_proposal
+from .pm.providers.deepseek import _contains_credential
+from .provider import FIXTURES, open_provider
+from .queue import PlanningQueue, PlanningQueueFull
+from .repository import QUEUE_CAPACITY
+from .se_contracts import PlanningConfig, PlanningMode, SpecRevision, TaskProposal
+from .se_contracts.constants import PLANNING_DEADLINE_SECONDS
+
+logger = logging.getLogger(__name__)
+
+
+def _failure(code, message):
+    return {"error": {"code": code, "message": message}}
+
+
+class PlanningService:
+    def __init__(self, repo, spec_handoff, settings, provider_factory=open_provider):
+        self.repo, self.spec_handoff, self.settings = repo, spec_handoff, settings
+        self.provider_factory = provider_factory
+        self._lock = Lock()
+        self._scheduled = set()
+        self._active = {}
+        self._stopping = False
+        self._queue = None
+        self._dispatcher = None
+
+    def start(self):
+        self.repo.migrate()
+        self.repo.recover()
+        self._stopping = False
+        self._scheduled.clear()
+        self._queue = PlanningQueue(QUEUE_CAPACITY, self._process)
+        self._queue.start()
+        self._dispatcher = asyncio.create_task(self._dispatch())
+
+    async def stop(self):
+        self._dispatcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await self._dispatcher
+        with self._lock:
+            self._stopping = True
+            for loop, task in self._active.values():
+                loop.call_soon_threadsafe(task.cancel)
+        await asyncio.to_thread(self._queue.stop)
+
+    async def _dispatch(self):
+        while True:
+            try:
+                for key in await asyncio.to_thread(self.repo.ready):
+                    with self._lock:
+                        if key in self._scheduled:
+                            continue
+                        try:
+                            self._scheduled.add(key)
+                            self._queue.submit(key)
+                        except PlanningQueueFull:
+                            self._scheduled.discard(key)
+                            break
+            except Exception:
+                logger.warning("Planning queue polling failed; queued jobs remain durable")
+            await asyncio.sleep(0.2)
+
+    def options(self, pid):
+        self.repo.projects.get(pid)
+        return {"real_configured": bool(self.settings.api_key), "model": self.settings.planning_model,
+                "fixtures": sorted(FIXTURES)}
+
+    def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id):
+        if mode == "TEST" and fixture_id not in FIXTURES:
+            raise ApiError("VALIDATION_FAILED", "未登记的规划 fixture")
+        spec = self.spec_handoff.read(pid, spec_id)["revision"]
+        config = PlanningConfig(model=self.settings.planning_model if mode == "REAL" else "fixture",
+                                granularity=granularity, planning_constraints=[])
+        return self.repo.enqueue(pid, spec, mode, fixture_id, config, key, request_id)
+
+    def get(self, pid, rid):
+        return self.repo.get(pid, rid)
+
+    def list(self, pid, limit):
+        return self.repo.list(pid, limit)
+
+    def plans(self, pid, mode, limit):
+        return self.repo.plans(pid, mode, limit)
+
+    def cancel(self, pid, rid, request_id):
+        result = self.repo.cancel(pid, rid, request_id)
+        with self._lock:
+            active = self._active.get((pid, rid))
+            if active:
+                active[0].call_soon_threadsafe(active[1].cancel)
+        return result
+
+    def retry(self, pid, rid, key, request_id):
+        prior = self.repo.get(pid, rid)
+        spec = self.spec_handoff.read(pid, prior["spec_revision_id"])["revision"]
+        config = PlanningConfig.model_validate(prior["config"])
+        if prior["mode"] == "REAL" and config.model != self.settings.planning_model:
+            raise ApiError("REVISION_CONFLICT", "已配置模型发生变化，请发起一次新规划")
+        return self.repo.enqueue(pid, spec, prior["mode"], prior["fixture_id"], config, key, request_id, retry_of=rid)
+
+    def _spec(self, run):
+        row = self.spec_handoff.read(run["project_id"], run["spec_revision_id"])["revision"]
+        if row["content_hash"] != run["spec_hash"]:
+            raise ApiError("REVISION_CONFLICT", "规划所绑定的规格摘要不一致")
+        return SpecRevision.model_validate({
+            "id": row["id"], "spec_id": row["project_id"], "revision": row["revision"], "content": row["content"],
+            "hash": row["content_hash"], "created_at": row["confirmed_at"],
+        })
+
+    def _process(self, key):
+        pid, rid = key
+        try:
+            with self._lock:
+                if self._stopping:
+                    return
+            run = self.repo.claim(pid, rid)
+            if run is None:
+                return
+            try:
+                status, result = asyncio.run(self._drive(key, run))
+            except asyncio.CancelledError:
+                status, result = "FAILED", _failure("PROCESS_INTERRUPTED", "规划进程停止，可重试")
+            except TimeoutError:
+                status, result = "FAILED", _failure("MODEL_TIMEOUT", "规划运行超时")
+            except ApiError as error:
+                status, result = "FAILED", _failure(error.code, error.message)
+            except Exception as error:
+                logger.error("Planning worker failure run_id=%s error_type=%s", rid, type(error).__name__)
+                status, result = "FAILED", _failure("INTERNAL_ERROR", "规划运行异常")
+            self.repo.finish(pid, rid, status, result)
+        finally:
+            with self._lock:
+                self._scheduled.discard(key)
+
+    async def _drive(self, key, run):
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+        with self._lock:
+            if self._stopping:
+                raise asyncio.CancelledError()
+            self._active[key] = (loop, task)
+        try:
+            if self.repo.get(*key)["status"] != "RUNNING":
+                raise asyncio.CancelledError()
+            if run["mode"] == "REAL" and not self.settings.api_key:
+                return "FAILED", _failure("MODEL_AUTH", "后端未配置 DEEPSEEK_API_KEY")
+            spec = self._spec(run)
+            config = PlanningConfig.model_validate(run["config"])
+            if run["mode"] == "REAL" and any(_contains_credential(value, self.settings.api_key)
+                                                for value in (spec.content.to_json(), config.to_json())):
+                return "FAILED", _failure("MODEL_INPUT_CREDENTIAL", "规划输入含模型凭据，请修订并重新签收")
+            async with asyncio.timeout(PLANNING_DEADLINE_SECONDS):
+                async with self.provider_factory(self.settings, run["mode"], run["fixture_id"]) as provider:
+                    result = await generate_validated_proposal(spec, config, PlanningMode(run["mode"]), provider,
+                                                               fixture_id=run["fixture_id"])
+            return self._outcome(spec, result)
+        finally:
+            with self._lock:
+                self._active.pop(key, None)
+
+    @staticmethod
+    def _outcome(spec, result):
+        report = result.latest_report_check
+        proposal = result.proposal
+        attempts = [{
+            "index": item.index, "elapsed_ms": round(item.elapsed_seconds * 1000),
+            "finish_reason": item.finish_reason if item.finish_reason in {"stop", "length", "content_filter"} else None,
+            "error_code": item.error_code.value if item.error_code else None, "prompt_hash": item.prompt_hash,
+            "response_hash": item.response_hash, "usage_unknown": item.usage_unknown,
+        } for item in result.diagnostics]
+        covered = {ref for task in proposal.tasks for ref in task.source_requirement_ids} if proposal else set()
+        missing = [rid for rid in spec.content.requirement_ids if rid not in covered]
+        details = {
+            "attempts": attempts, "usage": result.usage.model_dump(mode="json"), "uncovered_requirement_ids": missing,
+            "proposal": proposal.model_dump(mode="json") if proposal else None,
+            "validation_report": report.report.model_dump(mode="json", by_alias=True) if report and report.report else None,
+        }
+        if result.error:
+            return "FAILED", {**details, "error": result.error.model_dump(mode="json", exclude={"provider_request_id"})}
+        if result.graph_failure:
+            code = "INTERNAL_ERROR" if result.graph_failure is GraphFailure.VALIDATOR_ERROR else "MODEL_SCHEMA"
+            return "FAILED", {**details, **_failure(code, "候选未通过编排校验")}
+        if result.kind is ProposalKind.NEEDS_INPUT:
+            return "NEEDS_INPUT", details
+        if proposal is None:
+            return "FAILED", {**details, **_failure("MODEL_EMPTY", "模型返回空候选")}
+        if missing:
+            return "FAILED", {**details, **_failure("REQUIREMENT_COVERAGE", "候选未覆盖完整规格，不能应用")}
+        return "SUCCEEDED", details
+
+    def apply(self, pid, rid, expected_revision, assumptions, request_id):
+        run = self.repo.get(pid, rid)
+        if run["status"] != "SUCCEEDED":
+            raise ApiError("RESULT_NOT_READY", "仅已通过校验的候选可应用", status=409)
+        result = run["result"]
+        proposal = TaskProposal.model_validate(result["proposal"])
+        if len(assumptions) != len(set(assumptions)) or set(assumptions) != set(proposal.low_assumption_ids):
+            raise ApiError("VALIDATION_FAILED", "请确认候选中的全部低影响假设")
+        spec = self._spec(run)
+        policy = PlanningConfig.model_validate(run["config"]).policy
+        derivation = build_plan(proposal.tasks, spec.content, policy)
+        if not derivation.validation_report.valid or proposal.is_blocked or result["uncovered_requirement_ids"]:
+            raise ApiError("RESULT_NOT_READY", "候选未满足应用条件", status=409)
+        return self.repo.freeze(pid, rid, expected_revision, sorted(assumptions),
+                                derivation.model_dump(mode="json", by_alias=True), request_id)

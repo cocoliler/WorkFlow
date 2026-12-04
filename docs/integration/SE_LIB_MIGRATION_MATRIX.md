@@ -85,3 +85,8 @@
 | `backend/tests/api/integration/test_projects.py` | `tests/planning/api/integration/test_projects.py` | 适配测试 · S3.2 | 用统一 FastAPI 与 SQLite fixture，覆盖现有路由冲突、scope、版本、恢复和迁移；替换独立项目测试入口 |
 | `backend/tests/api/integration/test_security_recovery.py` | `tests/planning/api/integration/test_security_recovery.py` | 适配测试 · S3.2 | 用统一 FastAPI 与 SQLite fixture，覆盖现有路由冲突、scope、版本、恢复和迁移；替换独立项目测试入口 |
 | `backend/tests/api/integration/test_specs.py` | `tests/planning/api/integration/test_specs.py` | 适配测试 · S3.2 | 用统一 FastAPI 与 SQLite fixture，覆盖现有路由冲突、scope、版本、恢复和迁移；替换独立项目测试入口 |
+
+
+## S3.2 实施记录
+
+PM 核心、确定性编排及基本规划工作区已按单体应用接入，详见 [S3.2 实施报告](S3_2_REPORT.md)。完整任务画布、布局编辑与工程执行仍在后续阶段。

@@ -14,6 +14,11 @@ from .discussions.application import DiscussionService
 from .discussions.errors import error_body
 from .discussions.repository import DiscussionRepository
 from .discussions.routes import install as install_discussions
+from .planning.api import create_router as create_planning_router
+from .planning.lock import InstanceLock
+from .planning.provider import open_provider
+from .planning.repository import PlanningRepository
+from .planning.service import PlanningService
 from .planning.spec_handoff import SpecHandoffService
 from .platform.api import create_router as create_project_router
 from .platform.config import Settings
@@ -25,7 +30,7 @@ from .scenario import BACKEND
 logger = logging.getLogger("flowstudio.api")
 
 
-def create_app(db_path=None):
+def create_app(db_path=None, *, planning_provider_factory=open_provider):
     settings = Settings.from_environment(db_path)
     store = SQLiteStore(settings.db_path)
     services = ApplicationServices.bind(store)
@@ -39,18 +44,34 @@ def create_app(db_path=None):
         repository, engineering=LocalEngineering(services, spec_handoff), model_settings=settings.models,
     )
 
+    planning = PlanningService(
+        PlanningRepository(store, services.projects, services.planning),
+        spec_handoff, settings.models, planning_provider_factory,
+    )
+    owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
+
     @asynccontextmanager
     async def lifespan(app):
-        repository.init_schema()
-        migration = services.migrate(store, repository)
-        repository.mark_interrupted_attempts()
-        app.state.migration = migration
-        logger.info("platform_schema version=%s skipped_sources=%s", migration["version"], migration["skipped_sources"])
-        yield
+        owner.acquire()
+        try:
+            repository.init_schema()
+            migration = services.migrate(store, repository)
+            repository.mark_interrupted_attempts()
+            app.state.migration = migration
+            logger.info("platform_schema version=%s skipped_sources=%s", migration["version"], migration["skipped_sources"])
+            planning.start()
+            try:
+                yield
+            finally:
+                await planning.stop()
+        finally:
+            owner.release()
+
 
     app = FastAPI(title="FlowStudio", version="0.2.0", lifespan=lifespan)
     app.state.services = services
     app.state.spec_handoff = spec_handoff
+    app.state.planning = planning
     app.state.discussion = discussion
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
@@ -89,6 +110,7 @@ def create_app(db_path=None):
                             status_code=error.status_code, headers=error.headers)
 
     app.include_router(create_project_router(services, spec_handoff))
+    app.include_router(create_planning_router(planning))
     install_discussions(app, discussion, with_agents=True, with_export=True, model_settings=settings.models)
     app.include_router(create_demo_router(store))
     app.middleware("http")(correlate)
