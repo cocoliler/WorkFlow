@@ -2,11 +2,11 @@ export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string) { super(message); }
 }
 
-export async function api<T>(path: string, body?: object, key?: string, signal?: AbortSignal, method?: 'DELETE', timeoutMs = 10000): Promise<T> {
+export async function api<T>(path: string, body?: object, key?: string, signal?: AbortSignal, method?: 'DELETE' | 'PATCH', timeoutMs = 10000): Promise<T> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const response = await fetch(`/api/v1${path}`, {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json', 'Idempotency-Key': key! },
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json', ...(key ? { 'Idempotency-Key': key } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });

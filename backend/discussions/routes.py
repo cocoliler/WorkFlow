@@ -235,6 +235,7 @@ def create_router(
     def list_discussions(
         limit: int = Query(default=25, ge=1, le=100),
         cursor: str | None = Query(default=None, max_length=100),
+        project_id: str | None = Query(default=None),
         service: DiscussionService = service_dep,
     ) -> Any:
         before = None
@@ -247,7 +248,7 @@ def create_router(
             except ValueError as exc:
                 raise ApiError("VALIDATION_FAILED", "无效的聊天历史游标", status=422) from exc
             before = (updated_at, _uuid(session_id, "cursor"))
-        return service.discussions(limit, before)
+        return service.discussions(limit, before, _uuid(project_id, "project_id") if project_id else None)
 
     @router.get("/discussions/{session_id}/drafts/{draft_id}", response_model=DraftDetail,
                 operation_id="getDiscussionDraft")

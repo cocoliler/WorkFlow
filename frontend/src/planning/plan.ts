@@ -24,16 +24,22 @@ export type Point = { x: number; y: number };
 export type Layout = { revision: number; positions: Record<string, Point>;
   notes: { id: string; text: string; position: Point }[]; viewport?: (Point & { zoom: number }) | null };
 export type Issue = { path: string; message: string };
-export type Derivation = { input_hash: string; parallel_batches: string[][]; validation_report: {
+export type Derivation = { input_hash: string; parallel_batches: string[][]; edges: Orchestration['edges']; validation_report: {
   valid: boolean; errors: Issue[]; warnings: Issue[]; coverage: { covered_ids: string[]; uncovered_ids: string[] };
 } };
 export type Draft = { id: string; run_id: string; spec_revision_id: string; revision: number;
   proposal: Plan; derivation: Derivation; frozen_plan_id: string | null; mode: 'REAL' | 'TEST' };
 export type Frozen = { id: string; run_id: string; spec_revision_id: string; revision: number;
   proposal: Plan; derivation: Derivation; confirmed_assumption_ids: string[]; mode: 'REAL' | 'TEST' };
-export type Spec = { id: string; revision: number; session_id: string; draft_id: string; content: {
-  product_name: string; requirements: { id: string; text: string; acceptance_criteria: string[] }[];
-} };
+export type Requirement = { id: string; text: string; kind: 'functional' | 'nonfunctional'; priority: 'must' | 'should' | 'could'; acceptance_criteria: string[] };
+export type SpecContent = {
+  schema_version: '1.0'; product_name: string; background: string; requirements: Requirement[];
+  goals: string[]; target_users: string[]; delivery_requirements: string[]; acceptance_criteria: string[];
+  technical_constraints: string[]; development_constraints: string[]; confirmed_assumptions: string[]; supplemental_text: string;
+};
+export type Spec = { id: string; revision: number; session_id: string; draft_id: string; content: SpecContent };
+export type Orchestration = { batches: string[][]; edges: { source: string; target: string }[] };
+
 export const maxEdges = 1000;
 
 export function linkError(plan: Plan, source: string, target: string): string | undefined {

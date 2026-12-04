@@ -5,7 +5,7 @@ import type { Action, ChangeScope, ClarificationAnswer, Decision, DirectedType, 
 import type { SpecReference } from './DiscussionSpec';
 import { DiscussionSpecInspector } from './InspectorPanel';
 import { WorkspaceContent } from './WorkspaceContent';
-import type { WorkspaceStage } from './WorkspaceHeader';
+
 import { useProject } from './ProjectContext';
 import { useTheme } from './ThemeProvider';
 import { ClarificationForm } from './ClarificationForm';
@@ -154,22 +154,28 @@ function discussionRoundStarts(messages: Message[]) {
   return [...starts.entries()];
 }
 
-export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, preferredDraft, stage }: {
+type PlanningReference = { sid: string; draftId: string; requirementId?: string };
+
+export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearReference, active }: {
   openDemo: () => void;
-  openDiscussion: () => void;
   openPlanning: (draftId: string) => void;
-  preferredDraft: string | null;
-  stage: WorkspaceStage;
+  reference: PlanningReference | null;
+  clearReference: () => void;
+  active: boolean;
 }) {
-  const { projectId, project, setProjectId, projectUnavailable, forgetProject, ensureProject } = useProject();
-  const [projectName, setProjectName] = useState('');
+  const { projectId } = useProject();
+  const sessionKey = storageKey + '.' + projectId;
+  const ideaKey = 'workflow.idea.' + projectId;
+  const readDraft = (key: string) => {
+    try { return sessionStorage.getItem(key) ?? ''; } catch { return ''; }
+  };
   const [pendingPlanningReference, setPendingPlanningReference] = useState<{
     sid: string; draftId: string; requirementId?: string;
   } | null>(null);
   const [creating, setCreating] = useState(false);
   const creatingDiscussion = useRef(false);
   const { theme, changeTheme } = useTheme();
-  const [id, setId] = useState(() => readStorage(storageKey));
+  const [id, setId] = useState(() => readStorage(sessionKey) || (readStorage("design-room.project") === projectId ? readStorage(storageKey) : null));
   const [session, setSession] = useState<Session | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -178,8 +184,8 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
   const taskDialog = useRef<HTMLDialogElement>(null);
   const [roleUsage, setRoleUsage] = useState<{ role: string; sessionId: string; tokens: number; observed: number; calls: number } | null>(null);
   const [handoff, setHandoff] = useState<Handoff | null>(null);
-  const [idea, setIdea] = useState('');
-  const [text, setText] = useState('');
+  const [idea, setIdea] = useState(() => readDraft(ideaKey));
+  const [text, setText] = useState(() => id ? readDraft('workflow.composer.' + projectId + '.' + id) : '');
   const [reply, setReply] = useState<number | null>(null);
   const [analysisRole, setAnalysisRole] = useState('');
   const [optionText, setOptionText] = useState('');
@@ -253,6 +259,15 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     mode: UserInteractionType; scope: ChangeScope;
   }>());
 
+  useEffect(() => {
+    try { if (idea) sessionStorage.setItem(ideaKey, idea); else sessionStorage.removeItem(ideaKey); } catch { /* This tab keeps the draft. */ }
+  }, [idea, ideaKey]);
+  useEffect(() => {
+    if (!id) return;
+    const key = 'workflow.composer.' + projectId + '.' + id;
+    try { if (text) sessionStorage.setItem(key, text); else sessionStorage.removeItem(key); } catch { /* This tab keeps the draft. */ }
+  }, [id, text, projectId]);
+
   const updateThreadPosition = useCallback((list: HTMLDivElement) => {
     const atBottom = isAtThreadBottom(list);
     setCanJumpToBottom(!atBottom);
@@ -301,6 +316,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
         try {
           const next = await api<Session>(discussionPath(id!), undefined, undefined, controller.signal);
           if (controller.signal.aborted) return;
+          if (next.project_id !== projectId) throw new ApiError('当前项目中没有此会话', 404, 'NOT_FOUND');
           snapshotReceived = true;
           if (!stream && typeof EventSource !== 'undefined') {
             stream = new EventSource(`/api/v1${discussionPath(id!)}/events`);
@@ -311,7 +327,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
             JSON.stringify(current.participants) === JSON.stringify(next.participants) &&
             JSON.stringify(current.adaptive_draft) === JSON.stringify(next.adaptive_draft)
           )) ? current : next);
-          setProjectId(next.project_id);
+          saveStorage(sessionKey, next.id);
           // The working draft is present in the snapshot and can render while history is loading.
           const batch = next.last_seq > cursor ? await readMessages(id!, cursor, controller.signal) : [];
           if (controller.signal.aborted) return;
@@ -323,7 +339,8 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
         } catch (cause) {
           if (controller.signal.aborted) return;
           if (!snapshotReceived && cause instanceof ApiError && cause.status === 404) {
-            saveStorage(storageKey, null);
+            saveStorage(sessionKey, null);
+            if (readStorage("design-room.project") === projectId && readStorage(storageKey) === id) saveStorage(storageKey, null);
             setId(null);
             setSession(null);
             setMessages([]);
@@ -359,7 +376,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
       }
     }, 2500);
     return () => { controller.abort(); stream?.close(); window.clearInterval(timer); };
-  }, [id]);
+  }, [id, projectId, sessionKey]);
 
   useLayoutEffect(() => {
     const list = thread.current;
@@ -414,7 +431,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     const restored = nextId ? unsent.current.get(nextId) : undefined;
     writing.current = null;
     setBusy(false);
-    saveStorage(storageKey, nextId);
+    saveStorage(sessionKey, nextId);
     setExpandedRounds(new Set());
     setId(nextId);
     setDiscussionUnavailable(false);
@@ -430,7 +447,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     setAnswerToEdit(null);
     setRevision(null);
     setIdea('');
-    setText(restored?.text ?? '');
+    setText(restored?.text ?? (nextId ? readDraft('workflow.composer.' + projectId + '.' + nextId) : ''));
     setReply(restored?.reply ?? null);
     setAnalysisRole(restored?.role ?? '');
     setOptionText(restored?.options ?? '');
@@ -491,6 +508,15 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
   }
 
   useEffect(() => {
+    if (!reference) return;
+    if (reference.sid !== id) {
+      selectSession(reference.sid);
+      setPendingPlanningReference(reference);
+    } else showReference(reference.requirementId ?? null, reference.draftId);
+    clearReference();
+  }, [reference]);
+
+  useEffect(() => {
     if (!pendingPlanningReference || session?.id !== pendingPlanningReference.sid) return;
     showReference(pendingPlanningReference.requirementId ?? null, pendingPlanningReference.draftId);
     setPendingPlanningReference(null);
@@ -543,23 +569,54 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
     }
   }
 
+  async function handSignedSpec(draftId: string) {
+    if (!session || writing.current || busy) return;
+    setBusy(true); setError('');
+    const base = discussionPath(session.id);
+    const path = base + '/drafts/' + encodeURIComponent(draftId) + '/engineering-handoff';
+    type HandoffStatus = {
+      handoff_ready: boolean; report_id: string | null; state_version: number; local_project_id?: string;
+      spec_revision?: number; submissions: { status: string }[]; blockers: { description: string }[];
+    };
+    try {
+      let status = await api<HandoffStatus>(path);
+      if (status.submissions.some(row => row.status === 'SUCCEEDED')) { openPlanning(draftId); return; }
+      if (!status.handoff_ready && !status.report_id) {
+        await api(base + '/spec-gaps', {
+          kind: 'candidate', depth: 'handoff_ready', expected_state_version: status.state_version,
+        }, crypto.randomUUID());
+        status = await api<HandoffStatus>(path);
+      }
+      if (status.local_project_id !== projectId || !status.spec_revision || !status.handoff_ready) {
+        throw new Error(status.blockers[0]?.description ?? '此签收规格尚未通过工程交接检查。');
+      }
+      const result = await api<{ submission: { status: string } }>(path, {
+        action: 'submit', expected_state_version: status.state_version, report_id: status.report_id,
+        project_id: projectId, expected_revision: status.spec_revision - 1,
+      }, crypto.randomUUID());
+      if (result.submission.status !== 'SUCCEEDED') throw new Error('规格交接尚未完成，请查看工程交接回执。');
+      openPlanning(draftId);
+    } catch (cause) {
+      showReference(null, draftId);
+      setEngineeringCheck(value => value + 1);
+      setError(describeError(cause));
+    } finally { setBusy(false); }
+  }
+
   async function create() {
     if (creatingDiscussion.current || writing.current) return;
     creatingDiscussion.current = true;
     setCreating(true);
     setError('');
     try {
-      const pid = await ensureProject(projectName);
-      if (!pid) return;
-      await write<Session>(`/projects/${encodeURIComponent(pid)}/discussions`, { idea: idea.trim() }, (next) => {
+      await write<Session>(`/projects/${encodeURIComponent(projectId)}/discussions`, { idea: idea.trim() }, (next) => {
         setSession(next);
         setId(next.id);
         setDiscussionUnavailable(false);
         setIdea('');
         setReadError('');
-        saveStorage(storageKey, next.id);
-        setProjectId(next.project_id);
-      }, cause => cause instanceof ApiError && cause.status === 404 && cause.code === 'NOT_FOUND' && forgetProject(pid));
+        saveStorage(sessionKey, next.id);
+      });
     } catch (cause) {
       setError(describeError(cause));
     } finally {
@@ -1107,14 +1164,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
   const projectTitle = id ? sessionTitle(projectIdea ?? (session ? '项目讨论' : '正在打开会话'), draftName) : '新建协作';
 
   return <IssueLinkContext.Provider value={setSelectedIssue}>
-    <WorkspaceContent stage={stage} specCollapsed={specCollapsed} preferredDraft={preferredDraft}
-      openSpec={(sid, draftId, requirementId) => {
-        openDiscussion();
-        if (sid !== id) {
-          selectSession(sid);
-          setPendingPlanningReference({ sid, draftId, requirementId });
-        } else showReference(requirementId ?? null, draftId);
-      }}>
+    <WorkspaceContent specCollapsed={specCollapsed}>
       <ProjectSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy || creating}
         draftName={draftName}
         settings={<ComposerMenu label="设置" className="sidebar-settings-button"
@@ -1128,14 +1178,11 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
           status: session.status, round_no: session.round_no, updated_at: '',
         } : undefined}
         onNew={() => {
-          openDiscussion();
           if (id) selectSession(null);
           else requestAnimationFrame(() => projectIdeaField.current?.focus());
         }}
         onOpen={discussion => {
-          openDiscussion();
-          if (discussion.id === id) return;
-          setProjectId(discussion.project_id);
+          if (discussion.id === id || discussion.project_id !== projectId) return;
           selectSession(discussion.id);
         }}
         onDelete={async discussion => {
@@ -1148,7 +1195,6 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
           }
         }}
         onAgent={role => {
-          openDiscussion();
           setTaskSelection({ role });
         }}>
         {session && !terminal && !paused && <div className="sidebar-tools">
@@ -1182,7 +1228,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
           </details>}
         </div>}
       </ProjectSidebar>
-      <main className="discussion discussion-layout" inert={stage !== 'discussion'}>
+      <main className="discussion discussion-layout" inert={!active}>
         <header className="pane-title">
           <h1 title={projectTitle}>{projectTitle}</h1>
           <div className="pane-actions">
@@ -1349,18 +1395,11 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
             })}</details>;
             })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
               <h2>你想做什么产品？</h2>
-              {(projectUnavailable || discussionUnavailable) && <p role="status">
-                {projectUnavailable
-                  ? '上次使用的项目在当前数据库中不可用。可以从左侧打开已有会话，或填写项目名称新建。'
-                  : '上次打开的讨论在当前数据库中不可用。可以从左侧打开已有会话，或创建讨论。'}
-              </p>}
+              {discussionUnavailable && <p role="status">上次打开的讨论不可用。可以从左侧打开本项目的会话，或创建讨论。</p>}
               <label>项目想法<textarea ref={projectIdeaField} required maxLength={4000} rows={4} placeholder="例如：做一个内部会议室预约工具，首版支持查空闲和预约。" value={idea} onChange={(event) => setIdea(event.target.value)} /></label>
-              {projectId ? <details className="project-settings"><summary>项目设置{project ? ' · ' + project.name : ''}</summary>
-                <button type="button" disabled={creating} onClick={() => { setProjectId(''); setProjectName(''); }}>新建项目</button>
-              </details> : <label>项目名称<input required maxLength={120} value={projectName}
-                disabled={creating} onChange={event => setProjectName(event.target.value)} /></label>}
+
               <p className="model-disclosure">真实模型模式会将项目输入和任务所需的讨论内容发送给 DeepSeek。请勿填写密钥或未经授权的客户资料。</p>
-              <button className="primary" disabled={busy || creating || !idea.trim() || (!projectId && !projectName.trim())}>创建讨论</button>
+              <button className="primary" disabled={busy || creating || !idea.trim()}>创建讨论</button>
             </form>}
             {id && !session && !readError && <p role="status">正在恢复讨论…</p>}
             {session && clarificationKey && <ClarificationForm key={clarificationKey}
@@ -1371,7 +1410,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
                 ...(session.superseded_answer_seqs && clarificationSeq ? { clarification_answers: answers } : {}),
               })} />}
             {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)}
-              plan={artifact.signed ? () => openPlanning(artifact.draft.draft_id) : undefined} />}
+              plan={artifact.signed ? () => void handSignedSpec(artifact.draft.draft_id) : undefined} />}
             {session && activeDraft && <ExecutionFeedback key={session.id} session={session} busy={busy}
               onLinked={() => setImpactRefresh(value => value + 1)} openDraft={id => showReference(null, id)} />}
             {session && impactDraft && (impactDraft === 'candidate' ? activeDraft?.draft_id : activeWork?.working_draft) && <SpecGapCard
@@ -1605,7 +1644,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, openPlanning, pr
           </details>}
         </footer>}
       </main>
-      <DiscussionSpecInspector key={id} inactive={stage !== 'discussion'} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
+      <DiscussionSpecInspector key={id} inactive={!active} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
         onGapCheck={() => setEngineeringCheck(value => value + 1)}
         confirm={canConfirm ? () => command('/confirm', {
           draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,

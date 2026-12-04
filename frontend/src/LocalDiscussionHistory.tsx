@@ -43,7 +43,7 @@ export function LocalDiscussionHistory({ projectId, activeId, activeDiscussion, 
     request.current = controller;
     setLoading(true);
     setError('');
-    const params = new URLSearchParams({ limit: '20' });
+    const params = new URLSearchParams({ limit: '20', project_id: projectId });
     if (cursor) params.set('cursor', cursor);
     try {
       const next = await api<LocalDiscussionPage>(`/discussions?${params}`, undefined, undefined, controller.signal);
@@ -60,7 +60,7 @@ export function LocalDiscussionHistory({ projectId, activeId, activeDiscussion, 
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, []);
+  }, [projectId]);
 
   useEffect(() => {
     void load();

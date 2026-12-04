@@ -139,8 +139,8 @@ class DiscussionService:
         except NotFound as exc:
             raise ApiError("NOT_FOUND", "找不到讨论会话", status=404) from exc
 
-    def discussions(self, limit: int, before: tuple[str, str] | None) -> dict[str, Any]:
-        rows = self.repo.list_discussions(limit + 1, before)
+    def discussions(self, limit: int, before: tuple[str, str] | None, project_id: str | None = None) -> dict[str, Any]:
+        rows = self.repo.list_discussions(limit + 1, before, project_id)
         page = rows[:limit]
         cursor = f"{page[-1]['updated_at']}|{page[-1]['id']}" if len(rows) > limit else None
         for row in page:

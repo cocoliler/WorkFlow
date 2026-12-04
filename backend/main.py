@@ -4,7 +4,7 @@ import logging
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -130,6 +130,13 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
     app.middleware("http")(correlate)
     dist = BACKEND.parent / "frontend/dist"
     if (dist / "index.html").is_file():
+        @app.get("/settings", include_in_schema=False)
+        @app.get("/projects/new", include_in_schema=False)
+        @app.get("/projects/{project_id}", include_in_schema=False)
+        @app.get("/projects/{project_id}/{workspace}", include_in_schema=False)
+        def project_workspace(project_id: str | None = None, workspace: str | None = None):
+            return FileResponse(dist / "index.html")
+
         app.mount("/", StaticFiles(directory=dist, html=True), name="workspace")
     return app
 

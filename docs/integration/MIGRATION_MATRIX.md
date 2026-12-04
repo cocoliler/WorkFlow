@@ -49,3 +49,17 @@ SE-lib 的固定 SHA、逐文件迁移路径和回归边界见 [SE-lib 逐文件
 | SE-lib `frontend/src/{canvas.tsx,canvas-tools.ts,layout.ts,plan.ts}` | 适配至 `frontend/src/planning`，复用 XYFlow、布局层级、节点交互及导出。沿用主应用 InspectorPanel 与主题 | 浏览器与构建验证 |
 | SE-lib `frontend/src/{forms.tsx,storage.ts,workspace-panels.tsx,api/}` | 复用交互概念和契约字段。项目、API、时序和存储沿用主工程，画布视图以服务端记录为准 | 同项目来源、刷新和跨项目隔离 |
 | wf-observability `prototype/wf_observe/execution/sources.py`、`engineering_agent/contracts.py`、`contracts/`、`docs/main-control/` | 本阶段完成源解析与授权边界映射。执行适配接线留给 S4 | 输出通过 JSON Schema 检查，TEST 为 PREVIEW_ONLY |
+
+
+## S3-R2 恢复专业布局
+
+| 来源 | 实际复用与适配 |
+| --- | --- |
+| muti-agent-discussion `WorkBench`、`DiscussionSidebar`、`LocalDiscussionHistory`、`DiscussionSpec` | 沿用主工程同源实现与样式。把项目级导航移到外层，将讨论历史及会话恢复限定到 Project |
+| SE-lib `main.tsx` 的 WorkspaceColumns、规划主体与任务表格 | 直接复用栏位结构、类名、折叠和表格结构，并挂载 S3 协作式后端数据 |
+| SE-lib `forms.tsx`、`workspace-panels.tsx` | 迁入 Field、Lines、Issues、SpecEditor、TaskEditor、TaskOption、TaskNavigator、BatchPanel。签收规格只读，高级字段采用结构化输入 |
+| SE-lib `canvas.tsx`、`canvas-tools.ts`、`layout.ts` | 沿用 S3 已适配的画布和布局算法，恢复 SE-lib CSS 与布局比例。保存交由 S3 布局 CAS |
+| SE-lib `backend-panel.tsx`、`api/client.ts`、生成的 DTO 与 `storage.ts` | 复用专业侧栏的位置、操作分组与字段语义。后端请求通过统一 API 客户端，规格、候选、冻结版本和布局来自 WorkFlow |
+| wf-observability `prototype/web`、`execution`、`contracts` | 独立观测路由已留出，后续接入真实运行状态、时间线和回放 |
+
+[完整审计与证据](PROJECT_WORKSPACE_REDESIGN.md)

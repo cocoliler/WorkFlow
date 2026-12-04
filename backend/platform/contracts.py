@@ -28,10 +28,22 @@ class ProjectCreate(Contract):
     name: str = Field(min_length=1, max_length=120, pattern=r"\S")
 
 
+    description: str = Field(default="", max_length=4000)
+
+
+class ProjectUpdate(Contract):
+    name: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"\S")
+    archived: bool | None = None
+
+
 class Project(Contract):
     id: UUID
     name: str
+    description: str = ""
     created_at: datetime
+    updated_at: datetime | None = None
+    archived_at: datetime | None = None
+    stage: Literal["discussion", "planning", "execution", "delivery"] = "discussion"
 
 
 class SignedSpecRevision(Contract):

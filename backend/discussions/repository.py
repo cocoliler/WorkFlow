@@ -197,7 +197,9 @@ class DiscussionRepository(SQLiteStore):
                 )
         return self.load_meta(session.session_id)
 
-    def list_discussions(self, limit: int, before: tuple[str, str] | None = None) -> list[dict[str, Any]]:
+    def list_discussions(self, limit: int, before: tuple[str, str] | None = None,
+                         project_id: str | None = None) -> list[dict[str, Any]]:
+        scope = "AND s.project_id=?" if project_id else ""
         boundary = "AND (s.updated_at, s.id) < (?, ?)" if before else ""
         with self.connect() as conn:
             rows = conn.execute(
@@ -206,8 +208,8 @@ class DiscussionRepository(SQLiteStore):
                 " FROM discussion_sessions s"
                 " LEFT JOIN discussion_messages m ON m.session_id = s.id AND m.seq = 1"
                 " WHERE s.deleted_at IS NULL"
-                f" {boundary} ORDER BY s.updated_at DESC, s.id DESC LIMIT ?",
-                (*(before or ()), limit),
+                f" {scope} {boundary} ORDER BY s.updated_at DESC, s.id DESC LIMIT ?",
+                (*((project_id,) if project_id else ()), *(before or ()), limit),
             ).fetchall()
         return [dict(row) for row in rows]
 

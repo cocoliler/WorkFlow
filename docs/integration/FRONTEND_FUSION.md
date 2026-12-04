@@ -28,3 +28,17 @@ AppShell 持有当前注册项目、路由、主题与通用连接提示。服�
 ## 样式与切换验收
 
 保留主工程 CSS 导入顺序及 Workbench 原选择器。SE 和观测样式分别放在页面根类，避免第二套 :root、body 和通用 button 规则外溢。XYFlow 样式优先随规划入口加载，画布键盘与滚轮交互限制在聚焦区域。全局 tokens 来自讨论主题，其他页面映射自身变量。按 1280/1440/1920 和窄屏覆盖亮暗、长消息、连续 Agent 发言、生成中、错误和候选稿。补检焦点环、键盘 @ 导航、移动抽屉、滚动位置、规格跳转、浏览器前进/后退及从规划返回同一讨论。参照 [REGRESSION_PLAN](REGRESSION_PLAN.md) 的 F01–F03。
+
+
+## S3-R2 实际布局
+
+| 入口 | 工作区 |
+| --- | --- |
+| `/`、`/projects/new`、`/settings` | 项目目录、创建表单及全局主题 |
+| `/projects/:projectId` 与 `/discussion` | 概览与原多 Agent 专业讨论工作区 |
+| 同项目 `/planning` | SE-lib 工作台栏、规格入口、任务表格、任务详情、画布索引、批次和服务端版本 |
+| 同项目 `/execution`、`/observation`、`/delivery` | 独立的阶段入口和真实空状态 |
+
+切换阶段保留讨论和已打开的规划组件。讨论表单和 Composer 文本使用当前浏览器的项目级临时缓存。规划版本、布局和任务以服务端为准，未提交的编辑会触发离开提示。规划原始 CSS 用 `@scope (.planning-workspace-root)` 限定，版本控制的 Portal 也位于规划根内。可直接刷新项目链接。
+
+[同尺寸视觉对照和浏览器检查](PROJECT_WORKSPACE_REDESIGN.md)

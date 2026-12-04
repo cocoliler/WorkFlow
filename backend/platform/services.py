@@ -26,36 +26,71 @@ class ProjectService:
 
     @staticmethod
     def require_in(conn, project_id):
-        row = conn.execute("SELECT id, name, created_at FROM projects WHERE id=?", (project_id,)).fetchone()
+        row = conn.execute("SELECT id, name, created_at, archived_at FROM projects WHERE id=?", (project_id,)).fetchone()
         if row is None:
             raise ApiError("NOT_FOUND", "找不到项目")
         return dict(row)
 
+    _summary = """SELECT p.id, p.name, p.description, p.created_at, p.archived_at,
+        MAX(p.updated_at, COALESCE((SELECT json_extract(e.envelope_json, '$.timestamp')
+            FROM platform_events e WHERE e.project_id=p.id ORDER BY e.seq DESC LIMIT 1), p.created_at),
+            COALESCE((SELECT MAX(s.updated_at) FROM discussion_sessions s WHERE s.project_id=p.id
+                AND s.deleted_at IS NULL), p.created_at)) AS updated_at,
+        CASE WHEN EXISTS (SELECT 1 FROM artifact_refs a WHERE a.project_id=p.id) THEN 'delivery'
+             WHEN EXISTS (SELECT 1 FROM run_refs r WHERE r.project_id=p.id) THEN 'execution'
+             WHEN EXISTS (SELECT 1 FROM project_spec_revisions s WHERE s.project_id=p.id) THEN 'planning'
+             ELSE 'discussion' END AS stage FROM projects p"""
+
     def get(self, project_id):
         with self.store.connect() as conn:
-            return self.require_in(conn, project_id)
+            self.require_in(conn, project_id)
+            return dict(conn.execute(self._summary + " WHERE p.id=?", (project_id,)).fetchone())
 
-    def list(self, limit):
+    def list(self, limit, *, search="", archived=False, offset=0):
         with self.store.connect() as conn:
-            rows = conn.execute("SELECT id, name, created_at FROM projects ORDER BY created_at DESC, id DESC LIMIT ?", (limit,))
+            rows = conn.execute(self._summary + """ WHERE (p.archived_at IS NOT NULL)=?
+                AND (instr(lower(p.name),lower(?))>0 OR instr(lower(p.description),lower(?))>0)
+                ORDER BY updated_at DESC, p.id DESC LIMIT ? OFFSET ?""",
+                (archived, search, search, limit, offset))
             return [dict(row) for row in rows]
 
-    def create(self, name, key, request_id):
-        name = name.strip()
+    def update(self, project_id, body, request_id):
         with self.store._write() as conn:
-            previous = conn.execute("SELECT id, name, created_at FROM projects WHERE create_key=?", (key,)).fetchone()
+            row = conn.execute("SELECT name, archived_at FROM projects WHERE id=?", (project_id,)).fetchone()
+            if row is None:
+                raise ApiError("NOT_FOUND", "找不到项目")
+            name = body.name.strip() if body.name is not None else row["name"]
+            now = timestamp()
+            archived = row["archived_at"]
+            if body.archived is not None:
+                archived = (archived or now) if body.archived else None
+            if name != row["name"] or archived != row["archived_at"]:
+                conn.execute("UPDATE projects SET name=?, archived_at=?, updated_at=? WHERE id=?",
+                             (name, archived, now, project_id))
+                if name != row["name"]:
+                    append_event(conn, project_id, "projects", "projects.renamed", {}, request_id)
+                if archived != row["archived_at"]:
+                    append_event(conn, project_id, "projects", "projects.archived" if archived else "projects.restored", {}, request_id)
+            return dict(conn.execute(self._summary + " WHERE p.id=?", (project_id,)).fetchone())
+
+    def create(self, name, key, request_id, description=""):
+        name = name.strip()
+        description = description.strip()
+        with self.store._write() as conn:
+            previous = conn.execute(self._summary + " WHERE p.create_key=?", (key,)).fetchone()
             if previous:
-                if previous["name"] != name:
+                if previous["name"] != name or previous["description"] != description:
                     raise ApiError("IDEMPOTENCY_CONFLICT", "同一个幂等键已用于不同的项目名称")
                 return dict(previous)
-            project = {"id": new_id(), "name": name, "created_at": timestamp()}
-            conn.execute("INSERT INTO projects(id, name, created_at, create_key) VALUES (?, ?, ?, ?)",
-                         (project["id"], name, project["created_at"], key))
-            append_event(conn, project["id"], "projects", "project.created", {}, request_id)
-            return project
+            pid, now = new_id(), timestamp()
+            conn.execute("INSERT INTO projects(id,name,created_at,create_key,description,updated_at) VALUES (?,?,?,?,?,?)",
+                         (pid, name, now, key, description, now))
+            append_event(conn, pid, "projects", "project.created", {}, request_id)
+            return dict(conn.execute(self._summary + " WHERE p.id=?", (pid,)).fetchone())
 
     def register_discussion(self, conn, project_id, session_id, request_id):
-        self.require_in(conn, project_id)
+        if self.require_in(conn, project_id)["archived_at"]:
+            raise ApiError("REVISION_CONFLICT", "请先恢复归档项目")
         append_event(conn, project_id, "discussion", "discussion.created", {"session_id": session_id}, request_id)
 
     def events(self, project_id, after, limit):
@@ -221,6 +256,12 @@ class ApplicationServices:
             for statement in schema.split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
+            if "description" not in columns:
+                conn.execute("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+                conn.execute("ALTER TABLE projects ADD COLUMN archived_at TEXT")
+                conn.execute("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+                conn.execute("UPDATE projects SET updated_at=created_at")
             previous = conn.execute("SELECT * FROM platform_migrations WHERE version=1").fetchone()
             if previous:
                 return dict(previous)
@@ -233,8 +274,8 @@ class ApplicationServices:
                     conn.execute("INSERT INTO project_migration_issues VALUES (?, ?, ?)", ("project", pid, "NON_CANONICAL_ID"))
                     skipped += 1
                     continue
-                conn.execute("INSERT INTO projects(id, name, created_at) VALUES (?, ?, ?)",
-                             (pid, f"旧项目 {pid[:8]}", created_at))
+                conn.execute("INSERT INTO projects(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                             (pid, f"旧项目 {pid[:8]}", created_at, created_at))
                 projects += 1
             for signed in discussion.iter_legacy_signoffs(conn):
                 try:

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './apiClient';
 import { useProject } from './ProjectContext';
+import { useTheme } from './ThemeProvider';
+import { SpecEditor } from './planning/forms';
+import './planning/se-workspace.css';
+import './planning/review.css';
 import { WorkflowReview, type OpenSpec, type Origin } from './planning/WorkflowReview';
 
 type Mode = 'REAL' | 'TEST';
@@ -30,36 +34,73 @@ const labels: Record<string, string> = {
 const modeLabels = { REAL: '真实模型', TEST: '固定样例' };
 const active = (run: Run) => run.status === 'QUEUED' || run.status === 'RUNNING';
 
-type ShellProps = { inspector: HTMLDivElement | null; showInspector: () => void; openSpec: OpenSpec; preferredDraft: string | null };
-export function PlanningWorkspace(props: ShellProps) {
+export function PlanningWorkspace({ openSpec, preferredDraft, active }: { openSpec: OpenSpec; preferredDraft: string | null; active: boolean }) {
   const { projectId } = useProject();
-  if (!projectId) return <div className="stage-empty"><p>先在讨论中创建项目并交接签收规格。</p></div>;
-  return <PlanningViews key={projectId} projectId={projectId} {...props} />;
-}
-function PlanningViews({ projectId, inspector, showInspector, openSpec, preferredDraft }: ShellProps & { projectId: string }) {
-  const [view, setView] = useState<'activity' | 'canvas' | 'tasks'>('activity');
+  const { theme } = useTheme();
+  const [tab, setTab] = useState<'spec' | 'plan'>('plan');
   const [origin, setOrigin] = useState<Origin | null>(null);
-  const [useLatestSpec, setUseLatestSpec] = useState(false);
-  const views = { activity: '规划活动', canvas: '工作流画布', tasks: '任务列表' } as const;
-  return <>
-    <nav className="planning-views" aria-label="规划视图">{(Object.keys(views) as (keyof typeof views)[]).map(key =>
-      <button key={key} aria-pressed={view === key} onClick={() => { if (view === "activity") setOrigin(null); setView(key); }}>{views[key]}</button>)}</nav>
-    {view === 'activity' ? <ProjectPlanning projectId={projectId} preferredDraft={useLatestSpec ? null : preferredDraft}
-      onReview={runId => { setOrigin({ run_id: runId }); setView('tasks'); }} /> :
-      <WorkflowReview root={'/projects/' + projectId} projectId={projectId} origin={origin}
-        view={view} inspector={inspector} showInspector={showInspector} openSpec={openSpec}
-        openActivity={() => { setUseLatestSpec(true); setOrigin(null); setView('activity'); }} />}
-  </>;
+  const [collapsed, setCollapsed] = useState(false);
+  const [versionSlot, attachVersions] = useState<HTMLDivElement | null>(null);
+  const [spec, setSpec] = useState<Spec | undefined>();
+  const [useLatest, setUseLatest] = useState(false);
+  useEffect(() => { if (preferredDraft) { setTab('spec'); setUseLatest(false); } }, [preferredDraft]);
+  return <div className="planning-workspace-root application" data-theme={theme}>
+    <div className={'page project-page' + (tab === 'spec' ? ' spec-page' : '')}>
+      <div className="project-columns" data-collapsed={collapsed}>
+        <aside className="workspace-sidebar" aria-label="规划工作台">
+          <div className="sidebar-heading">{!collapsed && <h2>项目工作台</h2>}
+            <button className="sidebar-toggle" aria-label={collapsed ? '展开左栏' : '收起左栏'}
+              aria-expanded={!collapsed} aria-controls="planning-sidebar-body" onClick={() => setCollapsed(!collapsed)}>{collapsed ? '›' : '‹'}</button></div>
+          <div id="planning-sidebar-body" className="sidebar-body" hidden={collapsed}>
+            <div ref={attachVersions} />
+            <ProjectPlanning projectId={projectId} preferredDraft={useLatest ? null : preferredDraft} showSpec={setSpec} visible={active}
+              onReview={runId => {
+                if (document.querySelector('[data-unsaved-plan="true"]') && !window.confirm('打开候选并放弃未保存的修改？')) return;
+                setOrigin({ run_id: runId }); setTab('plan');
+              }} />
+          </div>
+        </aside>
+        <div className="project-content">
+          <nav className="tabs" aria-label="规划工作区">
+            <button aria-current={tab === 'spec' ? 'page' : undefined} onClick={() => setTab('spec')}>设计规格</button>
+            <button aria-current={tab === 'plan' ? 'page' : undefined} onClick={() => setTab('plan')}>任务规划</button>
+          </nav>
+          {tab === 'spec' && <>
+            <header className="spec-heading"><div><h1>设计规格</h1>
+              <p className="spec-status">{spec ? '签收规格 v' + spec.revision : '尚无已签收设计规格'}</p>
+            </div>{spec && <div className="actions spec-actions"><button className="spec-quiet"
+              onClick={() => openSpec(spec.session_id, spec.draft_id)}>打开讨论来源</button>
+              <button className="primary" onClick={() => setTab('plan')}>进入任务规划</button></div>}</header>
+            {spec ? <fieldset disabled className="signed-spec-fields"><SpecEditor spec={spec.content} issues={[]} setSpec={() => {}} /></fieldset>
+              : <section className="empty"><p>请先在需求讨论工作区评审并签收规格。</p></section>}
+          </>}
+          <div hidden={tab !== 'plan'}>
+            <WorkflowReview root={'/projects/' + projectId} origin={origin} openSpec={openSpec} versionSlot={versionSlot} active={active}
+              openActivity={() => { setUseLatest(true); setCollapsed(false); setTab('spec'); }} />
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>;
 }
-function ProjectPlanning({ projectId, preferredDraft, onReview }: {
-  projectId: string; preferredDraft: string | null; onReview: (runId: string) => void;
+function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, visible }: {
+  projectId: string; preferredDraft: string | null; onReview: (runId: string) => void; showSpec: (spec: Spec | undefined) => void; visible: boolean;
 }) {
   const root = `/projects/${encodeURIComponent(projectId)}`;
   const [specs, setSpecs] = useState<Spec[]>([]);
+  const [specId, selectSpec] = useState('');
   const [options, setOptions] = useState<Options | null>(null);
+  const [handoff, setHandoff] = useState<{ id: string; ready: boolean; message?: string }>();
+  useEffect(() => {
+    if (!specId) return;
+    const controller = new AbortController();
+    void api(root + '/spec-revisions/' + specId + '/planning-input', undefined, undefined, controller.signal)
+      .then(() => { if (!controller.signal.aborted) setHandoff({ id: specId, ready: true }); })
+      .catch(cause => { if (!controller.signal.aborted) setHandoff({ id: specId, ready: false, message: cause.message }); });
+    return () => controller.abort();
+  }, [root, specId, visible, preferredDraft]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [plans, setPlans] = useState<Record<Mode, Plan[]>>({ REAL: [], TEST: [] });
-  const [specId, selectSpec] = useState('');
   const [mode, setMode] = useState<Mode>('REAL');
   const [fixture, setFixture] = useState('');
   const [selected, selectRun] = useState('');
@@ -70,6 +111,7 @@ function ProjectPlanning({ projectId, preferredDraft, onReview }: {
   const writes = useRef(new Map<string, string>());
   const selectedRun = runs.find(run => run.id === selected);
   const selectedSpec = specs.find(spec => spec.id === selectedRun?.spec_revision_id);
+  useEffect(() => { showSpec(specs.find(row => row.id === specId)); }, [specs, specId, showSpec]);
   const proposal = selectedRun?.result?.proposal;
   const applied = selectedRun && plans[selectedRun.mode].find(plan => plan.run_id === selectedRun.id);
 
@@ -89,15 +131,16 @@ function ProjectPlanning({ projectId, preferredDraft, onReview }: {
     if (signal?.aborted) return;
     setOptions(settings);
     setSpecs(revisions);
-    selectSpec(current => current || revisions.find(item => item.draft_id === preferredDraft)?.id || revisions.at(-1)?.id || '');
+    selectSpec(current => revisions.find(item => item.draft_id === preferredDraft)?.id || (revisions.some(row => row.id === current) ? current : '') || revisions.at(-1)?.id || '');
     setPlans({ REAL: real, TEST: test });
   }, [root, refresh, preferredDraft]);
 
   useEffect(() => {
     const controller = new AbortController();
+    if (!visible) return;
     void load(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
     return () => controller.abort();
-  }, [load]);
+  }, [load, visible]);
 
   const hasActive = runs.some(active);
   useEffect(() => {
@@ -133,12 +176,12 @@ function ProjectPlanning({ projectId, preferredDraft, onReview }: {
     setNotice('');
   }
 
-  return <div className="planning-workspace">
+  return <section className="panel backend-panel" aria-label="项目规划服务"><h3>项目规划服务</h3>
     {error && <p role="alert">{error} <button onClick={() => { setError(''); void load().catch(cause => setError(cause.message)); }}>刷新</button></p>}
     {notice && <p role="status">{notice}</p>}
-    {!!specs.length ? <form className="live-form" onSubmit={event => {
+    {!!specs.length ? <form className="backend-section" onSubmit={event => {
       event.preventDefault();
-      if (!specId || busy) return;
+      if (!specId || busy || handoff?.id !== specId || !handoff.ready) return;
       void command<Run>('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : {}) },
         run => openRun(run.id));
     }}>
@@ -154,8 +197,8 @@ function ProjectPlanning({ projectId, preferredDraft, onReview }: {
       </select></label>}
       <label>补充规划要求<textarea rows={2} maxLength={2000} value={constraints}
         onChange={event => setConstraints(event.target.value)} /></label>
-      <p>规格需先在讨论中完成正式交接。每行输入一项补充要求。</p>
-      <button type="submit" className="primary" disabled={busy || !options || (mode === 'REAL' ? !options.real_configured : !fixture)}>发起规划</button>
+      <p>{handoff?.id !== specId ? '正在核对规格交接' : handoff.ready ? '规格已完成正式交接' : handoff.message}</p>
+      <button type="submit" className="primary" disabled={busy || !options || handoff?.id !== specId || !handoff.ready || (mode === 'REAL' ? !options.real_configured : !fixture)}>发起规划</button>
     </form> : <p>暂无计划。请在讨论中签收并交接规格。</p>}
     {!!runs.length && <section aria-label="规划历史"><h2>规划历史</h2><ul className="planning-history">
       {runs.map(run => <li key={run.id}><button type="button" aria-pressed={selected === run.id} onClick={() => openRun(run.id)}>
@@ -187,5 +230,5 @@ function ProjectPlanning({ projectId, preferredDraft, onReview }: {
       </>}
       {applied && <p>已冻结计划 v{applied.revision}</p>}
     </section>}
-  </div>;
+  </section>;
 }

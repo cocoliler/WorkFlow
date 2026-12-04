@@ -1,101 +1,57 @@
-.flowstudio-shell {
-  --lifecycle-height: 38px;
+.workflow-app {
+  color-scheme: dark;
+  --home-bg: #17191c; --home-panel: #23262b; --home-border: #3a414b;
+  --home-ink: #eef1f5; --home-muted: #aab4c2; --home-accent: #3267df;
+  --project-header: 46px;
+  min-height: 100dvh; background: var(--home-bg); color: var(--home-ink);
 }
-
-@media (min-width: 901px) {
-  .flowstudio-shell { --lifecycle-inset: 288px; }
-  .flowstudio-shell:has(.sidebar-slot[data-collapsed='true']) { --lifecycle-inset: 76px; }
+.workflow-app[data-workbench-theme='light'] {
+  color-scheme: light;
+  --home-bg: #f3f5f9; --home-panel: #fff; --home-border: #cdd5e0;
+  --home-ink: #182230; --home-muted: #455367; --home-accent: #2453be;
 }
-.flowstudio-shell .workspace-header {
-  display: flex;
-  align-items: center;
-  height: var(--lifecycle-height);
-  padding-inline: var(--lifecycle-inset, 16px) 16px;
-  background: var(--room-nav);
-  border-bottom: 1px solid var(--room-divider);
+.workflow-home, .project-overview { max-width: 920px; margin-inline: auto; padding: clamp(24px, 7vw, 85px) 24px; }
+.workflow-home.narrow { max-width: 590px; }
+.workflow-home header, .home-tools, .home-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.workflow-home header, .home-tools { justify-content: space-between; }
+.workflow-home header { margin-bottom: 28px; }
+.workflow-home h1, .project-overview h1 { font-size: clamp(27px, 4vw, 40px); margin: 10px 0; }
+.workflow-home p, .project-overview p, .home-meta { color: var(--home-muted); }
+.workflow-home nav { display: flex; flex-wrap: wrap; gap: 8px; }
+.workflow-home nav [aria-pressed='true'] { background: var(--home-panel); border-color: var(--home-accent); }
+.workflow-home :is(button, input, select, textarea), .project-overview button, .workspace-header :is(button, select, a) {
+  font: inherit; color: var(--home-ink); background: var(--home-panel);
+  border: 1px solid var(--home-border); border-radius: 7px; padding: 7px 11px;
 }
-
-.workspace-header nav { display: flex; gap: 4px; }
-.flowstudio-shell .workspace-header button {
-  min-height: 28px;
-  padding: 3px 12px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 13px;
+.workflow-home button.primary, .project-overview button.primary { background: var(--home-accent); color: #fff; border-color: var(--home-accent); }
+.workflow-home button:disabled { opacity: .55; }
+.workflow-home :is(input, textarea) { max-width: 100%; }
+.workflow-home .home-form { display: grid; gap: 16px; margin-top: 22px; }
+.workflow-home label { display: grid; gap: 5px; }
+.workflow-home .home-form button { justify-self: start; }
+.project-list { list-style: none; padding: 0; margin: 14px 0; border-top: 1px solid var(--home-border); }
+.project-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: center; border-bottom: 1px solid var(--home-border); padding: 10px 0; }
+.workflow-home .project-title { display: grid; gap: 3px; min-width: 0; text-align: start; background: transparent; border-color: transparent; }
+.project-title:hover { text-decoration: underline; }
+.project-title span { color: var(--home-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-meta { font-size: 12px; margin: 0; }
+.project-shell { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.project-shell > [hidden], .project-content > [hidden] { display: none !important; }
+.project-shell > .workspace-header {
+  display: flex; align-items: center; gap: 9px; min-height: var(--project-header);
+  padding: 6px 14px; border-bottom: 1px solid var(--home-border); background: var(--home-bg);
+  overflow-x: auto; white-space: nowrap;
 }
-.flowstudio-shell .workspace-header button:hover { background: var(--hover); }
-.flowstudio-shell .workspace-header button[aria-current] { color: var(--ink); background: var(--raised); }
-
-.flowstudio-shell .live-workspace { height: calc(100dvh - var(--lifecycle-height)); }
-.flowstudio-shell .live-workspace:not([data-workspace='discussion']) > :is(.discussion, .spec) { visibility: hidden; }
-.flowstudio-shell .live-workspace:not([data-workspace='discussion']) > .sidebar-slot {
-  grid-area: 1 / 1;
-  visibility: visible;
-}
-.flowstudio-shell .live-workspace:not([data-workspace='discussion']) > .discussion { grid-area: 1 / 2; }
-.flowstudio-shell .live-workspace:not([data-workspace='discussion']) > .spec:not([hidden]) { grid-area: 1 / 3; }
-.flowstudio-shell .stage-workspace {
-  display: grid;
-  grid-area: 1 / 2 / 2 / -1;
-  grid-template-columns: minmax(0, 1fr);
-  min-width: 0;
-  min-height: 0;
-  background: var(--room-paper, var(--canvas));
-}
-.flowstudio-shell .stage-workspace[data-inspector-open='true'] { grid-template-columns: minmax(0, 1fr) var(--spec-width); }
-.stage-main, .workspace-inspector { min-width: 0; overflow: auto; }
-.flowstudio-shell .stage-workspace .pane-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: var(--workbench-header-height);
-  padding: 0 16px;
-  border-bottom: 1px solid var(--room-divider);
-}
-.stage-workspace .pane-title :is(h1,h2) { margin: 0; font-size: 14px; }
-.stage-workspace .pane-title button { padding: 4px; }
-.stage-workspace .pane-title svg { display: block; width: 18px; height: 18px; }
-.stage-empty {
-  max-width: var(--discussion-width, 760px);
-  margin: 44px auto;
-  padding: 0 24px;
-  color: var(--muted);
-  font-size: 14px;
-}
-.workspace-inspector { border-inline-start: 1px solid var(--room-divider); background: var(--room-spec); }
-.workspace-inspector-body { padding: 8px 16px; color: var(--muted); font-size: 14px; }
+.project-shell > .workspace-header nav { display: flex; align-items: center; gap: 4px; }
+.project-shell > .workspace-header a { padding: 4px 9px; text-decoration: none; border-color: transparent; background: transparent; }
+.project-shell > .workspace-header a[aria-current='page'] { background: var(--home-panel); border-color: var(--home-border); }
+.project-shell > .workspace-header select { max-inline-size: 210px; padding-block: 4px; }
+.project-shell > .workspace-header button { padding-block: 4px; }
+.project-shell > .project-view { min-block-size: 0; overflow: auto; }
+.project-shell > .discussion-workspace-root { min-height: 0; height: 100%; max-width: none; }
+.project-shell .discussion-workspace-root > .live-workspace { block-size: 100%; }
 .project-history-group + .project-history-group { margin-block-start: 8px; }
-.project-history-group h4 { margin: 6px 4px 2px; color: var(--muted); font-size: 11px; font-weight: 600; }
-
-@media (max-width: 900px) {
-  .flowstudio-shell .stage-workspace { grid-column: 1 / -1; }
-  .flowstudio-shell .live-workspace:not([data-workspace='discussion']) > .discussion { grid-column: 1; }
-  .flowstudio-shell .live-workspace:not([data-workspace='discussion']) > .spec:not([hidden]) { grid-column: 2; }
-  .flowstudio-shell .stage-main > .pane-title { padding-inline-start: 46px; }
+@media (max-width: 690px) {
+  .project-list li { grid-template-columns: minmax(0, 1fr) auto; }
+  .project-list .home-meta { grid-column: 1 / -1; grid-row: 2; }
 }
-@media (max-width: 600px) {
-  .flowstudio-shell .live-workspace:not([data-workspace='discussion']) > .spec:not([hidden]) { grid-column: 1; }
-  .flowstudio-shell .stage-workspace[data-inspector-open='true'] { grid-template-columns: minmax(0, 1fr); }
-  .workspace-inspector { grid-area: 1 / 1; border-inline-start: 0; }
-  .stage-workspace[data-inspector-open='true'] .stage-main { visibility: hidden; grid-area: 1 / 1; }
-}
-
-.planning-workspace {
-  width: min(100%, 760px);
-  margin-inline: auto;
-  padding: 24px;
-  color: var(--ink);
-  font-size: var(--room-body-size);
-}
-.planning-workspace h2 { margin-block: 20px 8px; font-size: var(--room-section-size); }
-.planning-workspace h3 { font-size: 14px; }
-.planning-workspace p { overflow-wrap: anywhere; }
-.planning-workspace .live-form { max-width: 420px; }
-.planning-workspace .live-form > button { justify-self: start; }
-.planning-history { list-style: none; padding: 0; display: grid; gap: 6px; }
-.planning-history button[aria-pressed='true'] { background: var(--accent-surface); }
-.planning-task { padding: 10px 0; border-bottom: 1px solid var(--room-divider); }
-.planning-review { display: grid; justify-items: start; gap: 8px; margin-block: 16px; }

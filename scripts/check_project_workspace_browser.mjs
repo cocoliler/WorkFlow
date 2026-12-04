@@ -1,0 +1,206 @@
+// Run against a WorkFlow test instance seeded with the SE-lib sample.
+import { spawn } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const [browser, destination, after = 'http://127.0.0.1:18825', before = 'http://127.0.0.1:18826'] = process.argv.slice(2);
+const output = resolve(destination);
+await mkdir(output, { recursive: true });
+const chrome = spawn(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--remote-debugging-port=18947',
+  '--remote-allow-origins=*', `--user-data-dir=${join(tmpdir(), `initial-draft-browser-${process.pid}`)}`,
+  'about:blank'], { windowsHide: true, stdio: 'ignore' });
+
+async function waitFor(action, timeout = 20000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await action();
+    if (value) return value;
+    await delay(40);
+  }
+  throw new Error('Browser condition timed out');
+}
+
+let socket;
+try {
+  const target = await waitFor(async () => {
+    try { return await (await fetch('http://127.0.0.1:18947/json/new?about:blank', { method: 'PUT' })).json(); }
+    catch { return null; }
+  });
+  socket = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolveSocket, reject) => {
+    socket.addEventListener('open', resolveSocket, { once: true });
+    socket.addEventListener('error', reject, { once: true });
+  });
+  let sequence = 0;
+  const inflight = new Map();
+  socket.addEventListener('close', ({ code }) => {
+    for (const callback of inflight.values()) callback.reject(new Error(`DevTools closed (${code})`));
+    inflight.clear();
+  });
+  socket.addEventListener('message', ({ data }) => {
+    const response = JSON.parse(data);
+    const callback = inflight.get(response.id);
+    if (!callback) return;
+    inflight.delete(response.id);
+    if (response.error) callback.reject(new Error(response.error.message));
+    else callback.resolve(response.result);
+  });
+  function command(method, params = {}) {
+    return new Promise((resolveCommand, reject) => {
+      inflight.set(++sequence, { resolve: resolveCommand, reject });
+      socket.send(JSON.stringify({ id: sequence, method, params }));
+    });
+  }
+  async function evaluate(expression) {
+    const reply = await command('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? 'Browser script failed');
+    return reply.result?.value;
+  }
+
+  const check = (expression, label) => waitFor(() => evaluate(expression)).catch(async error => {
+    const detail = await evaluate("({title:document.querySelector('h1')?.textContent,text:document.body.innerText.slice(-700)})");
+    throw new Error(label + ': ' + JSON.stringify(detail), { cause: error });
+  });
+  const setSize = (width, height) => command('Emulation.setDeviceMetricsOverride',
+    { width, height, deviceScaleFactor: 1, mobile: false });
+  async function capture(file) {
+    await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    const { data } = await command('Page.captureScreenshot', { format: 'png' });
+    await writeFile(join(output, file + '.png'), Buffer.from(data, 'base64'));
+  }
+  async function click(selector) {
+    const query = "document.querySelector(" + JSON.stringify(selector) + ")";
+    await check("!!(" + query + " && !" + query + ".disabled)", selector);
+    await evaluate(query + ".click()");
+  }
+  async function textButton(label, scope) {
+    const ref = "[...document.querySelectorAll(" + JSON.stringify(scope + " button") +
+      ")].find(e=>e.textContent.trim()===" + JSON.stringify(label) + ")";
+    await check("!!(" + ref + " && !" + ref + ".disabled)", label);
+    await evaluate("(" + ref + ").click()");
+  }
+  async function type(selector, value) {
+    await evaluate("(() => { const field = document.querySelector(" + JSON.stringify(selector) +
+      "); const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field),'value').set;" +
+      "setter.call(field," + JSON.stringify(value) + "); field.dispatchEvent(new Event('input',{bubbles:true})); })()");
+  }
+  const getState = "(async()=>{const id=localStorage.getItem('design-room.discussion');return id ? (await fetch('/api/v1/discussions/'+id)).json() : {};})()";
+  async function create(idea) {
+    await check("!!document.querySelector('form.welcome textarea')", 'New discussion form');
+    if (await evaluate("!!document.querySelector('form.welcome input[required]')")) {
+      await type('form.welcome input[required]', '工作台回归项目');
+    }
+    await type('form.welcome textarea', idea);
+    await click('form.welcome button.primary');
+    return check(getState + ".then(state=>state.initial_draft ? state : null)", 'Initial draft');
+  }
+  async function theme(label) {
+    await click('button[aria-label="设置"]');
+    await textButton(label, ':popover-open');
+  }
+
+  await command('Page.enable');
+  socket.addEventListener('message', ({data}) => {
+    if (JSON.parse(data).method === 'Page.javascriptDialogOpening') void command('Page.handleJavaScriptDialog', { accept: true });
+  });
+  await setSize(1440, 900);
+  await command('Page.navigate', { url: after });
+  await check("!!document.querySelector('.workflow-home') && location.pathname==='/'", 'global project home');
+  await capture('05-workflow-home-dark');
+  await textButton('新建项目', '.workflow-home header');
+  await type('.home-form input', '端到端回归项目');
+  await type('.home-form textarea', '名称：会议室预约。用户：行政人员。目标：预约不得冲突。约束：首版只覆盖总部。');
+  await textButton('创建项目', '.home-form');
+  await check("!!document.querySelector('.discussion-workspace-root:not([hidden]) #working-draft-card')", 'creates a project and working draft');
+  const id = await evaluate("location.pathname.split('/')[2]");
+  const idea = '名称：会议室预约。用户：行政人员。目标：预约不得冲突。约束：首版只覆盖总部。';
+  await click('button[aria-label="工作草稿"]');
+  await check("!document.querySelector('#live-spec-panel').hidden", 'spec panel opens');
+  await capture('06-workflow-discussion-dark');
+  await textButton('开始完善', '#working-draft-card');
+  await evaluate("[...document.querySelectorAll('.workspace-header nav a')].find(a=>a.textContent==='运行观测').click()");
+  await check("!!document.querySelector('.observation-workspace-root') && !!document.querySelector('.discussion-workspace-root[hidden]')", 'observation has a separate workspace');
+  const getCurrentDiscussion = "localStorage.getItem('design-room.discussion.'+location.pathname.split('/')[2])";
+  await check("(async()=>{const sid="+getCurrentDiscussion+";return (await (await fetch('/api/v1/discussions/'+sid)).json()).status==='awaiting_confirmation'})()", 'discussion completes while hidden');
+  await command('Page.getNavigationHistory').then(({entries,currentIndex}) => command('Page.navigateToHistoryEntry', { entryId: entries[currentIndex-1].id }));
+  await check("location.pathname.endsWith('/discussion') && !!document.querySelector('.workbench-artifact')", 'browser back restores discussion');
+  await type('.composer-text','未发送的项目备注');
+  await evaluate("[...document.querySelectorAll('.workspace-header nav a')].find(a=>a.textContent==='任务规划').click()");
+  await check("!!document.querySelector('.planning-workspace-root') && !document.querySelector('.sidebar-slot').getClientRects().length", 'planning hides discussion sidebar');
+  await evaluate("[...document.querySelectorAll('.workspace-header nav a')].find(a=>a.textContent==='需求讨论').click()");
+  await check("document.querySelector('.composer-text').value==='未发送的项目备注'", 'composer draft stays intact');
+  await textButton('查看规格', '.workbench-artifact');
+  await check("[...document.querySelectorAll('#live-spec-panel button')].some(b=>/^(?:直接)?签收 v/.test(b.textContent.trim())&&!b.disabled)", 'signoff is available');
+  await evaluate("[...document.querySelectorAll('#live-spec-panel button')].find(b=>/^(?:直接)?签收 v/.test(b.textContent.trim())).click()");
+  await check("(async()=>{const sid="+getCurrentDiscussion+";return (await (await fetch('/api/v1/discussions/'+sid)).json()).status==='completed'})()", 'signature persists');
+  await textButton('进入规划', '.workbench-artifact');
+  await check("location.pathname.endsWith('/planning') || !!document.querySelector('.workbench-error')", 'signed artifact attempts an engineering handoff');
+
+  await textButton('← 项目首页', '.workspace-header');
+  await textButton('全部项目', '.home-tools');
+  await check("[...document.querySelectorAll('.project-title')].some(b=>b.textContent.includes('会议室预约工具'))", 'equivalent fixture project visible');
+  const planned = await evaluate("(async()=> (await (await fetch('/api/v1/projects')).json()).find(p=>p.name==='会议室预约工具').id)()");
+  await evaluate("localStorage.setItem('design-room.workbench-theme', 'light')");
+  await command('Page.navigate', { url: after + '/projects/' + planned + '/planning' });
+  await check("location.pathname.endsWith('/planning') && !!document.querySelector('.planning-workspace-root')", 'planning deep link');
+  await click('.planning-workspace-root .backend-panel .planning-history button');
+  await textButton('打开候选并审核', '.planning-workspace-root [aria-label="规划结果"]');
+  await check("document.querySelectorAll('.react-flow__node').length===3", 'server fixture graph rendered');
+  await check("document.querySelector('.project-content').getBoundingClientRect().width > 850 && document.querySelector('.graph').getBoundingClientRect().width > 600 && getComputedStyle(document.querySelector('.planning-workspace-root')).getPropertyValue('--bg').trim()==='#f3f6fb'",
+    'planning occupies its own full-width light workspace');
+  await capture('07-workflow-planning-light');
+  await textButton('任务列表', '.plan-bar');
+  await click('.task-table tbody button');
+  await check("!!document.querySelector('.task-detail-column .inspector')", 'ported task editor opens');
+  await capture('08-workflow-editor-light');
+  await type('.task-detail-column .inspector fieldset input', '回归修订 · 定义预约规则');
+  await textButton('确认任务', '.task-detail-column');
+  await check("document.querySelector('.task-table tbody').textContent.includes('回归修订')", 'server task edit persisted');
+  await textButton('工作流', '.plan-bar');
+  await check("!!document.querySelector('.react-flow__node.selected')", 'list selection preserved in canvas');
+  await click('button[aria-label="自动布局"]');
+  await click('button[aria-label="添加注释"]');
+  await evaluate("(()=>{ const e=document.querySelector('.react-flow__pane'),r=e.getBoundingClientRect(); e.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.x+r.width*0.6,clientY:r.y+r.height*0.25})); })()");
+  await check("!!document.querySelector('.note-input')", 'annotation created');
+  await type('.note-input','会议室验收条件');
+  await textButton('保存布局', '#planning-sidebar-body');
+  await check("document.querySelector('.workflow-review').textContent.includes('已保存画布布局')", 'layout persisted');
+  await click('button[aria-label="导出 PNG"]');
+  await check("document.querySelector('.workflow-review').textContent.includes('已导出画布 PNG')", 'PNG export works');
+  await textButton('确认冻结 v1', '.workflow-review');
+  await textButton('生成执行准备信息', '.workflow-review');
+  await check("document.querySelector('.workflow-review').textContent.includes('执行准备仅供预览')", 'fixed fixture is preview only');
+  await command('Page.reload');
+  await check("document.querySelector('select[aria-label=选择规划版本]')?.selectedOptions[0]?.textContent.includes('冻结 v1') && document.querySelector('.note-input')?.value==='会议室验收条件'", 'deep link refresh restores frozen plan and layout');
+  await textButton('← 项目首页', '.workspace-header');
+  await textButton('全部项目', '.home-tools');
+  await check("document.querySelectorAll('.project-list li').length===3", 'two separate projects');
+  await type('.home-tools input', '端到端');
+  await check("document.querySelectorAll('.project-list li').length===1", 'project search');
+  await textButton('重命名', '.project-list');
+  await type('.project-list form input', '项目归档回归');
+  await textButton('保存', '.project-list form');
+  await check("!document.querySelector('.project-list li')", 'rename updates name search');
+  await type('.home-tools input', '归档回归');
+  await textButton('归档', '.project-list');
+  await textButton('已归档', '.home-tools');
+  await textButton('恢复', '.project-list');
+  await textButton('全部项目', '.home-tools');
+  await check("document.querySelector('.project-title')?.textContent.includes('项目归档回归')", 'archive and restore');
+  await command('Page.navigate', { url: after + '/projects/' + id + '/discussion' });
+  await check("document.querySelectorAll('.history-open').length===1", 'discussion list contains only this project');
+  const engineering = await evaluate("(async()=> (await (await fetch('/api/v1/projects')).json()).find(p=>p.name==='工程交接验收').id)()");
+  await command('Page.navigate', { url: after + '/projects/' + engineering + '/discussion' });
+  await click('.history-open');
+  await check("!!document.querySelector('.workbench-artifact')", 'signed engineering fixture opened');
+  await textButton('进入规划', '.workbench-artifact');
+  await check(`location.pathname==='/projects/${engineering}/planning' &&
+    document.querySelector('.backend-panel[aria-label="项目规划服务"]')?.textContent.includes('规格已完成正式交接')`,
+    'clicking the signed artifact submits engineering handoff and opens the same project');
+  console.log('PASS: home, scoped discussions, deep links, signed handoff, task editor, graph, layout, exports, freeze, archive and restore');
+} finally {
+  socket?.close();
+  chrome.kill();
+}

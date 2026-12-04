@@ -62,17 +62,25 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
   const { fitView, getNodes, screenToFlowPosition } = useReactFlow<CanvasNode, Edge>();
   const ids = useMemo(() => new Set(plan.tasks.map((task) => task.task_id)), [plan]);
   const batchByTask = useMemo(() => new Map(batches?.flatMap((batch, index) => batch.map((id) => [id, index] as const))), [batches]);
+  const defaultPositions = useMemo(() => {
+    if (Object.keys(layout.positions).length) return new Map<string, Point>();
+    const provisional = plan.tasks.map((task): TaskNode => ({
+      id: task.task_id, type: 'task', ...taskSize, position: { x: 0, y: 0 }, data: { title: task.name, stage: task.stage, role: task.assigned_role, priority: task.priority },
+    }));
+    try { return new Map(arrangeNodes(plan, provisional).map(node => [node.id, node.position])); }
+    catch { return new Map<string, Point>(); }
+  }, [plan, layout.positions]);
   const layoutNodes = useMemo<CanvasNode[]>(() => [
     ...plan.tasks.map((task, index): TaskNode => ({
       id: task.task_id, type: 'task', ...taskSize, measured: measurements.get(task.task_id), data: { title: task.name, stage: task.stage, role: task.assigned_role,
         priority: { high: '高', medium: '中', low: '低' }[task.priority], batch: batchByTask.get(task.task_id) },
       position: Object.hasOwn(layout.positions, task.task_id) ? layout.positions[task.task_id]
-        : { x: (index % 3) * 320, y: Math.floor(index / 3) * 140 },
+        : defaultPositions.get(task.task_id) ?? { x: (index % 3) * 320, y: Math.floor(index / 3) * 140 },
       selected: selected === task.task_id, ariaLabel: task.name || '未命名任务',
     })),
     ...layout.notes.map((note): NoteNode => ({ id: note.id, type: 'note', position: note.position,
       ...noteSize, dragHandle: '.note-heading', data: { text: note.text }, selected: selected === note.id, ariaLabel: '注释' })),
-  ], [plan, layout.positions, layout.notes, selected, batchByTask, measurements]);
+  ], [plan, layout.positions, layout.notes, selected, batchByTask, measurements, defaultPositions]);
   const nodes = useMemo(() => layoutNodes.map((node) => {
     const position = dragPositions.get(node.id);
     return position ? { ...node, position, dragging: true } : node;

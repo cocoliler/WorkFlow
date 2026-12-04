@@ -62,6 +62,7 @@ class PlanningRepository:
                 "SELECT * FROM planning_jobs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT ?", (pid, limit))]
 
     def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, retry_of=None):
+
         payload = {"project_id": project_id, "spec_revision_id": spec["id"], "spec_hash": spec["content_hash"],
                    "mode": mode, "fixture_id": fixture_id, "config_json": config.to_json(), "retry_of": retry_of}
         intent = {**{name: value for name, value in payload.items() if name != "config_json"},
@@ -76,6 +77,8 @@ class PlanningRepository:
                 if previous["request_hash"] != digest:
                     raise ApiError("IDEMPOTENCY_CONFLICT", "幂等键已用于其他规划请求")
                 return self._view(previous)
+            if self.projects.require_in(conn, project_id)["archived_at"]:
+                raise ApiError("REVISION_CONFLICT", "请先恢复归档项目")
             if retry_of and self._row(conn, project_id, retry_of)["status"] not in ("FAILED", "CANCELED"):
                 raise ApiError("REVISION_CONFLICT", "仅失败或已取消运行可重试")
             if conn.execute("SELECT count(*) FROM planning_jobs WHERE status IN ('QUEUED','RUNNING')").fetchone()[0] >= QUEUE_CAPACITY:

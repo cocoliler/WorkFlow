@@ -2,7 +2,7 @@
 
 FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个项目中。它以 muti-agent-discussion 的工作台为基础，复用 SE-lib 的 PM Agent 和确定性编排。当前版本完成了从需求讨论到计划冻结与执行准备的流程。
 
-![FlowStudio 工作流画布和规划检查器](docs/integration/s3-screenshots/06-canvas-light.png)
+![WorkFlow 项目首页](docs/integration/r2-screenshots/05-home-dark.png)
 
 ## 当前能力
 
@@ -42,8 +42,8 @@ Copy-Item .env.example .env
 
 ## FlowStudio 交接
 
-1. 点击「新建协作」，输入项目名称和想法。查看主持人生成的工作草稿，点击「开始完善」进入专业讨论，完成独立评审并签收规格。
-2. 在规格面板的「开发就绪与工程交接」中点击「检查开发就绪度」。处理阻断项后，打开「正式交接至项目规划」并确认。规格绑定在当前项目下。
+1. 在首页点击「新建项目」，输入项目名称和初始需求。进入项目后，可用「新建协作」在同一项目下增加讨论。查看主持人生成的工作草稿，点击「开始完善」进入专业讨论，完成独立评审并签收规格。
+2. 签收后可从成果卡直接进入规划。系统核对工程交接门禁；如有阻断项，可在规格面板的「开发就绪与工程交接」处理后重试。
 3. 从签收成果卡点「进入规划」，也可通过顶部「规划」进入。选择已交接的规格版本，补充规划要求并发起规划。有密钥时可选择「真实模型」。内置「固定样例」用于匹配规格的回归测试，任务来自预置数据。
 4. 点击「打开候选并审核」，在任务列表或画布上编辑任务，查看编排诊断。解决阻断项、确认假设后，显式冻结计划。
 5. 在冻结版本上选择「生成执行准备信息」。当前 REAL 计划显示等待执行模块接入。TEST、过期及被替代计划仅可预览。
@@ -77,6 +77,7 @@ S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，
 
 ## 开发文档
 
+- [S3-R2 项目工作区与截图](docs/integration/PROJECT_WORKSPACE_REDESIGN.md)
 - [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [路线图](docs/integration/ROADMAP.md)
 - [讨论编排](discussion_orchestration/README.md) · [初稿恢复](backend/initial_drafts/README.md) · [讨论 API](backend/discussions/README.md) · [前端开发](frontend/README.md)
 - [S4 执行准备契约](docs/integration/EXECUTION_PREPARATION.md) · [JSON Schema](tech/artifacts/schema/execution-preparation.schema.json) · [固定样例](tech/artifacts/examples/execution-preparation.test.json)
