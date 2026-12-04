@@ -121,11 +121,11 @@ def _candidate_stem(node_id, deliverable_id):
     return _file_name("candidate", node_id, deliverable_id).removesuffix(".json")
 
 
-def _get_inputs(files, artifacts, extension, secret):
+def _get_inputs(files, artifacts, extension, secret, *, staged=False):
     inputs = {}
     for artifact in artifacts:
         stem = _candidate_stem(artifact["node_id"], artifact["deliverable_id"])
-        if not re.fullmatch(re.escape(stem) + r"\.v[1-9][0-9]{0,3}\." + extension, artifact["path"]):
+        if not staged and not re.fullmatch(re.escape(stem) + r"\.v[1-9][0-9]{0,3}\." + extension, artifact["path"]):
             raise ExecutionFailure("PATH_DENIED")
         _read_verified(files, artifact, secret, error_code="INPUT_ARTIFACT_INVALID")
         inputs[artifact["id"]] = artifact
@@ -187,11 +187,12 @@ class Candidate:
 class WorkspaceTools:
     """以冻结产物端口为唯一写入范围，保留经过 CAS 校验的独占新修订。"""
 
-    def __init__(self, files, node_id, deliverables, inputs, check, secret):
+    def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=()):
         self.files = files
         self.node_id = node_id
         self.deliverables = deliverables
         self.inputs = inputs
+        self.input_bindings = input_bindings
         self.check = check
         self.secret = secret
         self.candidates = {}
@@ -202,6 +203,7 @@ class WorkspaceTools:
 
     def list_workspace(self):
         return {"inputs": self._summaries(self.inputs.values(), "id", "node_id", "deliverable_id", "sha256"),
+                **({"input_bindings": self.input_bindings} if self.input_bindings else {}),
                 "outputs": sorted(self.deliverables),
                 "candidates": self._summaries((item.artifact for item in self.candidates.values()),
                                               "deliverable_id", "sha256", "size_bytes")}
@@ -356,7 +358,8 @@ def _assistant(result, display):
     }
 
 
-def _delegation(workspace, tools, node, source, requirements, provider, budget, check, cancelled, record, secret):
+def _delegation(workspace, tools, node, source, requirements, provider, budget, check, cancelled, record, secret,
+                staged_inputs):
     """为子会话构造独立工作目录和经过显式筛选的上下文。"""
     ports = {port["id"]: port for port in node["output_ports"]}
 
@@ -385,7 +388,7 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
                                  budget=job.budget, check=child_check, skill_profile=job.profile,
                                  cancelled=lambda: cancelled() or job.cancel_event.is_set(),
                                  child_messages=job.take_messages, secret=secret,
-                                 input_extension=CHECK_EXTENSIONS[check["kind"]])
+                                 input_extension=CHECK_EXTENSIONS[check["kind"]], staged_inputs=staged_inputs)
 
     def child_result(job, artifact):
         files = _Workspace(workspace / "agents" / job.id)
@@ -403,7 +406,7 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
 
 def execute_real_node(workspace, *, node, source, requirements, input_artifacts, emit, provider, budget, check,
                       cancelled, secret="", record_child=None, skill_profile=None, child_messages=None,
-                      input_extension=None):
+                      input_extension=None, staged_inputs=False):
     """运行有限真实模型回合。各会话持有独立预算、输入和候选文件。"""
     if not isinstance(budget, Budget):
         budget = Budget(budget)
@@ -421,8 +424,11 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     if check["kind"] not in CHECK_EXTENSIONS:
         raise ExecutionFailure("UNSUPPORTED_VERIFICATION")
     files = _Workspace(workspace)
-    inputs = _get_inputs(files, input_artifacts, input_extension or CHECK_EXTENSIONS[check["kind"]], secret)
-    tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret)
+    inputs = _get_inputs(files, input_artifacts, input_extension or CHECK_EXTENSIONS[check["kind"]], secret,
+                        staged=staged_inputs)
+    input_bindings = [{"port": item["input_port"], "artifact_id": item["id"]} for item in input_artifacts
+                      if staged_inputs and "input_port" in item]
+    tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret, input_bindings)
     task = {"task_id": node["node_id"], "versions": source, "objective": node["objective"],
             "requirements": requirements, "acceptance_criteria": node["acceptance_criteria"],
             "deliverables": [{"id": port["id"], "description": port.get("description", "")}
@@ -472,7 +478,7 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     manager = None
     if record_child:
         manager = _delegation(workspace, tools, node, source, requirements, provider, budget, check,
-                              cancelled, record_child, secret)
+                              cancelled, record_child, secret, staged_inputs)
         wire_tools.extend(DELEGATION_TOOLS)
         handlers.update({name: getattr(manager, name) for name in DELEGATION_NAMES})
 

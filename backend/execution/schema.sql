@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS execution_nodes (
     node_id TEXT NOT NULL,
     stage_id TEXT NOT NULL,
     title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'agent',
+    outcome TEXT,
     status TEXT NOT NULL CHECK (status IN ('PENDING','RUNNING','SUCCEEDED','FAILED','BLOCKED')),
     error_code TEXT,
     PRIMARY KEY(run_id, node_id)

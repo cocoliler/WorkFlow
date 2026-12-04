@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../apiClient';
 import { ContextSidebar } from '../ContextSidebar';
 import { paneCss, usePaneSize } from '../PaneResize';
@@ -6,6 +6,7 @@ import { useProject } from '../ProjectContext';
 import { useWorkspaceState } from '../workspaceMemory';
 import { RunActivity, runStatus, type RunSnapshot, type RunSummary } from './RunActivity';
 import { parseRequiredNames, type CheckKind } from './runOptions';
+import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
 
 type Plan = { id: string; revision: number; plan_hash: string };
@@ -29,6 +30,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [names, setNames] = useState('');
   const [allowOnline, setAllowOnline] = useState(false);
   const [allowDelegation, setAllowDelegation] = useState(true);
+  const [workflowText, setWorkflowText] = useState('');
+  const [workflowConfirmed, setWorkflowConfirmed] = useState(false);
+  const [workflowLoading, setWorkflowLoading] = useState(false);
+  const [workflowFileError, setWorkflowFileError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -36,8 +41,12 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [startError, setStartError] = useState('');
   const launch = useRef<AbortController | null>(null);
   const runKeys = useRef(new Map<string, string>());
+  const fileReadVersion = useRef(0);
 
-  useEffect(() => () => launch.current?.abort(), []);
+  useEffect(() => () => {
+    launch.current?.abort();
+    fileReadVersion.current += 1;
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     setError('');
@@ -51,6 +60,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       setPlans(versions);
       setPlanId(selected => versions.some(plan => plan.id === selected) ? selected : versions[0]?.id ?? '');
       setAllowOnline(false);
+      setWorkflowConfirmed(false);
       setLoading(false);
     }).catch(cause => {
       if (controller.signal.aborted) return;
@@ -64,7 +74,46 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const online = mode === 'DEEPSEEK';
   const enabled = online ? runs?.real_enabled : runs?.enabled;
   const requiredNames = parseRequiredNames(names, checkKind);
-  const canStart = enabled && !project.archived_at && !!plan && (!online || (allowOnline && requiredNames !== null));
+  const workflow = useMemo(() => parseWorkflow(workflowText), [workflowText]);
+  const workflowError = workflowFileError || (workflow.status === 'invalid' ? workflow.message : '');
+  const canStart = enabled && !project.archived_at && !!plan && (!online || (allowOnline && requiredNames !== null))
+    && !workflowLoading && !workflowError && (workflow.status === 'empty' || workflowConfirmed);
+
+  function resetWorkflowConfirmation() {
+    setWorkflowConfirmed(false);
+    setAllowOnline(false);
+    setStartError('');
+  }
+
+  function editWorkflow(text: string) {
+    fileReadVersion.current += 1;
+    resetWorkflowConfirmation();
+    setWorkflowLoading(false);
+    setWorkflowFileError('');
+    setWorkflowText(text);
+  }
+
+  async function loadWorkflow(file: File) {
+    const version = ++fileReadVersion.current;
+    resetWorkflowConfirmation();
+    setWorkflowFileError('');
+    if (file.size > MAX_WORKFLOW_BYTES) {
+      setWorkflowLoading(false);
+      setWorkflowFileError('工作流 JSON 不能超过 128 KiB。');
+      return;
+    }
+    setWorkflowLoading(true);
+    try {
+      const text = await file.text();
+      if (version !== fileReadVersion.current) return;
+      if (text.trim()) setWorkflowText(text);
+      else setWorkflowFileError('所选文件没有工作流 JSON。');
+    } catch {
+      if (version === fileReadVersion.current) setWorkflowFileError('无法读取所选的工作流文件。');
+    } finally {
+      if (version === fileReadVersion.current) setWorkflowLoading(false);
+    }
+  }
 
   async function start() {
     if (!plan || !canStart || launch.current) return;
@@ -75,6 +124,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       const binding = await api<{ id: string }>(root + '/execution-bindings', {
         plan_revision_id: plan.id,
         executor: 'engineering.native',
+        ...(workflow.status === 'ready' && { workflow: workflow.workflow }),
         ...(online && {
           mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames },
           ...(allowDelegation && { allow_delegation: true }),
@@ -91,6 +141,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       });
       setRunId(run.id);
       setAllowOnline(false);
+      setWorkflowConfirmed(false);
       setView('history');
     } catch (cause) {
       if (!controller.signal.aborted) setStartError(cause instanceof Error ? cause.message : '启动验证运行失败。');
@@ -124,12 +175,39 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
         {plans.length ? <section className="execution-section">
           <label className="execution-field">冻结计划
             <select disabled={busy} value={planId} onChange={event => {
-              setPlanId(event.target.value); setAllowOnline(false); setStartError('');
+              setPlanId(event.target.value); resetWorkflowConfirmation();
             }}>
               {plans.map(item => <option key={item.id} value={item.id}>版本 {item.revision} · {item.id.slice(0, 8)}</option>)}
             </select>
           </label>
           {plan && <p>计划摘要 <code>{plan.plan_hash}</code></p>}
+          <details className="execution-workflow-input">
+            <summary>多阶段工作流（可选）</summary>
+            <p id="execution-workflow-help">可导入或粘贴工作流 JSON。留空时使用冻结计划的默认编排。</p>
+            <label className="execution-field">导入工作流 JSON
+              <input type="file" accept=".json,application/json" disabled={busy} onChange={event => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void loadWorkflow(file);
+              }} />
+            </label>
+            <label className="execution-field">工作流定义
+              <textarea rows={6} value={workflowText} disabled={busy} spellCheck={false}
+                placeholder="粘贴 workflow-definition/v1 JSON" aria-invalid={!!workflowError}
+                aria-describedby="execution-workflow-help"
+                onChange={event => editWorkflow(event.target.value)} />
+            </label>
+            {workflowLoading && <p role="status">正在读取工作流文件…</p>}
+            {workflowError && <p role="alert">{workflowError}</p>}
+            {workflow.status === 'ready' && !workflowError && !workflowLoading &&
+              <label className="execution-check">
+                <input type="checkbox" checked={workflowConfirmed} disabled={busy}
+                  onChange={event => setWorkflowConfirmed(event.target.checked)} />
+                使用此工作流运行当前冻结计划（{workflow.workflow.stages.length} 个阶段，{workflow.workflow.nodes.length} 个节点）
+              </label>}
+            {(workflowText || workflowFileError || workflowLoading) &&
+              <button type="button" disabled={busy} onClick={() => editWorkflow('')}>清除工作流定义</button>}
+          </details>
           <label className="execution-field">执行模式
             <select disabled={busy} value={mode} onChange={event => {
               setMode(event.target.value as RunMode); setAllowOnline(false); setStartError('');

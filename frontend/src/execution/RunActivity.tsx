@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../apiClient';
 import { groupAgentSessions, sessionTokens, type AgentSession } from './agentSessions';
 import { cancelState, modelUsage, readRunEvent, terminalRunEvent, type RunEvent } from './runEvents';
+import { groupWorkflowNodes, workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
 
 export type RunSummary = {
   id: string; binding_id: string; plan_revision_id: string;
@@ -12,19 +13,28 @@ export type RunSnapshot = RunSummary & {
   snapshot_seq: number;
   cancel_requested?: boolean;
   agents?: AgentSession[];
-  nodes: { node_id: string; title: string; status: string }[];
+  nodes: WorkflowNode[];
+  stages?: WorkflowStage[];
   artifacts: { id: string; node_id: string; deliverable_id: string; path: string; sha256: string; size_bytes: number }[];
 };
 
 const states: Record<string, string> = {
   PENDING: '等待', QUEUED: '已排队', READY: '就绪', RUNNING: '运行中', SUCCEEDED: '验证通过',
   FAILED: '失败', BLOCKED: '已阻塞', INTERRUPTED: '已中断', CANCELED: '已取消', CANCELLED: '已取消',
+  SKIPPED: '已跳过',
+};
+const nodeKinds: Record<string, string> = {
+  start: '开始', end: '结束', agent: 'Agent', review: '静态评审',
+  condition: '分支判断', tool: '校验工具', build: '打包',
 };
 const names: Record<string, string> = {
   'run.created': '创建运行', 'run.started': '开始运行', 'run.succeeded': '运行验证通过',
   'run.failed': '运行失败', 'run.interrupted': '运行中断', 'run.cancel_requested': '请求取消运行',
   'node.ready': '任务就绪', 'node.started': '开始任务', 'node.succeeded': '任务验证通过',
-  'node.failed': '任务失败', 'node.blocked': '任务阻塞',
+  'node.failed': '任务失败', 'node.blocked': '任务阻塞', 'node.skipped': '已跳过任务',
+  'condition.selected': '已选择分支', 'condition.resolved': '已选择分支',
+  'workflow.check.completed': '工作流校验完成',
+  'workflow.package.completed': '工作流打包完成',
   'attempt.started': '开始尝试', 'attempt.completed': '尝试结束',
   'agent.started': '开始 Agent', 'agent.completed': 'Agent 完成', 'agent.failed': 'Agent 失败',
   'agent.repair.requested': '请求修复', 'agent.message': 'Agent 说明',
@@ -190,11 +200,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
         <dt>运行 ID</dt><dd><code>{snapshot.id}</code></dd>
         <dt>冻结计划 ID</dt><dd><code>{snapshot.plan_revision_id}</code></dd>
       </dl>
-      {!!snapshot.nodes.length && <><h3>任务</h3><ul className="execution-list">
-        {snapshot.nodes.map(node => <li id={nodeAnchor(node.node_id)} key={node.node_id}>
-          <strong>{node.title}</strong> · {runStatus(node.status)}
-        </li>)}
-      </ul></>}
+      {!!snapshot.nodes.length && <WorkflowNodes nodes={snapshot.nodes} stages={snapshot.stages} />}
       {!!snapshot.agents?.length && <AgentSessions sessions={snapshot.agents} />}
       {!!snapshot.artifacts.length && <><h3>验证产物</h3><ul className="execution-list">
         {snapshot.artifacts.map(artifact => <li key={artifact.id}>
@@ -214,6 +220,28 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
 
 function nodeAnchor(nodeId: string) {
   return 'execution-node-' + nodeId;
+}
+
+function WorkflowNodes({ nodes, stages }: { nodes: WorkflowNode[]; stages?: WorkflowStage[] }) {
+  const groups = groupWorkflowNodes(nodes, stages);
+  return <>
+    <h3>任务</h3>
+    {groups.map(group => <div key={group.stageId ? 'stage:' + group.stageId : 'unassigned'}>
+      {(group.stageId || groups.length > 1) &&
+        <h4 className="execution-stage-title">{group.stageId ? <>阶段 <code>{group.stageId}</code></> : '未分组'}</h4>}
+      <ul className="execution-list">
+        {group.nodes.map(node => {
+          const outcome = node.kind === 'condition' ? workflowOutcomeLabel(node.outcome) : null;
+          return <li id={nodeAnchor(node.node_id)} key={node.node_id}>
+            <strong>{node.title}</strong>
+            {node.kind && nodeKinds[node.kind] && <> · {nodeKinds[node.kind]}</>}
+            {' · '}{runStatus(node.status)}
+            {outcome && <> · 分支 {outcome}</>}
+          </li>;
+        })}
+      </ul>
+    </div>)}
+  </>;
 }
 
 function agentAnchor(agentId: string) {
@@ -265,11 +293,14 @@ function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: S
   const usage = modelUsage(event);
   const nodeLink = typeof nodeId === 'string' && nodeId ? '#' + encodeURIComponent(nodeAnchor(nodeId)) : null;
   const canceled = type === 'run.interrupted' && payload.code === 'EXECUTION_CANCELED';
+  const outcome = type === 'condition.selected' || type === 'condition.resolved'
+    ? workflowOutcomeLabel(payload.outcome ?? payload.selected) : null;
   return <li>
     <small><time dateTime={timestamp}>{new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false })}</time></small>
     <div>
       <strong>{canceled ? '运行已取消' : names[type] ?? type}</strong>
       {nodeLink && <> · <a href={nodeLink}><code>{nodeId}</code></a></>}
+      {outcome && <> · {outcome}</>}
       {agentId && <> · {knownAgents.has(agentId)
         ? <a href={'#' + encodeURIComponent(agentAnchor(agentId))}>
           {parentAgentId ? '子 Agent' : '主 Agent'} <code>{agentId.slice(0, 8)}</code>

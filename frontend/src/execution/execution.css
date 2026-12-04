@@ -14,7 +14,7 @@
 .execution-workspace :is(code, li, p) { overflow-wrap: anywhere; }
 .execution-workspace [role='alert'] { color: var(--home-ink); border-inline-start: 2px solid var(--home-accent); padding-inline-start: 10px; }
 
-.execution-workspace :is(button, select, input[type='text']) {
+.execution-workspace :is(button, select, input[type='text'], textarea) {
   color: var(--home-ink);
   background: var(--home-panel);
   border: 1px solid var(--home-border);
@@ -25,12 +25,21 @@
 
 .execution-workspace .primary { border-color: var(--home-accent); }
 .execution-workspace button:disabled { opacity: .55; }
-.execution-workspace :is(button, select, input[type='text']):focus-visible { outline: 2px solid var(--home-accent); outline-offset: 2px; }
+.execution-workspace :is(button, select, input[type='text'], textarea):focus-visible { outline: 2px solid var(--home-accent); outline-offset: 2px; }
 
 .execution-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 18px; }
 .execution-section { border-block-start: 1px solid var(--home-border); margin-block-start: 16px; padding-block-start: 14px; }
 .execution-field { display: grid; justify-items: start; gap: 5px; margin-block: 14px; }
 .execution-field :is(select, input[type='text']) { width: min(100%, 375px); }
+.execution-workflow-input { margin-block: 14px; }
+.execution-workflow-input summary { cursor: pointer; }
+.execution-workflow-input input[type='file'] { width: min(100%, 375px); }
+.execution-workflow-input textarea {
+  box-sizing: border-box;
+  width: min(100%, 640px);
+  resize: vertical;
+  font-family: monospace;
+}
 .execution-check { display: flex; align-items: start; gap: 8px; margin-block: 12px; }
 .execution-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
@@ -39,6 +48,7 @@
 .execution-list { list-style: none; margin: 0; padding: 0; }
 .execution-list li { padding: 7px 0; border-block-end: 1px solid var(--home-border); }
 .execution-list li > code, .execution-list li > small { display: block; }
+.execution-stage-title { margin-block: 12px 2px; font-size: 13px; color: var(--home-muted); }
 .execution-events li { display: grid; grid-template-columns: 65px minmax(0, 1fr); gap: 6px; }
 
 .execution-events a { color: var(--home-accent); }

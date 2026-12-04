@@ -144,7 +144,7 @@ def mark_unfinished(conn, run, status, code):
     for row in rows.fetchall():
         payload = {"code": code}
         if row["attempt_id"]:
-            attempt = {"id": row["attempt_id"], "agent_id": row["agent_id"]}
+            attempt = {"id": row["attempt_id"], "agent_id": row["agent_id"] if row["kind"] == "agent" else None}
             conn.execute("UPDATE execution_attempts SET status=? WHERE id=?", (status, attempt["id"]))
             sessions = conn.execute("""SELECT agent_id,parent_agent_id,status FROM execution_agent_sessions
                                        WHERE run_id=? AND node_id=? AND attempt_id=?
@@ -158,7 +158,7 @@ def mark_unfinished(conn, run, status, code):
                         agent_event(conn, run, row, attempt, agent_id=session["agent_id"],
                                     parent_agent_id=session["parent_agent_id"], event_type=terminal_event,
                                     payload=payload)
-            else:
+            elif row["kind"] == "agent":
                 append(conn, run, "agent.failed", payload, node=row, attempt=attempt)
             append(conn, run, "attempt.completed", {**payload, "status": status}, node=row, attempt=attempt)
             append(conn, run, "node.failed", payload, node=row, attempt=attempt)
@@ -180,9 +180,15 @@ def snapshot(conn, run):
     result["snapshot_seq"] = run["seq"]
     result["cancel_requested"] = cancel_requested(conn, run["id"])
     result["nodes"] = [dict(row) for row in conn.execute("""
-        SELECT node_id,stage_id,title,status,error_code FROM execution_nodes WHERE run_id=? ORDER BY node_id
+        SELECT node_id,stage_id,title,kind,outcome,
+               CASE WHEN outcome='skipped' THEN 'SKIPPED' ELSE status END AS status,error_code
+               FROM execution_nodes WHERE run_id=? ORDER BY node_id
     """, (run["id"],))]
     result["artifacts"] = artifacts(conn, run["id"])
+    binding = conn.execute("SELECT binding_json FROM execution_bindings WHERE id=?", (run["binding_id"],)).fetchone()
+    ir = json.loads(binding["binding_json"])["ir"]
+    if ir["source"]["workflow_revision_id"]:
+        result["stages"] = ir["stages"]
     sessions = conn.execute("""SELECT * FROM execution_agent_sessions WHERE run_id=?
                                ORDER BY node_id,parent_agent_id IS NOT NULL,agent_id""", (run["id"],))
     result["agents"] = [

@@ -63,6 +63,8 @@ Copy-Item .env.example .env
 
 启用 DeepSeek 运行后可选择「允许按需委派」。主 Agent 仅在有独立子任务时选择委派，运行详情显示父子关系、预留和用量。 [S4.3 委派行为与验收](docs/integration/S4_3_REPORT.md)
 
+在「执行」页可上传显式工作流 JSON，绑定到已冻结计划。工作台按定义呈现门禁、分支和阶段。示例和当前支持范围见 [S4.4 执行契约与验收](docs/integration/S4_4_REPORT.md)。
+
 ## 数据与升级
 
 项目、讨论、签收规格和计划保存在同一个 SQLite 数据库，默认路径为 `backend/.data/discussions.sqlite3`，可通过 `DISCUSSION_DB` 指定。计划业务版本冻结后不可变。画布坐标、注释和视口独立保存。升级旧库前可在本机备份，目标文件应为尚未存在的路径。

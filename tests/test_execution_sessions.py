@@ -21,7 +21,8 @@ def store(tmp_path):
         conn.execute("""INSERT INTO project_spec_revisions VALUES
                      ('s', 'p', 'session', 'draft', 'review', 1, 'now', 'hash', '{}')""")
         conn.execute("INSERT INTO plan_revision_refs VALUES ('plan', 'p', 's', 'hash')")
-        conn.execute("INSERT INTO execution_bindings VALUES ('b', 'p', 'plan', 'hash', 'config', '{}')")
+        conn.execute("INSERT INTO execution_bindings VALUES ('b', 'p', 'plan', 'hash', 'config', ?)",
+                     ('{"ir":{"source":{"workflow_revision_id":null}}}',))
         for suffix in ("one", "two"):
             conn.execute("INSERT INTO run_refs VALUES (?, 'p', 'plan')", (suffix,))
             conn.execute("""INSERT INTO execution_runs
@@ -29,7 +30,8 @@ def store(tmp_path):
                             status, created_at, updated_at) VALUES
                             (?, 'p', 'b', 'plan', ?, 'request', 'RUNNING', 'now', 'now')""",
                          (suffix, suffix))
-            conn.execute("INSERT INTO execution_nodes VALUES (?, 'node', 'stage', 'title', 'RUNNING', NULL)",
+            conn.execute("""INSERT INTO execution_nodes (run_id,node_id,stage_id,title,status,error_code)
+                            VALUES (?, 'node', 'stage', 'title', 'RUNNING', NULL)""",
                          (suffix,))
             conn.execute("INSERT INTO execution_attempts VALUES (?, ?, 'node', ?, 'RUNNING')",
                          ("attempt-" + suffix, suffix, "root-" + suffix))

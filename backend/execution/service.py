@@ -1,9 +1,11 @@
 """执行绑定、顺序调度和可信本地工作区的应用服务。"""
 import asyncio
+from hashlib import sha256
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Event, Lock
+from uuid import UUID
 
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
@@ -11,9 +13,12 @@ from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import journal
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, compile_ir, deepseek_resource,
-                       digest, dump, ordered_nodes, validate_executor)
+                       digest, dump, validate_executor)
+from .graph_runner import execute_graph
 from .real_runtime import execute_real_node
-from .runtime import ExecutionFailure, execute_node, prepare_workspace
+from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
+from .workflow import compile_workflow, workflow_resources
+from .workflow_operations import execute_builtin
 
 
 logger = logging.getLogger("flowstudio.execution")
@@ -45,6 +50,11 @@ class ExecutionService:
             for statement in schema.split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(execution_nodes)")}
+            if "kind" not in columns:
+                conn.execute("ALTER TABLE execution_nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'")
+            if "outcome" not in columns:
+                conn.execute("ALTER TABLE execution_nodes ADD COLUMN outcome TEXT")
             interrupted = conn.execute("SELECT * FROM execution_runs WHERE status IN ('RUNNING','QUEUED')").fetchall()
             for run in interrupted:
                 journal.mark_unfinished(conn, run, "INTERRUPTED", "PROCESS_RESTARTED")
@@ -96,13 +106,14 @@ class ExecutionService:
             raise ApiError("NOT_FOUND", "找不到当前项目的执行绑定")
         return json.loads(row["binding_json"])
 
-    def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None, allow_delegation=False):
+    def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None, allow_delegation=False,
+             workflow=None):
         validate_executor(executor)
         configuration, resource = self._profile(mode, check, allow_delegation)
         package = self.review.preparation(pid, plan_id, request_id)
         if mode == "DEEPSEEK" and len(package["tasks"]) > MAX_DEEPSEEK_NODES:
             raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个节点", status=422)
-        ir = compile_ir(package, resource)
+        ir = compile_workflow(package, workflow, resource) if workflow is not None else compile_ir(package, resource)
         ir_hash, configuration_hash = digest(ir), digest(configuration)
         lookup = (pid, plan_id, ir_hash, configuration_hash)
         with self.store._write() as conn:
@@ -128,8 +139,13 @@ class ExecutionService:
         mode = "FIXTURE" if profile == PROFILE else "DEEPSEEK"
         configuration, resource = self._profile(mode, stored.get("check"), profile == DELEGATION_PROFILE)
         ir = binding["ir"]
+        if ir["source"]["workflow_revision_id"]:
+            kinds = {node["kind"] for node in ir["nodes"]}
+            valid_resources = ir["resource_bindings"] == workflow_resources(kinds, resource)
+        else:
+            valid_resources = ir["resource_bindings"] == [resource]
         if (configuration != stored or digest(stored) != binding["configuration_hash"]
-                or ir["resource_bindings"] != [resource] or digest(ir) != binding["ir_hash"]):
+                or not valid_resources or digest(ir) != binding["ir_hash"]):
             raise ApiError("EXECUTION_BINDING_CHANGED", "执行绑定完整性或本机配置发生变化，请重新绑定", status=409)
 
     def enqueue(self, pid, binding_id, key, request_id):
@@ -154,8 +170,10 @@ class ExecutionService:
                             (id,project_id,binding_id,plan_revision_id,idempotency_key,correlation_id,status,created_at,updated_at)
                             VALUES (?,?,?,?,?,?,'QUEUED',?,?)""", (run_id, pid, binding_id, plan_id, key, request_id, now, now))
             stages = {node_id: stage["stage_id"] for stage in ir["stages"] for node_id in stage["node_ids"]}
-            conn.executemany("INSERT INTO execution_nodes (run_id,node_id,stage_id,title,status) VALUES (?,?,?,?,'PENDING')",
-                             [(run_id, node["node_id"], stages[node["node_id"]], node["title"]) for node in ir["nodes"]])
+            conn.executemany("""INSERT INTO execution_nodes (run_id,node_id,stage_id,title,kind,status)
+                                VALUES (?,?,?,?,?,'PENDING')""",
+                             [(run_id, node["node_id"], stages[node["node_id"]], node["title"], node["kind"])
+                              for node in ir["nodes"]])
             run = journal.require_run(conn, pid, run_id)
             journal.append(conn, run, "run.created",
                            {"status": "QUEUED", "binding_id": binding_id,
@@ -259,21 +277,22 @@ class ExecutionService:
             self._require_current(conn, source)
             node = conn.execute("SELECT * FROM execution_nodes WHERE run_id=? AND node_id=?",
                                 (run["id"], node_id)).fetchone()
-            attempt = {"id": new_id(), "agent_id": new_id()}
+            internal_agent = new_id()
+            attempt = {"id": new_id(), "agent_id": internal_agent if node["kind"] == "agent" else None}
             journal.append(conn, run, "node.ready", {}, node=node)
             conn.execute("UPDATE execution_nodes SET status='RUNNING' WHERE run_id=? AND node_id=?", (run["id"], node_id))
             conn.execute("INSERT INTO execution_attempts (id,run_id,node_id,agent_id,status) VALUES (?,?,?,?,'RUNNING')",
-                         (attempt["id"], run["id"], node_id, attempt["agent_id"]))
+                         (attempt["id"], run["id"], node_id, internal_agent))
             journal.append(conn, run, "node.started", {"status": "RUNNING"}, node=node, attempt=attempt)
             journal.append(conn, run, "attempt.started", {}, node=node, attempt=attempt)
-            if profile == PROFILE:
+            if node["kind"] == "agent" and profile == PROFILE:
                 journal.append(conn, run, "agent.started", {"profile": profile}, node=node, attempt=attempt)
-            else:
+            elif node["kind"] == "agent":
                 journal.agent_event(conn, run, node, attempt, agent_id=attempt["agent_id"], parent_agent_id=None,
                                     event_type="agent.started", payload={"profile": profile, "budget": budget})
             return node, attempt
 
-    def _finish_node(self, run, node, attempt, evidence, source, profile):
+    def _finish_node(self, run, node, attempt, evidence, source, profile, outcome):
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
@@ -286,73 +305,139 @@ class ExecutionService:
                                "deliverable_id": artifact["deliverable_id"]}, node=node, attempt=attempt)
             status = {"status": "SUCCEEDED"}
             artifact_ids = [item["id"] for item in evidence]
-            journal.append(conn, run, "verification.completed", {**status, "evidence_refs": artifact_ids},
-                           node=node, attempt=attempt)
+            if node["kind"] == "agent" or artifact_ids:
+                journal.append(conn, run, "verification.completed", {**status, "evidence_refs": artifact_ids},
+                               node=node, attempt=attempt)
             conn.execute("UPDATE execution_attempts SET status='SUCCEEDED' WHERE id=?", (attempt["id"],))
-            conn.execute("UPDATE execution_nodes SET status='SUCCEEDED' WHERE run_id=? AND node_id=?",
-                         (run["id"], node["node_id"]))
-            if profile == PROFILE:
+            conn.execute("UPDATE execution_nodes SET status='SUCCEEDED',outcome=? WHERE run_id=? AND node_id=?",
+                         (outcome, run["id"], node["node_id"]))
+            if node["kind"] == "agent" and profile == PROFILE:
                 journal.append(conn, run, "agent.completed", status, node=node, attempt=attempt)
-            else:
+            elif node["kind"] == "agent":
                 journal.agent_event(conn, run, node, attempt, agent_id=attempt["agent_id"], parent_agent_id=None,
                                     event_type="agent.completed", payload=status)
             journal.append(conn, run, "attempt.completed", status, node=node, attempt=attempt)
-            journal.append(conn, run, "node.succeeded", {**status, "artifact_ids": artifact_ids},
+            journal.append(conn, run, "node.succeeded", {**status, "artifact_ids": artifact_ids, "outcome": outcome},
                            node=node, attempt=attempt)
+
+    @staticmethod
+    def _stage_inputs(run_workspace, node_workspace, artifacts):
+        """每个节点只拿到显式绑定且重新核验过的产物副本。"""
+        destination = _Workspace(node_workspace)
+        copied, staged = set(), []
+        for artifact in artifacts:
+            path = PurePosixPath(artifact["path"])
+            if len(path.parts) != 3 or path.parts[0] != "nodes":
+                raise ExecutionFailure("INPUT_ARTIFACT_INVALID")
+            _, directory, filename = path.parts
+            try:
+                if str(UUID(directory)) != directory:
+                    raise ValueError
+            except ValueError:
+                raise ExecutionFailure("INPUT_ARTIFACT_INVALID") from None
+            if artifact["id"] not in copied:
+                data = _Workspace(run_workspace / "nodes" / directory).read(filename)
+                if sha256(data).hexdigest() != artifact["sha256"] or len(data) != artifact["size_bytes"]:
+                    raise ExecutionFailure("INPUT_ARTIFACT_INVALID")
+                destination.write(filename, data)
+                copied.add(artifact["id"])
+            staged.append({**artifact, "path": filename})
+        return staged
+
+    def _skip_node(self, run, source, node_id):
+        with self.store._write() as conn:
+            self._require_not_canceled(conn, run["id"])
+            self._require_current(conn, source)
+            node = conn.execute("SELECT * FROM execution_nodes WHERE run_id=? AND node_id=?",
+                                (run["id"], node_id)).fetchone()
+            conn.execute("""UPDATE execution_nodes SET status='BLOCKED',outcome='skipped'
+                            WHERE run_id=? AND node_id=?""", (run["id"], node_id))
+            journal.append(conn, run, "node.skipped", {"status": "SKIPPED", "code": "CONTROL_NOT_ACTIVATED"}, node=node)
 
     def _execute(self, run, binding, token):
         ir, configuration = binding["ir"], binding["configuration"]
         source = ir["source"]
-        profile = configuration["profile_revision"]
         spec = self.services.specs.get(run["project_id"], source["spec_revision_id"])
         if content_hash(spec["content"]) != source["spec_hash"]:
             raise ApiError("EXECUTION_BINDING_CHANGED", "签收规格内容与绑定摘要不符")
         requirements = {item["id"]: item for item in spec["content"]["requirements"]}
-        workspace = prepare_workspace(self.root, run["id"])
+        run_workspace = prepare_workspace(self.root, run["id"])
         nodes = {node["node_id"]: node for node in ir["nodes"]}
-        verified = {}
-        for node_id in ordered_nodes(ir):
-            ir_node = nodes[node_id]
-            refs = [ref for ref in ir["data_bindings"] if ref["to_node"] == node_id]
-            requirement_ids = set(ir_node["requirement_refs"])
-            requirement_ids.update(ref["requirement_id"] for ref in refs if ref["type"] == "spec_ref")
-            inputs = [verified[(ref["from_node"], ref["from_port"])] for ref in refs if ref["type"] == "artifact_ref"]
-            budget = ir["resource_bindings"][0]["budget"]
-            node, attempt = self._start_node(run, source, node_id, profile, budget)
+        resources = {item["binding_id"]: item for item in ir["resource_bindings"]}
+        isolated = bool(source["workflow_revision_id"])
+        abort = Event()
 
-            def emit(event_type, payload, activity_id=None, *, child=None):
-                with self.store._write() as conn:
-                    if event_type in {"tool.started", "model.started", "agent.spawned"}:
-                        self._require_not_canceled(conn, run["id"])
-                        self._require_current(conn, source)
-                    if profile == PROFILE:
-                        journal.append(conn, run, event_type, payload, node=node, attempt=attempt,
-                                       activity_id=activity_id)
-                    else:
-                        parent_id = attempt["agent_id"]
-                        journal.agent_event(conn, run, node, attempt, agent_id=child.id if child else parent_id,
-                                            parent_agent_id=parent_id if child else None, event_type=event_type,
-                                            payload=payload, activity_id=activity_id)
+        def cancelled():
+            return token.is_set() or abort.is_set()
 
-            def record_child(child, event_type, payload, activity_id=None):
-                emit(event_type, payload, activity_id, child=child)
+        def run_node(node_id, inputs):
+            return self._execute_node(run, nodes[node_id], ir, resources, configuration, requirements,
+                                      run_workspace, inputs, isolated=isolated, cancelled=cancelled)
 
-            arguments = {"node": ir_node, "source": source,
-                         "requirements": {key: requirements[key] for key in sorted(requirement_ids)},
-                         "input_artifacts": inputs, "emit": emit}
-            if profile == PROFILE:
-                evidence = execute_node(workspace, **arguments)
-            else:
-                evidence = execute_real_node(workspace, **arguments, provider=self.model, budget=budget,
-                                             check=configuration["check"], cancelled=token.is_set,
-                                             secret=self.model_secret,
-                                             record_child=record_child if profile == DELEGATION_PROFILE else None)
-            expected = {port["id"] for port in ir_node["output_ports"] if port["required"]}
-            if {item["deliverable_id"] for item in evidence} != expected or len(evidence) != len(expected):
-                raise ApiError("VERIFICATION_MISSING_EVIDENCE", "未验证全部必需产物")
-            self._finish_node(run, node, attempt, evidence, source, profile)
-            verified.update({(node_id, item["deliverable_id"]): {**item, "node_id": node_id} for item in evidence})
+        execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
+                      cancelled=cancelled, abort=abort)
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
             journal.update_run(conn, run, "SUCCEEDED")
+
+    def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,
+                      isolated, cancelled):
+        source = ir["source"]
+        node_id = ir_node["node_id"]
+        is_agent = ir_node["kind"] == "agent"
+        if cancelled():
+            raise ExecutionFailure(CANCELED)
+        resource = resources[ir_node["resource_binding_id"]]
+        profile, budget = resource["profile_revision"], resource["budget"]
+        node, attempt = self._start_node(run, source, node_id, profile, budget)
+        workspace = prepare_workspace(run_workspace / "nodes", attempt["id"]) if isolated else run_workspace
+        if isolated:
+            inputs = self._stage_inputs(run_workspace, workspace, inputs)
+
+        def emit(event_type, payload, activity_id=None, *, child=None):
+            with self.store._write() as conn:
+                if event_type in {"tool.started", "model.started", "agent.spawned"}:
+                    if cancelled():
+                        raise ExecutionFailure(CANCELED)
+                    self._require_not_canceled(conn, run["id"])
+                    self._require_current(conn, source)
+                if not is_agent or profile == PROFILE:
+                    journal.append(conn, run, event_type, payload, node=node, attempt=attempt,
+                                   activity_id=activity_id)
+                else:
+                    parent_id = attempt["agent_id"]
+                    journal.agent_event(conn, run, node, attempt, agent_id=child.id if child else parent_id,
+                                        parent_agent_id=parent_id if child else None, event_type=event_type,
+                                        payload=payload, activity_id=activity_id)
+
+        def record_child(child, event_type, payload, activity_id=None):
+            emit(event_type, payload, activity_id, child=child)
+
+        if is_agent:
+            requirement_ids = set(ir_node["requirement_refs"])
+            requirement_ids.update(ref["requirement_id"] for ref in ir["data_bindings"]
+                                   if ref["to_node"] == node_id and ref["type"] == "spec_ref")
+            arguments = {"node": ir_node, "source": source,
+                         "requirements": {key: requirements[key] for key in sorted(requirement_ids)},
+                         "input_artifacts": inputs, "emit": emit, "staged_inputs": isolated}
+            if profile == PROFILE:
+                evidence = execute_node(workspace, **arguments)
+            else:
+                evidence = execute_real_node(workspace, **arguments, provider=self.model, budget=budget,
+                                             check=configuration["check"], cancelled=cancelled,
+                                             secret=self.model_secret,
+                                             record_child=record_child if profile == DELEGATION_PROFILE else None)
+            outcome = "success"
+        else:
+            evidence, outcome = execute_builtin(workspace, node=ir_node, inputs=inputs, emit=emit,
+                                                cancelled=cancelled, secret=self.model_secret)
+        expected = {port["id"] for port in ir_node["output_ports"] if port["required"]}
+        if {item["deliverable_id"] for item in evidence} != expected or len(evidence) != len(expected):
+            raise ExecutionFailure("VERIFICATION_MISSING_EVIDENCE")
+        if cancelled():
+            raise ExecutionFailure(CANCELED)
+        if isolated:
+            evidence = [{**item, "path": f"nodes/{attempt['id']}/{item['path']}"} for item in evidence]
+        self._finish_node(run, node, attempt, evidence, source, profile, outcome)
+        return evidence, outcome

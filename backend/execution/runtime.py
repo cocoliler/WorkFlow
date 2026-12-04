@@ -192,17 +192,18 @@ def _activity(emit, event_kind, identity, operation, deadline):
     return result
 
 
-def _verified_inputs(files, input_artifacts):
+def _verified_inputs(files, input_artifacts, *, staged=False):
     verified = []
     for artifact in input_artifacts:
-        name = _file_name("artifact", artifact["node_id"], artifact["deliverable_id"])
+        name = artifact["path"] if staged else _file_name("artifact", artifact["node_id"], artifact["deliverable_id"])
         if artifact["path"] != name:
             raise ExecutionFailure("PATH_DENIED")
         data = files.read(name)
         digest = sha256(data).hexdigest()
         if len(data) != artifact["size_bytes"] or digest != artifact["sha256"]:
             raise ExecutionFailure("INPUT_ARTIFACT_INVALID")
-        verified.append({"id": artifact["id"], "sha256": digest})
+        verified.append({"id": artifact["id"], "sha256": digest,
+                         **({"input_port": artifact["input_port"]} if staged else {})})
     return verified
 
 
@@ -262,7 +263,8 @@ def _verify(files, request):
 
 
 def execute_node(workspace: Path, *, node: dict, source: dict, requirements: dict[str, dict],
-                 input_artifacts: list[dict], emit: Callable[[str, dict, str | None], None]) -> list[dict]:
+                 input_artifacts: list[dict], emit: Callable[[str, dict, str | None], None],
+                 staged_inputs: bool = False) -> list[dict]:
     """驱动有限模型工具回合，产物通过独立读回验证后才返回。"""
     deadline = monotonic() + NODE_DEADLINE_SECONDS
     task_id = node["node_id"]
@@ -280,7 +282,7 @@ def execute_node(workspace: Path, *, node: dict, source: dict, requirements: dic
         "requirements": requirements,
         "acceptance_criteria": node["acceptance_criteria"],
         "deliverable_ids": deliverables,
-        "input_artifacts": _verified_inputs(files, input_artifacts),
+        "input_artifacts": _verified_inputs(files, input_artifacts, staged=staged_inputs),
     }
     request_name = _file_name("request", task_id)
     _check_deadline(deadline)
