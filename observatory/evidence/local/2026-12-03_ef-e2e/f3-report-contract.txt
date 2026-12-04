@@ -1,0 +1,22 @@
+﻿[ok] report 字段齐全 · 16 个字段
+[ok] report.profile 字段齐全 · 3 个字段
+[ok] report.execution 字段齐全 · 4 个字段
+[ok] report.plan 字段齐全 · 2 个字段
+[ok] report.actual 字段齐全 · 7 个字段
+[ok] report.metrics 字段齐全 · 6 个字段
+[ok] report.event_range 字段齐全 · 3 个字段
+[ok] report.critical_path 为任务 ID 列表 · T01→T03→T04→T05→T06
+[ok] report.tasks[0] 字段齐全 · 6 个字段
+[ok] report.decisions[0] 字段齐全 · 6 个字段
+[ok] report.findings[0] 字段齐全 · 5 个字段
+[ok] report.artifact_lineage[0] 字段齐全 · 3 个字段
+[ok] 复盘引用的证据事件都在 events.jsonl 中 · 2 个引用
+[ok] snapshot.artifacts[VALID][0] 字段齐全 · 6 个字段
+[ok] 交付清单只取 VALID 且都有 deliverable_id · 7/7 条
+[ok] snapshot.approvals[0] 字段齐全 · 5 个字段
+[ok] snapshot.attempts[0] 字段齐全 · 4 个字段
+[ok] snapshot.run 字段齐全 · 6 个字段
+[ok] 审批证据来自 approval.requested 事件负载 · 1 条 approval.requested
+[ok] checks[] 来自 attempt.finished 事件负载 · checks=0
+
+F3 REPORT CONTRACT OK · 20 项断言通过

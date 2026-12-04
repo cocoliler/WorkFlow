@@ -1,0 +1,48 @@
+{
+  "scope": "EF end-to-end evidence / MOCK only",
+  "mode": "MOCK",
+  "launch_request": {
+    "session_id": "desktop-todo-001",
+    "draft_id": "draft-001",
+    "plan_revision_id": "plan-desktop-todo-full-1",
+    "binding_id": "binding-desktop-todo-full-1",
+    "mode": "MOCK"
+  },
+  "upstream": {
+    "discussion_url": "http://127.0.0.1:49867",
+    "planning_url": "http://127.0.0.1:49868",
+    "note": "Mock 上游（prototype/fixtures/mock_upstream.py），非 A/B 真实服务"
+  },
+  "approval_decision": {
+    "task_id": "T05",
+    "approval_id": "e371155c35504c3b978e9888c6277293",
+    "reason": "证据归档：测试报告覆盖 T01–T06，构建通过"
+  },
+  "context_snapshot": {
+    "approval_required": true,
+    "base_commit": "d98312abdd9fcbbec0fb44f9e429f76dfd547f17",
+    "binding_hash": "a8a0ee3cd53bdb632f3d38b410cefaef7916c3d316cd635a65905e5cba3e2668",
+    "binding_id": "binding-desktop-todo-full-1",
+    "correlation_id": "desktop-todo-001",
+    "draft_id": "draft-001",
+    "max_agent_launches": 3,
+    "mode": "MOCK",
+    "origin_mode": "NONE",
+    "plan_hash": "8aa356173597ae62fffb498f56fc459659d0c04d29f8f987f4cdeed12a0c67cc",
+    "plan_revision_id": "plan-desktop-todo-full-1",
+    "profile_hash": "f2ffd480bb93c921fe622b18c2661b4258cfb4178fa806d4e7fa2cd31f140637",
+    "profile_id": "desktop-software-v1",
+    "profile_version": "1.0.0",
+    "review_id": "review-001",
+    "session_id": "desktop-todo-001",
+    "spec_hash": "470dd08235bda40d6813953ca90483c1f86a2ba436664bda0a4e5ddac52f9cdd",
+    "spec_revision_id": "spec-desktop-todo-1",
+    "target_id": "desktop-todo",
+    "task_actions": {
+      "T05": [
+        "approve",
+        "reject"
+      ]
+    }
+  }
+}

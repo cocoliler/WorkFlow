@@ -1,0 +1,106 @@
+{
+  "generated_at": "2026-12-03T15:01:02Z",
+  "runs": {
+    "mock_retry": {
+      "run_id": "run_93082ee09e514e89bff7f34d14f49396",
+      "status": "SUCCEEDED",
+      "attempts_t01": 2,
+      "first_attempt_checks": [
+        {
+          "check_id": "todo.storage-tests",
+          "duration_ms": 172,
+          "exit_code": 2
+        }
+      ],
+      "second_attempt_checks": [
+        {
+          "check_id": "todo.storage-tests",
+          "duration_ms": 157,
+          "exit_code": 0
+        }
+      ]
+    },
+    "real_no_codex": {
+      "run_id": "run_b5d5ab4c70b4490f91baa40699080edf",
+      "status": "FAILED",
+      "error": {
+        "code": "BUDGET_EXCEEDED",
+        "message": "失败任务已达到尝试或运行额度。",
+        "retryable": false
+      },
+      "blocks": [
+        "EXECUTOR_UNAVAILABLE",
+        "EXECUTOR_UNAVAILABLE",
+        "BUDGET_EXCEEDED",
+        "BUDGET_EXCEEDED",
+        "BUDGET_EXCEEDED",
+        "BUDGET_EXCEEDED",
+        "BUDGET_EXCEEDED"
+      ]
+    }
+  },
+  "screenshots": [
+    {
+      "name": "01-mock-retryable-failed",
+      "status": "CAPTURED",
+      "path": "evidence\\local\\2026-12-03_ef-visual\\screenshots\\01-mock-retryable-failed.png",
+      "bytes": 183002,
+      "url": "http://127.0.0.1:58263/?run=run_93082ee09e514e89bff7f34d14f49396&task=T01",
+      "wait_matched": true
+    },
+    {
+      "name": "02-mock-two-attempts",
+      "status": "CAPTURED",
+      "path": "evidence\\local\\2026-12-03_ef-visual\\screenshots\\02-mock-two-attempts.png",
+      "bytes": 175039,
+      "url": "http://127.0.0.1:58263/?run=run_93082ee09e514e89bff7f34d14f49396&task=T01",
+      "wait_matched": true
+    },
+    {
+      "name": "03-mock-postmortem",
+      "status": "CAPTURED",
+      "path": "evidence\\local\\2026-12-03_ef-visual\\screenshots\\03-mock-postmortem.png",
+      "bytes": 340762,
+      "url": "http://127.0.0.1:58263/?run=run_93082ee09e514e89bff7f34d14f49396&tab=postmortem",
+      "wait_matched": true
+    },
+    {
+      "name": "04-real-executor-unavailable",
+      "status": "CAPTURED",
+      "path": "evidence\\local\\2026-12-03_ef-visual\\screenshots\\04-real-executor-unavailable.png",
+      "bytes": 194330,
+      "url": "http://127.0.0.1:58263/?run=run_b5d5ab4c70b4490f91baa40699080edf&task=T01",
+      "wait_matched": true
+    },
+    {
+      "name": "05-real-blocked-postmortem",
+      "status": "CAPTURED",
+      "path": "evidence\\local\\2026-12-03_ef-visual\\screenshots\\05-real-blocked-postmortem.png",
+      "bytes": 301704,
+      "url": "http://127.0.0.1:58263/?run=run_b5d5ab4c70b4490f91baa40699080edf&tab=postmortem",
+      "wait_matched": true
+    },
+    {
+      "name": "06-workspace",
+      "status": "CAPTURED",
+      "path": "evidence\\local\\2026-12-03_ef-visual\\screenshots\\06-workspace.png",
+      "bytes": 202124,
+      "url": "http://127.0.0.1:58263/#/workspace/desktop-todo-001?plan=plan-desktop-todo-full-1&binding=binding-desktop-todo-full-1",
+      "wait_matched": true
+    }
+  ],
+  "unregistered_executors": {
+    "status": 422,
+    "code": "EXECUTOR_UNAVAILABLE",
+    "message": "尚未登记执行器：delivery.build, delivery.integrate, delivery.test。",
+    "retryable": false,
+    "path": null
+  },
+  "source_mismatch": {
+    "status": 422,
+    "code": "SOURCE_MISMATCH",
+    "message": "执行绑定摘要不匹配",
+    "retryable": false,
+    "path": "/binding/binding_hash"
+  }
+}

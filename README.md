@@ -82,6 +82,20 @@ Pop-Location
 
 S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，生产构建成功。讨论前后对照、计划编辑和冻结、刷新恢复、跨项目切换均有浏览器验收记录。 [测试记录与截图](docs/integration/S3_REPORT.md)
 
+## 观测工作台（作业三 E/F）
+
+观测分两层。项目内的观测工作区在「观测」入口，读取当前项目的真实事件与 Run 读模型；独立的 E/F 服务放在 `observatory/`，用于运行账本、实时推送与复盘。
+
+```powershell
+.\scripts\run-observatory.ps1
+```
+
+默认地址 <http://127.0.0.1:8010>，数据目录 `observatory\.data`。设置 `WORKFLOW_OBSERVATORY_URL=http://127.0.0.1:8010/` 并重启 FlowStudio 后，执行活动关联会给出带 `workflow_run_id` 的「查看全局运行」链接。
+
+观测工作区经 `GET /api/v1/projects/{project_id}/runs`、`.../runs/{run_id}`、`.../events`、`.../report` 读取运行快照、增量事件与复盘，读取前强制校验 `run_refs` 归属；观测服务掉线时列表降级为「已登记但无观测数据」，不整页失败。登记入口是 `POST /api/v1/projects/{project_id}/runs`（需 `Idempotency-Key`）。
+
+**FlowStudio 仍不创建 Run**，REAL 计划依旧停在等待执行模块的状态；冻结计划到观测侧 Run 的自动转换尚未实现。[接入说明](docs/integration/WF_OBSERVE.md)
+
 ## 开发文档
 
 - [观测功能专项开发交接](docs/integration/OBSERVABILITY_IMPLEMENTATION_SPEC.md) · [观测工作区设计与截图](docs/integration/OBSERVABILITY_UI_DESIGN.md) · [观测开发环境与截图复现](frontend/src/observation/README.md)
@@ -91,3 +105,4 @@ S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，
 - [讨论编排](discussion_orchestration/README.md) · [初稿恢复](backend/initial_drafts/README.md) · [讨论 API](backend/discussions/README.md) · [前端开发](frontend/README.md)
 - [S4 实施状态](docs/integration/S4_IMPLEMENTATION_STATUS.md) · [S4.1 原生工程执行验证](docs/integration/S4_1_REPORT.md)
 - [S4 执行准备契约](docs/integration/EXECUTION_PREPARATION.md) · [JSON Schema](tech/artifacts/schema/execution-preparation.schema.json) · [固定样例](tech/artifacts/examples/execution-preparation.test.json)
+- [作业三 E/F 观测工作台接入](docs/integration/WF_OBSERVE.md)

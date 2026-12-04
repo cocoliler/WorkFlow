@@ -3,7 +3,7 @@ import re
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
-from typing import Literal
+from typing import Annotated, Literal
 
 
 def new_id() -> str:
@@ -82,8 +82,13 @@ class PlanRegistration(Contract):
     plan_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+#: 平台内运行 ID。可以是 S4 执行模块分配的 UUID，也可以是观测服务（Workstream E/F）
+#: 生成的 ``run_<时间>_<随机>`` 运行号；``run_refs.id`` 本身是 TEXT，两者并存。
+RunId = UUID | Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")]
+
+
 class RunRegistration(Contract):
-    id: UUID
+    id: RunId
     project_id: UUID
     plan_revision_id: UUID
 

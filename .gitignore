@@ -21,3 +21,6 @@ htmlcov/
 .env.local
 .DS_Store
 Thumbs.db
+
+# 作业三 E/F 观测工作台的运行数据
+observatory/.data/

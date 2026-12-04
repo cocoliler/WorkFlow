@@ -1,0 +1,19 @@
+{
+  "correlation_id": "desktop-todo-001",
+  "discussion": {
+    "availability": "AVAILABLE",
+    "session_id": "desktop-todo-001",
+    "status": "SIGNED_OFF",
+    "draft_id": "draft-001",
+    "confirmed_at": "2026-12-03T05:00:00Z",
+    "view_url": "http://127.0.0.1:8003/sessions/desktop-todo-001",
+    "summary": {
+      "title": "桌面待办",
+      "requirement_count": 3
+    }
+  },
+  "plan": {
+    "availability": "PENDING"
+  },
+  "runs": []
+}
