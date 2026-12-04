@@ -1,0 +1,417 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wf-observability.local/schemas/postmortem-report.schema.json",
+  "title": "PostmortemReport",
+  "description": "Read-only postmortem derived from one immutable run event range. schema_version 1.1 adds the optional execution-observation blocks (mode/profile/execution/tasks/decisions/blocks); documents without them remain valid 1.0 reports.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "generated_at",
+    "plan",
+    "actual",
+    "metrics",
+    "critical_path",
+    "event_range",
+    "findings",
+    "artifact_lineage"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "1.0 = 既有报告；1.1 = 追加执行观测字段。",
+      "enum": ["1.0", "1.1"]
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision_id", "hash"],
+      "properties": {
+        "revision_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "actual": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "started_at",
+        "ended_at",
+        "duration_ms",
+        "task_count",
+        "completed",
+        "failed",
+        "retried",
+        "human_interventions"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "ended_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "task_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "completed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retried": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "human_interventions": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "queue_wait_ms",
+        "execution_ms",
+        "approval_wait_ms",
+        "token_input",
+        "token_output",
+        "estimated_cost"
+      ],
+      "properties": {
+        "queue_wait_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "execution_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "approval_wait_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "token_input": {
+          "description": "输入 Token；没有采集记录时为 null，零表示已采集到 0。",
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "token_output": {
+          "description": "输出 Token；没有采集记录时为 null，零表示已采集到 0。",
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "estimated_cost": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "usage_coverage": {
+          "description": "Token 统计覆盖范围；计数单位为带 usage 字段的事件记录。",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["usage_events", "input_token_events", "output_token_events"],
+          "properties": {
+            "usage_events": {"type": "integer", "minimum": 0},
+            "input_token_events": {"type": "integer", "minimum": 0},
+            "output_token_events": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
+    "critical_path": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "event_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["first_seq", "last_seq", "count"],
+      "properties": {
+        "first_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "last_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "summary", "evidence_event_ids", "action"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "severity": {
+            "enum": ["info", "warning", "critical"]
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence_event_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "action": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "artifact_lineage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifact_id", "producer_task_id", "content_hash"],
+        "properties": {
+          "artifact_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "producer_task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content_hash": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "mode": {
+      "description": "Run 的执行模式。演示 Run 与旧账本没有该信息时为 null。",
+      "type": ["string", "null"],
+      "enum": ["MOCK", "REAL", null]
+    },
+    "profile": {
+      "description": "本次 Run 冻结的 Workflow Profile。仅事件携带信息时 hash 可能为 null。",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["id", "version", "hash"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hash": {
+          "type": ["string", "null"],
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "execution": {
+      "description": "冻结的执行参数。仅能从事件推导时为 null 的字段保持 null，不推测。",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["max_concurrency", "max_attempts", "approval_required"],
+      "properties": {
+        "max_concurrency": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "max_attempts": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "approval_required": {
+          "type": ["boolean", "null"]
+        },
+        "max_agent_launches": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        }
+      }
+    },
+    "tasks": {
+      "description": "逐任务的实际耗时与尝试次数，可由快照投影独立复算。",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["task_id", "status", "attempt_count"],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "duration_ms": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "decisions": {
+      "description": "人工审批明细，含等待时长与可回跳的证据事件。",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "approval_id",
+          "task_id",
+          "status",
+          "requested_at",
+          "resolved_at",
+          "resolved_by",
+          "reason",
+          "waited_ms",
+          "evidence_event_ids"
+        ],
+        "properties": {
+          "approval_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "enum": ["PENDING", "APPROVED", "REJECTED"]
+          },
+          "requested_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resolved_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "resolved_by": {
+            "type": ["string", "null"]
+          },
+          "reason": {
+            "type": ["string", "null"]
+          },
+          "waited_ms": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "evidence_event_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      }
+    },
+    "blocks": {
+      "description": "阻断与失败清单，含任务级与 Run 级。scope=run 时 task_id 为 null。",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "task_id", "code", "message", "retryable", "evidence_event_ids"],
+        "properties": {
+          "scope": {
+            "enum": ["task", "run"]
+          },
+          "task_id": {
+            "type": ["string", "null"]
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "attempt_count": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "evidence_event_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      }
+    }
+  }
+}

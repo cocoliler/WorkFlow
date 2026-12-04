@@ -1,0 +1,32 @@
+{
+  "recorded_at": "2026-12-03T13:15:23+00:00",
+  "scope": "EF end-to-end / MOCK",
+  "repository": {
+    "branch": "ef/integration",
+    "head": "dd557e585db4a573293558fe51f384e62a589a7f",
+    "head_short": "dd557e5",
+    "dirty": false
+  },
+  "runtime": {
+    "python": "3.12.10",
+    "python_executable": "D:\\Python312\\python.exe",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "node": "v22.22.2"
+  },
+  "run": {
+    "run_id": "run_7400abdea4cd4af4bc202a3a8b5b8622",
+    "mode": "MOCK",
+    "status": "SUCCEEDED",
+    "event_count": 49,
+    "valid_artifacts": 7
+  },
+  "screenshots": {
+    "status": "CAPTURED",
+    "tool": "本机 Edge 158 + 自写最小 CDP 客户端（evidence/local/2026-12-03_ef-visual/cdp_shot.py），无需 playwright",
+    "note": "msedge --screenshot 会被页面里的 SSE 长连接与轮询定时器挂住，故改用 CDP 显式等待再抓图",
+    "directory": "evidence/local/2026-12-03_ef-visual/screenshots",
+    "count": 6,
+    "manifest": "evidence/local/2026-12-03_ef-visual/visual-manifest.json",
+    "captured_at": "2026-12-03T14:25:00+00:00"
+  }
+}

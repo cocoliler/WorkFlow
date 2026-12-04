@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+dist/
+build/
+*.egg-info/
+.venv/
+prototype/.data/
+.data/
+
+# 验收证据随仓库归档（E/F 交付物），不再忽略 evidence/local/。
+# 后续临时运行材料统一放 .data/。

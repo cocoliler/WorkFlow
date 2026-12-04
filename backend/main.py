@@ -14,6 +14,8 @@ from .discussions.application import DiscussionService
 from .discussions.errors import error_body
 from .discussions.repository import DiscussionRepository
 from .discussions.routes import install as install_discussions
+from .observation.api import create_router as create_observation_router
+from .observation.service import ObservationService
 from .planning.api import create_router as create_planning_router
 from .planning.lock import InstanceLock
 from .planning.provider import open_provider
@@ -61,6 +63,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         spec_handoff, settings.models, planning_provider_factory,
     )
     review = PlanningReview(planning)
+    observation = ObservationService(store, services.projects, services.execution)
     owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
 
     @asynccontextmanager
@@ -86,6 +89,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
     app.state.spec_handoff = spec_handoff
     app.state.planning = planning
     app.state.discussion = discussion
+    app.state.observation = observation
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
     async def correlate(request: Request, call_next):
@@ -125,6 +129,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
     app.include_router(create_project_router(services, spec_handoff))
     app.include_router(create_planning_router(planning))
     app.include_router(create_review_router(review))
+    app.include_router(create_observation_router(observation))
     install_discussions(app, discussion, with_agents=True, with_export=True, model_settings=settings.models)
     app.include_router(create_demo_router(store))
     app.middleware("http")(correlate)

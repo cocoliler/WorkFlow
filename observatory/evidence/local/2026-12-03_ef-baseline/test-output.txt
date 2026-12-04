@@ -1,0 +1,209 @@
+﻿python.exe : test_cancel_terminates_development_process_tree (prototype.tests.t
+est_coding_adapter.CodingAdapterTests.test_cancel_terminates_development_proces
+s_tree) ... ok
+所在位置 行:517 字符: 8
++ $log = & "D:\Python312\python.exe" -X utf8 -B -m unittest discover -s ...
++        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_cancel_ter...ss_tree) ... ok 
+   :String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_patch_contains_staged_binary_untracked_and_deleted_files (prototype.tests.
+test_coding_adapter.CodingAdapterTests.test_patch_contains_staged_binary_untrac
+ked_and_deleted_files) ... ok
+test_rejects_invalid_changes_and_preserves_original_repository (prototype.tests
+.test_coding_adapter.CodingAdapterTests.test_rejects_invalid_changes_and_preser
+ves_original_repository) ... ok
+test_rejects_link_without_cleaning_its_external_destination (prototype.tests.te
+st_coding_adapter.CodingAdapterTests.test_rejects_link_without_cleaning_its_ext
+ernal_destination) ... ok
+test_rejects_relative_traversal_and_requested_base_mismatch (prototype.tests.te
+st_coding_adapter.CodingAdapterTests.test_rejects_relative_traversal_and_reques
+ted_base_mismatch) ... ok
+test_timeout_terminates_development_process_tree (prototype.tests.test_coding_a
+dapter.CodingAdapterTests.test_timeout_terminates_development_process_tree) ...
+ ok
+test_discard_removes_unpublished_file_and_is_idempotent (prototype.tests.test_e
+xecution_artifacts.ExecutionArtifactTests.test_discard_removes_unpublished_file
+_and_is_idempotent) ... ok
+test_register_does_not_leave_partial_file_on_size_error (prototype.tests.test_e
+xecution_artifacts.ExecutionArtifactTests.test_register_does_not_leave_partial_
+file_on_size_error) ... ok
+test_register_rejects_directory_outside_service_owned_root (prototype.tests.tes
+t_execution_artifacts.ExecutionArtifactTests.test_register_rejects_directory_ou
+tside_service_owned_root) ... ok
+test_register_rejects_hardlink_outside_attempt (prototype.tests.test_execution_
+artifacts.ExecutionArtifactTests.test_register_rejects_hardlink_outside_attempt
+) ... ok
+test_register_rolls_back_first_file_when_later_copy_fails (prototype.tests.test
+_execution_artifacts.ExecutionArtifactTests.test_register_rolls_back_first_file
+_when_later_copy_fails) ... ok
+test_validate_registered_accepts_only_unchanged_attempt_ref (prototype.tests.te
+st_execution_artifacts.ExecutionArtifactTests.test_validate_registered_accepts_
+only_unchanged_attempt_ref) ... ok
+test_validate_registered_rehashes_bytes_before_publication (prototype.tests.tes
+t_execution_artifacts.ExecutionArtifactTests.test_validate_registered_rehashes_
+bytes_before_publication) ... ok
+test_append_rejects_explicit_sequence_that_collides_in_same_batch (prototype.te
+sts.test_execution_journal.ExecutionJournalTests.test_append_rejects_explicit_s
+equence_that_collides_in_same_batch) ... ok
+test_append_replays_receipt_before_checking_snapshot_sequence (prototype.tests.
+test_execution_journal.ExecutionJournalTests.test_append_replays_receipt_before
+_checking_snapshot_sequence) ... ok
+test_append_validates_all_transitions_before_committing (prototype.tests.test_e
+xecution_journal.ExecutionJournalTests.test_append_validates_all_transitions_be
+fore_committing) ... ok
+test_concurrent_different_appends_cannot_both_use_same_sequence (prototype.test
+s.test_execution_journal.ExecutionJournalTests.test_concurrent_different_append
+s_cannot_both_use_same_sequence) ... ok
+test_concurrent_identical_creates_share_one_run (prototype.tests.test_execution
+_journal.ExecutionJournalTests.test_concurrent_identical_creates_share_one_run)
+ ... ok
+test_create_freezes_input_and_publishes_replayable_context (prototype.tests.tes
+t_execution_journal.ExecutionJournalTests.test_create_freezes_input_and_publish
+es_replayable_context) ... ok
+test_create_replays_original_snapshot_and_detects_request_conflict (prototype.t
+ests.test_execution_journal.ExecutionJournalTests.test_create_replays_original_
+snapshot_and_detects_request_conflict) ... ok
+test_missing_run_uses_existing_lookup_error (prototype.tests.test_execution_jou
+rnal.ExecutionJournalTests.test_missing_run_uses_existing_lookup_error) ... ok
+test_only_identical_event_id_can_be_replayed (prototype.tests.test_execution_jo
+urnal.ExecutionJournalTests.test_only_identical_event_id_can_be_replayed) ... o
+k
+test_frozen_upstream_plan_runs_from_configured_loopback_sources (prototype.test
+s.test_execution_service.ExecutionRoutesTests.test_frozen_upstream_plan_runs_fr
+om_configured_loopback_sources) ... ok
+test_http_exposes_the_stored_run_events_context_and_artifact (prototype.tests.t
+est_execution_service.ExecutionRoutesTests.test_http_exposes_the_stored_run_eve
+nts_context_and_artifact) ... ok
+test_unconfigured_real_execution_has_an_explicit_error (prototype.tests.test_ex
+ecution_service.ExecutionRoutesTests.test_unconfigured_real_execution_has_an_ex
+plicit_error) ... ok
+test_cancel_stops_dispatch_and_keeps_attempt_outcome (prototype.tests.test_exec
+ution_service.ExecutionServiceTests.test_cancel_stops_dispatch_and_keeps_attemp
+t_outcome) ... ok
+test_dag_runs_two_attempts_concurrently_and_honors_pause (prototype.tests.test_
+execution_service.ExecutionServiceTests.test_dag_runs_two_attempts_concurrently
+_and_honors_pause) ... ok
+test_delivery_executor_uses_documented_single_argument_and_registered_refs (pro
+totype.tests.test_execution_service.ExecutionServiceTests.test_delivery_executo
+r_uses_documented_single_argument_and_registered_refs) ... ok
+test_global_slots_are_reused_by_another_run (prototype.tests.test_execution_ser
+vice.ExecutionServiceTests.test_global_slots_are_reused_by_another_run) ... ok
+test_invalid_artifact_does_not_release_a_dependent_task (prototype.tests.test_e
+xecution_service.ExecutionServiceTests.test_invalid_artifact_does_not_release_a
+_dependent_task) ... ok
+test_rejection_blocks_build_and_replaying_action_keeps_original_result (prototy
+pe.tests.test_execution_service.ExecutionServiceTests.test_rejection_blocks_bui
+ld_and_replaying_action_keeps_original_result) ... ok
+test_restart_marks_unacknowledged_attempt_without_automatically_rerunning (prot
+otype.tests.test_execution_service.ExecutionServiceTests.test_restart_marks_una
+cknowledged_attempt_without_automatically_rerunning) ... ok
+test_retries_get_new_attempt_ids_and_preserve_the_other_branch (prototype.tests
+.test_execution_service.ExecutionServiceTests.test_retries_get_new_attempt_ids_
+and_preserve_the_other_branch) ... ok
+test_second_live_service_cannot_recover_runs_owned_by_first (prototype.tests.te
+st_execution_service.ExecutionServiceTests.test_second_live_service_cannot_reco
+ver_runs_owned_by_first) ... ok
+test_stale_action_is_rejected_before_state_changes (prototype.tests.test_execut
+ion_service.ExecutionServiceTests.test_stale_action_is_rejected_before_state_ch
+anges) ... ok
+test_accepts_standalone_real_coding_profile (prototype.tests.test_execution_sou
+rces.ExecutionSourcesTest.test_accepts_standalone_real_coding_profile) ... ok
+test_freezes_upstream_versions_and_delivery_graph (prototype.tests.test_executi
+on_sources.ExecutionSourcesTest.test_freezes_upstream_versions_and_delivery_gra
+ph) ... ok
+test_reads_utf8_http_sources_and_refuses_redirects_and_missing_records (prototy
+pe.tests.test_execution_sources.ExecutionSourcesTest.test_reads_utf8_http_sourc
+es_and_refuses_redirects_and_missing_records) ... ok
+test_rejects_client_selected_origins_and_path_traversal_ids (prototype.tests.te
+st_execution_sources.ExecutionSourcesTest.test_rejects_client_selected_origins_
+and_path_traversal_ids) ... ok
+test_rejects_cycle_even_with_fresh_hash (prototype.tests.test_execution_sources
+.ExecutionSourcesTest.test_rejects_cycle_even_with_fresh_hash) ... ok
+test_rejects_excessive_profile_limits_and_insufficient_launch_budget (prototype
+.tests.test_execution_sources.ExecutionSourcesTest.test_rejects_excessive_profi
+le_limits_and_insufficient_launch_budget) ... ok
+test_rejects_ids_and_unconfirmed_or_tampered_sources (prototype.tests.test_exec
+ution_sources.ExecutionSourcesTest.test_rejects_ids_and_unconfirmed_or_tampered
+_sources) ... ok
+test_rejects_invalid_order_and_missing_deliverables_even_with_fresh_hashes (pro
+totype.tests.test_execution_sources.ExecutionSourcesTest.test_rejects_invalid_o
+rder_and_missing_deliverables_even_with_fresh_hashes) ... ok
+test_rejects_unregistered_checks_and_invalid_write_paths (prototype.tests.test_
+execution_sources.ExecutionSourcesTest.test_rejects_unregistered_checks_and_inv
+alid_write_paths) ... ok
+test_rejects_wrong_artifact_kinds_and_build_without_approval (prototype.tests.t
+est_execution_sources.ExecutionSourcesTest.test_rejects_wrong_artifact_kinds_an
+d_build_without_approval) ... ok
+test_create_run_and_follow_it_to_completion (prototype.tests.test_http.HttpInte
+grationTests.test_create_run_and_follow_it_to_completion) ... ok
+test_health_runs_snapshot_events_and_report (prototype.tests.test_http.HttpInte
+grationTests.test_health_runs_snapshot_events_and_report) ... ok
+test_static_frontend_is_served (prototype.tests.test_http.HttpIntegrationTests.
+test_static_frontend_is_served) ... ok
+test_both_workflow_profiles_are_valid_json_assets (prototype.tests.test_replay.
+ContractAssetTests.test_both_workflow_profiles_are_valid_json_assets) ... ok
+test_json_schemas_are_parseable (prototype.tests.test_replay.ContractAssetTests
+.test_json_schemas_are_parseable) ... ok
+test_postmortem_example_is_parseable (prototype.tests.test_replay.ContractAsset
+Tests.test_postmortem_example_is_parseable) ... ok
+test_checked_in_snapshot_conforms_to_snapshot_schema (prototype.tests.test_repl
+ay.JsonSchemaValidationTests.test_checked_in_snapshot_conforms_to_snapshot_sche
+ma) ... ok
+test_postmortem_conforms_to_report_schema (prototype.tests.test_replay.JsonSche
+maValidationTests.test_postmortem_conforms_to_report_schema) ... ok
+test_replayed_snapshot_conforms_to_snapshot_schema (prototype.tests.test_replay
+.JsonSchemaValidationTests.test_replayed_snapshot_conforms_to_snapshot_schema) 
+... ok
+test_run_events_conform_to_event_schema (prototype.tests.test_replay.JsonSchema
+ValidationTests.test_run_events_conform_to_event_schema) ... ok
+test_workflow_profiles_conform_to_profile_schema (prototype.tests.test_replay.J
+sonSchemaValidationTests.test_workflow_profiles_conform_to_profile_schema) ... 
+ok
+test_checked_in_snapshot_matches_event_replay (prototype.tests.test_replay.Repl
+ayTests.test_checked_in_snapshot_matches_event_replay) ... ok
+test_demo_reaches_successful_snapshot (prototype.tests.test_replay.ReplayTests.
+test_demo_reaches_successful_snapshot) ... ok
+test_duplicate_event_id_is_idempotent (prototype.tests.test_replay.ReplayTests.
+test_duplicate_event_id_is_idempotent) ... ok
+test_missing_envelope_field_is_rejected (prototype.tests.test_replay.ReplayTest
+s.test_missing_envelope_field_is_rejected) ... ok
+test_mixed_run_id_is_rejected (prototype.tests.test_replay.ReplayTests.test_mix
+ed_run_id_is_rejected) ... ok
+test_parallel_tasks_are_preserved_at_intermediate_sequence (prototype.tests.tes
+t_replay.ReplayTests.test_parallel_tasks_are_preserved_at_intermediate_sequence
+) ... ok
+test_sequence_gap_is_rejected (prototype.tests.test_replay.ReplayTests.test_seq
+uence_gap_is_rejected) ... ok
+test_terminal_run_cannot_restart (prototype.tests.test_replay.ReplayTests.test_
+terminal_run_cannot_restart) ... ok
+test_unknown_event_is_retained_for_forward_compatibility (prototype.tests.test_
+replay.ReplayTests.test_unknown_event_is_retained_for_forward_compatibility) ..
+. ok
+test_approval_can_be_granted (prototype.tests.test_runtime.RuntimeTests.test_ap
+proval_can_be_granted) ... ok
+test_approval_rejection_fails_run (prototype.tests.test_runtime.RuntimeTests.te
+st_approval_rejection_fails_run) ... ok
+test_approval_scenario_requires_profile_gate (prototype.tests.test_runtime.Runt
+imeTests.test_approval_scenario_requires_profile_gate) ... ok
+test_pause_resume_and_cancel (prototype.tests.test_runtime.RuntimeTests.test_pa
+use_resume_and_cancel) ... ok
+test_profile_specific_plan_matches_its_stages (prototype.tests.test_runtime.Run
+timeTests.test_profile_specific_plan_matches_its_stages) ... ok
+test_report_conforms_to_schema_when_jsonschema_is_available (prototype.tests.te
+st_runtime.RuntimeTests.test_report_conforms_to_schema_when_jsonschema_is_avail
+able) ... ok
+test_retry_scenario_waits_for_manual_retry (prototype.tests.test_runtime.Runtim
+eTests.test_retry_scenario_waits_for_manual_retry) ... ok
+test_seed_run_is_loaded_and_persisted (prototype.tests.test_runtime.RuntimeTest
+s.test_seed_run_is_loaded_and_persisted) ... ok
+test_success_scenario_runs_to_completion (prototype.tests.test_runtime.RuntimeT
+ests.test_success_scenario_runs_to_completion) ... ok
+test_unknown_profile_is_rejected (prototype.tests.test_runtime.RuntimeTests.tes
+t_unknown_profile_is_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 75 tests in 46.821s
+
+OK

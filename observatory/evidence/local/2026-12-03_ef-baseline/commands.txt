@@ -1,0 +1,58 @@
+# 2026-12-03 EF 基线 · 执行命令
+
+仓库：`D:\下载\作业3\wf-observability`　分支：`ef/integration`　基线：`main@c24bf83`
+
+## 1. 环境固定（P0-1）
+
+```powershell
+D:\Python312\python.exe -V
+# Python 3.12.10
+
+D:\Python312\python.exe -m pip install --disable-pip-version-check "jsonschema>=4.22"
+# Successfully installed jsonschema-4.26.0 + attrs/referencing/rpds-py/typing-extensions
+
+node -v
+# v22.22.2
+```
+
+## 2. 基线与回归（P0-1 / P0-2）
+
+```powershell
+# 必须带 -t . 且工作目录为仓库根，否则 8 个 import error
+D:\Python312\python.exe -B -m unittest discover -s prototype/tests -t .
+# Ran 75 tests in 46.8s / OK（0 skipped；未装 jsonschema 时为 70 通过 + 2 跳过）
+
+node --check prototype/web/app.js
+# 通过
+```
+
+详细逐条输出见 `test-output.txt`。
+
+## 3. Mock 上游夹具（P0-4 / R-07）
+
+```powershell
+# 冒烟：内置临时端口，Mock 上游 + ExecutionService 跑完一条 MOCK Run（含审批）
+D:\Python312\python.exe -X utf8 -B evidence/local/2026-12-03_ef-baseline/mock_smoke.py
+# 见 mock-smoke.txt：终态 SUCCEEDED / 49 事件 / 7 个产物全部 VALID
+
+# 手工联调：A 18003、B 18002，并输出执行配置
+D:\Python312\python.exe -B -m prototype.fixtures.mock_upstream `
+  --a-port 18003 --b-port 18002 --write-config D:\AI_Lab\wf-execution.ef.json
+```
+
+## 4. 环境记录（P0-2）
+
+```powershell
+D:\Python312\python.exe -X utf8 -B evidence/local/2026-12-03_ef-baseline/make_environment.py
+# 生成 environment.json（三仓提交、Python/Node/jsonschema 版本、Mock 基线提交）
+```
+
+## 5. 禁区自检（EF 方案 §8.1）
+
+```powershell
+git diff origin/main --stat -- prototype/wf_observe/execution cases `
+  prototype/tests/test_execution_service.py prototype/tests/test_execution_sources.py `
+  prototype/tests/test_execution_journal.py prototype/tests/test_execution_artifacts.py `
+  prototype/tests/test_coding_adapter.py
+# 无输出 = 未触碰 C/D 领地
+```

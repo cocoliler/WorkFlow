@@ -2,9 +2,9 @@
 
 ## 本阶段交付
 
-在 S3-R3 双层侧栏下，`/projects/:projectId/observation` 现在有运行总览、实时工作流、Agent 协作、事件时间线、运行分析、历史回放、事后复盘及 Run 历史八个视图。侧栏复用项目切换、折叠和宽度控制。总览及执行类视图显示真实的未接入或未采集状态。项目时间线读取已有的项目、讨论创建、规格签收和规划事件，提供按来源过滤、分批查看、刷新，以及可折叠、可调宽度的事件检查器。
+在 S3-R3 双层侧栏下，`/projects/:projectId/observation` 现在有运行总览、实时工作流、Agent 协作、事件时间线、运行分析、历史回放、事后复盘及 Run 历史八个视图。侧栏复用项目切换、折叠和宽度控制。Run 绑定登记后，总览、执行拓扑、Agent、事件、复盘和账本证据读取真实 E 数据；未采集的指标仍显示为空状态。项目时间线读取项目、讨论、规格、规划、运行和交付登记事件，并提供来源筛选、分批查看和事件检查器。
 
-读路径仍是当前 FastAPI 与同一 SQLite。界面保留项目范围和事件 ID，点击冻结事件可核对完整 JSON、发生时间及关联 ID。`planning.started` 和 `planning.finished` 对应 PM 规划任务，`planning.execution_prepared` 对应执行准备。执行 Run、任务进度和回放由后续执行契约提供。
+项目事件读路径仍是当前 FastAPI 与同一 SQLite；Run 读路径通过项目归属校验后转发到独立的观测服务。界面保留项目范围和事件 ID，点击项目事件可核对完整 JSON、发生时间及关联 ID。`planning.started` 和 `planning.finished` 对应 PM 规划任务，`planning.execution_prepared` 对应执行准备。Run 创建和计划自动绑定仍需执行侧衔接。
 
 ## Antumi 源码研究
 
@@ -38,10 +38,11 @@
 | 工作区能力 | 来源和拟复用组件 | 当前状态 |
 | --- | --- | --- |
 | 项目导航与动态上下文 | WorkFlow `GlobalNavigation`、`ContextSidebar`、`WorkspaceOutlet`、`PaneResize` | 已接入，支持项目切换、折叠和调宽 |
-| 总览和资源分布 | Antumi 总览、Ring、Usage 的交互模式；wf-observability 快照和报告作为读源 | 当前显示未接入状态。S4 按实际 Task 与 Attempt 计算 |
+| 总览和资源分布 | Antumi 总览、Ring、Usage 的交互模式；wf-observability 快照、报告和 evidence bundle 作为读源 | 可读取实际 Task、Attempt、瓶颈、Token 覆盖和重放核验；缺失数据显示未采集 |
 | 依赖画布 | SE-lib `main.tsx` 画布组合和 `canvas.tsx`、`canvas-tools.ts`，WorkFlow 已保留的 React Flow 节点定位与自动布局 | 已确定复用方案，等待 S4 执行绑定与状态数据 |
-| 事件流与详情 | 项目 `GET /api/v1/projects/{project_id}/events`、`InspectorPanel` | 当前显示项目及规划事件。Run/Task/Attempt 分组和筛选接入执行账本后可用 |
-| 回放、复盘及审批 | wf-observability 归约、快照、报告、允许的操作与证据引用 | S4 接入。当前无执行动画或审批按钮 |
+| 事件流与详情 | 项目事件 API、项目级 Run 事件 API、`InspectorPanel` | 项目与 Run 事件分开读取；Run 事件支持分页、筛选和检查 |
+| 回放与复盘 | wf-observability 归约、快照、报告、证据派生视图 | 可按 `at_seq` 读取快照并显示失败树、瓶颈、产物谱系和账本重放结果；回放仍为只读 |
+| 审批动作 | wf-observability 服务端命令接口 | Run 页只展示审批记录，审批决策仍需执行模块入口 |
 
 ## S4 可视化与数据契约
 
@@ -76,4 +77,4 @@ Windows Chromium 以独立测试库运行正常产品界面。样例规格来自
 - [运行分析区域](observability-screenshots/06-analysis.png)
 - [历史回放画布区域](observability-screenshots/07-replay.png)
 
-执行 `npm.cmd --prefix frontend run build` 通过；前端 24 项测试通过；项目、归档与规划冻结专项 pytest 5 项通过。浏览器入口沿用 `scripts/check_project_workspace_browser.mjs` 和 R2 的临时数据库生成方法。当前 S4 仍需接入执行绑定、真实 Run、持续事件流、审批、Attempt/工具证据、回放及报告，执行权限和后端业务契约未在本阶段变更。
+当前验证使用 `npm.cmd --prefix frontend run build`、FlowStudio 项目级 Run API 契约测试和 E/F 原型完整单测。浏览器入口沿用 `scripts/check_project_workspace_browser.mjs` 和 R2 的临时数据库生成方法。Run 列表、快照、增量事件、复盘和证据派生视图已通过同源读契约接入；自动创建/登记 Run、SSE 实时订阅、审批动作与受控产物下载仍需后续执行模块衔接。本次观测接入不改变执行权限和业务状态机。
