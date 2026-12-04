@@ -1,0 +1,16 @@
+﻿[ok] F2-e 暂停时已完成任务保留、后继任务不推进 · SUCCEEDED=['T01', 'T02', 'T03', 'T04'] 等待=['T06']
+[ok] F2-e 暂停状态提供 resume/cancel，不再提供 pause · ['resume', 'cancel', 'approve', 'reject']
+[ok] F2-a 暂停时不提供 retry（前端不会渲染重试按钮） · {}
+[ok] F2-d 服务重启后 Run 变 INTERRUPTED 且提供 resume/cancel · ['resume', 'cancel']
+[ok] F2-d 中断后 resume 被接受并重新推进 · HTTP 200
+[ok] F2-a 待审批时 task_actions 精确给出 approve/reject · {"T05": ["approve", "reject"]}
+[ok] F2-b 审批通过后 Run 正常完成 · status=SUCCEEDED
+[ok] F2-b 驳回产生 APPROVAL_REJECTED 且 Attempt 保留错误与可重试性 · attempt=54ef1fb45d0a…
+[ok] F3-a 复盘含任务/决策/关键路径 · tasks=6 decisions=1 path=T01→T03→T04→T05→T06
+[ok] F2-b 复盘记录驳回理由与阻断 · blocks=['APPROVAL_REJECTED', 'APPROVAL_REJECTED']
+[ok] F3-d 两条 Run 的复盘可按 profile/execution/metrics 并列 · A=SUCCEEDED B=FAILED
+[ok] F3-b 交付清单非空且都带 deliverable_id · 7 个 VALID 产物
+[ok] F3-b 下载字节与 content_hash 一致 · storage-patch 86 字节
+[ok] F3-e Markdown 导出含驳回理由与阻断段 · 2681 字符
+
+F2/F3 FLOW SMOKE OK · 14 项断言通过

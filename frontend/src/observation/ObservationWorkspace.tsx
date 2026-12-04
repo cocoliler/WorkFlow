@@ -17,17 +17,20 @@ const sections = [
   ['replay', '历史回放'],
   ['postmortem', '事后复盘'],
   ['history', 'Run 历史'],
+  ['project-events', '项目事件'],
 ] as const;
 
-type View = RunViewKey | 'events';
-type Source = 'projects' | 'discussion' | 'specs' | 'planning';
+type View = RunViewKey | 'project-events';
+type Source = 'projects' | 'discussion' | 'specs' | 'planning' | 'execution' | 'delivery';
 type ProjectEvent = {
   event_id: string; project_id: string; source: string; event_type: string;
   timestamp: string; correlation_id: string; schema_version: string; payload: Record<string, unknown>;
 };
 type EventPage = { items: ProjectEvent[]; has_more: boolean; next_cursor: number };
 
-const sourceLabels = { projects: '项目', discussion: '讨论', specs: '规格', planning: '规划' };
+const sourceLabels = {
+  projects: '项目', discussion: '讨论', specs: '规格', planning: '规划', execution: '运行', delivery: '交付',
+};
 const eventLabels: Record<string, string> = {
   'project.created': '创建项目', 'projects.renamed': '重命名项目', 'projects.archived': '归档项目',
   'projects.restored': '恢复项目', 'discussion.created': '创建讨论', 'spec.signed': '签收规格',
@@ -36,6 +39,7 @@ const eventLabels: Record<string, string> = {
   'planning.candidate_opened': '打开审核草稿', 'planning.tasks_changed': '更新规划任务',
   'planning.validated': '校验规划', 'planning.frozen': '冻结计划', 'planning.applied': '应用计划',
   'plan.registered': '登记计划版本',
+  'run.registered': '登记运行', 'artifact.registered': '登记产物',
   'planning.execution_prepared': '生成执行准备信息',
 };
 
@@ -67,8 +71,9 @@ export function ObservationWorkspace() {
           <span aria-hidden="true" />{name}
         </button>)}</nav>
     </ContextSidebar>
-    {view === 'events' ? <ProjectActivity key={projectId} projectId={projectId} /> :
-      <RunView view={view} title={title} openEvents={() => setView('events')} />}
+    {view === 'project-events' ? <ProjectActivity key={projectId} projectId={projectId} /> :
+      <RunView key={projectId} view={view} title={title} openEvents={() => setView('project-events')}
+        openView={next => setView(next)} />}
   </div>;
 }
 
@@ -114,7 +119,7 @@ function ProjectActivity({ projectId }: { projectId: string }) {
     style={paneCss('--observation-inspector-width', inspectorSize.width)}>
     <main className="observation-stream">
       <header><h1>事件时间线</h1><button type="button" disabled={loading} onClick={() => load(after)}>刷新事件</button></header>
-      <p>项目活动记录。执行时间线将在接入 Run 后提供。</p>
+      <p>项目活动记录，包含讨论、规格、规划、运行和交付登记。</p>
       <div className="observation-filters"><label className="observation-filter">事件来源<select value={source} onChange={event => {
         const value = event.target.value;
         setSource(value && Object.hasOwn(sourceLabels, value) ? value as Source : '');

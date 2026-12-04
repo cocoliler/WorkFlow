@@ -1,0 +1,21 @@
+﻿[ok] 创建执行 Run · HTTP 201
+[ok] 同键同体重放返回同一 Run
+[ok] 列表摘要带 source/mode · source=execution mode=MOCK
+[ok] /context 提供 task_actions 与 base_commit · approval_required=True
+[ok] 暂停成功（点击前重取快照） · snapshot_seq=35
+[ok] 同键同体重放不推进快照 · snapshot_seq=35
+[ok] 同键异体返回 409 IDEMPOTENCY_CONFLICT · HTTP 409 IDEMPOTENCY_CONFLICT
+[ok] 过期 expected_seq 返回 409 STALE_SNAPSHOT（不自动重试：需新 seq） · HTTP 409 STALE_SNAPSHOT
+[ok] 缺 Idempotency-Key 返回 400 INVALID_REQUEST · HTTP 400 INVALID_REQUEST
+[ok] 恢复成功 · status=RUNNING
+[ok] 空理由审批被拒 400 INVALID_REQUEST · HTTP 400 INVALID_REQUEST
+[ok] 审批通过 · task=T05 HTTP 200
+[ok] Run 到达终态 SUCCEEDED · status=SUCCEEDED
+[ok] 事件 seq 从 1 连续递增 · 51 条事件
+[ok] 复盘报告 schema 1.1 且 mode=MOCK · tasks=6 decisions=1
+[ok] Markdown 复盘含 run_id 与关键路径 · 2635 字符
+[ok] 产物全部校验通过 · 7 个 VALID 产物
+[ok] 下载字节与快照 content_hash 一致 · storage-patch 86 字节
+[ok] /workspaces 讨论/计划可读且列出本 Run · discussion=SIGNED_OFF tasks=6 runs=1
+
+F0 COMMAND SMOKE OK · 19 项断言通过

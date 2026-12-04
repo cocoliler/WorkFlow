@@ -25,15 +25,17 @@
 
 ## 观测读契约
 
-以下为需要与执行开发者对齐的读操作。现有项目事件已上线，其余接口名由执行集成时确定。优先适配原执行服务的快照、事件日志和归约器，保留同源 FastAPI 入口。
+观测工作区通过 FlowStudio 的同源 FastAPI 入口读取 E 的服务端投影。读取前先校验项目与 Run 的登记关系；Run 列表和事件流分别使用各自游标。
 
 | 读操作 | 输入 | 最小结果 |
 | --- | --- | --- |
 | 项目事件（现有） | `GET /api/v1/projects/{project_id}/events?after=0&limit=50` | `items`、`next_cursor`、`has_more`。事件含 `event_id`、`project_id`、`source`、`event_type`、`timestamp`、`correlation_id`、`payload`、`schema_version` |
-| Run 列表 | `project_id`、分页游标 | `run_id`、生命周期状态、冻结规格及计划版本、开始和结束时间 |
+| Run 列表 | `GET /api/v1/projects/{project_id}/runs?after=&limit=` | `run_id`、生命周期状态、冻结规格及计划版本、开始和结束时间、`next_cursor`、`has_more` |
+| Run 绑定 | `POST /api/v1/projects/{project_id}/runs`，`Idempotency-Key` | 登记冻结计划与 E 的 Run 引用；同键异体返回冲突 |
 | Run 快照 | `project_id`、`run_id`、可选 `at_seq` | 实际快照序号、执行绑定、任务与依赖、Agent、Attempt、工具、审批和产物引用，以及记录中的时间和状态 |
-| Run 增量事件 | `project_id`、`run_id`、`after_seq`、批量上限 | 按序号升序返回事件，保留原始事件 ID、`seq`、类型、时间及关联对象。若提供推送，沿用相同的序号和恢复语义 |
-| 证据与报告 | 项目、Run 和证据引用 | 受控证据或报告，含生成时间、归因范围及回到任务、尝试、事件、测试和产物的引用 |
+| Run 增量事件 | `GET .../runs/{run_id}/events?after_seq=&limit=` | 按连续序号升序返回事件，保留原始事件 ID、类型、时间及关联对象，返回 `next_cursor`、`has_more` |
+| Run 复盘 | `GET .../runs/{run_id}/report` | 复盘事实与指标；Token 未采集为 `null`，已采集到 0 则保留 0，成本缺少可信价格时为 `null` |
+| Run 证据 | `GET .../runs/{run_id}/evidence?at_seq=` | E 从事件账本派生的瓶颈、失败树、产物谱系和快照重放核验；回放序号与快照一致 |
 
 - **版本与归属**。每次读取先验证 Project → Run → Task/Attempt/Artifact 的归属。图和指标读取 Run 绑定的冻结版本，旧 Run 与后续计划变更隔离。规划任务的 `run_id` 只标识 PM 规划作业。
 - **实时与恢复**。先加载最新快照，再从其序号后补读事件。重复事件按稳定 ID 去重。发现缺口时从最后连续序号补读，恢复期间提示状态；无法补齐时重新拉取服务器快照。项目日志游标只用于项目日志。
@@ -56,7 +58,7 @@
 1. 测试项目无 Run 和项目已归档的路径，确认空状态及错误恢复可读。切换项目时，即使旧请求晚到，也无法显示旧 Run、检查器或证据。
 2. 用执行服务产生的 Run 校验冻结版本、节点归属、运行中与等待审批状态。至少覆盖成功、阻塞、失败和重试，并追踪到同一任务的证据。
 3. 测试增量事件重复、断线补读、序号缺口和未知事件类型。证明同一历史序号下结果稳定，前后跳转不写入运行状态。
-4. 验证无 Token、部分 Token、零任务、多个 Attempt 和无证据报告的显示，核对统计分母及证据归属。
+4. 验证无 Token、部分 Token、0 Token、零任务、多个 Attempt 和无证据报告的显示，核对采集覆盖、统计分母及证据归属。
 5. 在深浅色主题检查双层侧栏、检查器键盘调宽和关闭、窄屏、长日志与画布平移缩放。输出关键视图截图和真实运行的可核验记录。
 
 [前端启动、验收脚本与截图复现](../../frontend/src/observation/README.md) · [观测源代码研究及现有事件映射](OBSERVABILITY_UI_DESIGN.md)

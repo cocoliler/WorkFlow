@@ -4,43 +4,53 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| [ObservationWorkspace.tsx](ObservationWorkspace.tsx) | 视图选择、项目上下文、项目时间线和事件检查器 |
-| [RunView.tsx](RunView.tsx) | 总览、工作流、Agent、分析、回放、复盘和历史的页面框架 |
+| [ObservationWorkspace.tsx](ObservationWorkspace.tsx) | 视图选择、项目上下文、项目事件时间线与事件检查器 |
+| [RunView.tsx](RunView.tsx) | 运行选择与全部 Run 视图：总览、只读工作流、Agent、事件、分析、回放、复盘、历史 |
+| [runModel.ts](runModel.ts) | 读契约类型、请求封装、状态文案、时长格式化与拓扑分层 |
 | [observation.css](observation.css) | 工作区范围内的布局、主题及窄屏处理 |
 
-## S4 接入顺序
+## 数据来源
 
-1. 先建立当前项目的 Run 列表及快照读口，以服务器归属验证项目和 Run。将 Run ID、冻结规格、计划版本、绑定及状态放进总览。
-2. 工作流和回放共用现有规划 React Flow 画布的只读模式。画布拓扑绑定冻结版本，节点只读取对应快照。Agent 视图按真实执行实例列出活动和 Attempt。
-3. 给执行流定义独立的 Run 游标。项目流的 `next_cursor` 仅作项目日志分页。窗口切换以及切换项目时取消挂起请求，清除越界选择。
-4. 检查器扩展为 Run、任务、尝试和调用详情。接入日志、Diff、审批、测试和产物时，使用受控读取和服务端动作校验。历史回放固定到真实事件序号，使用独立于实时状态的快照。
-5. 分析展示可核对的计数与分母。未采集的耗时和 Token 保留缺失状态。复盘先呈现事实与证据，再展示可区分的建议。
+九个视图都读同一份 FlowStudio 侧契约，不直接访问观测服务：
 
-现有项目时间线使用 `GET /api/v1/projects/{project_id}/events`。可通过创建项目、签收规格或冻结计划验证实际事件。前端构建与离线回归命令见仓库 README。
+| 视图 | 读取 |
+| --- | --- |
+| 运行总览 / 工作流 / Agent / 分析 | `GET /api/v1/projects/{project_id}/runs/{run_id}` |
+| 事件时间线 / 历史回放 | 快照 + `GET .../runs/{run_id}/events?after_seq=&limit=` |
+| 事后复盘 / 运行分析中的 Token | `GET .../runs/{run_id}/report` |
+| Run 历史 / 选择器 | `GET /api/v1/projects/{project_id}/runs?after=&limit=`，使用 `next_cursor` / `has_more` 分页 |
+| 运行分析 / 事后复盘的账本证据 | `GET .../runs/{run_id}/evidence?at_seq=` |
+| 项目事件（独立来源） | `GET /api/v1/projects/{project_id}/events` |
 
-## 重现截图与浏览器回归
+后端 `backend/observation/` 在转发前校验 `run_refs` 是否属于当前项目，所以页面拿不到跨项目数据，也不需要在前端做归属过滤。
 
-在仓库根目录创建并构建本地环境后，使用独立临时数据库和端口启动验收服务。先在一个 PowerShell 窗口运行以下命令，保持服务开启。
+## 行为约定
+
+1. **选择与隔离**：Run 选择保存在组件内，切换项目立即清空 Run、快照、事件、报告、筛选与检查器；在途请求通过 `AbortController` 取消。
+2. **实时与恢复**：先读快照，再按 `after_seq` 补读事件；事件按稳定 `event_id` 去重，`has_more` 时提供「加载更多事件」。
+3. **回放隔离**：`at_seq` 独立于实时状态；只有「历史回放」视图会带该参数，离开视图即恢复最新快照。前后跳转取已加载的事件序号，不写任何状态。
+4. **口径**：完成比例 = 成功任务数 ÷ 冻结计划任务数，分母为 0 显示「不适用」；任务耗时是全部 Attempt 之和，墙钟耗时单列；Token 缺失为 `null`，已采集到的 0 显示为 0，并显示记录覆盖；无可信价格数据时成本为「未采集」。
+5. **空状态**：没有登记的 Run、观测服务离线、快照读取失败、事件为空各有独立文案；观测离线时已登记的 Run 仍列出，并标记 `observed: false`。历史列表和事件时间线均支持游标续读。
+
+## 验证
 
 ```powershell
-$evidence = Join-Path ([IO.Path]::GetTempPath()) ('workflow-observation-' + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $evidence | Out-Null
-$env:DISCUSSION_DB = Join-Path $evidence 'workspace.sqlite3'
-$env:DISCUSSION_AGENT_MODE = 'simulation'
-$env:DISCUSSION_INITIAL_DRAFT_MODE = 'draft_first'
-$env:DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT = '0'
+# 仓库根目录
+.\.venv\Scripts\python.exe -m pytest tests/test_observation_api.py -q
 npm.cmd --prefix frontend run build
-.\.venv\Scripts\python.exe scripts/seed_project_workspace_browser.py $env:DISCUSSION_DB
-Write-Output $evidence
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 18976
+.\scripts\run-observatory.ps1     # 另开窗口
 ```
 
-在另一个 PowerShell 窗口运行浏览器检查，把第二个参数换成上一步打印的完整临时目录，并按本机情况调整 Chrome 路径。
+登记一条真实运行：
 
 ```powershell
-node scripts/check_project_workspace_browser.mjs 'C:/Program Files/Google/Chrome/Application/chrome.exe' '<临时目录>' 'http://127.0.0.1:18976'
+$run = (Invoke-WebRequest http://127.0.0.1:8010/api/v1/runs -Method Post -ContentType application/json `
+  -Body '{"profile_id":"lightweight-service-v1","scenario":"retry"}' -UseBasicParsing).Content | ConvertFrom-Json
+$body = @{ run_id = $run.run.id; plan_revision_id = '<冻结计划 ID>' } | ConvertTo-Json
+Invoke-WebRequest "http://127.0.0.1:18978/api/v1/projects/<项目 ID>/runs" -Method Post `
+  -Headers @{ 'Idempotency-Key' = [guid]::NewGuid().ToString() } -Body $body -ContentType application/json
 ```
 
-脚本验证项目流程和观测视图，将 PNG 写入该临时目录。验收结束可在启动服务的窗口按 Ctrl+C 停止服务。
+浏览器截图回归脚本 [scripts/check_project_workspace_browser.mjs](../../../scripts/check_project_workspace_browser.mjs) 仍然可用，需要本机 Chrome；没有浏览器时以接口级验证为准。
 
-[观测功能专项开发交接](../../../docs/integration/OBSERVABILITY_IMPLEMENTATION_SPEC.md) · [来源研究、事件映射和截图](../../../docs/integration/OBSERVABILITY_UI_DESIGN.md)
+[观测功能专项开发交接](../../../docs/integration/OBSERVABILITY_IMPLEMENTATION_SPEC.md) · [来源研究、事件映射和截图](../../../docs/integration/OBSERVABILITY_UI_DESIGN.md) · [E/F 接入与读契约](../../../docs/integration/WF_OBSERVE.md)

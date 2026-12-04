@@ -1,0 +1,274 @@
+{
+  "allowed_actions": [],
+  "approvals": [
+    {
+      "approval_id": "e371155c35504c3b978e9888c6277293",
+      "reason": "证据归档：测试报告覆盖 T01–T06，构建通过",
+      "requested_at": "2026-12-03T13:15:23.424Z",
+      "resolved_at": "2026-12-03T13:15:23.544Z",
+      "resolved_by": "local-user",
+      "status": "APPROVED",
+      "task_id": "T05"
+    }
+  ],
+  "artifacts": [
+    {
+      "artifact_id": "69e264c8f4924760a6976a973a790ab4",
+      "content_hash": "sha256:23493c1f96c310c3dea5e9575860ad6fc1f63e248bb4703385539cfd107f7c14",
+      "created_at": "2026-12-03T13:15:23.300Z",
+      "deliverable_id": "storage-patch",
+      "producer_attempt_id": "13335d3b52ba4a41a67bcf3ccaa34fde",
+      "producer_task_id": "T01",
+      "schema_id": "patch",
+      "uri": "/api/v1/runs/run_7400abdea4cd4af4bc202a3a8b5b8622/artifacts/69e264c8f4924760a6976a973a790ab4",
+      "validation_status": "VALID"
+    },
+    {
+      "artifact_id": "ae1c040c5dbe425ca2dbc65240423ace",
+      "content_hash": "sha256:939ceb08ca6f8f32077a70d42b5f7359d191ce7dd16b36a13d09ee1101a502a7",
+      "created_at": "2026-12-03T13:15:23.323Z",
+      "deliverable_id": "ui-patch",
+      "producer_attempt_id": "e11e6169ec6347549a147d950343b82b",
+      "producer_task_id": "T02",
+      "schema_id": "patch",
+      "uri": "/api/v1/runs/run_7400abdea4cd4af4bc202a3a8b5b8622/artifacts/ae1c040c5dbe425ca2dbc65240423ace",
+      "validation_status": "VALID"
+    },
+    {
+      "artifact_id": "c8bc3f9abf9942f5b793163075a909d0",
+      "content_hash": "sha256:ea82da1a2e3ca362cb4b668672f838cdb884f135b943df07e3ad059738db21ca",
+      "created_at": "2026-12-03T13:15:23.363Z",
+      "deliverable_id": "integrated-source",
+      "producer_attempt_id": "ef842f42e955423bb3e6ebba60338dd8",
+      "producer_task_id": "T03",
+      "schema_id": "source_revision",
+      "uri": "/api/v1/runs/run_7400abdea4cd4af4bc202a3a8b5b8622/artifacts/c8bc3f9abf9942f5b793163075a909d0",
+      "validation_status": "VALID"
+    },
+    {
+      "artifact_id": "8915d404d4f949a1a51e0f75831013e4",
+      "content_hash": "sha256:3239a3ca843eefc5e3587d9f576b57c7075d53b440d2479147c05bb5a70b2bed",
+      "created_at": "2026-12-03T13:15:23.404Z",
+      "deliverable_id": "integration-tests",
+      "producer_attempt_id": "7e941e7bf1cd4257bffcbfa0810eea9b",
+      "producer_task_id": "T04",
+      "schema_id": "test_report",
+      "uri": "/api/v1/runs/run_7400abdea4cd4af4bc202a3a8b5b8622/artifacts/8915d404d4f949a1a51e0f75831013e4",
+      "validation_status": "VALID"
+    },
+    {
+      "artifact_id": "0af9bc0a05c24db78aa4350e4249b246",
+      "content_hash": "sha256:32207869545be92547f2d3dda770803bb0a923bef38b8b0c52f9292763add252",
+      "created_at": "2026-12-03T13:15:23.547Z",
+      "deliverable_id": "build-approval",
+      "producer_attempt_id": "45cc97cc17e64b9eb17c85a74532e078",
+      "producer_task_id": "T05",
+      "schema_id": "approval_record",
+      "uri": "/api/v1/runs/run_7400abdea4cd4af4bc202a3a8b5b8622/artifacts/0af9bc0a05c24db78aa4350e4249b246",
+      "validation_status": "VALID"
+    },
+    {
+      "artifact_id": "1a93d0e0acec4220bb43422d9a617819",
+      "content_hash": "sha256:e00174933c8e8c85a313d2825cdc865c1ac7d62d9793a370ad36cd85ccd86ea3",
+      "created_at": "2026-12-03T13:15:23.599Z",
+      "deliverable_id": "windows-exe",
+      "producer_attempt_id": "613f0283d37c4e96a49db8f978aada1e",
+      "producer_task_id": "T06",
+      "schema_id": "executable",
+      "uri": "/api/v1/runs/run_7400abdea4cd4af4bc202a3a8b5b8622/artifacts/1a93d0e0acec4220bb43422d9a617819",
+      "validation_status": "VALID"
+    },
+    {
+      "artifact_id": "e6c8fd849c634503a40fdbf00a7e143b",
+      "content_hash": "sha256:b9ee155df04b2aa1f2109f9608ef4cc311012c26a6b442a316b484b3faf807f7",
+      "created_at": "2026-12-03T13:15:23.599Z",
+      "deliverable_id": "delivery-manifest",
+      "producer_attempt_id": "613f0283d37c4e96a49db8f978aada1e",
+      "producer_task_id": "T06",
+      "schema_id": "delivery_manifest",
+      "uri": "/api/v1/runs/run_7400abdea4cd4af4bc202a3a8b5b8622/artifacts/e6c8fd849c634503a40fdbf00a7e143b",
+      "validation_status": "VALID"
+    }
+  ],
+  "attempts": [
+    {
+      "attempt_id": "13335d3b52ba4a41a67bcf3ccaa34fde",
+      "attempt_no": 1,
+      "duration_ms": 0,
+      "ended_at": "2026-12-03T13:15:23.298Z",
+      "started_at": "2026-12-03T13:15:23.263Z",
+      "status": "SUCCEEDED",
+      "task_id": "T01"
+    },
+    {
+      "attempt_id": "e11e6169ec6347549a147d950343b82b",
+      "attempt_no": 1,
+      "duration_ms": 0,
+      "ended_at": "2026-12-03T13:15:23.320Z",
+      "started_at": "2026-12-03T13:15:23.279Z",
+      "status": "SUCCEEDED",
+      "task_id": "T02"
+    },
+    {
+      "attempt_id": "ef842f42e955423bb3e6ebba60338dd8",
+      "attempt_no": 1,
+      "duration_ms": 0,
+      "ended_at": "2026-12-03T13:15:23.361Z",
+      "started_at": "2026-12-03T13:15:23.344Z",
+      "status": "SUCCEEDED",
+      "task_id": "T03"
+    },
+    {
+      "attempt_id": "7e941e7bf1cd4257bffcbfa0810eea9b",
+      "attempt_no": 1,
+      "duration_ms": 0,
+      "ended_at": "2026-12-03T13:15:23.402Z",
+      "started_at": "2026-12-03T13:15:23.384Z",
+      "status": "SUCCEEDED",
+      "task_id": "T04"
+    },
+    {
+      "attempt_id": "45cc97cc17e64b9eb17c85a74532e078",
+      "attempt_no": 1,
+      "duration_ms": 0,
+      "ended_at": "2026-12-03T13:15:23.547Z",
+      "started_at": "2026-12-03T13:15:23.424Z",
+      "status": "SUCCEEDED",
+      "task_id": "T05"
+    },
+    {
+      "attempt_id": "613f0283d37c4e96a49db8f978aada1e",
+      "attempt_no": 1,
+      "duration_ms": 0,
+      "ended_at": "2026-12-03T13:15:23.597Z",
+      "started_at": "2026-12-03T13:15:23.569Z",
+      "status": "SUCCEEDED",
+      "task_id": "T06"
+    }
+  ],
+  "counters": {
+    "blocked": 0,
+    "completed": 6,
+    "failed": 0,
+    "pending": 0,
+    "retrying": 0,
+    "running": 0,
+    "total": 6,
+    "waiting_approval": 0
+  },
+  "run": {
+    "correlation_id": "desktop-todo-001",
+    "created_at": "2026-12-03T13:15:23.244Z",
+    "ended_at": "2026-12-03T13:15:23.610Z",
+    "id": "run_7400abdea4cd4af4bc202a3a8b5b8622",
+    "last_event_id": "f19ee013-3d09-4a2c-a67f-c53a466110bd",
+    "plan_hash": "sha256:8aa356173597ae62fffb498f56fc459659d0c04d29f8f987f4cdeed12a0c67cc",
+    "plan_revision_id": "plan-desktop-todo-full-1",
+    "profile_id": "desktop-software-v1",
+    "profile_version": "1.0.0",
+    "snapshot_seq": 49,
+    "started_at": "2026-12-03T13:15:23.244Z",
+    "status": "SUCCEEDED"
+  },
+  "schema_version": "1.0",
+  "tasks": [
+    {
+      "active_attempt_id": null,
+      "artifact_ids": [
+        "69e264c8f4924760a6976a973a790ab4"
+      ],
+      "attempt_count": 1,
+      "dependencies": [],
+      "ended_at": "2026-12-03T13:15:23.300Z",
+      "name": "实现存储层及其独立测试",
+      "stage_id": "implement",
+      "started_at": "2026-12-03T13:15:23.263Z",
+      "status": "SUCCEEDED",
+      "task_id": "T01"
+    },
+    {
+      "active_attempt_id": null,
+      "artifact_ids": [
+        "ae1c040c5dbe425ca2dbc65240423ace"
+      ],
+      "attempt_count": 1,
+      "dependencies": [],
+      "ended_at": "2026-12-03T13:15:23.323Z",
+      "name": "实现界面及其独立测试",
+      "stage_id": "implement",
+      "started_at": "2026-12-03T13:15:23.279Z",
+      "status": "SUCCEEDED",
+      "task_id": "T02"
+    },
+    {
+      "active_attempt_id": null,
+      "artifact_ids": [
+        "c8bc3f9abf9942f5b793163075a909d0"
+      ],
+      "attempt_count": 1,
+      "dependencies": [
+        "T01",
+        "T02"
+      ],
+      "ended_at": "2026-12-03T13:15:23.363Z",
+      "name": "按顺序集成两个补丁",
+      "stage_id": "integrate",
+      "started_at": "2026-12-03T13:15:23.344Z",
+      "status": "SUCCEEDED",
+      "task_id": "T03"
+    },
+    {
+      "active_attempt_id": null,
+      "artifact_ids": [
+        "8915d404d4f949a1a51e0f75831013e4"
+      ],
+      "attempt_count": 1,
+      "dependencies": [
+        "T03"
+      ],
+      "ended_at": "2026-12-03T13:15:23.404Z",
+      "name": "运行集成回归测试",
+      "stage_id": "verify",
+      "started_at": "2026-12-03T13:15:23.384Z",
+      "status": "SUCCEEDED",
+      "task_id": "T04"
+    },
+    {
+      "active_attempt_id": null,
+      "artifact_ids": [
+        "0af9bc0a05c24db78aa4350e4249b246"
+      ],
+      "attempt_count": 1,
+      "dependencies": [
+        "T03",
+        "T04"
+      ],
+      "ended_at": "2026-12-03T13:15:23.547Z",
+      "name": "根据测试结果批准构建",
+      "stage_id": "release",
+      "started_at": "2026-12-03T13:15:23.424Z",
+      "status": "SUCCEEDED",
+      "task_id": "T05"
+    },
+    {
+      "active_attempt_id": null,
+      "artifact_ids": [
+        "1a93d0e0acec4220bb43422d9a617819",
+        "e6c8fd849c634503a40fdbf00a7e143b"
+      ],
+      "attempt_count": 1,
+      "dependencies": [
+        "T03",
+        "T04",
+        "T05"
+      ],
+      "ended_at": "2026-12-03T13:15:23.599Z",
+      "name": "打包 Windows EXE 并做启动检查",
+      "stage_id": "release",
+      "started_at": "2026-12-03T13:15:23.569Z",
+      "status": "SUCCEEDED",
+      "task_id": "T06"
+    }
+  ],
+  "tools": []
+}

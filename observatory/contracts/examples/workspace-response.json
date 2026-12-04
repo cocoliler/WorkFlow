@@ -1,0 +1,49 @@
+{
+  "correlation_id": "desktop-todo-001",
+  "discussion": {
+    "availability": "AVAILABLE",
+    "session_id": "desktop-todo-001",
+    "status": "SIGNED_OFF",
+    "draft_id": "draft-001",
+    "confirmed_at": "2026-12-03T05:00:00Z",
+    "view_url": "http://127.0.0.1:8003/sessions/desktop-todo-001",
+    "summary": {
+      "title": "桌面待办",
+      "requirement_count": 3
+    }
+  },
+  "plan": {
+    "availability": "AVAILABLE",
+    "spec_revision_id": "spec-desktop-todo-1",
+    "plan_revision_id": "plan-desktop-todo-full-1",
+    "plan_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "validation_valid": true,
+    "binding_id": "binding-desktop-todo-full-1",
+    "view_url": "http://127.0.0.1:8002/plans/plan-desktop-todo-full-1",
+    "graph": {
+      "tasks": [
+        {"task_id": "T01", "name": "实现存储层及其独立测试", "stage": "implement", "dependencies": []},
+        {"task_id": "T02", "name": "实现界面及其独立测试", "stage": "implement", "dependencies": []},
+        {"task_id": "T03", "name": "按顺序集成两个补丁", "stage": "integrate", "dependencies": ["T01", "T02"]},
+        {"task_id": "T04", "name": "运行集成回归测试", "stage": "verify", "dependencies": ["T03"]},
+        {"task_id": "T05", "name": "根据测试结果批准构建", "stage": "release", "dependencies": ["T03", "T04"]},
+        {"task_id": "T06", "name": "打包 Windows EXE 并做启动检查", "stage": "release", "dependencies": ["T03", "T04", "T05"]}
+      ],
+      "edges": [
+        {"source": "T01", "target": "T03"},
+        {"source": "T02", "target": "T03"},
+        {"source": "T03", "target": "T04"},
+        {"source": "T03", "target": "T05"},
+        {"source": "T04", "target": "T05"},
+        {"source": "T03", "target": "T06"},
+        {"source": "T04", "target": "T06"},
+        {"source": "T05", "target": "T06"}
+      ],
+      "parallel_batches": [["T01", "T02"], ["T03"], ["T04"], ["T05"], ["T06"]]
+    }
+  },
+  "runs": [
+    {"run_id": "run_06dcfc8f9ce346ef9765b7ef2439d18b", "status": "SUCCEEDED", "mode": "MOCK"},
+    {"run_id": "run_1f0c2b7a44d34e0c9a8e5d5c31a7b902", "status": "RUNNING", "mode": "REAL"}
+  ]
+}
