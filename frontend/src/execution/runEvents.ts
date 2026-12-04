@@ -20,3 +20,20 @@ export function readRunEvent(data: string, projectId: string, runId: string, aft
     !row.payload || typeof row.payload !== 'object' || Array.isArray(row.payload)) return null;
   return row.seq === after + 1 ? { event: row as RunEvent } : { gap: true };
 }
+
+export function cancelState(status: string, code: string | null, requested: boolean) {
+  if (status === 'INTERRUPTED' && code === 'EXECUTION_CANCELED') return 'canceled';
+  if (status !== 'QUEUED' && status !== 'RUNNING') return 'unavailable';
+  return requested ? 'requested' : 'available';
+}
+
+function tokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function modelUsage(event: RunEvent) {
+  if (event.type !== 'model.completed') return null;
+  const { input_tokens: input, output_tokens: output, total_tokens: total } = event.payload;
+  if (!tokenCount(input) || !tokenCount(output) || !tokenCount(total) || input + output !== total) return null;
+  return { input, output, total };
+}

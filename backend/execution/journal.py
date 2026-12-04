@@ -67,9 +67,14 @@ def mark_unfinished(conn, run, status, code):
     update_run(conn, run, status, code)
 
 
+def cancel_requested(conn, run_id):
+    return conn.execute("SELECT 1 FROM execution_cancel_requests WHERE run_id=?", (run_id,)).fetchone() is not None
+
+
 def snapshot(conn, run):
     result = {key: run[key] for key in RUN_SUMMARY.split(", ")}
     result["snapshot_seq"] = run["seq"]
+    result["cancel_requested"] = cancel_requested(conn, run["id"])
     result["nodes"] = [dict(row) for row in conn.execute("""
         SELECT node_id,stage_id,title,status,error_code FROM execution_nodes WHERE run_id=? ORDER BY node_id
     """, (run["id"],))]

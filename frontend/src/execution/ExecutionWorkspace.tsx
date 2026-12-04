@@ -5,10 +5,12 @@ import { paneCss, usePaneSize } from '../PaneResize';
 import { useProject } from '../ProjectContext';
 import { useWorkspaceState } from '../workspaceMemory';
 import { RunActivity, runStatus, type RunSnapshot, type RunSummary } from './RunActivity';
+import { parseRequiredNames, type CheckKind } from './runOptions';
 import './execution.css';
 
 type Plan = { id: string; revision: number; plan_hash: string };
-type RunList = { enabled: boolean; items: RunSummary[] };
+type RunList = { enabled: boolean; real_enabled: boolean; items: RunSummary[] };
+type RunMode = 'FIXTURE' | 'DEEPSEEK';
 const views = [['launch', '新建运行'], ['history', '运行历史']] as const;
 
 export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void }) {
@@ -22,6 +24,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [runs, setRuns] = useState<RunList | null>(null);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [planId, setPlanId] = useState('');
+  const [mode, setMode] = useState<RunMode>('FIXTURE');
+  const [checkKind, setCheckKind] = useState<CheckKind>('python');
+  const [names, setNames] = useState('');
+  const [allowOnline, setAllowOnline] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -43,6 +49,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       setRuns(list);
       setPlans(versions);
       setPlanId(selected => versions.some(plan => plan.id === selected) ? selected : versions[0]?.id ?? '');
+      setAllowOnline(false);
       setLoading(false);
     }).catch(cause => {
       if (controller.signal.aborted) return;
@@ -53,15 +60,22 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   }, [refresh, root]);
 
   const plan = plans.find(item => item.id === planId);
+  const online = mode === 'DEEPSEEK';
+  const enabled = online ? runs?.real_enabled : runs?.enabled;
+  const requiredNames = parseRequiredNames(names, checkKind);
+  const canStart = enabled && !project.archived_at && !!plan && (!online || (allowOnline && requiredNames !== null));
 
   async function start() {
-    if (!plan || !runs?.enabled || project.archived_at || launch.current) return;
+    if (!plan || !canStart || launch.current) return;
     const controller = new AbortController();
     launch.current = controller;
     setBusy(true); setStartError('');
     try {
-      const binding = await api<{ id: string }>(root + '/execution-bindings',
-        { plan_revision_id: plan.id, executor: 'engineering.native' }, undefined, controller.signal);
+      const binding = await api<{ id: string }>(root + '/execution-bindings', {
+        plan_revision_id: plan.id,
+        executor: 'engineering.native',
+        ...(online && { mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames } }),
+      }, undefined, controller.signal);
       const key = runKeys.current.get(binding.id) ?? crypto.randomUUID();
       runKeys.current.set(binding.id, key);
       const run = await api<RunSnapshot>(root + '/execution-runs', { binding_id: binding.id }, key, controller.signal);
@@ -72,6 +86,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
         items: [run, ...current.items.filter(item => item.id !== run.id)],
       });
       setRunId(run.id);
+      setAllowOnline(false);
       setView('history');
     } catch (cause) {
       if (!controller.signal.aborted) setStartError(cause instanceof Error ? cause.message : '启动验证运行失败。');
@@ -101,18 +116,47 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       {loading && <p role="status">正在读取冻结计划和运行历史…</p>}
       {error && <p role="alert">{error}</p>}
       {view === 'launch' && runs && <>
-        <p>验证模式通过本地测试模型驱动原生工具读写文件，并独立检查验证产物。</p>
-        {!runs.enabled && <p>当前服务未开启本地文件验证。</p>}
         {project.archived_at && <p>项目已归档，仍可查看运行历史。</p>}
         {plans.length ? <section className="execution-section">
           <label className="execution-field">冻结计划
-            <select disabled={busy} value={planId} onChange={event => { setPlanId(event.target.value); setStartError(''); }}>
+            <select disabled={busy} value={planId} onChange={event => {
+              setPlanId(event.target.value); setAllowOnline(false); setStartError('');
+            }}>
               {plans.map(item => <option key={item.id} value={item.id}>版本 {item.revision} · {item.id.slice(0, 8)}</option>)}
             </select>
           </label>
           {plan && <p>计划摘要 <code>{plan.plan_hash}</code></p>}
-          <button type="button" className="primary" disabled={!runs.enabled || !!project.archived_at || loading || busy || !plan || !!error}
-            onClick={() => void start()}>{busy ? '正在绑定并启动…' : '开始验证运行'}</button>
+          <label className="execution-field">执行模式
+            <select disabled={busy} value={mode} onChange={event => {
+              setMode(event.target.value as RunMode); setAllowOnline(false); setStartError('');
+            }}>
+              <option value="FIXTURE">本地测试模型{!runs.enabled && '（未开启）'}</option>
+              <option value="DEEPSEEK" disabled={!runs.real_enabled}>DeepSeek{!runs.real_enabled && '（未开启）'}</option>
+            </select>
+          </label>
+          {online ? <>
+            <label className="execution-field">静态校验
+              <select disabled={busy} value={checkKind} onChange={event => {
+                setCheckKind(event.target.value as CheckKind); setAllowOnline(false);
+              }}>
+                <option value="python">Python 源码</option>
+                <option value="json">JSON 对象</option>
+              </select>
+            </label>
+            <label className="execution-field">{checkKind === 'python' ? '必需的函数或类名' : '必需的顶层字段'}
+              <input type="text" maxLength={1040} disabled={busy} value={names}
+                placeholder="可选，多个名称用逗号分隔" aria-invalid={requiredNames === null}
+                onChange={event => { setNames(event.target.value); setAllowOnline(false); }} />
+            </label>
+            {requiredNames === null && <p role="alert">请填写至多 16 个不同名称，每个名称以字母或下划线开头，最长 64 字符。</p>}
+            <p>每次最多验证 4 个冻结任务。系统按所选规则做静态校验，无需运行生成的代码。</p>
+            <label className="execution-check">
+              <input type="checkbox" checked={allowOnline} disabled={busy} onChange={event => setAllowOnline(event.target.checked)} />
+              同意将冻结任务和相关证据发送给 DeepSeek。本次调用会消耗 API 额度。
+            </label>
+          </> : <p>{runs.enabled ? '验证模式通过本地测试模型读写文件和检查产物。' : '当前服务未开启本地文件验证。'}</p>}
+          <button type="button" className="primary" disabled={!canStart || loading || busy || !!error}
+            onClick={() => void start()}>{busy ? '正在绑定并启动…' : online ? '使用 DeepSeek 验证' : '开始验证运行'}</button>
         </section> : <p>暂无正式冻结计划。<button type="button" onClick={openPlanning}>前往任务规划</button></p>}
       </>}
       {startError && <p role="alert">{startError}</p>}

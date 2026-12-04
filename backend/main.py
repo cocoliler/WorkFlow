@@ -12,6 +12,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .demo import create_demo_router
 from .execution.api import create_router as create_execution_router
+from .execution.model import DeepSeekToolProvider
 from .execution.service import ExecutionService
 from .discussions.application import DiscussionService
 from .discussions.errors import error_body
@@ -37,7 +38,7 @@ from .scenario import BACKEND
 logger = logging.getLogger("flowstudio.api")
 
 
-def create_app(db_path=None, *, planning_provider_factory=open_provider):
+def create_app(db_path=None, *, planning_provider_factory=open_provider, execution_provider_factory=DeepSeekToolProvider):
     settings = Settings.from_environment(db_path)
     store = SQLiteStore(settings.db_path)
     services = ApplicationServices.bind(store)
@@ -66,8 +67,11 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         spec_handoff, settings.models, planning_provider_factory,
     )
     review = PlanningReview(planning)
+    execution_key = settings.models.api_key if os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK") == "1" else ""
+    model = execution_provider_factory(execution_key, "deepseek-flash") if execution_key else None
     execution = ExecutionService(store, services, review,
-                                 enabled=os.getenv('FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE') == '1')
+                                 enabled=os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE") == "1",
+                                 model=model, model_secret=execution_key)
     observation = ObservationService(store, services.projects, services.execution)
     owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
 

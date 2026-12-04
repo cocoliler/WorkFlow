@@ -63,3 +63,7 @@ CREATE TABLE IF NOT EXISTS execution_evidence (
     UNIQUE(run_id, path),
     FOREIGN KEY(run_id, node_id) REFERENCES execution_nodes(run_id, node_id)
 );
+CREATE TABLE IF NOT EXISTS execution_cancel_requests (
+    run_id TEXT PRIMARY KEY REFERENCES execution_runs(id),
+    requested_at TEXT NOT NULL
+);

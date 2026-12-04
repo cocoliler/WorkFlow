@@ -192,7 +192,15 @@ def test_native_run_uses_signed_frozen_source_and_recovers_events(tmp_path, monk
         assert [node["status"] for node in failed["nodes"]] == ["FAILED", "BLOCKED"]
         assert failed["artifacts"] == []
 
-        monkeypatch.setattr(execution_service.ExecutionService, "_process_next", lambda self: False)
+        worker_parked = Event()
+
+        def park_worker(self):
+            worker_parked.set()
+            return False
+
+        monkeypatch.setattr(execution_service.ExecutionService, "_process_next", park_worker)
+        # 等到执行线程实际进入替身，避免先前排队的轮询仍能认领新运行。
+        assert worker_parked.wait(5)
         queued = client.post(base + "/execution-runs", json=body, headers=key()).json()
         assert queued["status"] == "QUEUED"
         queued_url = base + "/execution-runs/" + queued["id"]

@@ -3,31 +3,38 @@ import asyncio
 import json
 import logging
 from pathlib import Path
+from threading import Event, Lock
 
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import journal
-from .compiler import PROFILE, compile_ir, digest, dump, ordered_nodes, validate_executor
+from .compiler import DEEPSEEK_PROFILE, PROFILE, RESOURCE, compile_ir, deepseek_resource, digest, dump, ordered_nodes, validate_executor
+from .real_runtime import execute_real_node
 from .runtime import ExecutionFailure, execute_node, prepare_workspace
 
 
 logger = logging.getLogger("flowstudio.execution")
 MAX_PENDING = 25
+MAX_DEEPSEEK_NODES = 4
+CANCELED = "EXECUTION_CANCELED"
 
 
 class ExecutionService:
-    def __init__(self, store, services, review, *, enabled):
+    def __init__(self, store, services, review, *, enabled, model=None, model_secret=''):
         self.store = store
         self.services = services
         self.review = review
         self.enabled = enabled
+        self.model = model
+        self.model_secret = model_secret
+        self._active = {}
+        self._active_lock = Lock()
         db = store.db_path.resolve()
         self.root = db.with_name(db.name + ".execution")
         self.configuration = {"profile_revision": PROFILE, "workspace_root": self.root.name,
                               "base_snapshot": {"kind": "empty_directory", "sha256": digest([])}}
-        self.configuration_hash = digest(self.configuration)
         self.worker = None
         self.stopping = False
 
@@ -41,7 +48,7 @@ class ExecutionService:
             for run in interrupted:
                 journal.mark_unfinished(conn, run, "INTERRUPTED", "PROCESS_RESTARTED")
         self.stopping = False
-        if self.enabled:
+        if self.enabled or self.model is not None:
             self.worker = asyncio.create_task(self._work())
 
     async def stop_worker(self):
@@ -50,9 +57,20 @@ class ExecutionService:
             await self.worker
             self.worker = None
 
-    def _require_enabled(self):
-        if not self.enabled:
-            raise ApiError("EXECUTION_FIXTURE_DISABLED", "本机验证运行尚未启用", status=409)
+    def _profile(self, mode, check=None):
+        if mode == "FIXTURE":
+            if not self.enabled:
+                raise ApiError("EXECUTION_FIXTURE_DISABLED", "本机验证运行尚未启用", status=409)
+            return self.configuration, RESOURCE
+        if not self.model:
+            raise ApiError("EXECUTION_DEEPSEEK_DISABLED", "请先启用真实执行并配置 DeepSeek 密钥", status=409)
+        configuration = {**self.configuration, "profile_revision": DEEPSEEK_PROFILE, "check": check}
+        return configuration, deepseek_resource(self.model.model)
+
+    @staticmethod
+    def _require_not_canceled(conn, run_id):
+        if journal.cancel_requested(conn, run_id):
+            raise ExecutionFailure(CANCELED)
 
     def _require_current(self, conn, source):
         """绑定、启动与调度在写事务内核对源头，避免冻结版本切换竞争。"""
@@ -76,21 +94,23 @@ class ExecutionService:
             raise ApiError("NOT_FOUND", "找不到当前项目的执行绑定")
         return json.loads(row["binding_json"])
 
-    def bind(self, pid, plan_id, executor, request_id):
+    def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None):
         validate_executor(executor)
-        self._require_enabled()
+        configuration, resource = self._profile(mode, check)
         package = self.review.preparation(pid, plan_id, request_id)
-        ir = compile_ir(package)
-        ir_hash = digest(ir)
-        lookup = (pid, plan_id, ir_hash, self.configuration_hash)
+        if mode == "DEEPSEEK" and len(package["tasks"]) > MAX_DEEPSEEK_NODES:
+            raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个节点", status=422)
+        ir = compile_ir(package, resource)
+        ir_hash, configuration_hash = digest(ir), digest(configuration)
+        lookup = (pid, plan_id, ir_hash, configuration_hash)
         with self.store._write() as conn:
             self._require_current(conn, ir["source"])
             prior = conn.execute("""SELECT binding_json FROM execution_bindings WHERE project_id=? AND plan_revision_id=?
                                    AND ir_hash=? AND configuration_hash=?""", lookup).fetchone()
             if prior:
                 return json.loads(prior["binding_json"])
-            result = {"id": new_id(), "ir_hash": ir_hash, "ir": ir, "configuration": self.configuration,
-                      "configuration_hash": self.configuration_hash, "created_at": timestamp(),
+            result = {"id": new_id(), "ir_hash": ir_hash, "ir": ir, "configuration": configuration,
+                      "configuration_hash": configuration_hash, "created_at": timestamp(),
                       "signoff": {key: package["signoff"][key]
                                   for key in ("draft_id", "review_id", "content_hash", "confirmed_at")}}
             conn.execute("""INSERT INTO execution_bindings
@@ -99,9 +119,15 @@ class ExecutionService:
             return result
 
     def _require_binding_config(self, binding):
-        if (binding["configuration_hash"] != self.configuration_hash
-                or digest(binding["configuration"]) != binding["configuration_hash"]
-                or digest(binding["ir"]) != binding["ir_hash"]):
+        stored = binding["configuration"]
+        profile = stored["profile_revision"]
+        if profile not in {PROFILE, DEEPSEEK_PROFILE}:
+            raise ApiError("EXECUTION_BINDING_CHANGED", "执行配置版本已停用，请重新绑定", status=409)
+        mode = "FIXTURE" if profile == PROFILE else "DEEPSEEK"
+        configuration, resource = self._profile(mode, stored.get("check"))
+        ir = binding["ir"]
+        if (configuration != stored or digest(stored) != binding["configuration_hash"]
+                or ir["resource_bindings"] != [resource] or digest(ir) != binding["ir_hash"]):
             raise ApiError("EXECUTION_BINDING_CHANGED", "执行绑定完整性或本机配置发生变化，请重新绑定", status=409)
 
     def enqueue(self, pid, binding_id, key, request_id):
@@ -112,7 +138,6 @@ class ExecutionService:
                 if prior["binding_id"] != binding_id:
                     raise ApiError("IDEMPOTENCY_CONFLICT", "此请求已绑定其他执行配置")
                 return journal.snapshot(conn, prior)
-            self._require_enabled()
             binding = self._binding(conn, pid, binding_id)
             self._require_binding_config(binding)
             ir = binding["ir"]
@@ -130,7 +155,9 @@ class ExecutionService:
             conn.executemany("INSERT INTO execution_nodes (run_id,node_id,stage_id,title,status) VALUES (?,?,?,?,'PENDING')",
                              [(run_id, node["node_id"], stages[node["node_id"]], node["title"]) for node in ir["nodes"]])
             run = journal.require_run(conn, pid, run_id)
-            journal.append(conn, run, "run.created", {"status": "QUEUED", "binding_id": binding_id, "profile": PROFILE})
+            journal.append(conn, run, "run.created",
+                           {"status": "QUEUED", "binding_id": binding_id,
+                            "profile": binding["configuration"]["profile_revision"]})
             return journal.snapshot(conn, journal.require_run(conn, pid, run_id))
 
     def list(self, pid, limit):
@@ -138,12 +165,28 @@ class ExecutionService:
             self.services.projects.require_in(conn, pid)
             rows = conn.execute(f"""SELECT {journal.RUN_SUMMARY} FROM execution_runs WHERE project_id=?
                                    ORDER BY created_at DESC,id DESC LIMIT ?""", (pid, limit))
-            return {"enabled": self.enabled, "items": [dict(row) for row in rows]}
+            return {"enabled": self.enabled, "real_enabled": self.model is not None, "items": [dict(row) for row in rows]}
 
     def get(self, pid, run_id):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
             return journal.snapshot(conn, journal.require_run(conn, pid, run_id))
+
+    def cancel(self, pid, run_id):
+        """先持久化停止请求。执行器确认停下后才记录终态。"""
+        with self._active_lock:
+            with self.store._write() as conn:
+                run = journal.require_run(conn, pid, run_id)
+                if run["status"] in journal.ACTIVE and not journal.cancel_requested(conn, run_id):
+                    conn.execute("INSERT INTO execution_cancel_requests VALUES (?,?)", (run_id, timestamp()))
+                    journal.append(conn, run, "run.cancel_requested", {"status": run["status"]})
+                    if run["status"] == "QUEUED":
+                        journal.mark_unfinished(conn, run, "INTERRUPTED", CANCELED)
+                result = journal.snapshot(conn, journal.require_run(conn, pid, run_id))
+            token = self._active.get(run_id)
+            if token is not None and result["cancel_requested"]:
+                token.set()
+            return result
 
     def event_page(self, pid, run_id, after):
         with self.store.connect() as conn:
@@ -187,21 +230,30 @@ class ExecutionService:
                 journal.mark_unfinished(conn, run, "FAILED", error.code)
                 return True
             journal.update_run(conn, run, "RUNNING")
+        token = Event()
+        with self._active_lock:
+            self._active[run["id"]] = token
         try:
-            self._execute(run, binding["ir"])
+            self._execute(run, binding, token)
         except (ApiError, ExecutionFailure) as error:
             self._fail(run, error.code)
-        except Exception:
-            logger.exception("Native fixture execution failed run_id=%s", run["id"])
+        except Exception as error:
+            logger.error("Native execution failed run_id=%s error_type=%s", run["id"], type(error).__name__)
             self._fail(run, "EXECUTION_INTERNAL_ERROR")
+        finally:
+            with self._active_lock:
+                self._active.pop(run["id"], None)
         return True
 
     def _fail(self, run, code):
         with self.store._write() as conn:
-            journal.mark_unfinished(conn, run, "FAILED", code)
+            if journal.cancel_requested(conn, run["id"]):
+                code = CANCELED
+            journal.mark_unfinished(conn, run, "INTERRUPTED" if code == CANCELED else "FAILED", code)
 
-    def _start_node(self, run, source, node_id):
+    def _start_node(self, run, source, node_id, profile):
         with self.store._write() as conn:
+            self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
             node = conn.execute("SELECT * FROM execution_nodes WHERE run_id=? AND node_id=?",
                                 (run["id"], node_id)).fetchone()
@@ -212,11 +264,13 @@ class ExecutionService:
                          (attempt["id"], run["id"], node_id, attempt["agent_id"]))
             journal.append(conn, run, "node.started", {"status": "RUNNING"}, node=node, attempt=attempt)
             journal.append(conn, run, "attempt.started", {}, node=node, attempt=attempt)
-            journal.append(conn, run, "agent.started", {"profile": PROFILE}, node=node, attempt=attempt)
+            journal.append(conn, run, "agent.started", {"profile": profile}, node=node, attempt=attempt)
             return node, attempt
 
-    def _finish_node(self, run, node, attempt, evidence):
+    def _finish_node(self, run, node, attempt, evidence, source):
         with self.store._write() as conn:
+            self._require_not_canceled(conn, run["id"])
+            self._require_current(conn, source)
             for artifact in evidence:
                 conn.execute("""INSERT INTO execution_evidence (id,run_id,node_id,deliverable_id,path,sha256,size_bytes)
                                 VALUES (?,?,?,?,?,?,?)""", (artifact["id"], run["id"], node["node_id"],
@@ -236,8 +290,10 @@ class ExecutionService:
             journal.append(conn, run, "node.succeeded", {**status, "artifact_ids": artifact_ids},
                            node=node, attempt=attempt)
 
-    def _execute(self, run, ir):
+    def _execute(self, run, binding, token):
+        ir, configuration = binding["ir"], binding["configuration"]
         source = ir["source"]
+        profile = configuration["profile_revision"]
         spec = self.services.specs.get(run["project_id"], source["spec_revision_id"])
         if content_hash(spec["content"]) != source["spec_hash"]:
             raise ApiError("EXECUTION_BINDING_CHANGED", "签收规格内容与绑定摘要不符")
@@ -251,20 +307,30 @@ class ExecutionService:
             requirement_ids = set(ir_node["requirement_refs"])
             requirement_ids.update(ref["requirement_id"] for ref in refs if ref["type"] == "spec_ref")
             inputs = [verified[(ref["from_node"], ref["from_port"])] for ref in refs if ref["type"] == "artifact_ref"]
-            node, attempt = self._start_node(run, source, node_id)
+            node, attempt = self._start_node(run, source, node_id, profile)
 
             def emit(event_type, payload, activity_id=None):
                 with self.store._write() as conn:
+                    if event_type in {"tool.started", "model.started"}:
+                        self._require_not_canceled(conn, run["id"])
+                        self._require_current(conn, source)
                     journal.append(conn, run, event_type, payload, node=node, attempt=attempt, activity_id=activity_id)
 
-            evidence = execute_node(workspace, node=ir_node, source=source,
-                                    requirements={key: requirements[key] for key in sorted(requirement_ids)},
-                                    input_artifacts=inputs, emit=emit)
+            arguments = {"node": ir_node, "source": source,
+                         "requirements": {key: requirements[key] for key in sorted(requirement_ids)},
+                         "input_artifacts": inputs, "emit": emit}
+            if profile == DEEPSEEK_PROFILE:
+                evidence = execute_real_node(workspace, **arguments, provider=self.model,
+                                             budget=ir["resource_bindings"][0]["budget"], check=configuration["check"],
+                                             cancelled=token.is_set, secret=self.model_secret)
+            else:
+                evidence = execute_node(workspace, **arguments)
             expected = {port["id"] for port in ir_node["output_ports"] if port["required"]}
             if {item["deliverable_id"] for item in evidence} != expected or len(evidence) != len(expected):
                 raise ApiError("VERIFICATION_MISSING_EVIDENCE", "未验证全部必需产物")
-            self._finish_node(run, node, attempt, evidence)
+            self._finish_node(run, node, attempt, evidence, source)
             verified.update({(node_id, item["deliverable_id"]): {**item, "node_id": node_id} for item in evidence})
         with self.store._write() as conn:
+            self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
             journal.update_run(conn, run, "SUCCEEDED")

@@ -23,6 +23,19 @@ RESOURCE = {
 }
 
 
+DEEPSEEK_PROFILE = "engineering.native.deepseek/v1"
+DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 16000,
+                   "output_tokens": 512, "duration_seconds": 90, "max_repairs": 2}
+
+
+def deepseek_resource(model):
+    return {
+        **RESOURCE, "binding_id": "native-deepseek", "profile_revision": DEEPSEEK_PROFILE,
+        "model_ref": model, "tool_registry_version": "scoped-artifact/v1",
+        "verification_profile_ref": "static-source/v1", "budget": DEEPSEEK_BUDGET,
+    }
+
+
 def dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -53,7 +66,7 @@ def ordered_nodes(graph):
         raise invalid_graph("任务控制依赖存在环") from None
 
 
-def compile_ir(package):
+def compile_ir(package, resource=RESOURCE):
     tasks = {task["task_id"]: task for task in package["tasks"]}
     if not tasks or len(tasks) != len(package["tasks"]):
         raise invalid_graph("需要非空且身份唯一的冻结任务")
@@ -64,14 +77,15 @@ def compile_ir(package):
         **{key: package[key] for key in ("project_id", "spec_revision_id", "spec_hash", "plan_revision_id",
                                         "plan_hash", "origin_mode")},
         "workflow_revision_id": None,
-    }, "nodes": [], "control_edges": [], "data_bindings": [], "resource_bindings": [RESOURCE]}
+    }, "nodes": [], "control_edges": [], "data_bindings": [], "resource_bindings": [resource]}
 
     for task_id, task in sorted(tasks.items()):
         dependencies = task["dependencies"]
-        outputs = sorted(item["id"] for item in task["deliverables"])
+        deliverables = {item["id"]: item["text"] for item in task["deliverables"]}
+        outputs = sorted(deliverables)
         if len(set(dependencies)) != len(dependencies) or any(dep not in tasks for dep in dependencies):
             raise invalid_graph("任务包含重复或未知的控制依赖")
-        if not outputs or len(set(outputs)) != len(outputs) or not task["acceptance_criteria"]:
+        if not outputs or len(deliverables) != len(task["deliverables"]) or not task["acceptance_criteria"]:
             raise invalid_graph("任务缺失有效的产物或验收条件")
         if set(task["source_requirement_ids"]) - requirements.keys():
             raise invalid_graph("节点引用了未知的签收需求")
@@ -81,8 +95,12 @@ def compile_ir(package):
             "node_id": task_id, "source_task_id": task_id, "title": task["name"], "objective": task["description"],
             "kind": "agent", "requirement_refs": sorted(task["source_requirement_ids"]),
             "acceptance_criteria": task["acceptance_criteria"], "input_ports": [],
-            "output_ports": [{"id": output, "type": "artifact_ref", "required": True} for output in outputs],
-            "resource_binding_id": RESOURCE["binding_id"],
+            "output_ports": [
+                {"id": output, "type": "artifact_ref", "required": True,
+                 **({"description": deliverables[output]} if resource["profile_revision"] == DEEPSEEK_PROFILE else {})}
+                for output in outputs
+            ],
+            "resource_binding_id": resource["binding_id"],
             "policy": {"max_attempts": 1, "approval": "explicit_start", "workspace_access": "scoped_write"},
         })
     graph["stages"] = [{"stage_id": stage_id, "node_ids": ids, "gate": None} for stage_id, ids in sorted(stages.items())]
