@@ -32,6 +32,7 @@ from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTa
 from backend.initial_drafts.policy import MINIMAL_DRAFT_POLICY
 from backend.initial_drafts.template import MINIMAL_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import EvidenceContext
+from backend.platform.config import ModelSettings
 from backend.roles.provider import CONTEXT_ERRORS, DeepSeekProvider
 from backend.roles.runner import RoleRunner
 from backend.roles.simulation import SimulationProvider
@@ -67,10 +68,9 @@ class AgentExecution:
     MAX_ACTIVE_SESSIONS = 4
     MAX_PARALLEL_ROLES = 3
 
-    def __init__(self) -> None:
-        self.mode = os.environ.get("DISCUSSION_AGENT_MODE", "simulation").strip().lower()
-        if self.mode not in ("simulation", "real", "off"):
-            raise ValueError("DISCUSSION_AGENT_MODE must be simulation, real, or off")
+    def __init__(self, settings: ModelSettings | None = None) -> None:
+        self.model_settings = settings or ModelSettings.from_environment()
+        self.mode = self.model_settings.mode
         self._prompt_meters: OrderedDict[str, PromptMeter] = OrderedDict()
         try:
             self.price_book = PriceBook(json.loads(os.getenv("DISCUSSION_PRICE_BOOK_JSON") or "{}"))
@@ -158,8 +158,8 @@ class AgentExecution:
         if not jobs:
             return
         try:
-            provider = (DeepSeekProvider(api_key=os.environ.get("DEEPSEEK_API_KEY", "").strip(),
-                                         model=os.environ.get("DISCUSSION_MODEL", "deepseek-flash").strip(), max_tokens=8192)
+            provider = (DeepSeekProvider(api_key=self.model_settings.api_key,
+                                         model=self.model_settings.model, max_tokens=8192)
                         if self.mode == "real" else SimulationProvider())
         except ValueError:
             for job in jobs:

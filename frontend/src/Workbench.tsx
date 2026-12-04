@@ -159,7 +159,10 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
   openDiscussion: () => void;
   stage: WorkspaceStage;
 }) {
-  const { projectId, setProjectId } = useProject();
+  const { projectId, project, setProjectId, ensureProject } = useProject();
+  const [projectName, setProjectName] = useState('');
+  const [creating, setCreating] = useState(false);
+  const creatingDiscussion = useRef(false);
   const { theme, changeTheme } = useTheme();
   const [id, setId] = useState(() => readStorage(storageKey));
   const [session, setSession] = useState<Session | null>(null);
@@ -515,16 +518,27 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
     }
   }
 
-  function create() {
-    const project = projectId.trim();
-    void write<Session>(`/projects/${encodeURIComponent(project)}/discussions`, { idea: idea.trim() }, (next) => {
-      setSession(next);
-      setId(next.id);
-      setIdea('');
-      setReadError('');
-      saveStorage(storageKey, next.id);
-      setProjectId(next.project_id);
-    });
+  async function create() {
+    if (creatingDiscussion.current || writing.current) return;
+    creatingDiscussion.current = true;
+    setCreating(true);
+    setError('');
+    try {
+      const pid = await ensureProject(projectName);
+      await write<Session>(`/projects/${encodeURIComponent(pid)}/discussions`, { idea: idea.trim() }, (next) => {
+        setSession(next);
+        setId(next.id);
+        setIdea('');
+        setReadError('');
+        saveStorage(storageKey, next.id);
+        setProjectId(next.project_id);
+      });
+    } catch (cause) {
+      setError(describeError(cause));
+    } finally {
+      creatingDiscussion.current = false;
+      setCreating(false);
+    }
   }
 
   function command(endpoint: string, body: object, success?: () => void) {
@@ -1067,7 +1081,7 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
 
   return <IssueLinkContext.Provider value={setSelectedIssue}>
     <WorkspaceContent stage={stage} specCollapsed={specCollapsed}>
-      <ProjectSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy}
+      <ProjectSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy || creating}
         draftName={draftName}
         settings={<ComposerMenu label="设置" className="sidebar-settings-button"
           trigger={<><SidebarIcon kind="settings" /><span>设置</span></>}
@@ -1302,9 +1316,12 @@ export function DiscussionWorkspace({ openDemo, openDiscussion, stage }: {
             })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
               <h2>你想做什么产品？</h2>
               <label>项目想法<textarea ref={projectIdeaField} required maxLength={4000} rows={4} placeholder="例如：做一个内部会议室预约工具，首版支持查空闲和预约。" value={idea} onChange={(event) => setIdea(event.target.value)} /></label>
-              <details className="project-settings"><summary>项目设置</summary><label>项目 ID（UUID）<input value={projectId} onChange={(event) => setProjectId(event.target.value, false)} /></label><button type="button" onClick={() => setProjectId(crypto.randomUUID(), false)}>使用新项目 ID</button></details>
+              {projectId ? <details className="project-settings"><summary>项目设置{project ? ' · ' + project.name : ''}</summary>
+                <button type="button" disabled={creating} onClick={() => { setProjectId(''); setProjectName(''); }}>新建项目</button>
+              </details> : <label>项目名称<input required maxLength={120} value={projectName}
+                disabled={creating} onChange={event => setProjectName(event.target.value)} /></label>}
               <p className="model-disclosure">真实模型模式会将项目输入和任务所需的讨论内容发送给 DeepSeek。请勿填写密钥或未经授权的客户资料。</p>
-              <button className="primary" disabled={busy || !idea.trim() || !projectId.trim()}>创建讨论</button>
+              <button className="primary" disabled={busy || creating || !idea.trim() || (!projectId && !projectName.trim())}>创建讨论</button>
             </form>}
             {id && !session && !readError && <p role="status">正在恢复讨论…</p>}
             {session && clarificationKey && <ClarificationForm key={clarificationKey}

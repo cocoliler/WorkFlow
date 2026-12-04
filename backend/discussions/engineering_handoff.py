@@ -83,6 +83,8 @@ def engineering_view(service, sid, draft_id):
     valid = _valid_report(session, draft, report, signed)
     blockers = _blocking(report) if valid else []
     preview = bool(service._draft_view(session, draft)["delivery_status"] != "invalid")
+    lookup = getattr(service.engineering, "signed_revision", None)
+    registered = lookup(session.project_id, sid, draft_id) if signed and lookup is not None else None
     return {
         "draft_id": draft_id, "draft_version": draft.version, "input_version": draft.input_version,
         "state_version": meta["state_version"],
@@ -98,6 +100,7 @@ def engineering_view(service, sid, draft_id):
         "handoff_ready": bool(bundle or signed and signed["content_json"] and accepted and valid and not blockers),
         "bundle_ready": bool(bundle), "destination_configured": bool(service.engineering or os.getenv("SE_LIB_BASE_URL", "").strip()),
         "local_project_id": session.project_id if service.engineering else None,
+        "spec_revision": registered["revision"] if registered else None,
         "submissions": submissions,
     }
 

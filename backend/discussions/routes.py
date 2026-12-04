@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+from backend.platform.config import ModelSettings
 from spec_handoff import check_export, content_hash, dump_text
 
 from .application import DiscussionService
@@ -109,6 +110,8 @@ def _uuid(value: str, field: str) -> str:
 
 def _request_id(request: Request) -> str:
     """接口约定要求信封里的 request_id 非空；缺省时生成一个，便于日志串联。"""
+    if hasattr(request.state, "request_id"):
+        return request.state.request_id
     supplied = (request.headers.get("X-Request-Id") or "").strip()
     if supplied:
         return supplied[:200]
@@ -167,8 +170,9 @@ def create_router(
     *,
     with_export: bool = False,
     with_agents: bool = False,
+    model_settings: ModelSettings | None = None,
 ) -> APIRouter:
-    agents = AgentExecution() if with_agents else None
+    agents = AgentExecution(model_settings) if with_agents else None
 
     def configured_service() -> DiscussionService:
         service = provider()
@@ -212,6 +216,7 @@ def create_router(
         service: DiscussionService = service_dep,
     ) -> Any:
         pid = _uuid(project_id, "project_id")
+        request.state.project_id = pid
         key = _require_key(idempotency_key)
         status, payload = service.create(
             pid,
@@ -764,7 +769,7 @@ class PayloadLimitMiddleware:
         body = error_body(
             "PAYLOAD_TOO_LARGE",
             f"请求体超过 {self.max_bytes} 字节上限",
-            request_id=headers.get("x-request-id") or f"req-{uuid.uuid4()}",
+            request_id=scope.get("state", {}).get("request_id") or headers.get("x-request-id") or f"req-{uuid.uuid4()}",
         )
         await JSONResponse(body, status_code=413)(scope, receive, send)
 
@@ -775,6 +780,7 @@ def install(
     *,
     with_export: bool = False,
     with_agents: bool = False,
+    model_settings: ModelSettings | None = None,
 ) -> None:
     """把讨论接口挂到既有 FastAPI 应用上（不改动 demo 路由）。
 
@@ -783,7 +789,8 @@ def install(
     provider: Callable[[], DiscussionService] = (lambda: service) if service is not None else get_service
     if service is not None:
         service.export_enabled = with_export
-    app.include_router(create_router(provider, with_export=with_export, with_agents=with_agents))
+    app.include_router(create_router(provider, with_export=with_export, with_agents=with_agents,
+                                     model_settings=model_settings))
     app.add_middleware(PayloadLimitMiddleware)
     app.add_exception_handler(ApiError, _api_error_handler)
     app.add_exception_handler(VersionConflict, _version_conflict_handler)

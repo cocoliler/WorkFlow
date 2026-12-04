@@ -11,6 +11,7 @@ type Status = {
   review_accepted: boolean; signed: boolean; report_id: string | null; blockers: Gap[]; advisories: Gap[];
   handoff_ready: boolean; bundle_ready: boolean; destination_configured: boolean; submissions: Submission[];
   local_project_id?: string | null;
+  spec_revision?: number | null;
 };
 
 const failure = (item: Submission) => ({
@@ -55,7 +56,7 @@ export function EngineeringHandoff({ sessionId, draftId, stateVersion, busy, onR
         onGapCheck?.();
       } else {
         await api(path, { action, expected_state_version: status.state_version, report_id: status.report_id,
-          ...(action === 'submit' ? { project_id: status.local_project_id ?? project.trim(), expected_revision: Number(revision) } : {}) },
+          ...(action === 'submit' ? { project_id: status.local_project_id ?? project.trim(), expected_revision: status.spec_revision ? status.spec_revision - 1 : Number(revision) } : {}) },
         crypto.randomUUID(), undefined, undefined, 45000);
       }
     } catch (cause) {
@@ -100,8 +101,9 @@ export function EngineeringHandoff({ sessionId, draftId, stateVersion, busy, onR
         <details><summary>{status.local_project_id ? '正式交接至项目规划' : '正式交接至 SE-lib'}</summary>
           <form className="live-form" onSubmit={event => { event.preventDefault(); void run('submit'); }}>
             {!status.local_project_id && <label>下游项目 ID<input value={project} required onChange={event => setProject(event.target.value)} /></label>}
-            <label>下游期望规格版本<input type="number" min="0" step="1" required value={revision}
-              onChange={event => setRevision(event.target.value)} /></label>
+            {status.spec_revision ? <p>签收规格 v{status.spec_revision}</p> :
+              <label>下游期望规格版本<input type="number" min="0" step="1" required value={revision}
+                onChange={event => setRevision(event.target.value)} /></label>}
             {receipt && <button type="button" onClick={() => {
               setProject(receipt.project_id); setRevision(String(receipt.expected_revision));
             }}>填入上次提交参数</button>}

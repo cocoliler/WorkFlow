@@ -76,7 +76,13 @@ try {
   await call('Page.navigate',{url:base});
   await until(() => evaluate("!!document.querySelector('.discussion')"), 'Workbench did not load');
   const session = await evaluate(`(async () => {
-    const response = await fetch('/api/v1/projects/'+crypto.randomUUID()+'/discussions',{
+    const created = await fetch('/api/v1/projects',{
+      method:'POST', headers:{'Content-Type':'application/json','Idempotency-Key':crypto.randomUUID()},
+      body: JSON.stringify({name:'规格修订回归项目'})
+    });
+    if (!created.ok && created.status !== 404 && created.status !== 405) throw Error(await created.text());
+    const project_id = created.ok ? (await created.json()).id : crypto.randomUUID();
+    const response = await fetch('/api/v1/projects/'+project_id+'/discussions',{
       method:'POST', headers:{'Content-Type':'application/json','Idempotency-Key':crypto.randomUUID()},
       body: JSON.stringify({idea:'名称：会议室预约。用户：行政人员。目标：预约不得冲突。约束：首版只覆盖总部。'})
     });

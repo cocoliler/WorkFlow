@@ -3,6 +3,11 @@
 __pycache__/
 *.py[cod]
 *.sqlite3
+*.sqlite
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite-wal
+*.sqlite-shm
 backend/.data/
 node_modules/
 frontend/dist/

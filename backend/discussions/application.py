@@ -23,6 +23,8 @@ from spec_handoff.validation import build_report, parent_draft
 from backend.initial_drafts.contracts import WorkingDraft
 from backend.initial_drafts.collaboration import revise_working_draft
 from backend.initial_drafts.generation import outline_preview
+from backend.platform.config import ModelSettings
+from backend.platform.contracts import new_id
 
 from .codec import CodecError, decode, encode
 from . import directed
@@ -56,11 +58,13 @@ class DiscussionService:
         export_enabled: bool = False,
         directed_authorizer=None,
         engineering: EngineeringModule | None = None,
+        model_settings: ModelSettings | None = None,
     ) -> None:
         self.repo = repository
         self.agent_mode = "off"
         self.directed_authorizer = directed_authorizer
         self.engineering = engineering
+        self.model_settings = model_settings
         #: 导出路由是否开启（决定 confirm 是否返回 export_url）
         self.export_enabled = export_enabled
         if engine is None or models is None:
@@ -94,15 +98,13 @@ class DiscussionService:
         scope: str = "",
         request_id: str = "",
     ) -> tuple[int, dict[str, Any]]:
-        from uuid import uuid4
-
         if idempotency_key:
             replayed = self._replay(scope, idempotency_key, request_hash)
             if replayed is not None:
                 return replayed
 
         session = self.engine.create_session(
-            session_id=str(uuid4()),
+            session_id=new_id(),
             project_id=project_id,
             idea=idea,
         )
@@ -117,6 +119,7 @@ class DiscussionService:
             self.repo.create_session(
                 session,
                 agent_mode=self.agent_mode,
+                request_id=request_id,
                 idempotency=(
                     (scope, idempotency_key, request_hash, 201, json.dumps(body, ensure_ascii=False))
                     if idempotency_key

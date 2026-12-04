@@ -2,12 +2,12 @@
 
 import asyncio
 import json
-import os
 import re
 from uuid import uuid4
 
 from pydantic import ValidationError
 
+from backend.platform.config import ModelSettings
 from backend.roles.prompt_builder import PROMPT_VERSION, SCHEMA_VERSION
 from backend.roles.provider import ProviderError
 
@@ -32,10 +32,10 @@ PARALLEL_LIMIT = 3
 CONTRACT_VERSION = "change-execution/v1"
 
 
-def _identity(session, mode):
+def _identity(session, mode, model_name):
     roles = sorted(role.value for role in session.review_roles())
     return content_hash([CONTRACT_VERSION, PROMPT_VERSION, SCHEMA_VERSION, mode,
-                         os.getenv("DISCUSSION_MODEL", "deepseek-flash"), roles,
+                         model_name, roles,
                          {key: sorted(value) for key, value in CAPABILITIES.items()}])
 
 
@@ -89,8 +89,9 @@ def _rules(change, report, draft):
     return ()
 
 
-def build_plan(session, change, report, draft, mode):
-    identity = _identity(session, mode)
+def build_plan(session, change, report, draft, mode, *, model_settings=None):
+    settings = model_settings or ModelSettings.from_environment()
+    identity = _identity(session, mode, settings.model)
     budget = ExecutionBudget.configured()
     rules = _rules(change, report, draft)
     direct = {item.object_id: item.kind for item in report.directly_affected if item.object_id}
@@ -333,7 +334,7 @@ def _require_current(service, plan):
     reports = service.repo.read_impacts(plan.session_id, plan.change_id)
     if (not reports or reports[0].report_id != plan.report_id or reports[0].analysis_status != "confirmed"
             or content_hash(reports[0].model_dump(mode="json")) != plan.authorization_hash
-            or change.status != "proposed" or _identity(session, plan.mode) != plan.config_hash):
+            or change.status != "proposed" or _identity(session, plan.mode, (service.model_settings or ModelSettings.from_environment()).model) != plan.config_hash):
         raise ApiError("REVISION_CONFLICT", "影响授权或执行配置已变更", status=409)
     report = reports[0]
     draft = _baseline(service, session, change)
@@ -565,7 +566,8 @@ async def generate(service, session_id, change_id, version, replay):
     session, meta, change, report, draft = loaded
     plan = service.repo.read_execution(session_id, change_id)
     if plan is None:
-        service.repo.insert_execution(build_plan(session, change, report, draft, service.agent_mode), meta["state_version"])
+        plan = build_plan(session, change, report, draft, service.agent_mode, model_settings=service.model_settings)
+        service.repo.insert_execution(plan, meta["state_version"])
     elif plan.status == "ready":
         service.repo.control_execution(plan, plan.model_copy(update={"status": "queued"}))
     result = await run_plan(service, session_id, change_id, replay)

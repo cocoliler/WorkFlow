@@ -1,127 +1,98 @@
-"""Local API and persistence for the scripted discussion prototype."""
+"""FlowStudio composition root. Run with uvicorn backend.main:app."""
+from contextlib import asynccontextmanager
+import logging
 
-from contextlib import contextmanager
-import json
-import os
-from pathlib import Path
-import sqlite3
-from uuid import UUID
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .discussions.routes import install, spec_download
-from .scenario import APPROVED_STAGE, BACKEND, scenario_draft, scenario_events
+from .demo import create_demo_router
+from .discussions.application import DiscussionService
+from .discussions.errors import error_body
+from .discussions.repository import DiscussionRepository
+from .discussions.routes import install as install_discussions
+from .platform.api import create_router as create_project_router
+from .platform.config import Settings
+from .platform.contracts import correlation_id
+from .platform.services import ApplicationServices, LocalEngineering
+from .platform.storage import SQLiteStore
+from .scenario import BACKEND
 
-DB = Path(os.getenv("DISCUSSION_DB", str(BACKEND / ".data/discussions.sqlite3")))
-app = FastAPI(title="多 Agent 需求讨论原型", version="0.1.0")
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
-
-
-class Advance(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    expected_stage: int = Field(ge=0, le=4, strict=True)
-
-
-class Confirm(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    revision: int = Field(ge=1, strict=True)
+logger = logging.getLogger("flowstudio.api")
 
 
-@contextmanager
-def database(write=False):
-    DB.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DB, timeout=5)
-    try:
-        with connection:
-            connection.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
-            if write:
-                connection.execute("BEGIN IMMEDIATE")
-            yield connection
-    finally:
-        connection.close()
-
-
-def load(connection, session_id):
-    row = connection.execute("SELECT snapshot FROM sessions WHERE id = ?", (session_id,)).fetchone()
-    if row is None:
-        raise HTTPException(404, "找不到此讨论会话")
-    return json.loads(row[0])
-
-
-def store(connection, state):
-    connection.execute(
-        "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot",
-        (state["id"], json.dumps(state, ensure_ascii=False)),
+def create_app(db_path=None):
+    settings = Settings.from_environment(db_path)
+    store = SQLiteStore(settings.db_path)
+    services = ApplicationServices.bind(store)
+    repository = DiscussionRepository(
+        settings.db_path,
+        register_discussion=services.projects.register_discussion,
+        register_signed=services.specs.register_signed,
+    )
+    discussion = DiscussionService(
+        repository, engineering=LocalEngineering(services), model_settings=settings.models,
     )
 
+    @asynccontextmanager
+    async def lifespan(app):
+        repository.init_schema()
+        migration = services.migrate(store, repository)
+        repository.mark_interrupted_attempts()
+        app.state.migration = migration
+        logger.info("platform_schema version=%s skipped_sources=%s", migration["version"], migration["skipped_sources"])
+        yield
 
-def append_phase(state, stage):
-    state["stage"] = stage
-    legacy = any(message["role"] == "research" for message in state["messages"])
-    state["messages"].extend(scenario_events(stage, len(state["messages"]), legacy))
-    if stage in (3, 4):
-        state["drafts"].append(scenario_draft(stage - 2, legacy))
-    return state
+    app = FastAPI(title="FlowStudio", version="0.2.0", lifespan=lifespan)
+    app.state.services = services
+    app.state.discussion = discussion
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
+    async def correlate(request: Request, call_next):
+        supplied = request.headers.get("X-Request-Id")
+        secret = settings.models.api_key
+        request.state.request_id = correlation_id(None if secret and supplied and secret in supplied else supplied)
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            logger.error("request_failed request_id=%s project_id=%s error_type=%s",
+                         request.state.request_id, getattr(request.state, "project_id", "-"), type(error).__name__)
+            response = JSONResponse(error_body("INTERNAL_ERROR", "请求处理失败", request_id=request.state.request_id),
+                                    status_code=500)
+        response.headers["X-Request-Id"] = request.state.request_id
+        if request.url.path.startswith("/api/"):
+            logger.info("request request_id=%s project_id=%s method=%s status=%s", request.state.request_id,
+                        getattr(request.state, "project_id", "-"), request.method, response.status_code)
+        return response
 
-@app.put("/api/demo/{session_id}")
-def start(session_id: UUID):
-    key = str(session_id)
-    with database(write=True) as connection:
-        row = connection.execute("SELECT snapshot FROM sessions WHERE id = ?", (key,)).fetchone()
-        if row is not None:
-            return json.loads(row[0])
-        state = append_phase({"id": key, "messages": [], "drafts": []}, 0)
-        store(connection, state)
-        return state
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError):
+        issues = [{"path": "/" + "/".join(str(part) for part in item["loc"] if isinstance(part, int)
+                                          or part in {"body", "path", "query", "header"}),
+                   "message": "参数或请求结构无效"} for item in error.errors()]
+        return JSONResponse(error_body("VALIDATION_FAILED", "请求校验失败", issues=issues,
+                                       request_id=request.state.request_id), status_code=422)
 
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, error: HTTPException):
+        code, message = {404: ("NOT_FOUND", "找不到资源"),
+                         405: ("METHOD_NOT_ALLOWED", "请求方法不可用"),
+                         409: ("REVISION_CONFLICT", "当前状态不允许此操作")}.get(
+            error.status_code, ("HTTP_ERROR", "请求处理失败"))
+        return JSONResponse(error_body(code, message, request_id=request.state.request_id),
+                            status_code=error.status_code, headers=error.headers)
 
-@app.get("/api/demo/{session_id}")
-def read(session_id: UUID):
-    with database() as connection:
-        return load(connection, str(session_id))
-
-
-@app.post("/api/demo/{session_id}/advance")
-def advance(session_id: UUID, payload: Advance):
-    with database(write=True) as connection:
-        state = load(connection, str(session_id))
-        if state["stage"] > payload.expected_stage:
-            return state
-        if state["stage"] != payload.expected_stage or state["stage"] >= 4:
-            raise HTTPException(409, "当前阶段不可推进，请刷新会话")
-        append_phase(state, state["stage"] + 1)
-        store(connection, state)
-        return state
-
-
-@app.post("/api/demo/{session_id}/confirm")
-def confirm(session_id: UUID, payload: Confirm):
-    with database(write=True) as connection:
-        state = load(connection, str(session_id))
-        draft = state["drafts"][-1] if state["drafts"] else None
-        if state["stage"] < 4 or draft is None or draft["revision"] != payload.revision or draft["verdict"] != "PASS":
-            raise HTTPException(409, "仅可签收已通过评审的当前规格")
-        if state["stage"] == 4:
-            append_phase(state, APPROVED_STAGE)
-            store(connection, state)
-        return state
-
-
-@app.get("/api/demo/{session_id}/export")
-def export(session_id: UUID):
-    with database() as connection:
-        state = load(connection, str(session_id))
-        if state["stage"] != APPROVED_STAGE:
-            raise HTTPException(409, "请先签收当前规格")
-        return spec_download(state["drafts"][-1]["content"])
+    app.include_router(create_project_router(services))
+    install_discussions(app, discussion, with_agents=True, with_export=True, model_settings=settings.models)
+    app.include_router(create_demo_router(store))
+    app.middleware("http")(correlate)
+    dist = BACKEND.parent / "frontend/dist"
+    if (dist / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=dist, html=True), name="workspace")
+    return app
 
 
-install(app, with_agents=True, with_export=True)
-
-dist = BACKEND.parent / "frontend/dist"
-if (dist / "index.html").is_file():
-    app.mount("/", StaticFiles(directory=dist, html=True), name="workspace")
+app = create_app()

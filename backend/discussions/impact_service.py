@@ -1,13 +1,13 @@
 """Application entry points for repeatable analysis and plan confirmation."""
 
 import json
-import os
 from datetime import datetime, timezone
 
 from starlette.concurrency import run_in_threadpool
 
 from backend.roles.adaptive_draft import SESSION_TOKENS
-from backend.roles.provider import DeepSeekProvider, ProviderError
+from backend.platform.config import ModelSettings
+from backend.roles.provider import ProviderError
 
 from .changes import change_identity
 from .design_objects import build_index
@@ -136,9 +136,8 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
 
 async def _model_call(service, session_id, messages, size, *, output_tokens=COMPLETION_TOKENS):
     try:
-        provider = DeepSeekProvider(api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
-                                    model=os.getenv("DISCUSSION_MODEL", "deepseek-flash").strip(),
-                                    max_tokens=output_tokens)
+        settings = service.model_settings or ModelSettings.from_environment()
+        provider = settings.discussion_provider(max_tokens=output_tokens)
     except ValueError as exc:
         raise ProviderError("impact_model_config") from exc
     reserved = size + 64 + output_tokens

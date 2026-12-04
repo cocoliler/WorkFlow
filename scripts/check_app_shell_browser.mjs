@@ -89,6 +89,9 @@ try {
   const getState = "(async()=>{const id=localStorage.getItem('design-room.discussion');return id ? (await fetch('/api/v1/discussions/'+id)).json() : {};})()";
   async function create(idea) {
     await check("!!document.querySelector('form.welcome textarea')", 'New discussion form');
+    if (await evaluate("!!document.querySelector('form.welcome input[required]')")) {
+      await type('form.welcome input[required]', '工作台回归项目');
+    }
     await type('form.welcome textarea', idea);
     await click('form.welcome button.primary');
     return check(getState + ".then(state=>state.initial_draft ? state : null)", 'Initial draft');

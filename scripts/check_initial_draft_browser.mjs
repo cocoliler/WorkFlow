@@ -77,6 +77,11 @@ try {
       const selector = workflow === 'draft_first' ? '#working-draft-card > details > summary' : 'section[aria-label="规格成果"]';
       await evaluate(`(() => {
         const form = document.querySelector('form.welcome');
+        const project = form.querySelector('input[required]');
+        if (project) {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(project, '初稿回归项目');
+          project.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        }
         const field = form.querySelector('textarea');
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(input.idea)});
         field.dispatchEvent(new InputEvent('input', { bubbles: true }));

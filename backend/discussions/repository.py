@@ -13,12 +13,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from time import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
+from backend.platform.storage import SQLiteStore, StorageBusy
 from backend.roles.telemetry import USAGE_FIELDS, summarize_usage
 
 from .changes import ChangeRequest
@@ -75,59 +75,32 @@ class LeaseLost(RuntimeError):
     """另一个执行器已接管会话。"""
 
 
-class StorageBusy(RuntimeError):
-    """SQLite 写锁竞争超时，对应 503 STORAGE_BUSY（契约既有错误码）。"""
-
-
-class DiscussionRepository:
-    """单文件 SQLite 仓储。每次操作使用独立连接，避免跨线程共享。"""
+class DiscussionRepository(SQLiteStore):
+    """Discussion snapshots, attempts and signed handoffs."""
 
     def __init__(
-        self,
-        db_path: str | Path,
-        *,
-        busy_timeout_ms: int = 5000,
-        dumper: Any = None,
-        loader: Any = None,
+        self, db_path: str | Path, *, busy_timeout_ms: int = 5000,
+        dumper: Any = None, loader: Any = None, register_discussion=None, register_signed=None,
     ) -> None:
-        self.db_path = Path(db_path)
-        self.busy_timeout_ms = busy_timeout_ms
-        # 默认绑定引擎编解码；测试可注入替身以脱离引擎独立验证
+        super().__init__(db_path, busy_timeout_ms=busy_timeout_ms)
         self._dump = dumper or dump_session
         self._load = loader or load_session
+        self._register_discussion = register_discussion
+        self._register_signed = register_signed
 
-    # ------------------------------------------------------------------ 连接
+    @staticmethod
+    def iter_legacy_projects(conn):
+        return conn.execute(
+            "SELECT project_id, MIN(created_at) FROM discussion_sessions GROUP BY project_id ORDER BY project_id"
+        )
 
-    @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=self.busy_timeout_ms / 1000, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
-            yield conn
-        finally:
-            conn.close()
-
-    @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
-        with self.connect() as conn:
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-            except sqlite3.OperationalError as exc:  # database is locked
-                raise StorageBusy(str(exc)) from exc
-            try:
-                yield conn
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            else:
-                try:
-                    conn.execute("COMMIT")
-                except sqlite3.OperationalError as exc:
-                    raise StorageBusy(str(exc)) from exc
+    @staticmethod
+    def iter_legacy_signoffs(conn):
+        return conn.execute(
+            """SELECT s.project_id, h.* FROM spec_handoff_versions h
+               JOIN discussion_sessions s ON s.id=h.session_id
+               ORDER BY h.confirmed_at, h.session_id, h.draft_id"""
+        )
 
     # ------------------------------------------------------------------ 迁移
 
@@ -179,12 +152,15 @@ class DiscussionRepository:
         session: Any,
         *,
         config_snapshot: str | None = None,
+        request_id: str = "",
         agent_mode: str = "off",
         idempotency: tuple[str, str, str, int, str] | None = None,
     ) -> dict[str, Any]:
         now = utcnow()
         with self._write() as conn:
             self._assert_new_idempotency(conn, idempotency)
+            if self._register_discussion is not None:
+                self._register_discussion(conn, session.project_id, session.session_id, request_id)
             conn.execute(
                 """
                 INSERT INTO discussion_sessions
@@ -484,6 +460,8 @@ class DiscussionRepository:
                 )
             self._write_idempotency(conn, idempotency, now)
             if handoff is not None:
+                if self._register_signed is not None:
+                    self._register_signed(conn, session.project_id, session.session_id, handoff, request_id)
                 conn.execute(
                     "INSERT OR IGNORE INTO spec_handoff_versions VALUES (?,?,?,?,?,?,?)",
                     (session.session_id, handoff["draft_id"], handoff["review_id"], handoff["input_version"],

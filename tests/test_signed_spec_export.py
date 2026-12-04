@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from backend.discussions import routes
-from backend.main import app
+from backend.main import create_app
 from backend.roles.contracts import SPEC_VALIDATOR
 from spec_handoff import content_hash, dump_text
 
@@ -18,13 +18,17 @@ from spec_handoff import content_hash, dump_text
 class SignedSpecExportTests(unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(TemporaryDirectory())
-        self.service = routes.build_service(Path(temp) / "sessions.sqlite")
-        self.enterContext(patch.object(routes, "_service", self.service))
         self.enterContext(patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}))
-        self.embedded = self.enterContext(TestClient(routes.create_app(self.service, with_agents=True)))
+        app = create_app(Path(temp) / "sessions.sqlite")
+        self.service = app.state.discussion
         self.workbench = self.enterContext(TestClient(app))
-        result = self.embedded.post(
-            f"/api/v1/projects/{uuid4()}/discussions",
+        self.embedded = self.enterContext(TestClient(routes.create_app(self.service)))
+        project = self.workbench.post("/api/v1/projects", json={"name": "预约项目"},
+                                     headers={"Idempotency-Key": str(uuid4())})
+        self.assertEqual(project.status_code, 201, project.text)
+        self.project_id = project.json()["id"]
+        result = self.workbench.post(
+            f"/api/v1/projects/{self.project_id}/discussions",
             json={"idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。"},
             headers={"Idempotency-Key": str(uuid4())},
         )
@@ -34,7 +38,7 @@ class SignedSpecExportTests(unittest.TestCase):
         state = self.wait_for_new_review(self.path, None)
         self.assertEqual(state["status"], "awaiting_confirmation")
         if state["active_draft"]["review_verdict"] == "revise":
-            returned = self.embedded.post(self.path + "/actions", headers={"Idempotency-Key": str(uuid4())}, json={
+            returned = self.workbench.post(self.path + "/actions", headers={"Idempotency-Key": str(uuid4())}, json={
                 "type": "require_changes", "payload": {"draft_id": state["active_draft"]["draft_id"]},
                 "expected_state_version": state["state_version"],
             })
@@ -46,12 +50,12 @@ class SignedSpecExportTests(unittest.TestCase):
         self.headers = {"Idempotency-Key": str(uuid4())}
 
     def wait_for_new_review(self, path, parent_id):
-        # 两个 API 应用共享临时库，后台工作者可能已认领修订；以新稿完成评审为准。
+        # 以新稿完成评审为准。
         deadline = monotonic() + 12
         while monotonic() < deadline:
             state = self.workbench.get(path).json()
             if state["awaiting_draft_direction"]:
-                started = self.embedded.post(path + "/actions", headers={"Idempotency-Key": str(uuid4())}, json={
+                started = self.workbench.post(path + "/actions", headers={"Idempotency-Key": str(uuid4())}, json={
                     "type": "run_agents", "expected_state_version": state["state_version"],
                 })
                 self.assertTrue(started.json()["decision"]["ok"], started.text)
@@ -78,6 +82,11 @@ class SignedSpecExportTests(unittest.TestCase):
         self.assertNotIn("\r\n", download.text)
         self.assertEqual(download.headers["x-content-hash"], content_hash(content))
         self.assertLess(len(download.content), 1024 * 1024)
+        revisions = self.workbench.get(f"/api/v1/projects/{self.project_id}/spec-revisions").json()
+        self.assertEqual(len(revisions), 1)
+        self.assertEqual(revisions[0]["session_id"], self.sid)
+        self.assertEqual(revisions[0]["content_hash"], download.headers["x-content-hash"])
+        self.assertEqual(revisions[0]["content"], content)
 
     def test_export_any_draft_before_signoff(self):
         state = self.workbench.get(self.path).json()
@@ -147,8 +156,8 @@ class SignedSpecExportTests(unittest.TestCase):
 
 
     def test_sign_revise_reopen_and_keep_both_signed_downloads(self):
-        created = self.embedded.post(
-            f"/api/v1/projects/{uuid4()}/discussions",
+        created = self.workbench.post(
+            f"/api/v1/projects/{self.project_id}/discussions",
             json={"idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。"},
             headers={"Idempotency-Key": str(uuid4())},
         )
@@ -167,7 +176,7 @@ class SignedSpecExportTests(unittest.TestCase):
         old_url = signed["handoff"]["export_url"]
         old_file = self.workbench.get(old_url)
         self.assertEqual(old_file.status_code, 200)
-        reopened = self.embedded.post(path + "/actions", headers={"Idempotency-Key": str(uuid4())}, json={
+        reopened = self.workbench.post(path + "/actions", headers={"Idempotency-Key": str(uuid4())}, json={
             "type": "require_changes", "payload": {"draft_id": old_id},
             "expected_state_version": signed["session"]["state_version"],
         })
