@@ -1,7 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../apiClient';
 import { createPortal } from 'react-dom';
 import { useTheme } from '../ThemeProvider';
+import { InspectorRegion } from '../InspectorPanel';
+import { paneCss, usePaneSize } from '../PaneResize';
+import { useProject } from '../ProjectContext';
+import { useWorkspaceMemory, useWorkspaceState } from '../workspaceMemory';
 import { Issues, Lines, TaskEditor } from './forms';
 import { linkError, listSpecs, removeTask, type Draft, type Frozen, type Layout, type Plan, type Spec, type Task } from './plan';
 import { BatchPanel, TaskNavigator } from './workspace-panels';
@@ -30,32 +34,38 @@ function downloadPlan(plan: Plan) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function WorkflowReview({ root, origin, openSpec, openActivity, versionSlot, active }: {
-  root: string; origin: Origin | null; openSpec: OpenSpec; openActivity: () => void; versionSlot: HTMLDivElement | null; active: boolean;
+export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActivity, versionSlot, canvas }: {
+  root: string; origin: Origin | null; openSpec: OpenSpec; openActivity: () => void; versionSlot: HTMLDivElement | null; canvas: boolean; onOpenOrigin: () => void;
 }) {
   const { theme } = useTheme();
   const storageKey = 'workflow.review.' + root;
+  const memory = useWorkspaceMemory();
+  const { projectId } = useProject();
+  const inspectorSize = usePaneSize('workflow.width.task', 354, 280, 530, 'left');
+  const [inspecting, setInspecting] = useWorkspaceState('plan.inspector', () => true);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [plans, setPlans] = useState<Frozen[]>([]);
   const [specs, setSpecs] = useState<Spec[]>([]);
-  const [current, setCurrent] = useState(() => sessionStorage.getItem(storageKey) ?? '');
-  const [selected, setSelected] = useState<string | null>(null);
+  const [current, setCurrent] = useWorkspaceState('plan.current', () => {
+    try { return sessionStorage.getItem(storageKey) ?? ''; } catch { return ''; }
+  });
+  const [selected, setSelected] = useWorkspaceState<string | null>('plan.selected', () => null);
   const [locate, setLocate] = useState<{ id: string } | null>(null);
-  const [editing, setEditing] = useState<Task | null>(null);
-  const [layout, setLayout] = useState<Layout>(emptyLayout);
-  const [layoutDirty, setLayoutDirty] = useState(false);
-  const [layoutReady, setLayoutReady] = useState(false);
-  const [canvas, showCanvas] = useState(true);
-  const [navigator, showNavigator] = useState(true);
+  const [editing, setEditing] = useWorkspaceState<Task | null>('plan.editing', () => null);
+  const [layout, setLayout] = useWorkspaceState<Layout>('plan.layout', () => emptyLayout);
+  const [layoutDirty, setLayoutDirty] = useWorkspaceState('plan.layoutDirty', () => false);
+  const [layoutReady, setLayoutReady] = useWorkspaceState('plan.layoutReady', () => false);
+
+  const [navigator, showNavigator] = useWorkspaceState('plan.navigator', () => true);
   const [expanded, setExpanded] = useState(false);
-  const [assumptions, setAssumptions] = useState<string[]>([]);
+  const [assumptions, setAssumptions] = useWorkspaceState<string[]>('plan.assumptions', () => []);
   const [impact, setImpact] = useState<Impact | null>(null);
   const [prepared, setPrepared] = useState<Preparation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [filter, setFilter] = useState('');
-  const [questions, setQuestions] = useState<string[] | null>(null);
+  const [questions, setQuestions] = useWorkspaceState<string[] | null>('plan.questions', () => null);
 
   const draft = drafts.find(row => row.id === current && !row.frozen_plan_id);
   const frozen = plans.find(row => row.id === current);
@@ -69,12 +79,7 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
   const stale = Boolean(item && latest && item.spec_revision_id !== latest.id);
   const dirty = Boolean(editing || layoutDirty || questions);
 
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [dirty]);
+  useLayoutEffect(() => { memory.set(projectId + ':plan.dirty', dirty); }, [memory, projectId, dirty]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     const [nextDrafts, real, test, nextSpecs] = await Promise.all([
@@ -96,29 +101,31 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
     void load(signal).then(async () => {
       if (!origin || signal.aborted) return;
       const row = await api<Draft>(root + '/planning-drafts', origin, undefined, signal);
-      if (!signal.aborted) { await load(signal); if (!signal.aborted) setCurrent(row.frozen_plan_id ?? row.id); }
+      if (!signal.aborted) {
+        await load(signal);
+        if (!signal.aborted) { setCurrent(row.frozen_plan_id ?? row.id); onOpenOrigin(); }
+      }
     }).catch(cause => { if (!signal.aborted) setError(errorText(cause)); });
     return () => controller.abort();
   }, [load, origin, root]);
 
-  useEffect(() => {
-    if (!active) return;
-    const controller = new AbortController();
-    void load(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(errorText(cause)); });
-    return () => controller.abort();
-  }, [active, load]);
 
   const readLayout = useCallback(async (id: string, signal?: AbortSignal) => {
     const value = await api<Layout>(root + '/planning-layouts/' + id, undefined, undefined, signal);
     if (!signal?.aborted) { setLayout(value); setLayoutDirty(false); setLayoutReady(true); }
   }, [root]);
 
+  const observed = useRef(current);
   useEffect(() => {
     const controller = new AbortController();
-    setImpact(null); setPrepared(null); setLayout(emptyLayout); setLayoutReady(false); setLayoutDirty(false);
-    setSelected(null); setEditing(null); setQuestions(null); setLocate(null); setAssumptions([]);
-    if (current) {
-      sessionStorage.setItem(storageKey, current);
+    const changed = observed.current !== current;
+    observed.current = current;
+    if (changed) {
+      setImpact(null); setPrepared(null); setLayout(emptyLayout); setLayoutReady(false); setLayoutDirty(false);
+      setSelected(null); setEditing(null); setQuestions(null); setLocate(null); setAssumptions([]);
+    }
+    if (current && (changed || !layoutDirty)) {
+      try { sessionStorage.setItem(storageKey, current); } catch { /* Selection stays in this tab. */ }
       void readLayout(current, controller.signal).catch(cause => {
         if (!controller.signal.aborted) setError(errorText(cause));
       });
@@ -147,7 +154,7 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
   function select(id: string | null) {
     if (editing && id !== editing.task_id && !window.confirm('放弃任务详情中的未保存修改？')) return false;
     if (editing && id !== editing.task_id) setEditing(null);
-    setSelected(id);
+    setSelected(id); if (id) setInspecting(true);
     return true;
   }
 
@@ -173,7 +180,7 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
       </div><div className="actions">
         <button disabled={!item} onClick={() => { if (item) downloadPlan(item.proposal); }}>导出任务 JSON</button>
         {draft && <button className="primary" disabled={busy || draft.proposal.tasks.length >= 100}
-          onClick={() => { if (select(null)) setEditing(blankTask()); }}>手动创建任务</button>}
+          onClick={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}>手动创建任务</button>}
       </div></header>
     {versionSlot && createPortal(<details className="panel backend-panel" open><summary>版本与布局</summary>
       <div className="actions"><label>当前计划<select aria-label="选择规划版本" value={current} onChange={event => {
@@ -211,10 +218,9 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
       {prepared && <p role="status">{prepared.status === 'AWAITING_EXECUTION_MODULE' ? '规划已冻结，等待执行模块接入。' : '执行准备仅供预览。'}
         {' '}<a href={'/api/v1' + root + '/planning-plans/' + current + '/execution-preparation'}>查看契约 JSON</a></p>}
       <div className="plan-bar">
-        <div className="switcher" role="group" aria-label="计划视图">
-          <button aria-pressed={!canvas} onClick={() => showCanvas(false)}>任务列表</button>
-          <button aria-pressed={canvas} onClick={() => showCanvas(true)}>工作流</button>
-        </div>
+        {task && <button type="button" aria-expanded={inspecting} onClick={() => setInspecting(!inspecting)}>
+          {inspecting ? '收起任务详情' : '展开任务详情'}
+        </button>}
         {canvas && <button className="navigator-toggle" aria-pressed={navigator} onClick={() => showNavigator(!navigator)}>任务索引</button>}
         {canvas && <button aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '退出沉浸' : '沉浸画布'}</button>}
         <span className={'badge ' + (report.valid ? 'plan_valid' : 'plan_invalid')}>{report.valid ? '编排有效' : '计划有校验问题'}</span>
@@ -229,13 +235,13 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
         <button disabled={!questions || busy} onClick={() => saveProposal({ ...draft.proposal,
           blocking_questions: questions?.map(text => text.trim()).filter(Boolean) ?? [] })}>保存问题处理结果</button>
       </section>}
-      <div className={'plan-grid' + (task ? ' inspecting' : '') + (canvas && navigator ? ' with-navigator' : '')}>
+      <div className={'plan-grid' + (task && inspecting ? ' inspecting' : '') + (canvas && navigator ? ' with-navigator' : '')} style={paneCss('--task-inspector-px', inspectorSize.width)}>
         {canvas && navigator && <TaskNavigator tasks={item.proposal.tasks} result={derivation} selected={selected} locate={locateTask} />}
         {canvas ? <Suspense fallback={<p>正在加载画布…</p>}>
           {layoutReady && <WorkflowCanvas key={current} plan={item.proposal} layout={layout} selected={selected}
             readonly={!draft || busy} theme={theme} batches={derivation?.batches} locateRequest={locate}
             select={select} setLayout={update => { setLayout(update); setLayoutDirty(true); }}
-            addTask={() => { if (select(null)) setEditing(blankTask()); }}
+            addTask={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}
             connect={(source, target) => {
               if (!draft || busy) return;
               const problem = linkError(draft.proposal, source, target);
@@ -252,7 +258,8 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
               <td>{row.stage}</td><td>{row.assigned_role}</td><td>{row.dependencies.length}</td>
             </tr>)}</tbody></table>
         </section>}
-        {task && <div className="task-detail-column">
+        {task && inspecting && <InspectorRegion label="规划任务检查器"
+          resize={inspectorSize.handle('调整任务检查器宽度')}>
           <TaskEditor key={task.task_id} task={task} tasks={item.proposal.tasks} readonly={!draft || busy} issues={[]}
             patch={fields => setEditing({ ...task, ...fields })}
             connect={source => {
@@ -270,7 +277,7 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
               if (!draft.proposal.tasks.some(row => row.task_id === task.task_id)) { setEditing(null); return; }
               if (draft.proposal.tasks.length < 2) { setError('请先添加替代任务，再删除最后一项任务。'); return; }
               if (window.confirm('删除任务及其依赖和输入引用？')) saveProposal(removeTask(draft.proposal, task.task_id), null);
-            }} close={() => select(null)}
+            }} close={() => setInspecting(false)}
             confirm={() => {
               if (!draft) return;
               const rows = draft.proposal.tasks;
@@ -280,7 +287,7 @@ export function WorkflowReview({ root, origin, openSpec, openActivity, versionSl
           {!!taskIssues.length && <Issues issues={taskIssues} />}
           {spec && <section className="panel form-panel"><h3>需求来源</h3>{task.source_requirement_ids.map(id =>
             <button key={id} onClick={() => openSpec(spec.session_id, spec.draft_id, id)}>{id} · {spec.content.requirements.find(row => row.id === id)?.text ?? id}</button>)}</section>}
-        </div>}
+        </InspectorRegion>}
       </div>
       {derivation && <BatchPanel result={derivation} tasks={item.proposal.tasks} select={locateTask} />}
       {draft && <section className="panel form-panel" aria-label="冻结确认">

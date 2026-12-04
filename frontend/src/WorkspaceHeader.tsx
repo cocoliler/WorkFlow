@@ -8,24 +8,10 @@ export type WorkspaceStage = keyof typeof workspaceLabels;
 export const projectPath = (id: string, stage: WorkspaceStage = 'overview') =>
   '/projects/' + encodeURIComponent(id) + (stage === 'overview' ? '' : '/' + stage);
 
-export function WorkspaceHeader({ project, stage, projects, navigate, open }: {
-  project: Project; stage: WorkspaceStage; projects: Project[];
-  navigate: (path: string) => void; open: (project: Project) => void;
-}) {
+export function WorkspaceHeader({ project, stage, overview }: { project: Project; stage: WorkspaceStage; overview: () => void }) {
   return <header className="workspace-header">
-    <button type="button" onClick={() => navigate('/')}>← 项目首页</button>
-    <select aria-label="切换项目" value={project.id} onChange={event => {
-      const next = projects.find(row => row.id === event.target.value);
-      if (next) open(next);
-    }}>
-      {[project, ...projects.filter(row => row.id !== project.id)].map(row =>
-        <option key={row.id} value={row.id}>{row.name}</option>)}
-    </select>
-    <nav aria-label="项目工作区">
-      {(Object.entries(workspaceLabels) as [WorkspaceStage, string][]).map(([key, label]) =>
-        <a key={key} href={projectPath(project.id, key)} aria-current={stage === key ? 'page' : undefined}
-          onClick={event => { if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-            event.preventDefault(); navigate(projectPath(project.id, key)); }}>{label}</a>)}
-    </nav>
+    <span className="workspace-header-project">{project.name}</span>
+    <span aria-hidden="true">/</span><strong>{workspaceLabels[stage]}</strong>
+    {stage !== 'overview' && <button type="button" onClick={overview}>项目概览</button>}
   </header>;
 }

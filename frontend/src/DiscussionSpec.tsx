@@ -19,9 +19,10 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck }: {
+export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, resize }: {
   gapStatus?: string;
   onGapCheck?: () => void;
+  resize?: ReactNode;
   session: Session | null;
   collapsed: boolean;
   inactive?: boolean;
@@ -197,7 +198,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
     }
   }
 
-  return <aside id="live-spec-panel" className="spec" data-focused={focused && !inactive ? true : undefined} aria-label="共识规格" hidden={collapsed} inert={inactive}>
+  return <aside id="live-spec-panel" className="spec" data-focused={focused && !inactive ? true : undefined} aria-label="共识规格" hidden={collapsed} inert={inactive}>{resize}
     <header className="review-toolbar">
       <h2 id="live-spec-title" tabIndex={-1}>{workingView ? '工作草稿' : '共识规格'}</h2>
       {workingView && selected && <button className="quiet-control" type="button" onClick={showConsensus}>查看共识规格</button>}

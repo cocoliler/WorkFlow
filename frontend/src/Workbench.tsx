@@ -7,7 +7,8 @@ import { DiscussionSpecInspector } from './InspectorPanel';
 import { WorkspaceContent } from './WorkspaceContent';
 
 import { useProject } from './ProjectContext';
-import { useTheme } from './ThemeProvider';
+import { paneCss, usePaneSize } from './PaneResize';
+import { useWorkspaceMemory, useWorkspaceState } from './workspaceMemory';
 import { ClarificationForm } from './ClarificationForm';
 import { AgentMessageText, DiscussionMessageText, IssueLinkContext, MessageOriginal, MessageReferenceContext } from './DiscussionMessageText';
 import { IssueReferenceDialog } from './IssueReferenceDialog';
@@ -156,12 +157,12 @@ function discussionRoundStarts(messages: Message[]) {
 
 type PlanningReference = { sid: string; draftId: string; requirementId?: string };
 
-export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearReference, active }: {
+export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearReference }: {
   openDemo: () => void;
   openPlanning: (draftId: string) => void;
   reference: PlanningReference | null;
   clearReference: () => void;
-  active: boolean;
+
 }) {
   const { projectId } = useProject();
   const sessionKey = storageKey + '.' + projectId;
@@ -174,7 +175,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   } | null>(null);
   const [creating, setCreating] = useState(false);
   const creatingDiscussion = useRef(false);
-  const { theme, changeTheme } = useTheme();
+  const memory = useWorkspaceMemory();
+  const contextSize = usePaneSize('workflow.width.discussion', 264, 205, 382, 'right');
+  const inspectorSize = usePaneSize('workflow.width.spec', 398, 290, 520, 'left');
+  const pendingScroll = useRef<number | undefined>(undefined);
   const [id, setId] = useState(() => readStorage(sessionKey) || (readStorage("design-room.project") === projectId ? readStorage(storageKey) : null));
   const [session, setSession] = useState<Session | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -186,12 +190,12 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [handoff, setHandoff] = useState<Handoff | null>(null);
   const [idea, setIdea] = useState(() => readDraft(ideaKey));
   const [text, setText] = useState(() => id ? readDraft('workflow.composer.' + projectId + '.' + id) : '');
-  const [reply, setReply] = useState<number | null>(null);
-  const [analysisRole, setAnalysisRole] = useState('');
-  const [optionText, setOptionText] = useState('');
-  const [directedContext, setDirectedContext] = useState(emptyContext);
-  const [interactionMode, setInteractionMode] = useState<UserInteractionType>('question');
-  const [changeScope, setChangeScope] = useState<ChangeScope>('global');
+  const [reply, setReply] = useWorkspaceState<number | null>('discussion.reply', () => null);
+  const [analysisRole, setAnalysisRole] = useWorkspaceState('discussion.analysisRole', () => '');
+  const [optionText, setOptionText] = useWorkspaceState('discussion.options', () => '');
+  const [directedContext, setDirectedContext] = useWorkspaceState('discussion.context', () => emptyContext);
+  const [interactionMode, setInteractionMode] = useWorkspaceState<UserInteractionType>('discussion.mode', () => 'question');
+  const [changeScope, setChangeScope] = useWorkspaceState<ChangeScope>('discussion.scope', () => 'global');
   const [gapStatus, setGapStatus] = useState('');
   const [engineeringCheck, setEngineeringCheck] = useState(0);
   const [impactRefresh, setImpactRefresh] = useState(0);
@@ -206,8 +210,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   });
   const [activityRevision, setActivityRevision] = useState(0);
   const [workingRef, setWorkingRef] = useState<{ id: string | null } | null>(null);
-  const [itemRef, setItemRef] = useState<SpecReference | null>(null);
-  const [showWorking, setShowWorking] = useState(false);
+  const [itemRef, setItemRef] = useWorkspaceState<SpecReference | null>('discussion.specReference', () => null);
+  const [showWorking, setShowWorking] = useWorkspaceState('discussion.showWorking', () => false);
   const [specCollapsed, setSpecCollapsed] = useState(() => readStorage(specVisibilityKey) !== 'open');
   const revealSpec = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
@@ -216,7 +220,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [discussionUnavailable, setDiscussionUnavailable] = useState(false);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [answerToEdit, setAnswerToEdit] = useState<number | null>(null);
-  const [revision, setRevision] = useState<{ draftId: string; version: number; inputVersion: number; reviewSeq?: number; text: string; reopen?: boolean; notes?: RevisionNote[] } | null>(null);
+  const [revision, setRevision] = useWorkspaceState<{ draftId: string; version: number; inputVersion: number; reviewSeq?: number; text: string; reopen?: boolean; notes?: RevisionNote[] } | null>('discussion.revision', () => null);
   const savedRevisions = useRef(new Map<string, NonNullable<typeof revision>>());
   const [action, setAction] = useState<Action | ''>('');
   const [payload, setPayload] = useState('');
@@ -378,9 +382,25 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     return () => { controller.abort(); stream?.close(); window.clearInterval(timer); };
   }, [id, projectId, sessionKey]);
 
+  const scrollKey = projectId + ':discussion.scroll.' + id;
+  useLayoutEffect(() => {
+    const value = memory.get(scrollKey);
+    pendingScroll.current = typeof value === 'number' ? value : undefined;
+    const list = thread.current;
+    return () => { if (id && list && pendingScroll.current === undefined) memory.set(scrollKey, list.scrollTop); };
+  }, [id, memory, scrollKey]);
   useLayoutEffect(() => {
     const list = thread.current;
     if (!list) return;
+    if (pendingScroll.current !== undefined) {
+      if (session?.id !== id || (!messages.length && session.last_seq > 0)) return;
+      list.scrollTop = pendingScroll.current;
+      pendingScroll.current = undefined;
+      shouldScroll.current = false;
+      firstDraftSeen.current = session.initial_draft?.draft_id ?? null;
+      updateThreadPosition(list);
+      return;
+    }
     const draft = session?.initial_draft;
     if (shouldScroll.current && !readingAnchor.current) {
       const readyDraft = draft?.revision === 1 && firstDraftSeen.current !== draft.draft_id;
@@ -393,7 +413,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     }
     firstDraftSeen.current = draft?.draft_id ?? null;
     updateThreadPosition(list);
-  }, [messages.length, session?.initial_draft?.draft_id, updateThreadPosition]);
+  }, [messages.length, id, session?.id, session?.initial_draft?.draft_id, updateThreadPosition]);
 
   useEffect(() => {
     const list = thread.current;
@@ -1164,15 +1184,12 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const projectTitle = id ? sessionTitle(projectIdea ?? (session ? '项目讨论' : '正在打开会话'), draftName) : '新建协作';
 
   return <IssueLinkContext.Provider value={setSelectedIssue}>
-    <WorkspaceContent specCollapsed={specCollapsed}>
+    <WorkspaceContent specCollapsed={specCollapsed} style={{
+      ...paneCss('--discussion-side-px', contextSize.width), ...paneCss('--discussion-inspector-px', inspectorSize.width),
+    }}>
       <ProjectSidebar activeId={id} session={session} statusLabels={statusLabels} roleLabels={roleLabels} busy={busy || creating}
         draftName={draftName}
-        settings={<ComposerMenu label="设置" className="sidebar-settings-button"
-          trigger={<><SidebarIcon kind="settings" /><span>设置</span></>}
-          commands={[
-            { id: 'dark', label: '深色主题', selected: theme === 'dark', run: () => changeTheme('dark') },
-            { id: 'light', label: '浅色主题', selected: theme === 'light', run: () => changeTheme('light') },
-          ]} />}
+        resize={contextSize.handle('调整讨论侧栏宽度')}
         activeDiscussion={session?.id === id && session ? {
           id: session.id, project_id: session.project_id, title: projectIdea || '项目讨论',
           status: session.status, round_no: session.round_no, updated_at: '',
@@ -1228,7 +1245,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           </details>}
         </div>}
       </ProjectSidebar>
-      <main className="discussion discussion-layout" inert={!active}>
+      <main className="discussion discussion-layout">
         <header className="pane-title">
           <h1 title={projectTitle}>{projectTitle}</h1>
           <div className="pane-actions">
@@ -1644,7 +1661,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           </details>}
         </footer>}
       </main>
-      <DiscussionSpecInspector key={id} inactive={!active} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
+      <DiscussionSpecInspector key={id} resize={inspectorSize.handle('调整规格检查器宽度')} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
         onGapCheck={() => setEngineeringCheck(value => value + 1)}
         confirm={canConfirm ? () => command('/confirm', {
           draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,

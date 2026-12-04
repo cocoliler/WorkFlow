@@ -1,6 +1,11 @@
 import type { ComponentProps } from 'react';
 
 const paths = {
+  home: 'm3 10 9-7 9 7v10h-6v-6H9v6H3z',
+  workflow: 'M3 9h6v6H3zm12-6h6v6h-6zm0 12h6v6h-6zM9 12h3V6h3m-3 6v6h3',
+  terminal: 'M3 5h18v14H3zM7 9l3 3-3 3m6 0h4',
+  pulse: 'M3 12h4l3-6 4 12 3-6h4',
+  package: 'M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4m-9 4v10m-5-12 9-4',
   brand: 'M4 4h16v16H4zM4 10h7V4m4 9h2v4h-4',
   'spec-panel': 'M3 5h18v14H3zM15 5v14',
   file: 'M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6',

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppShell } from './AppShell';
+import { WorkspaceMemoryProvider } from './workspaceMemory';
 import './style.css';
 
 const roles = {
@@ -247,4 +248,4 @@ function App() {
   return demo ? <Demo openWorkbench={() => setDemo(false)} /> : <AppShell openDemo={() => setDemo(true)} />;
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(<WorkspaceMemoryProvider><App /></WorkspaceMemoryProvider>);

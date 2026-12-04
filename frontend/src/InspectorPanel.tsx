@@ -33,3 +33,9 @@ export function ExecutionInspector(props: CloseProps) {
 export function DeliveryInspector(props: CloseProps) {
   return <InspectorPanel title="交付详情" {...props}><p>选择交付物后可查看详情。</p></InspectorPanel>;
 }
+
+export function InspectorRegion({ label, resize, children }: { label: string; resize?: ReactNode; children: ReactNode }) {
+  return <div className="task-detail-column inspector-region" role="region" aria-label={label}>
+    {resize}{children}
+  </div>;
+}

@@ -2,7 +2,7 @@
 
 FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个项目中。它以 muti-agent-discussion 的工作台为基础，复用 SE-lib 的 PM Agent 和确定性编排。当前版本完成了从需求讨论到计划冻结与执行准备的流程。
 
-![WorkFlow 项目首页](docs/integration/r2-screenshots/05-home-dark.png)
+![WorkFlow 项目首页](docs/integration/r3-screenshots/02-home.png)
 
 ## 当前能力
 
@@ -77,6 +77,7 @@ S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，
 
 ## 开发文档
 
+- [S3-R3 左侧导航与专业工作区](docs/integration/S3_UI_ARCHITECTURE_REFINEMENT.md)
 - [S3-R2 项目工作区与截图](docs/integration/PROJECT_WORKSPACE_REDESIGN.md)
 - [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [路线图](docs/integration/ROADMAP.md)
 - [讨论编排](discussion_orchestration/README.md) · [初稿恢复](backend/initial_drafts/README.md) · [讨论 API](backend/discussions/README.md) · [前端开发](frontend/README.md)

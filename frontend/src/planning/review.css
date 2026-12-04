@@ -1,5 +1,22 @@
 @scope (.planning-workspace-root) {
   .project-page { inline-size: 100%; }
+  .planning-context-nav { display: flex !important; flex-wrap: wrap; gap: 4px; }
+  .planning-context-nav button { min-height: 28px; padding: 3px 5px; font-size: 13px; }
+  .planning-context-nav button[aria-current] { background: var(--selection); color: var(--accent-ink); }
+  .workflow-review .task-table > label { white-space: nowrap; }
+  .workflow-review .task-table > label input { flex: 1; min-width: 0; }
+  .project-columns[data-collapsed='false'] .context-sidebar .pane-resize { z-index: 4; }
+  @media (min-width: 1024px) {
+    .project-columns[data-collapsed='false'] { grid-template-columns: var(--planning-side-px, 298px) minmax(0, 1fr); }
+    .context-sidebar .pane-resize { inset-inline-end: 0; }
+  }
+  @media (max-width: 1023px) { .context-sidebar .pane-resize { display: none; } }
+  @container workspace (min-width: 850px) {
+    .plan-grid.inspecting:not(.with-navigator) { grid-template-columns: minmax(0, 1fr) minmax(245px, min(var(--task-inspector-px, 354px), 48%)); }
+  }
+  @container workspace (min-width: 1180px) {
+    .plan-grid.with-navigator.inspecting { grid-template-columns: minmax(150px, 190px) minmax(0, 1fr) minmax(245px, min(var(--task-inspector-px, 354px), 38%)); }
+  }
   .signed-spec-fields { min-width: 0; margin: 0; border: none; padding: 0; }
   .signed-spec-fields :is(input, textarea, select):disabled { opacity: 1; color: var(--text); }
   .signed-spec-fields button:disabled { display: none; }

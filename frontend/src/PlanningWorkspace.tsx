@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './apiClient';
 import { useProject } from './ProjectContext';
 import { useTheme } from './ThemeProvider';
+import { ContextSidebar } from './ContextSidebar';
+import { paneCss, usePaneSize } from './PaneResize';
+import { useWorkspaceState } from './workspaceMemory';
 import { SpecEditor } from './planning/forms';
 import './planning/se-workspace.css';
 import './planning/review.css';
@@ -34,61 +37,64 @@ const labels: Record<string, string> = {
 const modeLabels = { REAL: '真实模型', TEST: '固定样例' };
 const active = (run: Run) => run.status === 'QUEUED' || run.status === 'RUNNING';
 
-export function PlanningWorkspace({ openSpec, preferredDraft, active }: { openSpec: OpenSpec; preferredDraft: string | null; active: boolean }) {
+export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraft }: {
+  openSpec: OpenSpec; preferredDraft: string | null; clearPreferredDraft: () => void;
+}) {
   const { projectId } = useProject();
   const { theme } = useTheme();
-  const [tab, setTab] = useState<'spec' | 'plan'>('plan');
-  const [origin, setOrigin] = useState<Origin | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [tab, setTab] = useWorkspaceState<'spec' | 'tasks' | 'canvas'>('planning.tab', () => 'canvas');
+  const [origin, setOrigin] = useWorkspaceState<Origin | null>('planning.origin', () => null);
+  const [collapsed, setCollapsed] = useWorkspaceState('planning.collapsed', () => false);
   const [versionSlot, attachVersions] = useState<HTMLDivElement | null>(null);
   const [spec, setSpec] = useState<Spec | undefined>();
-  const [useLatest, setUseLatest] = useState(false);
-  useEffect(() => { if (preferredDraft) { setTab('spec'); setUseLatest(false); } }, [preferredDraft]);
-  return <div className="planning-workspace-root application" data-theme={theme}>
+  const [wantedSpec, setWantedSpec] = useWorkspaceState<string | null>('planning.preferredSpec', () => null);
+  const size = usePaneSize('workflow.width.planning', 298, 238, 386, 'right');
+  useEffect(() => {
+    if (preferredDraft) { setTab('spec'); setWantedSpec(preferredDraft); clearPreferredDraft(); }
+  }, [preferredDraft, clearPreferredDraft, setTab, setWantedSpec]);
+  return <div className="planning-workspace-root application" data-theme={theme}
+    style={paneCss('--planning-side-px', size.width)}>
     <div className={'page project-page' + (tab === 'spec' ? ' spec-page' : '')}>
       <div className="project-columns" data-collapsed={collapsed}>
-        <aside className="workspace-sidebar" aria-label="规划工作台">
-          <div className="sidebar-heading">{!collapsed && <h2>项目工作台</h2>}
-            <button className="sidebar-toggle" aria-label={collapsed ? '展开左栏' : '收起左栏'}
-              aria-expanded={!collapsed} aria-controls="planning-sidebar-body" onClick={() => setCollapsed(!collapsed)}>{collapsed ? '›' : '‹'}</button></div>
-          <div id="planning-sidebar-body" className="sidebar-body" hidden={collapsed}>
-            <div ref={attachVersions} />
-            <ProjectPlanning projectId={projectId} preferredDraft={useLatest ? null : preferredDraft} showSpec={setSpec} visible={active}
-              onReview={runId => {
-                if (document.querySelector('[data-unsaved-plan="true"]') && !window.confirm('打开候选并放弃未保存的修改？')) return;
-                setOrigin({ run_id: runId }); setTab('plan');
-              }} />
-          </div>
-        </aside>
-        <div className="project-content">
-          <nav className="tabs" aria-label="规划工作区">
-            <button aria-current={tab === 'spec' ? 'page' : undefined} onClick={() => setTab('spec')}>设计规格</button>
-            <button aria-current={tab === 'plan' ? 'page' : undefined} onClick={() => setTab('plan')}>任务规划</button>
+        <ContextSidebar label="规划工作台" collapsed={collapsed} toggle={() => setCollapsed(!collapsed)}
+          resize={size.handle('调整规划侧栏宽度')}>
+          <nav className="planning-context-nav" aria-label="规划工作区">
+            {([['spec', '设计规格'], ['tasks', '任务规划'], ['canvas', '工作流']] as const).map(([id, label]) =>
+              <button key={id} type="button" aria-current={tab === id ? 'page' : undefined} onClick={() => setTab(id)}>{label}</button>)}
           </nav>
+          <div ref={attachVersions} />
+          <ProjectPlanning projectId={projectId} preferredDraft={wantedSpec} showSpec={setSpec} onSelectSpec={() => setWantedSpec(null)} onReview={runId => {
+            if (document.querySelector('[data-unsaved-plan="true"]') && !window.confirm('打开候选并放弃未保存的修改？')) return;
+            setOrigin({ run_id: runId }); setTab('canvas');
+          }} />
+        </ContextSidebar>
+        <div className="project-content">
           {tab === 'spec' && <>
             <header className="spec-heading"><div><h1>设计规格</h1>
               <p className="spec-status">{spec ? '签收规格 v' + spec.revision : '尚无已签收设计规格'}</p>
             </div>{spec && <div className="actions spec-actions"><button className="spec-quiet"
               onClick={() => openSpec(spec.session_id, spec.draft_id)}>打开讨论来源</button>
-              <button className="primary" onClick={() => setTab('plan')}>进入任务规划</button></div>}</header>
+              <button className="primary" onClick={() => setTab('tasks')}>进入任务规划</button></div>}</header>
             {spec ? <fieldset disabled className="signed-spec-fields"><SpecEditor spec={spec.content} issues={[]} setSpec={() => {}} /></fieldset>
               : <section className="empty"><p>请先在需求讨论工作区评审并签收规格。</p></section>}
           </>}
-          <div hidden={tab !== 'plan'}>
-            <WorkflowReview root={'/projects/' + projectId} origin={origin} openSpec={openSpec} versionSlot={versionSlot} active={active}
-              openActivity={() => { setUseLatest(true); setCollapsed(false); setTab('spec'); }} />
+          <div hidden={tab === 'spec'}>
+            <WorkflowReview root={'/projects/' + projectId} origin={origin} onOpenOrigin={() => setOrigin(null)}
+              openSpec={openSpec} versionSlot={versionSlot} canvas={tab === 'canvas'}
+              openActivity={() => { setWantedSpec('latest'); setCollapsed(false); setTab('spec'); }} />
           </div>
         </div>
       </div>
     </div>
   </div>;
 }
-function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, visible }: {
-  projectId: string; preferredDraft: string | null; onReview: (runId: string) => void; showSpec: (spec: Spec | undefined) => void; visible: boolean;
+
+function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSelectSpec }: {
+  projectId: string; preferredDraft: string | null; onReview: (runId: string) => void; showSpec: (spec: Spec | undefined) => void; onSelectSpec: () => void;
 }) {
   const root = `/projects/${encodeURIComponent(projectId)}`;
   const [specs, setSpecs] = useState<Spec[]>([]);
-  const [specId, selectSpec] = useState('');
+  const [specId, selectSpec] = useWorkspaceState('planning.specId', () => '');
   const [options, setOptions] = useState<Options | null>(null);
   const [handoff, setHandoff] = useState<{ id: string; ready: boolean; message?: string }>();
   useEffect(() => {
@@ -98,13 +104,13 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, visibl
       .then(() => { if (!controller.signal.aborted) setHandoff({ id: specId, ready: true }); })
       .catch(cause => { if (!controller.signal.aborted) setHandoff({ id: specId, ready: false, message: cause.message }); });
     return () => controller.abort();
-  }, [root, specId, visible, preferredDraft]);
+  }, [root, specId, preferredDraft]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [plans, setPlans] = useState<Record<Mode, Plan[]>>({ REAL: [], TEST: [] });
-  const [mode, setMode] = useState<Mode>('REAL');
-  const [fixture, setFixture] = useState('');
-  const [selected, selectRun] = useState('');
-  const [constraints, setConstraints] = useState('');
+  const [mode, setMode] = useWorkspaceState<Mode>('planning.mode', () => 'REAL');
+  const [fixture, setFixture] = useWorkspaceState('planning.fixture', () => '');
+  const [selected, selectRun] = useWorkspaceState('planning.run', () => '');
+  const [constraints, setConstraints] = useWorkspaceState('planning.constraints', () => '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -131,16 +137,17 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, visibl
     if (signal?.aborted) return;
     setOptions(settings);
     setSpecs(revisions);
-    selectSpec(current => revisions.find(item => item.draft_id === preferredDraft)?.id || (revisions.some(row => row.id === current) ? current : '') || revisions.at(-1)?.id || '');
+    selectSpec(current => preferredDraft === 'latest' ? revisions.at(-1)?.id ?? '' :
+      revisions.find(item => item.draft_id === preferredDraft)?.id ||
+      (revisions.some(row => row.id === current) ? current : '') || revisions.at(-1)?.id || '');
     setPlans({ REAL: real, TEST: test });
   }, [root, refresh, preferredDraft]);
 
   useEffect(() => {
     const controller = new AbortController();
-    if (!visible) return;
     void load(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
     return () => controller.abort();
-  }, [load, visible]);
+  }, [load]);
 
   const hasActive = runs.some(active);
   useEffect(() => {
@@ -185,7 +192,7 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, visibl
       void command<Run>('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : {}) },
         run => openRun(run.id));
     }}>
-      <label>签收规格<select value={specId} onChange={event => selectSpec(event.target.value)}>
+      <label>签收规格<select value={specId} onChange={event => { selectSpec(event.target.value); onSelectSpec(); }}>
         {specs.map(spec => <option key={spec.id} value={spec.id}>v{spec.revision} · {spec.content.product_name}</option>)}
       </select></label>
       <label>规划模式<select value={mode} onChange={event => setMode(event.target.value as Mode)}>

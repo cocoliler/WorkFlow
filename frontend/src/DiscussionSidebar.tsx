@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import type { LocalDiscussion, Session } from './discussions';
 import { LocalDiscussionHistory } from './LocalDiscussionHistory';
 import { SidebarIcon } from './SidebarIcon';
+import { ContextProjectPicker } from './ContextSidebar';
 import { agentTeam, teamStatuses } from './sidebarModel';
 
 const collapseKey = 'design-room.sidebar-collapsed';
@@ -25,7 +26,7 @@ function visibleControl(control: HTMLElement) {
 }
 
 export function DiscussionSidebar({ projectId, activeId, activeDiscussion, draftName, session, roleLabels, statusLabels, busy,
-  onOpen, onNew, onDelete, onAgent, settings, children }: {
+  onOpen, onNew, onDelete, onAgent, resize, children }: {
   projectId: string;
   activeId: string | null;
   activeDiscussion?: LocalDiscussion;
@@ -38,7 +39,7 @@ export function DiscussionSidebar({ projectId, activeId, activeDiscussion, draft
   onNew: () => void;
   onDelete: (discussion: LocalDiscussion) => Promise<void>;
   onAgent: (role: string) => void;
-  settings: ReactNode;
+  resize?: ReactNode;
   children?: ReactNode;
 }) {
   const id = useId();
@@ -104,7 +105,7 @@ export function DiscussionSidebar({ projectId, activeId, activeDiscussion, draft
     {mobileOpen && <button className="sidebar-backdrop" type="button" aria-label="关闭会话侧栏" tabIndex={-1} onClick={() => dismissMobile()} />}
     <aside id={id} className="discussion-sidebar" aria-label="会话与协作团队">
       <header className="sidebar-header">
-        <div className="sidebar-brand"><SidebarIcon kind="brand" /><span>FlowStudio</span></div>
+        <div className="sidebar-brand"><ContextProjectPicker /></div>
         <div className="sidebar-header-actions">
           <button type="button" className="quiet-control sidebar-icon-button sidebar-desktop-toggle"
             title={collapsed ? '展开左侧栏' : '折叠左侧栏'} aria-label={collapsed ? '展开左侧栏' : '折叠左侧栏'}
@@ -170,7 +171,7 @@ export function DiscussionSidebar({ projectId, activeId, activeDiscussion, draft
           <summary><SidebarIcon kind="tools" />讨论工具</summary>{children}
         </details>}
       </div>
-      <footer className="sidebar-footer">{settings}</footer>
     </aside>
+    {!collapsed && resize}
   </div>;
 }

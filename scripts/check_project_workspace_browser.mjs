@@ -108,6 +108,17 @@ try {
   await setSize(1440, 900);
   await command('Page.navigate', { url: after });
   await check("!!document.querySelector('.workflow-home') && location.pathname==='/'", 'global project home');
+  await check("document.querySelectorAll('.global-navigation a').length===7 && !document.querySelector('.workspace-header nav')",
+    'navigation is consolidated into the fixed rail');
+  await click('.global-navigation button[aria-label="展开功能栏"]');
+  await check("document.querySelector('.global-navigation').getBoundingClientRect().width>130", 'expand navigation labels');
+  await click('.global-navigation button[aria-label="收起功能栏"]');
+  await check("document.querySelector('.global-navigation').getBoundingClientRect().width===60", 'compact rail is 60px');
+  await evaluate("document.querySelector('.global-navigation a[aria-label=项目首页]').focus()");
+  await command('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown' });
+  await check("document.activeElement?.getAttribute('aria-label')==='需求讨论'", 'rail keyboard navigation');
+  await click('.global-navigation a[aria-label="需求讨论"]');
+  await check("document.querySelector('.workflow-home [role=status]')?.textContent.includes('选择或创建项目')", 'project required for business workspace');
   await capture('05-workflow-home-dark');
   await textButton('新建项目', '.workflow-home header');
   await type('.home-form input', '端到端回归项目');
@@ -119,18 +130,29 @@ try {
   await click('button[aria-label="工作草稿"]');
   await check("!document.querySelector('#live-spec-panel').hidden", 'spec panel opens');
   await capture('06-workflow-discussion-dark');
+  for (const [width,height] of [[1280,800],[1920,1080]]) {
+    await setSize(width,height);
+    await check("document.documentElement.scrollWidth<=innerWidth && document.querySelector('#discussion-thread').clientWidth>390 && document.querySelector('#live-spec-panel').clientWidth>=290".replace(/\s+/g, ' '), 'discussion stays readable at '+width);
+    await capture('10-discussion-'+width+'-dark');
+  }
+  await setSize(1440,900);
   await textButton('开始完善', '#working-draft-card');
-  await evaluate("[...document.querySelectorAll('.workspace-header nav a')].find(a=>a.textContent==='运行观测').click()");
-  await check("!!document.querySelector('.observation-workspace-root') && !!document.querySelector('.discussion-workspace-root[hidden]')", 'observation has a separate workspace');
+  await click('.global-navigation a[aria-label="运行观测"]');
+  await check("!!document.querySelector('.observation-workspace-root') && !document.querySelector('.discussion-workspace-root')", 'observation has a separate workspace');
   const getCurrentDiscussion = "localStorage.getItem('design-room.discussion.'+location.pathname.split('/')[2])";
   await check("(async()=>{const sid="+getCurrentDiscussion+";return (await (await fetch('/api/v1/discussions/'+sid)).json()).status==='awaiting_confirmation'})()", 'discussion completes while hidden');
   await command('Page.getNavigationHistory').then(({entries,currentIndex}) => command('Page.navigateToHistoryEntry', { entryId: entries[currentIndex-1].id }));
   await check("location.pathname.endsWith('/discussion') && !!document.querySelector('.workbench-artifact')", 'browser back restores discussion');
   await type('.composer-text','未发送的项目备注');
-  await evaluate("[...document.querySelectorAll('.workspace-header nav a')].find(a=>a.textContent==='任务规划').click()");
-  await check("!!document.querySelector('.planning-workspace-root') && !document.querySelector('.sidebar-slot').getClientRects().length", 'planning hides discussion sidebar');
-  await evaluate("[...document.querySelectorAll('.workspace-header nav a')].find(a=>a.textContent==='需求讨论').click()");
-  await check("document.querySelector('.composer-text').value==='未发送的项目备注'", 'composer draft stays intact');
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+  await evaluate("document.querySelector('#discussion-thread').scrollTop=110");
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+  const discussionOffset = await check("document.querySelector('#discussion-thread').scrollTop", 'discussion scroll position established');
+  await click('.global-navigation a[aria-label="任务规划"]');
+  await check("!!document.querySelector('.planning-workspace-root') && !document.querySelector('.sidebar-slot')", 'planning hides discussion sidebar');
+  await click('.global-navigation a[aria-label="需求讨论"]');
+  await check("document.querySelector('.composer-text')?.value==='未发送的项目备注' && Math.abs(document.querySelector('#discussion-thread').scrollTop-"+discussionOffset+")<=1",
+    'unmounted discussion restores composer draft and scroll');
   await textButton('查看规格', '.workbench-artifact');
   await check("[...document.querySelectorAll('#live-spec-panel button')].some(b=>/^(?:直接)?签收 v/.test(b.textContent.trim())&&!b.disabled)", 'signoff is available');
   await evaluate("[...document.querySelectorAll('#live-spec-panel button')].find(b=>/^(?:直接)?签收 v/.test(b.textContent.trim())).click()");
@@ -138,7 +160,7 @@ try {
   await textButton('进入规划', '.workbench-artifact');
   await check("location.pathname.endsWith('/planning') || !!document.querySelector('.workbench-error')", 'signed artifact attempts an engineering handoff');
 
-  await textButton('← 项目首页', '.workspace-header');
+  await click('.global-navigation a[aria-label="项目首页"]');
   await textButton('全部项目', '.home-tools');
   await check("[...document.querySelectorAll('.project-title')].some(b=>b.textContent.includes('会议室预约工具'))", 'equivalent fixture project visible');
   const planned = await evaluate("(async()=> (await (await fetch('/api/v1/projects')).json()).find(p=>p.name==='会议室预约工具').id)()");
@@ -151,21 +173,45 @@ try {
   await check("document.querySelector('.project-content').getBoundingClientRect().width > 850 && document.querySelector('.graph').getBoundingClientRect().width > 600 && getComputedStyle(document.querySelector('.planning-workspace-root')).getPropertyValue('--bg').trim()==='#f3f6fb'",
     'planning occupies its own full-width light workspace');
   await capture('07-workflow-planning-light');
-  await textButton('任务列表', '.plan-bar');
+  for (const [width,height] of [[1280,800],[1920,1080]]) {
+    await setSize(width,height);
+    await check("document.documentElement.scrollWidth<=innerWidth && document.querySelector('.graph').getBoundingClientRect().width>490",
+      'canvas layout has usable width at '+width);
+    await capture('09-planning-'+width+'-light');
+  }
+  await setSize(1440,900);
+  await textButton('任务规划', '.planning-context-nav');
   await click('.task-table tbody button');
   await check("!!document.querySelector('.task-detail-column .inspector')", 'ported task editor opens');
   await capture('08-workflow-editor-light');
   await type('.task-detail-column .inspector fieldset input', '回归修订 · 定义预约规则');
+  await click('button[aria-label="关闭任务详情"]');
+  await check("!document.querySelector('.task-detail-column')", 'task inspector closes');
+  await click('.global-navigation a[aria-label="软件交付"]');
+  await check("!!document.querySelector('.delivery-workspace-root') && !document.querySelector('.planning-workspace-root')",
+    'planning unmounts outside its route');
+  await click('.global-navigation a[aria-label="任务规划"]');
+  await textButton('展开任务详情', '.plan-bar');
+  await check("document.querySelector('.task-detail-column .inspector fieldset input')?.value==='回归修订 · 定义预约规则'",
+    'closed inspector restores unsaved task after stage navigation');
+  await evaluate("document.querySelector('[aria-label=调整任务检查器宽度]').focus()");
+  const inspectorWidth = await evaluate("document.querySelector('.inspector-region').getBoundingClientRect().width");
+  await command('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft' });
+  await check("document.querySelector('.inspector-region').getBoundingClientRect().width>"+inspectorWidth, 'keyboard adjusts inspector width');
   await textButton('确认任务', '.task-detail-column');
   await check("document.querySelector('.task-table tbody').textContent.includes('回归修订')", 'server task edit persisted');
-  await textButton('工作流', '.plan-bar');
+  await textButton('工作流', '.planning-context-nav');
   await check("!!document.querySelector('.react-flow__node.selected')", 'list selection preserved in canvas');
   await click('button[aria-label="自动布局"]');
   await click('button[aria-label="添加注释"]');
   await evaluate("(()=>{ const e=document.querySelector('.react-flow__pane'),r=e.getBoundingClientRect(); e.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.x+r.width*0.6,clientY:r.y+r.height*0.25})); })()");
   await check("!!document.querySelector('.note-input')", 'annotation created');
   await type('.note-input','会议室验收条件');
-  await textButton('保存布局', '#planning-sidebar-body');
+  await click('.global-navigation a[aria-label="运行观测"]');
+  await check("!document.querySelector('.planning-workspace-root')", 'planning viewport was removed');
+  await click('.global-navigation a[aria-label="任务规划"]');
+  await check("document.querySelector('.note-input')?.value==='会议室验收条件'", 'unsaved layout restored');
+  await textButton('保存布局', '.planning-workspace-root .sidebar-body');
   await check("document.querySelector('.workflow-review').textContent.includes('已保存画布布局')", 'layout persisted');
   await click('button[aria-label="导出 PNG"]');
   await check("document.querySelector('.workflow-review').textContent.includes('已导出画布 PNG')", 'PNG export works');
@@ -174,7 +220,7 @@ try {
   await check("document.querySelector('.workflow-review').textContent.includes('执行准备仅供预览')", 'fixed fixture is preview only');
   await command('Page.reload');
   await check("document.querySelector('select[aria-label=选择规划版本]')?.selectedOptions[0]?.textContent.includes('冻结 v1') && document.querySelector('.note-input')?.value==='会议室验收条件'", 'deep link refresh restores frozen plan and layout');
-  await textButton('← 项目首页', '.workspace-header');
+  await click('.global-navigation a[aria-label="项目首页"]');
   await textButton('全部项目', '.home-tools');
   await check("document.querySelectorAll('.project-list li').length===3", 'two separate projects');
   await type('.home-tools input', '端到端');
@@ -199,6 +245,26 @@ try {
   await check(`location.pathname==='/projects/${engineering}/planning' &&
     document.querySelector('.backend-panel[aria-label="项目规划服务"]')?.textContent.includes('规格已完成正式交接')`,
     'clicking the signed artifact submits engineering handoff and opens the same project');
+  await click('.global-navigation a[aria-label="全局设置"]');
+  await textButton('外观', '.settings-workspace nav');
+  await evaluate("(()=>{const input=document.querySelector('.settings-content select');input.value='dark';input.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  await check("document.querySelector('.workflow-app').dataset.workbenchTheme==='dark'", 'global appearance updates');
+  await capture('11-global-settings-dark');
+  await command('Page.navigate', { url: after + '/projects/' + planned + '/planning' });
+  await check("document.querySelector('.planning-workspace-root')?.dataset.theme==='dark' && getComputedStyle(document.querySelector('.planning-workspace-root')).getPropertyValue('--bg').trim()!=='#f3f6fb'",
+    'planning inherits the dark application theme');
+  await check("!!document.querySelector('.graph')", 'dark graph displayed');
+  await capture('12-planning-dark');
+  const listRuns = "(async()=> (await (await fetch('/api/v1/projects/'+location.pathname.split('/')[2]+'/planning-runs')).json()))()";
+  const countBefore = (await evaluate(listRuns)).length;
+  await evaluate("(()=>{const field=document.querySelector('.backend-panel form label:nth-of-type(2) select');field.value='TEST';field.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  await check("document.querySelectorAll('.backend-panel form select').length===3", 'fixture selector opens');
+  await evaluate("(()=>{const field=document.querySelector('.backend-panel form label:nth-of-type(3) select');field.value='diamond';field.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  await textButton('发起规划', '.planning-workspace-root .backend-panel');
+  await click('.global-navigation a[aria-label="运行观测"]');
+  await click('.global-navigation a[aria-label="任务规划"]');
+  await check(listRuns+".then(rows=>rows.length==="+(countBefore+1)+" && !['QUEUED','RUNNING','CANCELED'].includes(rows[0].status))",
+    'one fixture request continues after unmount without duplicate submission');
   console.log('PASS: home, scoped discussions, deep links, signed handoff, task editor, graph, layout, exports, freeze, archive and restore');
 } finally {
   socket?.close();
