@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { groupAgentSessions, sessionTokens } from '../src/execution/agentSessions.ts';
 import { cancelState, modelUsage, readRunEvent, terminalRunEvent } from '../src/execution/runEvents.ts';
 
 import { parseRequiredNames } from '../src/execution/runOptions.ts';
@@ -55,4 +56,53 @@ test('verification names honor Python and JSON contracts before sending a reques
   assert.equal(parseRequiredNames('item-id', 'python'), null);
   assert.equal(parseRequiredNames('name， name', 'json'), null);
   assert.equal(parseRequiredNames(Array.from({ length: 17 }, (_, i) => 'item' + i).join(','), 'json'), null);
+});
+
+test('a simple run shows its real main session without creating a placeholder child', () => {
+  const primary = { id: 'main-a', node_id: 'task-a', parent_agent_id: null };
+  assert.deepEqual(groupAgentSessions([primary]), [{ parent: primary, children: [] }]);
+  assert.deepEqual(groupAgentSessions([]), []);
+});
+
+test('subagent grouping uses both the parent identity and the workflow node', () => {
+  const mainA = { id: 'main-a', node_id: 'task-a', parent_agent_id: null };
+  const mainB = { id: 'main-b', node_id: 'task-b', parent_agent_id: null };
+  const implementation = { id: 'implementation-a', node_id: 'task-a', parent_agent_id: 'main-a' };
+  const review = { id: 'review-a', node_id: 'task-a', parent_agent_id: 'main-a' };
+  const other = { id: 'child-b', node_id: 'task-b', parent_agent_id: 'main-b' };
+  const unrelated = { id: 'different-node', node_id: 'task-b', parent_agent_id: 'main-a' };
+  assert.deepEqual(groupAgentSessions([review, mainB, other, mainA, implementation, unrelated]), [
+    { parent: mainB, children: [other] },
+    { parent: mainA, children: [review, implementation] },
+    { parent: null, children: [unrelated] },
+  ]);
+});
+
+test('session accounting preserves a real zero and distinguishes missing or malformed values', () => {
+  assert.deepEqual(sessionTokens({ budget: { total_tokens: 4500 }, usage: { total_tokens: 0 } }),
+    { budget: 4500, used: 0, unknownCalls: null });
+  assert.deepEqual(sessionTokens({ budget: { total_tokens: 4500 }, usage: { total_tokens: 1722 } }),
+    { budget: 4500, used: 1722, unknownCalls: null });
+  assert.deepEqual(sessionTokens({ budget: null, usage: { total_tokens: '1722' } }),
+    { budget: null, used: null, unknownCalls: null });
+  assert.deepEqual(sessionTokens({ budget: { total_tokens: -1 } }), { budget: null, used: null, unknownCalls: null });
+});
+
+test('session accounting keeps confirmed usage separate from unknown model calls', () => {
+  const budget = { total_tokens: 4500 };
+  assert.deepEqual(sessionTokens({ budget, usage: { total_tokens: 0, unknown_model_calls: 1 } }),
+    { budget: 4500, used: 0, unknownCalls: 1 });
+  assert.deepEqual(sessionTokens({ budget, usage: { total_tokens: 1722, unknown_model_calls: 2 } }),
+    { budget: 4500, used: 1722, unknownCalls: 2 });
+  assert.deepEqual(sessionTokens({ budget, usage: { total_tokens: 0, unknown_model_calls: 0 } }),
+    { budget: 4500, used: 0, unknownCalls: 0 });
+  assert.deepEqual(sessionTokens({ usage: { unknown_model_calls: '1' } }),
+    { budget: null, used: null, unknownCalls: null });
+});
+
+test('subagent frames retain their parent identity and do not end the run', () => {
+  const child = { ...event, type: 'agent.completed', agent_id: 'child-a', parent_agent_id: 'main-a' };
+  assert.deepEqual(decode(child), { event: child });
+  assert.equal(terminalRunEvent(child.type), false);
+  assert.equal(terminalRunEvent('agent.canceled'), false);
 });

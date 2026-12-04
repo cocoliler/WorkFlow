@@ -217,3 +217,34 @@ def test_cancellation_after_tool_intent_leaves_no_file(tmp_path):
                                                 "output_ports": [{"id": "script", "required": True}]},
         )
     assert not list(workspace.iterdir())
+
+def test_child_context_compacts_before_refusing_an_admissible_turn(tmp_path):
+    events = []
+    provider = Provider(reply(call("list_workspace"), text="x" * 1500, total_tokens=1250), reply(write(GOOD), call("submit")))
+    [artifact] = execute_real_node(
+        setup(tmp_path), source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
+        emit=lambda *event: events.append(event), provider=provider, budget={**BUDGET, "total_tokens": 5000},
+        check=CHECK, cancelled=lambda: False, skill_profile="implementation",
+        node={"node_id": "T1", "objective": "Implement title", "requirement_refs": ["R-1"],
+              "acceptance_criteria": ["Declare title"], "output_ports": [{"id": "script"}]},
+    )
+    assert artifact["sha256"] == sha256(GOOD.encode()).hexdigest()
+    assert [name for name, _, _ in events].count("agent.context.compacted") == 1
+    request = provider.requests[-1][0]
+    assert request[1] == provider.requests[0][0][1]
+    assert "workspace_now" in request[-1]["content"]
+    assert "x" * 200 not in request[-1]["content"]
+
+
+def test_child_can_write_and_explicitly_submit_in_one_call(tmp_path):
+    workspace = setup(tmp_path)
+    provider = Provider(reply(call("write_and_submit", deliverable_id="script", expected_sha256=None, content=GOOD)))
+    [artifact] = execute_real_node(
+        workspace, source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[], emit=lambda *_: None,
+        provider=provider, budget={**BUDGET, "model_calls": 1}, check=CHECK, cancelled=lambda: False,
+        skill_profile="implementation",
+        node={"node_id": "T1", "objective": "Implement title", "requirement_refs": ["R-1"],
+              "acceptance_criteria": ["Declare title"], "output_ports": [{"id": "script"}]},
+    )
+    assert (workspace / artifact["path"]).read_bytes() == GOOD.encode()
+    assert len(provider.requests) == 1

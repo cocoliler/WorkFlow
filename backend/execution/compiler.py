@@ -24,15 +24,23 @@ RESOURCE = {
 
 
 DEEPSEEK_PROFILE = "engineering.native.deepseek/v1"
+DELEGATION_PROFILE = "engineering.native.deepseek.delegation/v1"
 DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 16000,
                    "output_tokens": 512, "duration_seconds": 90, "max_repairs": 2}
 
 
-def deepseek_resource(model):
+DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 10, "tool_calls": 28,
+                     "total_tokens": 24000, "duration_seconds": 120}
+
+
+def deepseek_resource(model, allow_delegation=False):
     return {
-        **RESOURCE, "binding_id": "native-deepseek", "profile_revision": DEEPSEEK_PROFILE,
-        "model_ref": model, "tool_registry_version": "scoped-artifact/v1",
-        "verification_profile_ref": "static-source/v1", "budget": DEEPSEEK_BUDGET,
+        **RESOURCE, "binding_id": "native-deepseek",
+        "profile_revision": DELEGATION_PROFILE if allow_delegation else DEEPSEEK_PROFILE,
+        "model_ref": model,
+        "tool_registry_version": "scoped-delegation/v1" if allow_delegation else "scoped-artifact/v1",
+        "verification_profile_ref": "static-source/v1",
+        "budget": DELEGATION_BUDGET if allow_delegation else DEEPSEEK_BUDGET,
     }
 
 
@@ -97,7 +105,7 @@ def compile_ir(package, resource=RESOURCE):
             "acceptance_criteria": task["acceptance_criteria"], "input_ports": [],
             "output_ports": [
                 {"id": output, "type": "artifact_ref", "required": True,
-                 **({"description": deliverables[output]} if resource["profile_revision"] == DEEPSEEK_PROFILE else {})}
+                 **({"description": deliverables[output]} if resource["profile_revision"] in {DEEPSEEK_PROFILE, DELEGATION_PROFILE} else {})}
                 for output in outputs
             ],
             "resource_binding_id": resource["binding_id"],

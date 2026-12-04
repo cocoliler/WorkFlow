@@ -34,11 +34,14 @@ class BindRequest(Contract):
     executor: str = Field(default=EXECUTOR, min_length=1, max_length=64)
     mode: Literal["FIXTURE", "DEEPSEEK"] = "FIXTURE"
     check: StaticCheck | None = None
+    allow_delegation: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def validate_mode(self):
         if (self.mode == "DEEPSEEK") != (self.check is not None):
             raise ValueError("DeepSeek 运行必须明确选择静态校验")
+        if self.mode == "FIXTURE" and self.allow_delegation:
+            raise ValueError("本地替身模式不支持委派")
         return self
 
 
@@ -57,7 +60,8 @@ def create_router(execution):
     def bind(project_id: UUID, body: BindRequest, request: Request):
         return execution.bind(scope(request, project_id), str(body.plan_revision_id), body.executor,
                               request.state.request_id, mode=body.mode,
-                              check=body.check.model_dump() if body.check else None)
+                              check=body.check.model_dump() if body.check else None,
+                              allow_delegation=body.allow_delegation)
 
     @router.post("/execution-runs", status_code=202)
     def start(project_id: UUID, body: StartRequest, request: Request,

@@ -1,6 +1,7 @@
 export type RunEvent = {
   schema_version: 'run-event/v1'; event_id: string; project_id: string; run_id: string;
   seq: number; timestamp: string; type: string; node_id?: string | null;
+  agent_id?: string | null; parent_agent_id?: string | null;
   payload: Record<string, unknown>;
 };
 

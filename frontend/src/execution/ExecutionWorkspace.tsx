@@ -28,6 +28,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [checkKind, setCheckKind] = useState<CheckKind>('python');
   const [names, setNames] = useState('');
   const [allowOnline, setAllowOnline] = useState(false);
+  const [allowDelegation, setAllowDelegation] = useState(true);
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -74,7 +75,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       const binding = await api<{ id: string }>(root + '/execution-bindings', {
         plan_revision_id: plan.id,
         executor: 'engineering.native',
-        ...(online && { mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames } }),
+        ...(online && {
+          mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames },
+          ...(allowDelegation && { allow_delegation: true }),
+        }),
       }, undefined, controller.signal);
       const key = runKeys.current.get(binding.id) ?? crypto.randomUUID();
       runKeys.current.set(binding.id, key);
@@ -150,6 +154,16 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
             </label>
             {requiredNames === null && <p role="alert">请填写至多 16 个不同名称，每个名称以字母或下划线开头，最长 64 字符。</p>}
             <p>每次最多验证 4 个冻结任务。系统按所选规则做静态校验，无需运行生成的代码。</p>
+            <label className="execution-check">
+              <input type="checkbox" checked={allowDelegation} disabled={busy} aria-describedby="execution-delegation-help"
+                onChange={event => {
+                  setAllowDelegation(event.target.checked); setAllowOnline(false); setStartError('');
+                }} />
+              允许按需委派给子 Agent
+            </label>
+            <p id="execution-delegation-help">
+              主 Agent 可把适合独立处理的工作交给子 Agent。子 Agent 只接收分配给它的任务上下文，并使用单独预留的预算。
+            </p>
             <label className="execution-check">
               <input type="checkbox" checked={allowOnline} disabled={busy} onChange={event => setAllowOnline(event.target.checked)} />
               同意将冻结任务和相关证据发送给 DeepSeek。本次调用会消耗 API 额度。

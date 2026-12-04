@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../apiClient';
+import { groupAgentSessions, sessionTokens, type AgentSession } from './agentSessions';
 import { cancelState, modelUsage, readRunEvent, terminalRunEvent, type RunEvent } from './runEvents';
 
 export type RunSummary = {
@@ -10,13 +11,14 @@ export type RunSummary = {
 export type RunSnapshot = RunSummary & {
   snapshot_seq: number;
   cancel_requested?: boolean;
+  agents?: AgentSession[];
   nodes: { node_id: string; title: string; status: string }[];
   artifacts: { id: string; node_id: string; deliverable_id: string; path: string; sha256: string; size_bytes: number }[];
 };
 
 const states: Record<string, string> = {
   PENDING: '等待', QUEUED: '已排队', READY: '就绪', RUNNING: '运行中', SUCCEEDED: '验证通过',
-  FAILED: '失败', BLOCKED: '已阻塞', INTERRUPTED: '已中断',
+  FAILED: '失败', BLOCKED: '已阻塞', INTERRUPTED: '已中断', CANCELED: '已取消', CANCELLED: '已取消',
 };
 const names: Record<string, string> = {
   'run.created': '创建运行', 'run.started': '开始运行', 'run.succeeded': '运行验证通过',
@@ -26,6 +28,9 @@ const names: Record<string, string> = {
   'attempt.started': '开始尝试', 'attempt.completed': '尝试结束',
   'agent.started': '开始 Agent', 'agent.completed': 'Agent 完成', 'agent.failed': 'Agent 失败',
   'agent.repair.requested': '请求修复', 'agent.message': 'Agent 说明',
+  'agent.spawned': '创建子会话', 'agent.cancel_requested': '请求取消子会话', 'agent.canceled': '子会话已取消',
+  'agent.input.queued': '已排队补充指令', 'agent.joined': '收取子会话结果', 'agent.output.adopted': '采纳子会话产物',
+  'agent.context.compacted': '整理会话上下文',
   'model.started': '调用模型', 'model.completed': '收到模型结果',
   'tool.started': '开始工具调用', 'tool.completed': '工具调用结束',
   'verification.completed': '独立校验结束', 'artifact.registered': '登记验证产物',
@@ -49,6 +54,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
   const cancelRequest = useRef<AbortController | null>(null);
 
   const path = root + '/execution-runs/' + encodeURIComponent(runId);
+  const knownAgents = new Set(snapshot?.agents?.map(agent => agent.id));
   const cancellation = snapshot && cancelState(snapshot.status, snapshot.error_code,
     !!snapshot.cancel_requested || events.some(event => event.type === 'run.cancel_requested'));
 
@@ -189,6 +195,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
           <strong>{node.title}</strong> · {runStatus(node.status)}
         </li>)}
       </ul></>}
+      {!!snapshot.agents?.length && <AgentSessions sessions={snapshot.agents} />}
       {!!snapshot.artifacts.length && <><h3>验证产物</h3><ul className="execution-list">
         {snapshot.artifacts.map(artifact => <li key={artifact.id}>
           <strong>{artifact.deliverable_id}</strong> · {artifact.size_bytes.toLocaleString('zh-CN')} B
@@ -200,7 +207,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
     <h3>执行活动</h3>
     {streamError && <p role="status">{streamError}</p>}
     {events.length ? <ol className="execution-list execution-events">
-      {events.map(event => <ActivityEntry key={event.seq} event={event} />)}
+      {events.map(event => <ActivityEntry key={event.seq} event={event} knownAgents={knownAgents} />)}
     </ol> : <p>暂无执行活动。</p>}
   </section>;
 }
@@ -209,8 +216,52 @@ function nodeAnchor(nodeId: string) {
   return 'execution-node-' + nodeId;
 }
 
-function ActivityEntry({ event }: { event: RunEvent }) {
-  const { type, timestamp, node_id: nodeId, payload } = event;
+function agentAnchor(agentId: string) {
+  return 'execution-agent-' + agentId;
+}
+
+function agentRole(agent: AgentSession) {
+  if (!agent.parent_agent_id) return '主 Agent';
+  if (agent.profile === 'implementation') return '实施子 Agent';
+  if (agent.profile === 'review') return '评审子 Agent';
+  return '子 Agent';
+}
+
+function AgentSessionSummary({ session }: { session: AgentSession }) {
+  const { budget, used, unknownCalls } = sessionTokens(session);
+  const hasUnknownUsage = unknownCalls !== null && unknownCalls > 0;
+  const nodeLink = '#' + encodeURIComponent(nodeAnchor(session.node_id));
+  return <div id={agentAnchor(session.id)} className="execution-agent">
+    <div>
+      <strong>{agentRole(session)}</strong> · <code title={session.id}>{session.id.slice(0, 8)}</code>
+      {' · '}<a href={nodeLink}><code>{session.node_id}</code></a> · {runStatus(session.status)}
+      {session.error_code && <> · <code>{session.error_code}</code></>}
+    </div>
+    {(budget !== null || used !== null || hasUnknownUsage) && <small className="execution-agent-tokens">
+      {budget !== null && <span>{session.parent_agent_id ? '预留' : '总额度'} {budget.toLocaleString('zh-CN')} token</span>}
+      {used !== null && <span>{hasUnknownUsage ? '已确认用量' : '实际用量'} {used.toLocaleString('zh-CN')} token</span>}
+      {hasUnknownUsage && <span>{unknownCalls.toLocaleString('zh-CN')} 次模型调用的用量未知</span>}
+    </small>}
+  </div>;
+}
+
+function AgentSessions({ sessions }: { sessions: AgentSession[] }) {
+  const groups = groupAgentSessions(sessions);
+  return <section aria-labelledby="execution-agents-title">
+    <h3 id="execution-agents-title">Agent 会话</h3>
+    <ul className="execution-agents">
+      {groups.map(({ parent, children }) => <li key={parent?.id ?? 'detached-sessions'}>
+        {parent && <AgentSessionSummary session={parent} />}
+        {children.length > 0 && <ul className="execution-agent-children" aria-label={parent ? '子会话' : '未关联主会话的子会话'}>
+          {children.map(child => <li key={child.id}><AgentSessionSummary session={child} /></li>)}
+        </ul>}
+      </li>)}
+    </ul>
+  </section>;
+}
+
+function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: Set<string> }) {
+  const { type, timestamp, node_id: nodeId, agent_id: agentId, parent_agent_id: parentAgentId, payload } = event;
   const usage = modelUsage(event);
   const nodeLink = typeof nodeId === 'string' && nodeId ? '#' + encodeURIComponent(nodeAnchor(nodeId)) : null;
   const canceled = type === 'run.interrupted' && payload.code === 'EXECUTION_CANCELED';
@@ -219,6 +270,11 @@ function ActivityEntry({ event }: { event: RunEvent }) {
     <div>
       <strong>{canceled ? '运行已取消' : names[type] ?? type}</strong>
       {nodeLink && <> · <a href={nodeLink}><code>{nodeId}</code></a></>}
+      {agentId && <> · {knownAgents.has(agentId)
+        ? <a href={'#' + encodeURIComponent(agentAnchor(agentId))}>
+          {parentAgentId ? '子 Agent' : '主 Agent'} <code>{agentId.slice(0, 8)}</code>
+        </a>
+        : <span>{parentAgentId ? '子 Agent' : 'Agent'} <code>{agentId.slice(0, 8)}</code></span>}</>}
       {typeof payload.model === 'string' && <> · <code>{payload.model}</code></>}
       {typeof payload.tool === 'string' && <> · <code>{payload.tool}</code></>}
       {typeof payload.code === 'string' && !canceled && <> · <code>{payload.code}</code></>}

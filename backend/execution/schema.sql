@@ -67,3 +67,28 @@ CREATE TABLE IF NOT EXISTS execution_cancel_requests (
     run_id TEXT PRIMARY KEY REFERENCES execution_runs(id),
     requested_at TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS execution_attempts_scope ON execution_attempts(run_id, node_id, id);
+CREATE TABLE IF NOT EXISTS execution_agent_sessions (
+    agent_id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    parent_agent_id TEXT CHECK (parent_agent_id IS NULL OR parent_agent_id <> agent_id),
+    profile TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('QUEUED','RUNNING','SUCCEEDED','FAILED','CANCELED','INTERRUPTED')),
+    budget_json TEXT NOT NULL,
+    error_code TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    model_calls INTEGER NOT NULL DEFAULT 0,
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    unknown_model_calls INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(run_id, node_id, attempt_id, agent_id),
+    FOREIGN KEY(run_id, node_id, attempt_id) REFERENCES execution_attempts(run_id, node_id, id),
+    FOREIGN KEY(run_id, node_id, attempt_id, parent_agent_id)
+        REFERENCES execution_agent_sessions(run_id, node_id, attempt_id, agent_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS execution_agent_sessions_root ON execution_agent_sessions(attempt_id)
+    WHERE parent_agent_id IS NULL;

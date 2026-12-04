@@ -31,12 +31,22 @@ def _reparse(info):
     )
 
 
+def _io_path(path: Path) -> Path:
+    """Windows 长路径形式只用于服务端派生的绝对工作区路径。"""
+    name = str(path)
+    if os.name != "nt" or len(name.encode("utf-16-le", errors="surrogatepass")) < 480 or name.startswith("\\\\?\\"):
+        return path
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)
+
+
 def _check_directories(path: Path, *, allow_missing=False):
     if ".." in path.parts:
         raise ExecutionFailure("PATH_DENIED")
     for component in (*reversed(path.parents), path):
         try:
-            info = component.lstat()
+            info = _io_path(component).lstat()
         except FileNotFoundError:
             if allow_missing:
                 return
@@ -56,10 +66,10 @@ def prepare_workspace(root: Path, run_id: str) -> Path:
     root = root.absolute()
     try:
         _check_directories(root, allow_missing=True)
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _io_path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
         _check_directories(root)
         workspace = root / run_id
-        workspace.mkdir(mode=0o700)
+        _io_path(workspace).mkdir(mode=0o700)
         return workspace
     except OSError:
         raise ExecutionFailure("WORKSPACE_UNAVAILABLE") from None
@@ -89,7 +99,7 @@ class _Workspace:
         if "/" in name or "\\" in name or ":" in name or name in ("", ".", ".."):
             raise ExecutionFailure("PATH_DENIED")
         _check_directories(self.root)
-        return self.root / name
+        return _io_path(self.root / name)
 
     def read(self, name):
         try:

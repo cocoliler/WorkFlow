@@ -61,6 +61,8 @@ Copy-Item .env.example .env
 
 在本机 `.env` 中设置 `FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK=1`，填入 `DEEPSEEK_API_KEY`，按上面的 `--env-file .env` 命令启动。「执行」页选择 DeepSeek 模式、最新 REAL 冻结计划及 Python 或 JSON 静态检查，确认发送当前任务所需的冻结内容后启动。结果保留在本地 Run 专用目录。Python 产物只编译检查，不执行。 [S4.2 验收与限制](docs/integration/S4_2_REPORT.md)
 
+启用 DeepSeek 运行后可选择「允许按需委派」。主 Agent 仅在有独立子任务时选择委派，运行详情显示父子关系、预留和用量。 [S4.3 委派行为与验收](docs/integration/S4_3_REPORT.md)
+
 ## 数据与升级
 
 项目、讨论、签收规格和计划保存在同一个 SQLite 数据库，默认路径为 `backend/.data/discussions.sqlite3`，可通过 `DISCUSSION_DB` 指定。计划业务版本冻结后不可变。画布坐标、注释和视口独立保存。升级旧库前可在本机备份，目标文件应为尚未存在的路径。
