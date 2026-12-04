@@ -43,4 +43,4 @@ node scripts/check_project_workspace_browser.mjs 'C:/Program Files/Google/Chrome
 
 脚本验证项目流程和观测视图，将 PNG 写入该临时目录。验收结束可在启动服务的窗口按 Ctrl+C 停止服务。
 
-[来源研究、事件映射和截图](../../../docs/integration/OBSERVABILITY_UI_DESIGN.md)
+[观测功能专项开发交接](../../../docs/integration/OBSERVABILITY_IMPLEMENTATION_SPEC.md) · [来源研究、事件映射和截图](../../../docs/integration/OBSERVABILITY_UI_DESIGN.md)
