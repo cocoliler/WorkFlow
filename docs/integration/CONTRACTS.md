@@ -27,3 +27,7 @@ SourceResolver 当前组合 A 签收、B 导出计划及本地可信 binding/tar
 ## 事件与恢复
 
 A 的消息 seq、SSE 变更、observation_events sequence 含义不同，保留原 ID/游标。C 的 run-event 1.0 仍以 run_id、seq 及 actor 为权威，进入统一 envelope 时加 project/stream 引用，旧传输版本由映射保留。原生 Agent session seq 作为 payload 元数据，映射至统一 run seq 后才出 SSE；diagnostic 类型不驱动终态。相同 event_id 带不同正文视为冲突。事件追加和幂等回执同事务，读模型可按截止 seq 重建。订阅断开时用 after_seq 补齐，使用批次快照校验回放偏移。未知事件保留供诊断，必需语义升级契约版本。复盘报告记录版本与输入事件区间。日志输出保留必要证据引用，凭据、私有模型内容和非必要工具输入留在受控边界。
+
+## S3.1 实施确认
+
+S2 签收版本继续保存原始正文。S3.1 复用 SE-lib DesignSpecContent 并验证规范化哈希不变，使用现有冻结工程包与成功回执提供规划只读输入。Python 接口为 `app.state.spec_handoff.read(project_id, revision_id)`，HTTP 只读接口和诊断见 [S3.1 报告](S3_1_REPORT.md)。

@@ -25,8 +25,8 @@ def delivery_room(tmp_path, monkeypatch):
         yield client, service
 
 
-def open_room(client, idea):
-    response = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={"idea": idea}, headers=key())
+def open_room(client, idea, project_id=None):
+    response = client.post(f"/api/v1/projects/{project_id or uuid4()}/discussions", json={"idea": idea}, headers=key())
     assert response.status_code == 201, response.text
     path = f"/api/v1/discussions/{response.json()['id']}"
     return path, client.get(path).json()

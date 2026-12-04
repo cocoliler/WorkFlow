@@ -172,6 +172,10 @@ def act_on_engineering_handoff(service, sid, draft_id, body, request_id):
     session, meta, draft, signed, report, bundle, _, review = _snapshot(service, sid, draft_id)
     if meta["state_version"] != body.expected_state_version:
         raise ApiError("REVISION_CONFLICT", "会话已更新，请重新确认交接版本", status=409)
+    if body.action == "submit" and service.engineering:
+        if body.project_id and str(body.project_id) != session.project_id:
+            raise ApiError("VALIDATION_FAILED", "集成模式使用同一个项目 ID", status=422)
+        body = body.model_copy(update={"project_id": UUID(session.project_id)})
     if not bundle:
         _, accepted = _review_status(draft, review, signed)
         if not (signed and signed["content_json"] and accepted and _valid_report(session, draft, report, signed)
@@ -183,10 +187,6 @@ def act_on_engineering_handoff(service, sid, draft_id, body, request_id):
     frozen = json.loads(bundle)
     if body.action == "prepare":
         return {"manifest": frozen["manifest"]}
-    if service.engineering:
-        if body.project_id and str(body.project_id) != session.project_id:
-            raise ApiError("VALIDATION_FAILED", "集成模式使用同一个项目 ID", status=422)
-        body = body.model_copy(update={"project_id": UUID(session.project_id)})
     if body.project_id is None or body.expected_revision is None:
         raise ApiError("VALIDATION_FAILED", "请确认下游项目 ID 和期望规格版本", status=422)
     endpoint = f"local:{service.engineering.destination_id}" if service.engineering else _destination()
@@ -220,6 +220,11 @@ def _submit(service, sid, draft_id, body, request_id, endpoint, bundle):
     if service.engineering:
         try:
             sent = service.engineering.submit_spec(submission)
+        except ApiError as error:
+            record["attempts"].append({"attempt": len(record["attempts"]) + 1, "status": error.status, "code": error.code})
+            record.update(status="FAILED", error_code=error.code, completed_at=utcnow())
+            service.repo.finish_engineering_submission(sid, submission_id, owner, record, request_id)
+            raise
         except (TimeoutError, OSError):
             sent = submission
             sent.attempts.append(Attempt(1, None, "STORAGE_BUSY"))

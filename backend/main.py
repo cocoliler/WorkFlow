@@ -14,6 +14,7 @@ from .discussions.application import DiscussionService
 from .discussions.errors import error_body
 from .discussions.repository import DiscussionRepository
 from .discussions.routes import install as install_discussions
+from .planning.spec_handoff import SpecHandoffService
 from .platform.api import create_router as create_project_router
 from .platform.config import Settings
 from .platform.contracts import correlation_id
@@ -33,8 +34,9 @@ def create_app(db_path=None):
         register_discussion=services.projects.register_discussion,
         register_signed=services.specs.register_signed,
     )
+    spec_handoff = SpecHandoffService(services.specs, repository.engineering_state)
     discussion = DiscussionService(
-        repository, engineering=LocalEngineering(services), model_settings=settings.models,
+        repository, engineering=LocalEngineering(services, spec_handoff), model_settings=settings.models,
     )
 
     @asynccontextmanager
@@ -48,6 +50,7 @@ def create_app(db_path=None):
 
     app = FastAPI(title="FlowStudio", version="0.2.0", lifespan=lifespan)
     app.state.services = services
+    app.state.spec_handoff = spec_handoff
     app.state.discussion = discussion
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
@@ -85,7 +88,7 @@ def create_app(db_path=None):
         return JSONResponse(error_body(code, message, request_id=request.state.request_id),
                             status_code=error.status_code, headers=error.headers)
 
-    app.include_router(create_project_router(services))
+    app.include_router(create_project_router(services, spec_handoff))
     install_discussions(app, discussion, with_agents=True, with_export=True, model_settings=settings.models)
     app.include_router(create_demo_router(store))
     app.middleware("http")(correlate)

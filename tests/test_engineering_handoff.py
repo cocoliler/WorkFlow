@@ -46,7 +46,7 @@ def act(client, url, state, report, action="prepare", **kwargs):
     })
 
 
-def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=False):
+def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=False, project_id=None):
     raw = SimulationProvider.complete
 
     async def complete(self, request, messages):
@@ -69,7 +69,7 @@ def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=Fal
         return result
 
     monkeypatch.setattr(SimulationProvider, "complete", complete)
-    path, state = open_room(client, idea)
+    path, state = open_room(client, idea, project_id)
     state = start_discussion(client, path, state)
     assert state["status"] == "awaiting_confirmation", state
     return path, state

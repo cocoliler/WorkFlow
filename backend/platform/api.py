@@ -7,7 +7,7 @@ from backend.discussions.errors import ApiError
 from .contracts import EventEnvelope, EventPage, Project, ProjectCreate, SignedSpecRevision
 
 
-def create_router(services):
+def create_router(services, spec_handoff):
     router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
     @router.post("", response_model=Project, status_code=201)
@@ -37,6 +37,11 @@ def create_router(services):
     def get_spec_revision(project_id: UUID, revision_id: UUID, request: Request):
         request.state.project_id = str(project_id)
         return services.specs.get(str(project_id), str(revision_id))
+
+    @router.get("/{project_id}/spec-revisions/{revision_id}/planning-input")
+    def get_planning_input(project_id: UUID, revision_id: UUID, request: Request):
+        request.state.project_id = str(project_id)
+        return spec_handoff.read(str(project_id), str(revision_id))
 
     @router.get("/{project_id}/events", response_model=EventPage)
     def project_events(project_id: UUID, request: Request, after: int = Query(default=0, ge=0),

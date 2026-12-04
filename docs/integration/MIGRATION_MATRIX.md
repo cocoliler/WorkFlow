@@ -33,3 +33,7 @@ A = muti-agent-discussion，B = SE-lib，C = wf-observability。路径均相对�
 | C prototype/wf_observe/{event_log,reducer,runtime}.py | 事件验证、归约、回放和报告，以及模拟存储/模拟调度 | 直接复用归约与报告；JSONL/SimulationManager 留作测试与演示 | 事件版本、有序 seq、终态与未知类型 | E02 |
 | C prototype/wf_observe/server.py、prototype/web/ | 原型 REST/SSE、下载、本地 demo UI | 适配 FastAPI 路由与统一前端；独立运行壳退役 | SSE 游标、错误、下载鉴权、服务器本地模式 | F02 E02 |
 | C contracts/、docs/main-control/ | Schema、示例、集成验收与分工 | 复用固定样例和验收场景，适配统一契约 | 旧跨仓 URL、事件扩展、真实交付待验证 | H02 E02 R01 |
+
+## S3.1 SE-lib 精确映射
+
+SE-lib 的固定 SHA、逐文件迁移路径和回归边界见 [SE-lib 逐文件矩阵](SE_LIB_MIGRATION_MATRIX.md)。本阶段已迁入规格模型及其两个依赖，其他规划代码按表中计划接入。

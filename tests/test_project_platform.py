@@ -101,10 +101,9 @@ def test_legacy_upgrade_restart_backup_and_resource_isolation(tmp_path):
         assert client.get(path + "/spec-revisions/" + spec["id"]).json() == spec
 
         source = SpecHandoff(session["id"], pid, "legacy-v1", 1, "legacy-review", 1, content, digest, spec["confirmed_at"])
-        for _ in range(2):
-            receipt = app.state.discussion.engineering.submit_spec(SubmissionRecord(source, 0))
-            assert receipt.status == SubmissionStatus.SUCCEEDED
-            assert receipt.spec_revision_id == spec["id"]
+        with pytest.raises(ApiError) as blocked:
+            app.state.discussion.engineering.submit_spec(SubmissionRecord(source, 0))
+        assert blocked.value.code == "ENGINEERING_NOT_READY"
         assert app.state.discussion.engineering.submit_spec(SubmissionRecord(source, 1)).status == SubmissionStatus.CONFLICT
 
         other = create_project(client, "Other")

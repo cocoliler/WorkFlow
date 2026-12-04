@@ -244,8 +244,9 @@ class LocalEngineering:
     """Adapt the existing engineering handoff port to the signed revision registry."""
     destination_id = "flowstudio"
 
-    def __init__(self, services):
+    def __init__(self, services, spec_handoff):
         self.services = services
+        self.spec_handoff = spec_handoff
 
     def signed_revision(self, project_id, session_id, draft_id):
         return self.services.specs.for_source(project_id, session_id, draft_id)
@@ -261,6 +262,7 @@ class LocalEngineering:
             submission.status = SubmissionStatus.CONFLICT
             submission.attempts.append(Attempt(1, 409, "REVISION_CONFLICT"))
         else:
+            self.spec_handoff.prepare(signed.project_id, saved["id"])
             submission.status = SubmissionStatus.SUCCEEDED
             submission.spec_revision_id = saved["id"]
             submission.spec_revision = saved["revision"]
