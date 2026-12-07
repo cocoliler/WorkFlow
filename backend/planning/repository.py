@@ -9,6 +9,8 @@ from .se_contracts import sha256_hex
 
 ACTIVE = ("QUEUED", "RUNNING")
 QUEUE_CAPACITY = 10
+# 版本号必须递增且只追加：已发布的迁移文件不得修改
+MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"))
 
 
 def _elapsed_ms(started_at, finished_at):
@@ -28,12 +30,18 @@ class PlanningRepository:
                 if stmt.strip():
                     conn.execute(stmt)
             conn.execute("INSERT OR IGNORE INTO planning_schema_versions VALUES (1, ?)", (timestamp(),))
-            if not conn.execute("SELECT 1 FROM planning_schema_versions WHERE version=2").fetchone():
-                migration = Path(__file__).with_name("schema_v2.sql").read_text(encoding="utf-8")
-                for stmt in migration.split(";"):
-                    if stmt.strip():
-                        conn.execute(stmt)
-                conn.execute("INSERT INTO planning_schema_versions VALUES (2, ?)", (timestamp(),))
+            for version, name in MIGRATIONS:
+                self._migrate_to(conn, version, name)
+
+    @staticmethod
+    def _migrate_to(conn, version, name):
+        if conn.execute("SELECT 1 FROM planning_schema_versions WHERE version=?", (version,)).fetchone():
+            return
+        migration = Path(__file__).with_name(name).read_text(encoding="utf-8")
+        for stmt in migration.split(";"):
+            if stmt.strip():
+                conn.execute(stmt)
+        conn.execute("INSERT INTO planning_schema_versions VALUES (?, ?)", (version, timestamp()))
 
     @staticmethod
     def _row(conn, pid, rid):

@@ -1,0 +1,136 @@
+"""工作流草稿的业务规则：作用域身份、结构校验与冻结门槛。
+
+草稿身份由作用域决定，不由客户端决定：同一 `(项目, 工作流类型, 计划版本)` 永远得到
+同一个 `workflow_id`，因此"再次生成本计划的工作流"是原地覆盖，不会堆积一堆同名草稿。
+构建期与运行期可以各有一份，因为 `workflow_type` 参与身份。
+"""
+
+from typing import Any
+from uuid import UUID, uuid5
+
+from pydantic import Field, ValidationError
+
+from backend.discussions.errors import ApiError
+from backend.platform.contracts import Contract
+from .se_contracts.generated import (
+    ControlEdge,
+    DataBinding,
+    ResourceBinding,
+    WorkflowDefinition,
+    WorkflowInput,
+    WorkflowModule,
+    WorkflowNode,
+    WorkflowOutput,
+    WorkflowType,
+)
+from .workflow_checks import inspect
+from .workflow_compiler import compile_plan_tasks
+
+# 作用域命名空间；换掉它会让所有既有草稿变成"另一份草稿"
+_NAMESPACE = UUID("2f7f1b1a-8c4e-5c67-9a3e-6d0f4b2c1a90")
+
+
+class WorkflowGraph(Contract):
+    """节点图本体：身份、版本与关联由服务端注入，客户端不能自称。"""
+
+    nodes: list[WorkflowNode]
+    edges: list[ControlEdge] = Field(default_factory=list)
+    data_bindings: list[DataBinding] = Field(default_factory=list)
+    resource_bindings: list[ResourceBinding] = Field(default_factory=list)
+    modules: list[WorkflowModule] = Field(default_factory=list)
+    inputs: list[WorkflowInput] = Field(default_factory=list)
+    outputs: list[WorkflowOutput] = Field(default_factory=list)
+    execution_policy: dict[str, Any] = Field(default_factory=dict)
+
+
+def scope_id(project_id, workflow_type, plan_revision_id=None):
+    return str(uuid5(_NAMESPACE, f"{project_id}:{workflow_type}:{plan_revision_id or ''}"))
+
+
+class WorkflowService:
+    def __init__(self, repo):
+        self.repo = repo
+
+    @staticmethod
+    def _definition(graph, *, workflow_id, revision, workflow_type, plan_revision_id, spec_revision_id):
+        payload = {
+            "workflow_id": workflow_id,
+            "revision": revision,
+            "workflow_type": workflow_type,
+            "spec_revision_id": spec_revision_id,
+            "plan_revision_id": plan_revision_id,
+            **graph.model_dump(mode="json"),
+        }
+        try:
+            return WorkflowDefinition.model_validate(payload)
+        except ValidationError as error:
+            # 请求体形状由 FastAPI 把关；这里拦的是"形状对但违反契约不变量"的定义，
+            # 例如 node_id 重复、subflow 指向不存在的模块。
+            raise ApiError("VALIDATION_FAILED", "工作流定义不满足契约约束", issues=[
+                {"path": "/" + "/".join(str(part) for part in item["loc"]), "message": item["msg"]}
+                for item in error.errors()
+            ]) from None
+
+    def list(self, pid, workflow_type=None, limit=30):
+        return self.repo.list(pid, workflow_type, limit)
+
+    def get(self, pid, wid):
+        return self.repo.get(pid, wid)
+
+    def create(self, pid, graph, *, workflow_type=WorkflowType.SOFTWARE_DEVELOPMENT, plan_revision_id=None,
+               spec_revision_id=None, name=None, request_id=None):
+        """同作用域已有草稿时原地覆盖：沿用 `workflow_id`，版本号递增，历史版本不受影响。"""
+
+        wid = scope_id(pid, workflow_type, plan_revision_id)
+        self.repo.require_refs(pid, plan_revision_id, spec_revision_id)
+        current = self.repo.current(pid, wid)
+        expected = current["revision"] if current else 0
+        definition = self._definition(graph, workflow_id=wid, revision=expected + 1, workflow_type=workflow_type,
+                                      plan_revision_id=plan_revision_id, spec_revision_id=spec_revision_id)
+        return self.repo.put(pid, workflow_id=wid, definition=definition, report=inspect(definition),
+                             expected_revision=expected, name=name, request_id=request_id)
+
+    def save(self, pid, wid, graph, expected_revision, *, name=None, request_id=None):
+        current = self.repo.get(pid, wid)
+        definition = self._definition(graph, workflow_id=wid, revision=expected_revision + 1,
+                                      workflow_type=current["workflow_type"],
+                                      plan_revision_id=current["plan_revision_id"],
+                                      spec_revision_id=current["spec_revision_id"])
+        return self.repo.put(pid, workflow_id=wid, definition=definition, report=inspect(definition),
+                             expected_revision=expected_revision, name=name, request_id=request_id)
+
+    def from_plan(self, pid, plan_revision_id, *, workflow_type=WorkflowType.SOFTWARE_DEVELOPMENT, name=None,
+                  request_id=None):
+        """从冻结计划确定性地生成工作流；同一计划重复生成是原地覆盖。"""
+
+        tasks, spec_revision_id = self.repo.plan_tasks(pid, plan_revision_id)
+        if not tasks:
+            raise ApiError("RESULT_NOT_READY", "该计划没有任务，无法生成工作流", status=409)
+        wid = scope_id(pid, workflow_type, plan_revision_id)
+        current = self.repo.current(pid, wid)
+        expected = current["revision"] if current else 0
+        definition = compile_plan_tasks(
+            tasks, workflow_id=wid, revision=expected + 1, workflow_type=workflow_type,
+            plan_revision_id=plan_revision_id, spec_revision_id=spec_revision_id,
+        )
+        return self.repo.put(pid, workflow_id=wid, definition=definition, report=inspect(definition),
+                             expected_revision=expected, name=name, request_id=request_id)
+
+    def freeze(self, pid, wid, expected_revision, *, name=None, request_id=None):
+        return self.repo.freeze(pid, wid, expected_revision, name=name, request_id=request_id)
+
+    def versions(self, pid, wid, limit=50):
+        return self.repo.versions(pid, wid, limit)
+
+    def version(self, pid, wid, version_id):
+        return self.repo.version(pid, wid, version_id)
+
+    def layout(self, pid, wid):
+        return self.repo.layout(pid, wid)
+
+    def save_layout(self, pid, wid, *, positions, viewport, expected_revision, request_id=None):
+        return self.repo.put_layout(pid, wid, positions=positions, viewport=viewport,
+                                    expected_revision=expected_revision, request_id=request_id)
+
+
+__all__ = ["WorkflowGraph", "WorkflowService", "scope_id"]

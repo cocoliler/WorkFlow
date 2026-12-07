@@ -76,7 +76,9 @@ class PlanningReview:
             if row:
                 return self._view(self._draft_row(conn, pid, row["id"]))
             draft_id = new_id()
-            conn.execute("INSERT INTO planning_drafts VALUES (?,?,?,?,?,1,?,?,?)",
+            conn.execute("""INSERT INTO planning_drafts
+                            (id,project_id,run_id,parent_plan_id,origin,revision,proposal_json,derivation_json,updated_at)
+                            VALUES (?,?,?,?,?,1,?,?,?)""",
                          (draft_id, pid, rid, parent_plan_id, origin, proposal.to_json(), json.dumps(result), timestamp()))
             if parent:
                 layout = conn.execute("SELECT layout_json FROM planning_layouts WHERE project_id=? AND subject_id=?",

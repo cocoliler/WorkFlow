@@ -1,0 +1,26 @@
+{
+  "generator": "tech/scripts/export_workflow_contracts.py",
+  "modules": [
+    "base",
+    "codes",
+    "constants",
+    "node_registry",
+    "tasks",
+    "validation",
+    "workflow_nodes"
+  ],
+  "roots": [
+    "node_registry",
+    "workflow_nodes"
+  ],
+  "source_package": "flowstudio_contracts",
+  "source_sha256": {
+    "base": "c775db9b7fefcd77761c89f150fe7fc8d89e761b16bf24e0b29916a8bb2a7368",
+    "codes": "f239823543f4629fd5a90ac8b42ff225f5f4ac3b9f4e06547d2cabe48c906a2b",
+    "constants": "fd4febaa3ad24d39b39313ebe299cbc6e0d6134a499df53752cc74fc8b629146",
+    "node_registry": "2f48219ac8ec5a0c13d005529df7f1e17f186d748f67eda8c128bda3d09a9cdc",
+    "tasks": "2880f392dca3501243af3a82a869d5a07e966eaeab4f3e6a6991c3623edea2d6",
+    "validation": "efe3cf6c423f0e83f44255a82fb43fb76dca62133e8a96a5bbfecc6a3f91b938",
+    "workflow_nodes": "8c6dba33dc92cbea86bb1ce36f607302b4266f1653485cae8982ef0c9e78a45f"
+  }
+}

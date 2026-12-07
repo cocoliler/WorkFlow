@@ -21,6 +21,9 @@
   .signed-spec-fields :is(input, textarea, select):disabled { opacity: 1; color: var(--text); }
   .signed-spec-fields button:disabled { display: none; }
   .workflow-review > :is(.backend-panel, .form-panel) { margin-block: 10px; }
+  .workflow-review .layer-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .workflow-review .layer-switch button { border: none; border-radius: 0; padding: 3px 9px; font-size: 12px; background: transparent; }
+  .workflow-review .layer-switch button[aria-pressed='true'] { background: var(--accent-surface); color: var(--ink); }
   .workflow-review.is-expanded .graph { height: max(450px, calc(100dvh - 115px)); }
   .workflow-review .flow { position: absolute; inset: 0; }
   .workflow-review .task-card strong { line-height: 1.4; max-height: 2.8em; overflow: hidden; }
