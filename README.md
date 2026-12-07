@@ -11,7 +11,7 @@ FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个
 | 讨论 | 生成初稿，组织专业角色讨论、质疑与回应，支持定向修订、独立评审和用户签收。规格保留需求 ID、验收条件和来源 |
 | 规划 | 根据已交接的签收规格生成候选任务。规划活动、任务列表和工作流画布共享同一份计划。可审核、增删任务、调整依赖、保存布局、导出 PNG 和冻结版本 |
 | 观测 | 从项目左栏进入。总览、工作流、Agent、分析和回放提供页面框架。事件时间线读取当前项目记录，支持筛选、搜索和查看事件详情 |
-| 执行与交付 | 已冻结计划可以生成执行准备信息。实际工程代理、执行调度和交付工作区待 S4 接入 |
+| 执行与交付 | 已冻结计划可以生成执行准备信息。D 提供补丁集成、集成测试、审批后 EXE 构建和交付清单；固定“桌面待办”案例可一键跑通 |
 
 编排器校验依赖、循环和需求覆盖，并计算拓扑顺序与并行批次。批次表示依赖允许的并行机会。新规格签收会将旧计划标为过期，可查看可能受影响的任务，并基于新规格重新规划。
 
@@ -94,16 +94,30 @@ S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，
 
 默认地址 <http://127.0.0.1:8010>，数据目录 `observatory\.data`。设置 `WORKFLOW_OBSERVATORY_URL=http://127.0.0.1:8010/` 并重启 FlowStudio 后，执行活动关联会给出带 `workflow_run_id` 的「查看全局运行」链接。
 
+固定 D 交付案例可直接运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-desktop-todo-demo.ps1 `
+  -AutoApprove -OpenBrowser
+```
+
+默认地址 <http://127.0.0.1:8020/>。该入口创建独立目标 Git 仓，用 T01/T02 固定补丁执行
+集成、测试、审批、PyInstaller 构建和 EXE 自检。详细配置与错误码见
+[D 交付执行说明](observatory/docs/delivery/README.md)。
+
 观测工作区经 `GET /api/v1/projects/{project_id}/runs`、`.../runs/{run_id}`、`.../events`、`.../report` 读取运行快照、增量事件与复盘，读取前强制校验 `run_refs` 归属；观测服务掉线时列表降级为「已登记但无观测数据」，不整页失败。登记入口是 `POST /api/v1/projects/{project_id}/runs`（需 `Idempotency-Key`）。
 
 **FlowStudio 仍不创建 Run**，REAL 计划依旧停在等待执行模块的状态；冻结计划到观测侧 Run 的自动转换尚未实现。[接入说明](docs/integration/WF_OBSERVE.md)
 
 ## 开发文档
 
+- [文档索引与权威范围](docs/README.md)
 - [观测功能专项开发交接](docs/integration/OBSERVABILITY_IMPLEMENTATION_SPEC.md) · [观测工作区设计与截图](docs/integration/OBSERVABILITY_UI_DESIGN.md) · [观测开发环境与截图复现](frontend/src/observation/README.md)
 - [S3-R3 左侧导航与专业工作区](docs/integration/S3_UI_ARCHITECTURE_REFINEMENT.md)
 - [S3-R2 项目工作区与截图](docs/integration/PROJECT_WORKSPACE_REDESIGN.md)
-- [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [路线图](docs/integration/ROADMAP.md)
+- [融合文档索引](docs/integration/README.md) · [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [路线图](docs/integration/ROADMAP.md)
 - [讨论编排](discussion_orchestration/README.md) · [初稿恢复](backend/initial_drafts/README.md) · [讨论 API](backend/discussions/README.md) · [前端开发](frontend/README.md)
 - [S4 执行准备契约](docs/integration/EXECUTION_PREPARATION.md) · [JSON Schema](tech/artifacts/schema/execution-preparation.schema.json) · [固定样例](tech/artifacts/examples/execution-preparation.test.json)
 - [作业三 E/F 观测工作台接入](docs/integration/WF_OBSERVE.md)
+- [D 执行、集成、测试、构建与交付](observatory/docs/delivery/README.md)
+- [签收、计划、执行回执与观测接口的公共契约](observatory/docs/main-control/03-contracts.md)
