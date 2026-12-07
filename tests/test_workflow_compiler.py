@@ -109,7 +109,7 @@ def test_ir_and_identifier_are_canonical_for_unordered_collection_permutations()
     assert compile_definition(original) == compile_definition(permuted)
 
 
-@pytest.mark.parametrize("kind", ["human", "llm", "privileged"])
+@pytest.mark.parametrize("kind", ["privileged", "include", "external-executor"])
 def test_unsupported_nodes_report_specific_error(kind):
     value = definition()
     value["nodes"][2]["kind"] = kind

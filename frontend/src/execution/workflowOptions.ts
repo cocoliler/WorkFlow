@@ -6,6 +6,7 @@ type WorkflowDefinition = {
   stages: unknown[];
   control_edges: unknown[];
   data_bindings: unknown[];
+  delivery?: { profile?: string };
 };
 
 type WorkflowInput = { status: 'empty' } | { status: 'invalid'; message: string }

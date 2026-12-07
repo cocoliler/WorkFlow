@@ -256,7 +256,8 @@ class DeepSeekToolProvider:
             raise ExecutionFailure("NODE_DEADLINE_EXCEEDED")
         if type(max_tokens) is not int or not 1 <= max_tokens <= 393216:
             raise ExecutionFailure("MODEL_TOKEN_BUDGET_INVALID")
-        payload = {"model": self.model, "messages": list(messages), "tools": list(tools), "tool_choice": "auto",
+        payload = {"model": self.model, "messages": list(messages),
+                   **({"tools": list(tools), "tool_choice": "auto"} if tools else {"response_format": {"type": "json_object"}}),
                    "max_tokens": max_tokens, "thinking": {"type": "disabled"}, "stream": True,
                    "stream_options": {"include_usage": True}}
         serialized = _json_text(payload, "MODEL_INPUT_INVALID")

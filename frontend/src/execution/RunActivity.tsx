@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../apiClient';
+import { RunControls } from './RunControls';
 import { groupAgentSessions, sessionTokens, type AgentSession } from './agentSessions';
 import { cancelState, modelUsage, readRunEvent, terminalRunEvent, type RunEvent } from './runEvents';
 import { groupWorkflowNodes, workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
@@ -12,6 +13,12 @@ export type RunSummary = {
 export type RunSnapshot = RunSummary & {
   snapshot_seq: number;
   cancel_requested?: boolean;
+  control_revision: number;
+  retry_available?: boolean;
+  reconciliation_required?: boolean;
+  accepts_guidance?: boolean;
+  approvals?: { id: string; node_id: string; status: string; subject_hash: string; expires_at: string;
+    subject: { title: string; action: string; inputs: { id: string; port: string; sha256: string }[] } }[];
   agents?: AgentSession[];
   nodes: WorkflowNode[];
   stages?: WorkflowStage[];
@@ -21,23 +28,32 @@ export type RunSnapshot = RunSummary & {
 const states: Record<string, string> = {
   PENDING: '等待', QUEUED: '已排队', READY: '就绪', RUNNING: '运行中', SUCCEEDED: '验证通过',
   FAILED: '失败', BLOCKED: '已阻塞', INTERRUPTED: '已中断', CANCELED: '已取消', CANCELLED: '已取消',
-  SKIPPED: '已跳过',
+  SKIPPED: '已跳过', PAUSING: '正在等待安全暂停点', PAUSED: '已暂停',
+  WAITING_USER: '等待人工审批', WAITING_APPROVAL: '待审批',
 };
 const nodeKinds: Record<string, string> = {
   start: '开始', end: '结束', agent: 'Agent', review: '静态评审',
-  condition: '分支判断', tool: '校验工具', build: '打包',
+  condition: '分支判断', tool: '校验工具', build: '打包', human: '人工审批', llm: '结构化模型',
 };
 const names: Record<string, string> = {
   'run.created': '创建运行', 'run.started': '开始运行', 'run.succeeded': '运行验证通过',
   'run.failed': '运行失败', 'run.interrupted': '运行中断', 'run.cancel_requested': '请求取消运行',
+  'run.pause_requested': '请求暂停', 'run.paused': '已保存暂停检查点', 'run.resumed': '请求恢复',
+  'run.waiting_user': '等待人工审批', 'run.retry_requested': '重新调度未完成任务',
+  'run.checkpoint_restored': '已恢复检查点', 'run.reconciled': '已核对未确认的操作',
+  'approval.requested': '请求审批', 'approval.resolved': '审批已处理',
+  'instruction.received': '收到用户指导', 'instruction.applied': '指导已进入 Agent 上下文',
+  'instruction.rejected': '指导未应用',
   'node.ready': '任务就绪', 'node.started': '开始任务', 'node.succeeded': '任务验证通过',
   'node.failed': '任务失败', 'node.blocked': '任务阻塞', 'node.skipped': '已跳过任务',
   'condition.selected': '已选择分支', 'condition.resolved': '已选择分支',
   'workflow.check.completed': '工作流校验完成',
-  'workflow.package.completed': '工作流打包完成',
+  'workflow.package.completed': '工作流打包完成', 'review.completed': '独立语义评审完成',
+  'delivery.verification.completed': '软件构建验证通过', 'delivery.manifest.created': '已生成交付清单',
+  'delivery.accepted': '用户已验收', 'tool.output': '工具输出',
   'attempt.started': '开始尝试', 'attempt.completed': '尝试结束',
   'agent.started': '开始 Agent', 'agent.completed': 'Agent 完成', 'agent.failed': 'Agent 失败',
-  'agent.repair.requested': '请求修复', 'agent.message': 'Agent 说明',
+  'agent.model.retrying': '模型输出截断，有限重试', 'agent.repair.requested': '请求修复', 'agent.message': 'Agent 说明',
   'agent.spawned': '创建子会话', 'agent.cancel_requested': '请求取消子会话', 'agent.canceled': '子会话已取消',
   'agent.input.queued': '已排队补充指令', 'agent.joined': '收取子会话结果', 'agent.output.adopted': '采纳子会话产物',
   'agent.context.compacted': '整理会话上下文',
@@ -200,7 +216,9 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
         <dt>运行 ID</dt><dd><code>{snapshot.id}</code></dd>
         <dt>冻结计划 ID</dt><dd><code>{snapshot.plan_revision_id}</code></dd>
       </dl>
-      {!!snapshot.nodes.length && <WorkflowNodes nodes={snapshot.nodes} stages={snapshot.stages} />}
+      <RunControls path={path} snapshot={snapshot} refresh={() => setRefresh(value => value + 1)}
+      update={value => setSnapshot(previous => previous && previous.snapshot_seq > value.snapshot_seq ? previous : value)} />
+    {!!snapshot.nodes.length && <WorkflowNodes nodes={snapshot.nodes} stages={snapshot.stages} />}
       {!!snapshot.agents?.length && <AgentSessions sessions={snapshot.agents} />}
       {!!snapshot.artifacts.length && <><h3>验证产物</h3><ul className="execution-list">
         {snapshot.artifacts.map(artifact => <li key={artifact.id}>
@@ -309,8 +327,10 @@ function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: S
       {typeof payload.model === 'string' && <> · <code>{payload.model}</code></>}
       {typeof payload.tool === 'string' && <> · <code>{payload.tool}</code></>}
       {typeof payload.code === 'string' && !canceled && <> · <code>{payload.code}</code></>}
+      {typeof payload.exit_code === 'number' && <> · 退出码 {payload.exit_code}</>}
+      {typeof payload.summary === 'string' && <div>{payload.summary}</div>}
       {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）</>}
-      {type === 'agent.message' && typeof payload.text === 'string' && <div>{payload.text}</div>}
+      {['agent.message', 'instruction.received'].includes(type) && typeof payload.text === 'string' && <div>{payload.text}</div>}
       {type === 'artifact.diff' && typeof payload.diff === 'string' && <details className="execution-diff">
         <summary>查看变更{typeof payload.deliverable_id === 'string' && <> · <code>{payload.deliverable_id}</code></>}</summary>
         <pre><code>{payload.diff}</code></pre>

@@ -1,6 +1,6 @@
 # FlowStudio · 多 Agent 软件工程工作台
 
-FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个项目中。它以 muti-agent-discussion 的工作台为基础，复用 SE-lib 的 PM Agent 和确定性编排。当前版本可从需求讨论推进到计划冻结，并使用冻结计划发起受控文件执行。
+FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个项目中。它以 muti-agent-discussion 的工作台为基础，复用 SE-lib 的 PM Agent 和确定性编排。当前版本可从需求讨论和计划冻结推进到工程执行、实时观测与软件交付。
 
 ![WorkFlow 项目首页](docs/integration/r3-screenshots/02-home.png)
 
@@ -11,7 +11,7 @@ FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个
 | 讨论 | 生成初稿，组织专业角色讨论、质疑与回应，支持定向修订、独立评审和用户签收。规格保留需求 ID、验收条件和来源 |
 | 规划 | 根据已交接的签收规格生成候选任务。规划活动、任务列表和工作流画布共享同一份计划。可审核、增删任务、调整依赖、保存布局、导出 PNG 和冻结版本 |
 | 观测 | 从项目左栏进入。总览、工作流、Agent、分析和回放提供页面框架。事件时间线读取当前项目记录，支持筛选、搜索和查看事件详情 |
-| 执行与交付 | 已冻结的 REAL 计划可启动本机验证或 DeepSeek 受控文件执行，查看状态、用量、差异和验证产物。构建交付待后续阶段 |
+| 执行与交付 | 已冻结的 REAL 计划可启动本机验证或 DeepSeek 工程运行，查看状态、审批、回放和证据。登记的 Python Web 配置可生成可运行制品并人工验收 |
 
 编排器校验依赖、循环和需求覆盖，并计算拓扑顺序与并行批次。批次表示依赖允许的并行机会。新规格签收会将旧计划标为过期，可查看可能受影响的任务，并基于新规格重新规划。
 
@@ -59,11 +59,13 @@ Copy-Item .env.example .env
 
 ### DeepSeek 工程执行
 
-在本机 `.env` 中设置 `FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK=1`，填入 `DEEPSEEK_API_KEY`，按上面的 `--env-file .env` 命令启动。「执行」页选择 DeepSeek 模式、最新 REAL 冻结计划及 Python 或 JSON 静态检查，确认发送当前任务所需的冻结内容后启动。结果保留在本地 Run 专用目录。Python 产物只编译检查，不执行。 [S4.2 验收与限制](docs/integration/S4_2_REPORT.md)
+在本机 `.env` 中设置 `FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK=1`，填入 `DEEPSEEK_API_KEY`，按上面的 `--env-file .env` 命令启动。「执行」页选择 DeepSeek 模式、最新 REAL 冻结计划及 Python 或 JSON 静态检查，确认发送当前任务所需的冻结内容后启动。结果保留在本地 Run 专用目录。常规 Python 产物进行静态校验。登记交付配置会单独运行冻结功能用例。 [S4.2 验收与限制](docs/integration/S4_2_REPORT.md)
 
 启用 DeepSeek 运行后可选择「允许按需委派」。主 Agent 仅在有独立子任务时选择委派，运行详情显示父子关系、预留和用量。 [S4.3 委派行为与验收](docs/integration/S4_3_REPORT.md)
 
-在「执行」页可上传显式工作流 JSON，绑定到已冻结计划。工作台按定义呈现门禁、分支和阶段。示例和当前支持范围见 [S4.4 执行契约与验收](docs/integration/S4_4_REPORT.md)。
+在「执行」页可上传显式工作流 JSON，绑定到已冻结计划。工作台按定义呈现门禁、分支和阶段，并提供运行暂停、指导、审批和重试。 [工作流定义](docs/integration/S4_4_REPORT.md) · [运行控制](docs/integration/S4_5_REPORT.md)
+
+采用 `python-web/v1` 交付类型时，在同一环境设置 `FLOWSTUDIO_ENABLE_PYTHON_DELIVERY=1`，绑定签收的 Web 目标和冻结验收用例。正式构建需审批本次源码和测试证据，产物在「软件交付」中下载或验收。 [Python Web 交付](docs/integration/S4_7_REPORT.md)
 
 ## 数据与升级
 
@@ -102,7 +104,7 @@ S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，
 
 观测工作区经 `GET /api/v1/projects/{project_id}/runs`、`.../runs/{run_id}`、`.../events`、`.../report` 读取运行快照、增量事件与复盘，读取前强制校验 `run_refs` 归属；观测服务掉线时列表降级为「已登记但无观测数据」，不整页失败。登记入口是 `POST /api/v1/projects/{project_id}/runs`（需 `Idempotency-Key`）。
 
-**FlowStudio 仍不创建 Run**，REAL 计划依旧停在等待执行模块的状态；冻结计划到观测侧 Run 的自动转换尚未实现。[接入说明](docs/integration/WF_OBSERVE.md)
+原生工程 Run 由 FlowStudio 创建和观测，无需启动历史 E/F 服务。历史 Run 的查询继续使用只读连接。 [原生观测](docs/integration/S4_6_REPORT.md) · [历史接入](docs/integration/WF_OBSERVE.md)
 
 ## 开发文档
 

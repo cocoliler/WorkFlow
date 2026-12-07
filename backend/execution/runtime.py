@@ -55,7 +55,7 @@ def _check_directories(path: Path, *, allow_missing=False):
             raise ExecutionFailure("PATH_DENIED")
 
 
-def prepare_workspace(root: Path, run_id: str) -> Path:
+def prepare_workspace(root: Path, run_id: str, *, resume=False) -> Path:
     """在受信任缓存根下为指定运行新建专属目录。"""
     try:
         canonical_id = str(UUID(run_id))
@@ -69,7 +69,8 @@ def prepare_workspace(root: Path, run_id: str) -> Path:
         _io_path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
         _check_directories(root)
         workspace = root / run_id
-        _io_path(workspace).mkdir(mode=0o700)
+        _io_path(workspace).mkdir(mode=0o700, exist_ok=resume)
+        _check_directories(workspace)
         return workspace
     except OSError:
         raise ExecutionFailure("WORKSPACE_UNAVAILABLE") from None
@@ -114,6 +115,8 @@ class _Workspace:
                 if not os.path.samestat(before, opened):
                     raise ExecutionFailure("PATH_DENIED")
                 data = file.read(MAX_BODY_BYTES + 1)
+                if not os.path.samestat(opened, self._path(name).lstat()):
+                    raise ExecutionFailure("PATH_DENIED")
         except OSError:
             raise ExecutionFailure("WORKSPACE_IO_FAILED") from None
         if len(data) > MAX_BODY_BYTES:
@@ -125,11 +128,18 @@ class _Workspace:
             raise ExecutionFailure("FILE_BUDGET_EXCEEDED")
         try:
             # 原子独占创建，拒绝已有文件、链接及此前失败遗留的内容。
-            with self._path(name).open("xb") as file:
+            path = self._path(name)
+            with path.open("xb") as file:
+                opened = os.fstat(file.fileno())
+                _check_regular(opened)
+                if not os.path.samestat(opened, self._path(name).lstat()):
+                    raise ExecutionFailure("PATH_DENIED")
                 file.write(data)
                 # 持久化文件内容后，调用方才可在 SQLite 注册该证据。
                 file.flush()
                 os.fsync(file.fileno())
+                if not os.path.samestat(opened, self._path(name).lstat()):
+                    raise ExecutionFailure("PATH_DENIED")
         except FileExistsError:
             raise ExecutionFailure("PATH_DENIED") from None
         except OSError:

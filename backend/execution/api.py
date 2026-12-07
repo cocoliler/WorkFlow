@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import Field, model_validator
 
 from backend.discussions.errors import ApiError
@@ -51,6 +51,42 @@ class StartRequest(Contract):
     binding_id: UUID
 
 
+class CommandRequest(Contract):
+    command_id: UUID
+    expected_revision: int = Field(ge=0, strict=True)
+    action: Literal["pause", "resume", "cancel", "retry"]
+    reconciled: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def validate_reconciliation(self):
+        if self.reconciled and self.action != "retry":
+            raise ValueError("只有重试命令可以确认副作用核对")
+        return self
+
+
+class InstructionRequest(Contract):
+    instruction_id: UUID
+    scope: Literal["run", "node", "agent"]
+    target_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+    text: str = Field(min_length=1, max_length=1500, pattern=r"\S")
+    kind: Literal["guidance", "change_request"] = "guidance"
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        if (self.scope == "run") != (self.target_id is None):
+            raise ValueError("节点和会话范围需要明确目标")
+        return self
+
+
+class DeliveryAcceptance(Contract):
+    manifest_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class ApprovalRequest(Contract):
+    subject_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    decision: Literal["approve", "deny"]
+
+
 def create_router(execution):
     router = APIRouter(prefix="/api/v1/projects/{project_id}", tags=["execution"])
 
@@ -82,6 +118,44 @@ def create_router(execution):
     @router.post("/execution-runs/{run_id}/cancel")
     def cancel(project_id: UUID, run_id: UUID, request: Request):
         return execution.cancel(scope(request, project_id), str(run_id))
+
+    @router.post("/execution-runs/{run_id}/commands")
+    def command(project_id: UUID, run_id: UUID, body: CommandRequest, request: Request):
+        return execution.command(scope(request, project_id), str(run_id), body.model_dump(mode="json"))
+
+    @router.post("/execution-runs/{run_id}/instructions", status_code=202)
+    def instruction(project_id: UUID, run_id: UUID, body: InstructionRequest, request: Request):
+        return execution.instruction(scope(request, project_id), str(run_id), body.model_dump(mode="json"))
+
+    @router.post("/execution-runs/{run_id}/approvals/{approval_id}")
+    def approval(project_id: UUID, run_id: UUID, approval_id: UUID, body: ApprovalRequest, request: Request):
+        return execution.resolve_approval(scope(request, project_id), str(run_id), str(approval_id), body.model_dump())
+
+    @router.get("/execution-runs/{run_id}/delivery")
+    def delivery(project_id: UUID, run_id: UUID, request: Request):
+        return execution.delivery(scope(request, project_id), str(run_id))
+
+    @router.post("/execution-runs/{run_id}/delivery/accept")
+    def accept(project_id: UUID, run_id: UUID, request: Request, body: DeliveryAcceptance):
+        return execution.accept_delivery(scope(request, project_id), str(run_id), body.manifest_hash)
+
+    @router.get("/execution-runs/{run_id}/agents/{agent_id}")
+    def agent(project_id: UUID, run_id: UUID, agent_id: UUID, request: Request):
+        return execution.agent(scope(request, project_id), str(run_id), str(agent_id))
+
+    @router.get("/execution-runs/{run_id}/artifacts/{artifact_id}")
+    def artifact(project_id: UUID, run_id: UUID, artifact_id: UUID, request: Request, download: bool = False,
+                 at_seq: int | None = Query(default=None, ge=1, le=2**63 - 1)):
+        record, data = execution.artifact(scope(request, project_id), str(run_id), str(artifact_id),
+                                          at_seq=at_seq, download=download)
+        if not download:
+            return record
+        suffix = record["path"].rsplit(".", 1)[-1]
+        extension = suffix if suffix in {"py", "pyz", "json", "zip", "md", "txt"} else "bin"
+        return Response(content=data, media_type="application/octet-stream", headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{artifact_id}.{extension}"',
+        })
 
     @router.get("/execution-runs/{run_id}/events", response_class=StreamingResponse)
     async def run_events(project_id: UUID, run_id: UUID, request: Request, follow: bool = True,

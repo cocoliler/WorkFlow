@@ -10,7 +10,7 @@ import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
 
 type Plan = { id: string; revision: number; plan_hash: string };
-type RunList = { enabled: boolean; real_enabled: boolean; items: RunSummary[] };
+type RunList = { enabled: boolean; real_enabled: boolean; delivery_enabled?: boolean; items: RunSummary[] };
 type RunMode = 'FIXTURE' | 'DEEPSEEK';
 const views = [['launch', '新建运行'], ['history', '运行历史']] as const;
 
@@ -75,7 +75,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const enabled = online ? runs?.real_enabled : runs?.enabled;
   const requiredNames = parseRequiredNames(names, checkKind);
   const workflow = useMemo(() => parseWorkflow(workflowText), [workflowText]);
-  const workflowError = workflowFileError || (workflow.status === 'invalid' ? workflow.message : '');
+  const buildProfile = workflow.status === 'ready' ? workflow.workflow.delivery?.profile : undefined;
+  const workflowError = workflowFileError || (workflow.status === 'invalid' ? workflow.message : '')
+    || (buildProfile && !runs?.delivery_enabled ? '本机尚未启用受控构建。' : '')
+    || (buildProfile && (!online || checkKind !== 'python') ? '此构建配置需要 DeepSeek 和 Python 源码校验。' : '');
   const canStart = enabled && !project.archived_at && !!plan && (!online || (allowOnline && requiredNames !== null))
     && !workflowLoading && !workflowError && (workflow.status === 'empty' || workflowConfirmed);
 
@@ -231,7 +234,9 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
                 onChange={event => { setNames(event.target.value); setAllowOnline(false); }} />
             </label>
             {requiredNames === null && <p role="alert">请填写至多 16 个不同名称，每个名称以字母或下划线开头，最长 64 字符。</p>}
-            <p>每次最多验证 4 个冻结任务。系统按所选规则做静态校验，无需运行生成的代码。</p>
+            <p>每次最多使用 4 个模型节点。{buildProfile
+              ? '启动后会在受控工作区运行冻结用例。正式构建还需审批实际源码与测试证据。'
+              : '系统按所选规则进行静态校验。'}</p>
             <label className="execution-check">
               <input type="checkbox" checked={allowDelegation} disabled={busy} aria-describedby="execution-delegation-help"
                 onChange={event => {

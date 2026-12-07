@@ -1,0 +1,43 @@
+"""在应用实例锁内以单事务升级原执行账本。"""
+from pathlib import Path
+
+
+def initialize(store):
+    statements = [part.strip() for part in Path(__file__).with_name("schema.sql").read_text(
+        encoding="utf-8").split(";") if part.strip()]
+    with store.connect() as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _replace_legacy_table(conn, statements, "execution_runs", "control_revision")
+            _replace_legacy_table(conn, statements, "execution_attempts", "UNIQUE(run_id, node_id)")
+            for statement in statements:
+                conn.execute(statement)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(execution_nodes)")}
+            if "kind" not in columns:
+                conn.execute("ALTER TABLE execution_nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'")
+            if "outcome" not in columns:
+                conn.execute("ALTER TABLE execution_nodes ADD COLUMN outcome TEXT")
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise RuntimeError("execution schema migration failed foreign key validation")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.rollback()
+            raise
+
+
+def _replace_legacy_table(conn, statements, table, marker):
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
+    if row is None:
+        return
+    upgrade = marker not in row["sql"] if table == "execution_runs" else marker in row["sql"]
+    if not upgrade:
+        return
+    prefix = f"CREATE TABLE IF NOT EXISTS {table} "
+    create = next(statement for statement in statements if statement.startswith(prefix))
+    target = f"{table}_upgrade"
+    columns = ",".join(column["name"] for column in conn.execute(f"PRAGMA table_info({table})"))
+    conn.execute(create.replace(prefix, f"CREATE TABLE {target} ", 1))
+    conn.execute(f"INSERT INTO {target} ({columns}) SELECT {columns} FROM {table}")
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {target} RENAME TO {table}")

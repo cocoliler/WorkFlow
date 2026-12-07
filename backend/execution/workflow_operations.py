@@ -96,6 +96,17 @@ def _review_route(files, node, inputs, guard, secret):
                             parse_float=_finite_float)
     except (ValueError, RecursionError):
         raise ExecutionFailure("REVIEW_REPORT_INVALID") from None
+    if isinstance(report, dict) and report.get("schema_version") == "workflow-semantic-review/v1":
+        from .model_nodes import read_review
+
+        try:
+            if report["node_id"] != source["node_id"]:
+                raise ValueError
+            verified = read_review({"findings": report["findings"]}, report["input_lines"])
+        except (ValueError, KeyError, TypeError):
+            raise ExecutionFailure("REVIEW_REPORT_INVALID") from None
+        guard()
+        return [], "changes_required" if any(row["severity"] == "blocking" for row in verified["findings"]) else "pass"
     if (not isinstance(report, dict) or set(report) != {"schema_version", "kind", "node_id", "decision", "checks"}
             or report["schema_version"] != _CHECK_REPORT or report["kind"] != "review"
             or report["node_id"] != source["node_id"]):
@@ -172,7 +183,7 @@ def execute_builtin(workspace, *, node, inputs, emit, cancelled, secret=""):
         _guard(deadline, cancelled)
 
     guard()
-    if kind in {"start", "end"}:
+    if kind in {"start", "end", "human"}:
         return [], "success"
     if kind not in _TOOLS:
         raise ExecutionFailure("UNSUPPORTED_NODE_TYPE")

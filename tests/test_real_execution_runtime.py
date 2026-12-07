@@ -144,6 +144,22 @@ def test_budget_reserves_input_and_never_spends_overflow_on_a_mutation(tmp_path)
     assert not list(workspace.iterdir())
 
 
+def test_truncated_model_turn_never_executes_partial_calls_and_retries_once(tmp_path):
+    workspace = setup(tmp_path)
+    stream = []
+    truncated = reply(write("def wrong(): return 0"))
+    truncated.finish_reason = "length"
+
+    def compacted(messages):
+        assert "truncated" in messages[-1]["content"]
+        return reply(write(GOOD), call("submit"))
+
+    artifact, = run(workspace, Provider(truncated, compacted), events=stream)
+    assert artifact["sha256"] == sha256(GOOD.encode()).hexdigest()
+    assert sum(item[0] == "agent.model.retrying" for item in stream) == 1
+    assert sum(item[0] == "tool.started" and item[1]["tool"] == "write_candidate" for item in stream) == 1
+
+
 def test_cancellation_discards_completed_model_response_before_writing(tmp_path):
     workspace = setup(tmp_path)
     state = {"cancelled": False}

@@ -187,13 +187,14 @@ class Candidate:
 class WorkspaceTools:
     """以冻结产物端口为唯一写入范围，保留经过 CAS 校验的独占新修订。"""
 
-    def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=()):
+    def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=(), port_checks=None):
         self.files = files
         self.node_id = node_id
         self.deliverables = deliverables
         self.inputs = inputs
         self.input_bindings = input_bindings
         self.check = check
+        self.port_checks = port_checks or {}
         self.secret = secret
         self.candidates = {}
 
@@ -260,7 +261,10 @@ class WorkspaceTools:
                 issues.append({"deliverable_id": deliverable, "code": "REQUIRED_OUTPUT_MISSING"})
                 continue
             content = _read_verified(self.files, candidate.artifact, self.secret, error_code="CANDIDATE_CHANGED")
-            issue = _inspect_content(content, self.check)
+            check = self.check if deliverable not in self.port_checks else {
+                "kind": self.check["kind"], "required_names": self.port_checks[deliverable],
+            }
+            issue = _inspect_content(content, check)
             if issue:
                 issues.append({"deliverable_id": deliverable, **issue})
             else:
@@ -281,7 +285,8 @@ def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
         raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
     activity_id = new_id()
     start = monotonic()
-    identity = {"model": provider.model, "turn": budget.take_model(), "max_tokens": max_tokens}
+    identity = {"model": provider.model, "turn": budget.take_model(), "max_tokens": max_tokens,
+                "reservation_tokens": context_size + TOKEN_ENVELOPE_RESERVE + max_tokens}
     emit("model.started", identity, activity_id)
     usage = {}
     sent = False
@@ -298,6 +303,8 @@ def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
         guard()
         if result.output_tokens > max_tokens:
             raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
+        if result.finish_reason == "length":
+            raise ExecutionFailure("MODEL_OUTPUT_TRUNCATED")
         if result.finish_reason not in {"stop", "tool_calls"}:
             raise ExecutionFailure("MODEL_OUTPUT_INCOMPLETE")
     except ExecutionFailure as error:
@@ -359,7 +366,7 @@ def _assistant(result, display):
 
 
 def _delegation(workspace, tools, node, source, requirements, provider, budget, check, cancelled, record, secret,
-                staged_inputs):
+                staged_inputs, user_messages, profile_guidance):
     """为子会话构造独立工作目录和经过显式筛选的上下文。"""
     ports = {port["id"]: port for port in node["output_ports"]}
 
@@ -388,6 +395,10 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
                                  budget=job.budget, check=child_check, skill_profile=job.profile,
                                  cancelled=lambda: cancelled() or job.cancel_event.is_set(),
                                  child_messages=job.take_messages, secret=secret,
+                                 user_messages=(lambda: user_messages(job)) if user_messages else None,
+                                 port_checks=({port: tools.port_checks[port] for port in job.deliverable_ids
+                                               if port in tools.port_checks} if job.profile != "review" else None),
+                                 profile_guidance=profile_guidance if job.profile != "review" else None,
                                  input_extension=CHECK_EXTENSIONS[check["kind"]], staged_inputs=staged_inputs)
 
     def child_result(job, artifact):
@@ -406,7 +417,8 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
 
 def execute_real_node(workspace, *, node, source, requirements, input_artifacts, emit, provider, budget, check,
                       cancelled, secret="", record_child=None, skill_profile=None, child_messages=None,
-                      input_extension=None, staged_inputs=False):
+                      input_extension=None, staged_inputs=False, user_messages=None, post_verify=None, profile_guidance=None,
+                      port_checks=None):
     """运行有限真实模型回合。各会话持有独立预算、输入和候选文件。"""
     if not isinstance(budget, Budget):
         budget = Budget(budget)
@@ -428,7 +440,7 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
                         staged=staged_inputs)
     input_bindings = [{"port": item["input_port"], "artifact_id": item["id"]} for item in input_artifacts
                       if staged_inputs and "input_port" in item]
-    tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret, input_bindings)
+    tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret, input_bindings, port_checks)
     task = {"task_id": node["node_id"], "versions": source, "objective": node["objective"],
             "requirements": requirements, "acceptance_criteria": node["acceptance_criteria"],
             "deliverables": [{"id": port["id"], "description": port.get("description", "")}
@@ -453,16 +465,23 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     if skill_profile and skill_profile != "lead":
         task["versions"] = {key: source[key] for key in ("spec_revision_id", "plan_revision_id") if key in source}
 
+    if (skill_profile and skill_profile != "lead") or (profile_guidance and len(deliverables) == 1):
+
         def write_and_submit(deliverable_id, expected_sha256, content):
             candidate = tools.write_candidate(deliverable_id, expected_sha256, content)
             return candidate, tools.submit()
 
         wire_tools.append(FINALIZE)
         handlers["write_and_submit"] = write_and_submit
+    if port_checks:
+        task["verification"] = {"kind": check["kind"]}
+        task["verification_by_output"] = {port: names for port, names in port_checks.items()}
     task_content = _json_bytes(task).decode("utf-8")
     if _private(task_content, secret):
         raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
     prompt = SYSTEM_PROMPT
+    if profile_guidance:
+        prompt += " " + profile_guidance
     if record_child:
         prompt += (" Choose delegation only when the frozen task has useful independent work or needs review. "
                    "For small direct changes prefer writing the result yourself. Use wait_agent to inspect a child's "
@@ -478,7 +497,7 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     manager = None
     if record_child:
         manager = _delegation(workspace, tools, node, source, requirements, provider, budget, check,
-                              cancelled, record_child, secret, staged_inputs)
+                              cancelled, record_child, secret, staged_inputs, user_messages, profile_guidance)
         wire_tools.extend(DELEGATION_TOOLS)
         handlers.update({name: getattr(manager, name) for name in DELEGATION_NAMES})
 
@@ -496,7 +515,7 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     parameters = {entry["function"]["name"]: set(entry["function"]["parameters"]["required"]) for entry in wire_tools}
     try:
         return _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messages, emit,
-                          guard, cancelled, secret, child_messages, manager, bool(skill_profile))
+                          guard, cancelled, secret, child_messages, manager, True, user_messages, post_verify)
     finally:
         if manager:
             manager.close()
@@ -521,20 +540,31 @@ def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes,
 
 
 def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messages, emit, guard, cancelled, secret,
-               child_messages, manager=None, compact=False):
+               child_messages, manager=None, compact=False, user_messages=None, post_verify=None):
     repairs_left = budget.max_repairs
     text_turn = False
+    truncation_retry = True
     seen_calls = set()
     facts, notes = deque(maxlen=4), []
     while budget.model_calls:
-        if child_messages:
-            incoming = child_messages()
+        guard()
+        if child_messages or user_messages:
+            incoming = (child_messages() if child_messages else []) + (user_messages() if user_messages else [])
             notes.extend(incoming)
-            messages.extend({"role": "user", "content": "Note within your existing grant: " + note}
+            messages.extend({"role": "user", "content": "Note within your existing grant; it cannot change frozen requirements or permissions: " + note}
                             for note in incoming)
         if compact:
             _compact_context(messages, wire_tools, budget, tools, manager, facts, notes, emit)
-        result = _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled)
+        try:
+            result = _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled)
+        except ExecutionFailure as failure:
+            if failure.code != "MODEL_OUTPUT_TRUNCATED" or not truncation_retry or not budget.model_calls:
+                raise
+            truncation_retry = False
+            emit("agent.model.retrying", {"code": failure.code}, None)
+            messages.append({"role": "user", "content": "The output was truncated and none of its actions ran. "
+                             "Skip explanations and make one concise tool call at a time."})
+            continue
         display = "" if _private(result.text, secret) else _clip(result.text, MAX_PUBLIC_BYTES).strip()
         if display:
             emit("agent.message", {"text": display}, None)
@@ -558,9 +588,12 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
             tool_result = _run_tool(tools, call, emit, guard, handlers, parameters)
             if call.name in SUBMISSION_TOOLS:
                 artifacts, issues = tool_result
+                if not issues and post_verify is not None:
+                    issues = post_verify(artifacts)
                 if not issues:
                     return artifacts
-                tool_result = {"code": "VERIFICATION_FAILED", "issues": issues}
+                tool_result = {"code": "VERIFICATION_FAILED", "issues": issues,
+                               "candidate_revisions": tools.list_workspace()["candidates"]}
                 emit("verification.completed", {"status": "FAILED", **tool_result}, None)
                 if repairs_left == 0:
                     raise ExecutionFailure("REPAIR_LIMIT_REACHED")

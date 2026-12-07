@@ -12,6 +12,7 @@ from backend.planning.se_contracts.constants import MAX_TASK_INPUTS
 from backend.platform.contracts import Contract
 from .compiler import RESOURCE, compile_ir, digest, invalid_graph
 from .graph_runner import stage_predecessors
+from .delivery_profile import DeliveryDefinition
 from .runtime import NODE_DEADLINE_SECONDS
 
 
@@ -19,7 +20,7 @@ WORKFLOW_SCHEMA = "workflow-definition/v1"
 MAX_WORKFLOW_NODES = 128
 MAX_WORKFLOW_EDGES = 512
 CHECKABLE_INPUT_NODES = {"review", "tool", "build"}
-BUILTIN_OUTPUTS = {"review": "report", "tool": "report", "build": "package"}
+BUILTIN_OUTPUTS = {"review": "report", "tool": "report", "build": "package", "llm": "result"}
 WORKFLOW_RESOURCES = {
     kind: {
         "binding_id": f"builtin.{kind}/v1",
@@ -27,8 +28,10 @@ WORKFLOW_RESOURCES = {
         "profile_revision": f"workflow.{kind}/v1",
         "budget": {"model_calls": 0, "tool_calls": 1, "total_tokens": 0, "duration_seconds": NODE_DEADLINE_SECONDS},
     }
-    for kind in ("start", "end", "review", "condition", "tool", "build")
+    for kind in ("start", "end", "review", "condition", "tool", "build", "human", "llm")
 }
+WORKFLOW_RESOURCES["llm"]["budget"] = {"model_calls": 2, "tool_calls": 0, "total_tokens": 10000,
+                                        "duration_seconds": 45, "output_tokens": 512, "max_repairs": 1}
 CheckName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")]
 
 
@@ -39,6 +42,8 @@ class WorkflowNode(Contract):
     source_task_id: Identifier | None = None
     join: Literal["all", "any"] = "all"
     required_names: list[CheckName] = Field(default_factory=list, max_length=16)
+    prompt: str | None = Field(default=None, min_length=1, max_length=1600, pattern=r"\S")
+    review_mode: Literal["semantic"] | None = None
 
 
 class WorkflowStage(Contract):
@@ -66,6 +71,7 @@ class WorkflowDefinition(Contract):
     stages: list[WorkflowStage] = Field(min_length=1, max_length=MAX_WORKFLOW_NODES)
     control_edges: list[ControlEdge] = Field(min_length=2, max_length=MAX_WORKFLOW_EDGES)
     data_bindings: list[DataBinding] = Field(default_factory=list, max_length=MAX_WORKFLOW_EDGES)
+    delivery: DeliveryDefinition | None = None
 
 
 def workflow_resources(kinds, agent_resource):
@@ -153,8 +159,12 @@ def _nodes_and_tasks(definition, legacy_nodes):
             task_nodes[task_id] = node.node_id
         elif node.source_task_id is not None:
             raise invalid_graph("仅 Agent 节点可绑定冻结任务")
-        if node.required_names and node.kind not in {"review", "tool"}:
-            raise invalid_graph("仅审查和检查节点可指定检查名称")
+        if node.required_names and node.kind not in {"review", "tool", "llm"}:
+            raise invalid_graph("当前节点不可指定检查名称")
+        if node.review_mode and node.kind != "review":
+            raise invalid_graph("仅 Review 节点可使用语义评审")
+        if node.prompt and node.kind != "llm" and not node.review_mode:
+            raise invalid_graph("仅直接模型与语义评审节点可填写模型任务")
         if len(set(node.required_names)) != len(node.required_names):
             raise invalid_graph("检查名称不能重复")
         rows[node.node_id] = node
@@ -178,8 +188,11 @@ def _builtin_node(row):
         "input_ports": [],
         "output_ports": [{"id": output, "type": "artifact_ref", "required": True}] if output else [],
         "resource_binding_id": WORKFLOW_RESOURCES[row.kind]["binding_id"],
-        "policy": {"max_attempts": 1, "approval": "explicit_start", "workspace_access": "scoped_write" if output else "none"},
-        **({"required_names": sorted(row.required_names)} if row.kind in {"review", "tool"} else {}),
+        "policy": {"max_attempts": 1, "approval": "user" if row.kind == "human" else "explicit_start",
+                   "workspace_access": "scoped_write" if output else "none"},
+        **({"required_names": sorted(row.required_names)} if row.kind in {"review", "tool", "llm"} else {}),
+        **({"prompt": row.prompt} if row.prompt else {}),
+        **({"review_mode": row.review_mode, "model_budget": WORKFLOW_RESOURCES["llm"]["budget"]} if row.review_mode else {}),
     }
 
 
@@ -260,7 +273,9 @@ def compile_workflow(package, definition: WorkflowDefinition, resource=RESOURCE)
     data = _compile_data(definition, nodes, task_nodes, legacy, ancestors)
     revision = {
         "schema_version": definition.schema_version,
-        "nodes": [{**row.model_dump(), "required_names": sorted(row.required_names)}
+        **({"delivery": definition.delivery.model_dump(mode="json")} if definition.delivery else {}),
+        "nodes": [{**row.model_dump(exclude={key for key in ("prompt", "review_mode") if getattr(row, key) is None}),
+                   "required_names": sorted(row.required_names)}
                   for _, row in sorted(definitions.items())],
         "stages": stages,
         "control_edges": edges,

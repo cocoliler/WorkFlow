@@ -3,7 +3,7 @@ import asyncio
 from hashlib import sha256
 import json
 import logging
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from threading import Event, Lock
 from uuid import UUID
 
@@ -11,11 +11,12 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import journal
+from . import controls, delivery_build, delivery_manifest, delivery_profile, journal, model_nodes
+from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, compile_ir, deepseek_resource,
                        digest, dump, validate_executor)
 from .graph_runner import execute_graph
-from .real_runtime import execute_real_node
+from .real_runtime import _private, execute_real_node
 from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
 from .workflow import compile_workflow, workflow_resources
 from .workflow_operations import execute_builtin
@@ -28,13 +29,14 @@ CANCELED = "EXECUTION_CANCELED"
 
 
 class ExecutionService:
-    def __init__(self, store, services, review, *, enabled, model=None, model_secret=''):
+    def __init__(self, store, services, review, *, enabled, model=None, model_secret='', delivery_enabled=False):
         self.store = store
         self.services = services
         self.review = review
         self.enabled = enabled
         self.model = model
         self.model_secret = model_secret
+        self.delivery_enabled = delivery_enabled
         self._active = {}
         self._active_lock = Lock()
         db = store.db_path.resolve()
@@ -42,28 +44,22 @@ class ExecutionService:
         self.configuration = {"profile_revision": PROFILE, "workspace_root": self.root.name,
                               "base_snapshot": {"kind": "empty_directory", "sha256": digest([])}}
         self.worker = None
+        self.owner_id = new_id()
         self.stopping = False
 
     def start_worker(self):
-        schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+        initialize(self.store)
         with self.store._write() as conn:
-            for statement in schema.split(";"):
-                if statement.strip():
-                    conn.execute(statement)
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(execution_nodes)")}
-            if "kind" not in columns:
-                conn.execute("ALTER TABLE execution_nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'")
-            if "outcome" not in columns:
-                conn.execute("ALTER TABLE execution_nodes ADD COLUMN outcome TEXT")
-            interrupted = conn.execute("SELECT * FROM execution_runs WHERE status IN ('RUNNING','QUEUED')").fetchall()
-            for run in interrupted:
-                journal.mark_unfinished(conn, run, "INTERRUPTED", "PROCESS_RESTARTED")
+            self._recover(conn, startup=True)
         self.stopping = False
         if self.enabled or self.model is not None:
             self.worker = asyncio.create_task(self._work())
 
     async def stop_worker(self):
-        self.stopping = True
+        with self._active_lock:
+            self.stopping = True
+            for token in self._active.values():
+                token.set()
         if self.worker is not None:
             await self.worker
             self.worker = None
@@ -114,6 +110,18 @@ class ExecutionService:
         if mode == "DEEPSEEK" and len(package["tasks"]) > MAX_DEEPSEEK_NODES:
             raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个节点", status=422)
         ir = compile_workflow(package, workflow, resource) if workflow is not None else compile_ir(package, resource)
+        model_count = sum(node["kind"] in {"llm", "agent"} or node.get("review_mode") == "semantic" for node in ir["nodes"])
+        if any(node["kind"] == "llm" or node.get("review_mode") == "semantic" for node in ir["nodes"]) and mode != "DEEPSEEK":
+            raise ApiError("EXECUTION_MODEL_REQUIRED", "直接模型与语义评审节点需要启用真实模型模式", status=422)
+        if mode == "DEEPSEEK" and model_count > MAX_DEEPSEEK_NODES:
+            raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个模型节点", status=422)
+        if workflow is not None and workflow.delivery is not None:
+            spec = self.services.specs.get(pid, ir["source"]["spec_revision_id"])
+            ir["delivery"] = delivery_profile.configure(ir, workflow.delivery, spec["content"], enabled=self.delivery_enabled,
+                                                        mode=mode, check=check)
+            if _private(dump(ir["delivery"]), self.model_secret):
+                raise ApiError("VALIDATION_FAILED", "构建验收数据不能包含密钥", status=422)
+            configuration = {**configuration, "delivery_environment": delivery_build.profile_fingerprint(self.delivery_enabled)}
         ir_hash, configuration_hash = digest(ir), digest(configuration)
         lookup = (pid, plan_id, ir_hash, configuration_hash)
         with self.store._write() as conn:
@@ -139,6 +147,8 @@ class ExecutionService:
         mode = "FIXTURE" if profile == PROFILE else "DEEPSEEK"
         configuration, resource = self._profile(mode, stored.get("check"), profile == DELEGATION_PROFILE)
         ir = binding["ir"]
+        if "delivery" in ir:
+            configuration = {**configuration, "delivery_environment": delivery_build.profile_fingerprint(self.delivery_enabled)}
         if ir["source"]["workflow_revision_id"]:
             kinds = {node["kind"] for node in ir["nodes"]}
             valid_resources = ir["resource_bindings"] == workflow_resources(kinds, resource)
@@ -160,7 +170,8 @@ class ExecutionService:
             self._require_binding_config(binding)
             ir = binding["ir"]
             self._require_current(conn, ir["source"])
-            pending = conn.execute("SELECT COUNT(*) FROM execution_runs WHERE status IN ('QUEUED','RUNNING')").fetchone()[0]
+            pending = conn.execute("""SELECT COUNT(*) FROM execution_runs WHERE
+                                    status IN ('QUEUED','RUNNING','PAUSING','PAUSED','WAITING_USER')""").fetchone()[0]
             if pending >= MAX_PENDING:
                 raise ApiError("QUEUE_FULL", "当前执行队列已满")
             plan_id, run_id, now = ir["source"]["plan_revision_id"], new_id(), timestamp()
@@ -185,28 +196,166 @@ class ExecutionService:
             self.services.projects.require_in(conn, pid)
             rows = conn.execute(f"""SELECT {journal.RUN_SUMMARY} FROM execution_runs WHERE project_id=?
                                    ORDER BY created_at DESC,id DESC LIMIT ?""", (pid, limit))
-            return {"enabled": self.enabled, "real_enabled": self.model is not None, "items": [dict(row) for row in rows]}
+            return {"enabled": self.enabled, "real_enabled": self.model is not None,
+                    "delivery_enabled": self.delivery_enabled, "items": [dict(row) for row in rows]}
 
     def get(self, pid, run_id):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
             return journal.snapshot(conn, journal.require_run(conn, pid, run_id))
 
+    def _cancel(self, conn, run):
+        """先提交停止意图，空闲运行可直接结束，活动工具由执行线程负责停下。"""
+        if run["status"] not in journal.ACTIVE or journal.cancel_requested(conn, run["id"]):
+            return
+        conn.execute("INSERT INTO execution_cancel_requests VALUES (?,?)", (run["id"], timestamp()))
+        conn.execute("UPDATE execution_runs SET control_revision=control_revision+1 WHERE id=?", (run["id"],))
+        journal.append(conn, run, "run.cancel_requested", {"status": run["status"]})
+        if run["status"] in {"QUEUED", "PAUSED", "WAITING_USER"}:
+            journal.mark_unfinished(conn, run, "INTERRUPTED", CANCELED)
+
+    def _notify_cancel(self, run_id, snapshot):
+        token = self._active.get(run_id)
+        if token is not None and snapshot["cancel_requested"]:
+            token.set()
+        return snapshot
+
     def cancel(self, pid, run_id):
-        """先持久化停止请求。执行器确认停下后才记录终态。"""
+        with self._active_lock:
+            with self.store._write() as conn:
+                self._cancel(conn, journal.require_run(conn, pid, run_id))
+                result = journal.snapshot(conn, journal.require_run(conn, pid, run_id))
+            return self._notify_cancel(run_id, result)
+
+    def command(self, pid, run_id, body):
+        request_hash = digest(body)
         with self._active_lock:
             with self.store._write() as conn:
                 run = journal.require_run(conn, pid, run_id)
-                if run["status"] in journal.ACTIVE and not journal.cancel_requested(conn, run_id):
-                    conn.execute("INSERT INTO execution_cancel_requests VALUES (?,?)", (run_id, timestamp()))
-                    journal.append(conn, run, "run.cancel_requested", {"status": run["status"]})
-                    if run["status"] == "QUEUED":
-                        journal.mark_unfinished(conn, run, "INTERRUPTED", CANCELED)
+                prior = conn.execute("""SELECT request_hash FROM execution_commands
+                                      WHERE run_id=? AND command_id=?""", (run_id, body["command_id"])).fetchone()
+                if prior:
+                    if prior["request_hash"] != request_hash:
+                        raise ApiError("IDEMPOTENCY_CONFLICT", "此命令编号已用于其他操作")
+                else:
+                    if body["expected_revision"] != run["control_revision"]:
+                        raise ApiError("REVISION_CONFLICT", "运行控制状态已变化，请同步后再试")
+                    self._apply_command(conn, run, body)
+                    conn.execute("INSERT INTO execution_commands VALUES (?,?,?,?)",
+                                 (run_id, body["command_id"], body["action"], request_hash))
                 result = journal.snapshot(conn, journal.require_run(conn, pid, run_id))
-            token = self._active.get(run_id)
-            if token is not None and result["cancel_requested"]:
-                token.set()
-            return result
+            return self._notify_cancel(run_id, result)
+
+    def _apply_command(self, conn, run, body):
+        action, status = body["action"], run["status"]
+        if action == "cancel" and status in journal.ACTIVE:
+            self._cancel(conn, run)
+            return
+        if journal.cancel_requested(conn, run["id"]):
+            raise ApiError("REVISION_CONFLICT", "运行已请求取消")
+        if action == "pause" and status in {"QUEUED", "RUNNING", "WAITING_USER"}:
+            journal.update_run(conn, run, "PAUSING" if status == "RUNNING" else "PAUSED")
+        elif action == "resume" and status == "PAUSED":
+            self._verify_binding(conn, run)
+            journal.update_run(conn, run, "QUEUED", event_type="run.resumed")
+        elif action == "retry" and status in {"FAILED", "INTERRUPTED"}:
+            self._retry(conn, run, body["reconciled"])
+        else:
+            raise ApiError("REVISION_CONFLICT", "当前状态不能执行该操作")
+
+    def _retry(self, conn, run, reconciled):
+        binding = self._verify_binding(conn, run)
+        if (not binding["ir"]["source"]["workflow_revision_id"]
+                or run["error_code"] in {"APPROVAL_DENIED", "APPROVAL_EXPIRED", "CHECKPOINT_EVIDENCE_INVALID"}):
+            raise ApiError("EXECUTION_REBIND_REQUIRED", "请核对工作区并重新绑定工作流", status=409)
+        run_id = run["id"]
+        count = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
+                             (run_id,)).fetchone()[0]
+        if count >= controls.MAX_RETRIES:
+            raise ApiError("RETRY_LIMIT_REACHED", "本次运行的重试次数已用完", status=409)
+        unknown = journal.unknown_intents(conn, run_id)
+        if unknown and not reconciled:
+            raise ApiError("EXECUTION_RECONCILIATION_REQUIRED", "需要核对未确认的工具副作用", status=409)
+        if unknown:
+            conn.execute("""UPDATE execution_tool_intents SET completion_status='RECONCILED'
+                            WHERE run_id=? AND completion_status IS NULL""", (run_id,))
+            journal.append(conn, run, "run.reconciled", {"activity_ids": [item["activity_id"] for item in unknown]})
+        pending = conn.execute("""UPDATE execution_nodes SET status='PENDING',error_code=NULL
+                                WHERE run_id=? AND status IN ('FAILED','BLOCKED') AND outcome IS NULL
+                                RETURNING *""", (run_id,)).fetchall()
+        for node in pending:
+            journal.append(conn, run, "node.retrying", {"status": "PENDING"}, node=node)
+        journal.update_run(conn, run, "QUEUED", event_type="run.retry_requested")
+
+    def _verify_binding(self, conn, run):
+        binding = self._binding(conn, run["project_id"], run["binding_id"])
+        self._require_binding_config(binding)
+        self._require_current(conn, binding["ir"]["source"])
+        return binding
+
+    def resolve_approval(self, pid, run_id, approval_id, body):
+        with self.store._write() as conn:
+            run = journal.require_run(conn, pid, run_id)
+            self._verify_binding(conn, run)
+            controls.resolve(conn, run, approval_id, body["subject_hash"], body["decision"])
+            return journal.snapshot(conn, journal.require_run(conn, pid, run_id))
+
+    def instruction(self, pid, run_id, body):
+        if self.model_secret and self.model_secret in body["text"]:
+            raise ApiError("VALIDATION_FAILED", "指令不能包含模型凭据")
+        with self.store._write() as conn:
+            run = journal.require_run(conn, pid, run_id)
+            binding = self._verify_binding(conn, run)
+            if binding["configuration"]["profile_revision"] == PROFILE and body["kind"] == "guidance":
+                raise ApiError("EXECUTION_GUIDANCE_UNAVAILABLE", "当前验证模式没有可接受指导的模型", status=409)
+            controls.instruction(conn, run, body)
+        if body["kind"] == "change_request":
+            raise ApiError("EXECUTION_REBIND_REQUIRED", "请在上游确认规格并冻结新计划", status=409)
+        return {"id": body["instruction_id"], "status": "RECEIVED"}
+
+    def artifact(self, pid, run_id, artifact_id, *, at_seq=None, download=False):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            run = journal.require_run(conn, pid, run_id)
+            if at_seq is not None and not 1 <= at_seq <= run["seq"]:
+                raise ApiError("VALIDATION_FAILED", "回放序号超出当前运行范围", status=422)
+            row = conn.execute("SELECT * FROM execution_evidence WHERE run_id=? AND id=?", (run_id, artifact_id)).fetchone()
+            if row is None or (at_seq is not None and not conn.execute("""SELECT 1 FROM run_events WHERE run_id=? AND seq<=?
+                AND json_extract(body_json,'$.type')='artifact.registered'
+                AND json_extract(body_json,'$.payload.artifact_id')=?""", (run_id, at_seq, artifact_id)).fetchone()):
+                raise ApiError("NOT_FOUND", "当前运行或回放位置没有此产物", status=404)
+            artifact = dict(row)
+        if not download:
+            return artifact, None
+        try:
+            return artifact, self._read_evidence(self.root / run_id, artifact)
+        except ExecutionFailure:
+            raise ApiError("ARTIFACT_INTEGRITY_FAILED", "产物无法读取或文件摘要已经变化", status=409) from None
+
+    def delivery(self, pid, run_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            run = journal.require_run(conn, pid, run_id)
+            return delivery_manifest.status(conn, run)
+
+    def accept_delivery(self, pid, run_id, manifest_hash):
+        with self.store._write() as conn:
+            run = journal.require_run(conn, pid, run_id)
+            binding = self._binding(conn, pid, run["binding_id"])
+            self._require_current(conn, binding["ir"]["source"])
+            return delivery_manifest.accept(conn, run, manifest_hash,
+                                            lambda item: self._read_evidence(self.root / run_id, item))
+
+    def agent(self, pid, run_id, agent_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            run = journal.require_run(conn, pid, run_id)
+            session = next((row for row in journal.snapshot(conn, run)["agents"] if row["id"] == agent_id), None)
+            if session is None:
+                raise ApiError("NOT_FOUND", "找不到当前运行的 Agent 会话", status=404)
+            rows = conn.execute("""SELECT body_json FROM run_events WHERE run_id=?
+                AND json_extract(body_json,'$.agent_id')=? ORDER BY seq""", (run_id, agent_id)).fetchall()
+            return {"session": session, "events": [json.loads(row[0]) for row in rows]}
 
     def event_page(self, pid, run_id, after):
         with self.store.connect() as conn:
@@ -220,8 +369,12 @@ class ExecutionService:
         """单实例仅有一个执行 worker，一次认领一个 Run。"""
         while not self.stopping:
             try:
-                processed = await asyncio.to_thread(self._process_next)
-                if processed:
+                task = asyncio.create_task(asyncio.to_thread(self._process_next))
+                while not task.done():
+                    await asyncio.wait((task,), timeout=2)
+                    if not task.done():
+                        await asyncio.to_thread(self._heartbeat)
+                if task.result():
                     continue
             except StorageBusy:
                 logger.warning("Execution storage busy; will recover unfinished runs")
@@ -229,29 +382,72 @@ class ExecutionService:
                 logger.exception("Execution worker failed")
             await asyncio.sleep(0.2)
 
+    def _heartbeat(self):
+        """活动时续写租约。应用实例锁确保恢复前旧 owner 已经退出。"""
+        try:
+            with self.store._write() as conn:
+                conn.execute("UPDATE execution_leases SET heartbeat_at=? WHERE owner_id=?",
+                             (timestamp(), self.owner_id))
+        except StorageBusy:
+            logger.warning("Could not renew execution heartbeat")
+
+    def _recover(self, conn, *, startup=False):
+        rows = conn.execute("""SELECT * FROM execution_runs WHERE status IN ('RUNNING','PAUSING')
+                               OR (? AND status='QUEUED' AND control_revision=0)""", (startup,)).fetchall()
+        for run in rows:
+            run_id = run["id"]
+            conn.execute("DELETE FROM execution_leases WHERE run_id=?", (run_id,))
+            active = conn.execute("SELECT 1 FROM execution_attempts WHERE run_id=? AND status='RUNNING'",
+                                  (run_id,)).fetchone()
+            if journal.cancel_requested(conn, run_id):
+                journal.mark_unfinished(conn, run, "INTERRUPTED", CANCELED if not active else "CANCEL_UNCONFIRMED")
+            elif run["status"] == "QUEUED":
+                binding = self._binding(conn, run["project_id"], run["binding_id"])
+                # 显式工作流的队列是持久的，调度前仍会再次校验冻结来源和配置。
+                if not binding["ir"]["source"]["workflow_revision_id"]:
+                    journal.mark_unfinished(conn, run, "INTERRUPTED", "PROCESS_RESTARTED")
+            elif active or journal.unknown_intents(conn, run_id):
+                journal.mark_unfinished(conn, run, "INTERRUPTED",
+                                        "PROCESS_RESTARTED" if startup else "UNCONFIRMED_EXECUTION")
+            else:
+                journal.update_run(conn, run, "PAUSED" if run["status"] == "PAUSING" else "QUEUED",
+                                   event_type="run.checkpoint_restored")
+
     def _process_next(self):
+        if self.stopping:
+            return False
         with self.store.connect() as conn:
-            work = conn.execute("SELECT 1 FROM execution_runs WHERE status IN ('QUEUED','RUNNING') LIMIT 1").fetchone()
+            work = conn.execute("""SELECT 1 FROM execution_runs r
+                WHERE status IN ('QUEUED','RUNNING','PAUSING') OR (status='WAITING_USER' AND EXISTS (
+                    SELECT 1 FROM execution_approvals a WHERE a.run_id=r.id AND a.status='PENDING' AND a.expires_at<=?
+                )) LIMIT 1""", (timestamp(),)).fetchone()
         if work is None:
             return False
         with self.store._write() as conn:
-            # 此 worker 串行运行。遗留 RUNNING 表示上一次处理未能提交终态。
-            abandoned = conn.execute("SELECT * FROM execution_runs WHERE status='RUNNING'").fetchall()
-            for row in abandoned:
-                journal.mark_unfinished(conn, row, "INTERRUPTED", "UNCONFIRMED_EXECUTION")
+            self._recover(conn)
+            expired = conn.execute("""SELECT * FROM execution_runs r WHERE status='WAITING_USER' AND EXISTS (
+                SELECT 1 FROM execution_approvals a WHERE a.run_id=r.id AND a.status='PENDING' AND a.expires_at<=?
+            )""", (timestamp(),)).fetchall()
+            for waiting in expired:
+                controls.expire_approvals(conn, waiting)
+                journal.update_run(conn, waiting, "QUEUED")
             run = conn.execute("SELECT * FROM execution_runs WHERE status='QUEUED' ORDER BY created_at,id LIMIT 1").fetchone()
             if run is None:
                 return False
             try:
-                binding = self._binding(conn, run["project_id"], run["binding_id"])
-                self._require_binding_config(binding)
-                self._require_current(conn, binding["ir"]["source"])
+                binding = self._verify_binding(conn, run)
             except ApiError as error:
                 journal.mark_unfinished(conn, run, "FAILED", error.code)
                 return True
+            conn.execute("INSERT INTO execution_leases VALUES (?,?,?)", (run["id"], self.owner_id, timestamp()))
             journal.update_run(conn, run, "RUNNING")
         token = Event()
         with self._active_lock:
+            if self.stopping:
+                with self.store._write() as conn:
+                    journal.update_run(conn, run, "QUEUED", event_type="run.checkpoint_restored")
+                    conn.execute("DELETE FROM execution_leases WHERE run_id=?", (run["id"],))
+                return True
             self._active[run["id"]] = token
         try:
             self._execute(run, binding, token)
@@ -263,20 +459,43 @@ class ExecutionService:
         finally:
             with self._active_lock:
                 self._active.pop(run["id"], None)
+            with self.store._write() as conn:
+                conn.execute("DELETE FROM execution_leases WHERE run_id=? AND owner_id=?", (run["id"], self.owner_id))
         return True
 
     def _fail(self, run, code):
         with self.store._write() as conn:
-            if journal.cancel_requested(conn, run["id"]):
+            if journal.unknown_intents(conn, run["id"]):
+                code = "UNCONFIRMED_EXECUTION"
+            elif journal.cancel_requested(conn, run["id"]):
                 code = CANCELED
-            journal.mark_unfinished(conn, run, "INTERRUPTED" if code == CANCELED else "FAILED", code)
+            elif self.stopping and code == CANCELED:
+                code = "PROCESS_RESTARTED"
+            status = "INTERRUPTED" if code in {CANCELED, "UNCONFIRMED_EXECUTION", "PROCESS_RESTARTED"} else "FAILED"
+            journal.mark_unfinished(conn, run, status, code)
 
-    def _start_node(self, run, source, node_id, profile, budget):
+    def _start_node(self, run, source, node_id, profile, budget, approved_subject):
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
+            current = journal.require_run(conn, run["project_id"], run["id"])
+            if current["status"] == "PAUSING":
+                return controls.Deferred("PAUSED")
             node = conn.execute("SELECT * FROM execution_nodes WHERE run_id=? AND node_id=?",
                                 (run["id"], node_id)).fetchone()
+            if current["status"] != "RUNNING" or node["status"] != "PENDING":
+                raise ExecutionFailure("NODE_NOT_READY")
+            if approved_subject is not None:
+                retry_generation = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
+                                                (run["id"],)).fetchone()[0]
+                approved_subject = {**approved_subject, "retry_generation": retry_generation}
+                if approved_subject["action"] == "python.web.build":
+                    count = conn.execute("SELECT COUNT(*) FROM execution_attempts WHERE run_id=? AND node_id=?",
+                                         (run["id"], node_id)).fetchone()[0]
+                    approved_subject = {**approved_subject, "attempt_no": count + 1}
+                waiting = controls.gate(conn, run, node, approved_subject)
+                if waiting:
+                    return waiting
             internal_agent = new_id()
             attempt = {"id": new_id(), "agent_id": internal_agent if node["kind"] == "agent" else None}
             journal.append(conn, run, "node.ready", {}, node=node)
@@ -361,7 +580,7 @@ class ExecutionService:
         if content_hash(spec["content"]) != source["spec_hash"]:
             raise ApiError("EXECUTION_BINDING_CHANGED", "签收规格内容与绑定摘要不符")
         requirements = {item["id"]: item for item in spec["content"]["requirements"]}
-        run_workspace = prepare_workspace(self.root, run["id"])
+        run_workspace, checkpoint = self._checkpoint(run)
         nodes = {node["node_id"]: node for node in ir["nodes"]}
         resources = {item["binding_id"]: item for item in ir["resource_bindings"]}
         isolated = bool(source["workflow_revision_id"])
@@ -374,12 +593,66 @@ class ExecutionService:
             return self._execute_node(run, nodes[node_id], ir, resources, configuration, requirements,
                                       run_workspace, inputs, isolated=isolated, cancelled=cancelled)
 
-        execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
-                      cancelled=cancelled, abort=abort)
+        def pausing():
+            with self.store.connect() as conn:
+                return journal.require_run(conn, run["project_id"], run["id"])["status"] == "PAUSING"
+
+        deferred = execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
+                                 cancelled=cancelled, abort=abort, checkpoint=checkpoint, pausing=pausing)
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
-            journal.update_run(conn, run, "SUCCEEDED")
+            current = journal.require_run(conn, run["project_id"], run["id"])
+            if current["status"] == "PAUSING":
+                journal.update_run(conn, run, "PAUSED")
+            elif deferred:
+                ids = {item.approval_id for item in deferred}
+                resolved = any(row["id"] in ids and row["status"] != "PENDING"
+                               for row in controls.rows(conn, run["id"]))
+                journal.update_run(conn, run, "QUEUED" if resolved else "WAITING_USER")
+            else:
+                controls.close_instructions(conn, run)
+                if "delivery" in ir:
+                    delivery_manifest.create(conn, run, binding, spec["content"],
+                                             lambda item: self._read_evidence(run_workspace, item))
+                journal.update_run(conn, run, "SUCCEEDED")
+
+    def _checkpoint(self, run):
+        run_id = run["id"]
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            completed = conn.execute("""SELECT node_id,status,outcome FROM execution_nodes
+                WHERE run_id=? AND (status='SUCCEEDED' OR outcome='skipped')""", (run_id,)).fetchall()
+            prior = bool(completed) or conn.execute("""SELECT 1 FROM run_events WHERE run_id=?
+                AND json_extract(body_json,'$.type')='run.started' LIMIT 1 OFFSET 1""", (run_id,)).fetchone() is not None
+            artifacts = journal.artifacts(conn, run_id)
+        workspace = prepare_workspace(self.root, run_id, resume=prior)
+        checkpoint = {row["node_id"]: ([], row["outcome"] or "success") for row in completed}
+        for artifact in artifacts:
+            try:
+                self._read_evidence(workspace, artifact)
+            except ExecutionFailure:
+                raise ExecutionFailure("CHECKPOINT_EVIDENCE_INVALID") from None
+            checkpoint[artifact["node_id"]][0].append(artifact)
+        return workspace, checkpoint
+
+    @staticmethod
+    def _read_evidence(workspace, artifact):
+        parts = PurePosixPath(artifact["path"]).parts
+        if len(parts) == 3 and parts[0] == "nodes":
+            try:
+                if str(UUID(parts[1])) != parts[1]:
+                    raise ValueError
+            except ValueError:
+                raise ExecutionFailure("INPUT_ARTIFACT_INVALID") from None
+            data = _Workspace(workspace.joinpath(*parts[:2])).read(parts[2])
+        elif len(parts) == 1:
+            data = _Workspace(workspace).read(parts[0])
+        else:
+            raise ExecutionFailure("INPUT_ARTIFACT_INVALID")
+        if sha256(data).hexdigest() != artifact["sha256"] or len(data) != artifact["size_bytes"]:
+            raise ExecutionFailure("INPUT_ARTIFACT_INVALID")
+        return data
 
     def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,
                       isolated, cancelled):
@@ -389,8 +662,22 @@ class ExecutionService:
         if cancelled():
             raise ExecutionFailure(CANCELED)
         resource = resources[ir_node["resource_binding_id"]]
-        profile, budget = resource["profile_revision"], resource["budget"]
-        node, attempt = self._start_node(run, source, node_id, profile, budget)
+        profile, budget = resource["profile_revision"], ir_node.get("model_budget", resource["budget"])
+        subject = None
+        delivery = ir.get("delivery")
+        is_build = delivery is not None and node_id == delivery["build_node_id"]
+        if ir_node["kind"] == "human" or is_build:
+            subject = {"action": "python.web.build" if is_build else "human_gate",
+                       "title": ir_node["title"], "node_id": node_id,
+                       "binding_id": run["binding_id"], "run_id": run["id"],
+                       "inputs": [{"id": item["id"], "sha256": item["sha256"], "port": item["input_port"]}
+                                  for item in inputs]}
+            if is_build:
+                subject["profile"] = delivery["profile"]
+        claim = self._start_node(run, source, node_id, profile, budget, subject)
+        if isinstance(claim, controls.Deferred):
+            raise claim
+        node, attempt = claim
         workspace = prepare_workspace(run_workspace / "nodes", attempt["id"]) if isolated else run_workspace
         if isolated:
             inputs = self._stage_inputs(run_workspace, workspace, inputs)
@@ -402,6 +689,8 @@ class ExecutionService:
                         raise ExecutionFailure(CANCELED)
                     self._require_not_canceled(conn, run["id"])
                     self._require_current(conn, source)
+                journal.track_intent(conn, run, attempt, event_type, payload, activity_id)
+                journal.track_model_reservation(conn, run, event_type, payload, activity_id)
                 if not is_agent or profile == PROFILE:
                     journal.append(conn, run, event_type, payload, node=node, attempt=attempt,
                                    activity_id=activity_id)
@@ -414,6 +703,13 @@ class ExecutionService:
         def record_child(child, event_type, payload, activity_id=None):
             emit(event_type, payload, activity_id, child=child)
 
+        def user_messages(child=None):
+            with self.store._write() as conn:
+                self._require_not_canceled(conn, run["id"])
+                parent_id = attempt["agent_id"]
+                return controls.take_instructions(conn, run, node, attempt, child.id if child else parent_id,
+                                                   parent_id if child else None)
+
         if is_agent:
             requirement_ids = set(ir_node["requirement_refs"])
             requirement_ids.update(ref["requirement_id"] for ref in ir["data_bindings"]
@@ -424,11 +720,40 @@ class ExecutionService:
             if profile == PROFILE:
                 evidence = execute_node(workspace, **arguments)
             else:
+                guidance, checker, port_checks = None, None, None
+                if delivery is not None:
+                    mapped_ports = {row["from_port"]: row["to_port"] for row in ir["data_bindings"]
+                                    if row["to_node"] == delivery["check_node_id"] and row.get("from_node") == node_id}
+                    if mapped_ports:
+                        entry_ports = sorted(port for port, name in mapped_ports.items()
+                                             if delivery["sources"][name] == "logic.py")
+                        helper_ports = sorted(set(mapped_ports) - set(entry_ports))
+                        guidance = delivery_build.GUIDANCE
+                        if entry_ports:
+                            guidance += (" Entrypoint deliverables " + ", ".join(entry_ports)
+                                         + " must export handle(state, request), returning state and result keys.")
+                        if helper_ports:
+                            guidance += (" Helper deliverables " + ", ".join(helper_ports)
+                                         + " must supply reusable helpers and omit handle.")
+                        port_checks = {port: ["handle", *configuration["check"]["required_names"]]
+                                       if port in entry_ports else [] for port in mapped_ports}
+                        checker = delivery_build.candidate_checker(workspace, delivery, mapped_ports, emit, cancelled,
+                                                                   self.model_secret)
                 evidence = execute_real_node(workspace, **arguments, provider=self.model, budget=budget,
+                                             profile_guidance=guidance, post_verify=checker, port_checks=port_checks,
                                              check=configuration["check"], cancelled=cancelled,
-                                             secret=self.model_secret,
+                                             secret=self.model_secret, user_messages=user_messages,
                                              record_child=record_child if profile == DELEGATION_PROFILE else None)
             outcome = "success"
+        elif ir_node["kind"] == "llm" or ir_node.get("review_mode") == "semantic":
+            evidence, outcome = model_nodes.execute(workspace, ir_node, inputs, self.model, budget, emit, cancelled,
+                                                    self.model_secret)
+        elif is_build:
+            evidence, outcome = delivery_build.execute_build(workspace, ir_node, inputs, delivery, emit, cancelled,
+                                                             self.model_secret)
+        elif delivery is not None and node_id == delivery["check_node_id"]:
+            evidence, outcome = delivery_build.execute_check(workspace, ir_node, inputs, delivery, emit, cancelled,
+                                                             self.model_secret)
         else:
             evidence, outcome = execute_builtin(workspace, node=ir_node, inputs=inputs, emit=emit,
                                                 cancelled=cancelled, secret=self.model_secret)

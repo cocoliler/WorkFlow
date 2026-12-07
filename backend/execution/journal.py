@@ -7,7 +7,8 @@ from .compiler import dump
 from .runtime import ExecutionFailure
 
 
-ACTIVE = {"QUEUED", "RUNNING"}
+ACTIVE = {"QUEUED", "RUNNING", "PAUSING", "PAUSED", "WAITING_USER"}
+SESSION_ACTIVE = {"QUEUED", "RUNNING"}
 RUN_SUMMARY = "id, binding_id, plan_revision_id, status, created_at, updated_at, error_code"
 SESSION_END = {
     "agent.completed": "SUCCEEDED", "agent.failed": "FAILED",
@@ -45,6 +46,7 @@ def append(conn, run, event_type, payload, *, node=None, attempt=None, activity_
         "attempt_id": attempt["id"] if attempt else None, "activity_id": activity_id, "payload": payload,
     }
     conn.execute("INSERT INTO run_events VALUES (?,?,?,?)", (run["id"], seq, event_id, dump(event)))
+    return seq
 
 
 def _session(conn, scope, agent_id):
@@ -106,7 +108,7 @@ def agent_event(conn, run, node, attempt, *, agent_id, parent_agent_id, event_ty
             terminal_status = SESSION_END[event_type]
             if status == terminal_status:
                 return
-            if status not in ACTIVE or (terminal_status == "SUCCEEDED" and status != "RUNNING"):
+            if status not in SESSION_ACTIVE or (terminal_status == "SUCCEEDED" and status != "RUNNING"):
                 raise ExecutionFailure("AGENT_SESSION_STATE_INVALID")
             if conn.execute("""SELECT 1 FROM execution_agent_sessions
                                WHERE parent_agent_id=? AND status IN ('QUEUED','RUNNING')""", (agent_id,)).fetchone():
@@ -128,18 +130,22 @@ def agent_event(conn, run, node, attempt, *, agent_id, parent_agent_id, event_ty
            agent_id=agent_id, parent_agent_id=parent_agent_id)
 
 
-def update_run(conn, run, status, error_code=None):
-    conn.execute("UPDATE execution_runs SET status=?,updated_at=?,error_code=? WHERE id=?",
+def update_run(conn, run, status, error_code=None, *, event_type=None):
+    conn.execute("""UPDATE execution_runs SET status=?,updated_at=?,error_code=?,
+                    control_revision=control_revision+1 WHERE id=?""",
                  (status, timestamp(), error_code, run["id"]))
-    event_type = {"RUNNING": "run.started", "SUCCEEDED": "run.succeeded",
-                  "FAILED": "run.failed", "INTERRUPTED": "run.interrupted"}[status]
+    event_type = event_type or {
+        "RUNNING": "run.started", "SUCCEEDED": "run.succeeded", "FAILED": "run.failed",
+        "INTERRUPTED": "run.interrupted", "QUEUED": "run.requeued", "PAUSED": "run.paused",
+        "PAUSING": "run.pause_requested", "WAITING_USER": "run.waiting_user",
+    }[status]
     append(conn, run, event_type, {"status": status, **({"code": error_code} if error_code else {})})
 
 
 def mark_unfinished(conn, run, status, code):
     """工作区副作用无法确认时终止当前 attempt，未执行节点留下阻塞记录。"""
     rows = conn.execute("""SELECT n.*, a.id AS attempt_id, a.agent_id FROM execution_nodes n
-                           LEFT JOIN execution_attempts a ON a.run_id=n.run_id AND a.node_id=n.node_id
+                           LEFT JOIN execution_attempts a ON a.run_id=n.run_id AND a.node_id=n.node_id AND a.status='RUNNING'
                            WHERE n.run_id=? AND n.status IN ('RUNNING','PENDING') ORDER BY n.node_id""", (run["id"],))
     for row in rows.fetchall():
         payload = {"code": code}
@@ -154,7 +160,7 @@ def mark_unfinished(conn, run, status, code):
                 terminal_event = ("agent.canceled" if code == "EXECUTION_CANCELED" else
                                   "agent.interrupted" if status == "INTERRUPTED" else "agent.failed")
                 for session in sessions:
-                    if session["status"] in ACTIVE:
+                    if session["status"] in SESSION_ACTIVE:
                         agent_event(conn, run, row, attempt, agent_id=session["agent_id"],
                                     parent_agent_id=session["parent_agent_id"], event_type=terminal_event,
                                     payload=payload)
@@ -168,6 +174,10 @@ def mark_unfinished(conn, run, status, code):
             node_status = "BLOCKED"
         conn.execute("UPDATE execution_nodes SET status=?,error_code=? WHERE run_id=? AND node_id=?",
                      (node_status, code, run["id"], row["node_id"]))
+    from .controls import close_instructions, expire_approvals
+
+    expire_approvals(conn, run, cancel=True)
+    close_instructions(conn, run)
     update_run(conn, run, status, code)
 
 
@@ -177,16 +187,35 @@ def cancel_requested(conn, run_id):
 
 def snapshot(conn, run):
     result = {key: run[key] for key in RUN_SUMMARY.split(", ")}
+    from .controls import rows as approval_rows
+
     result["snapshot_seq"] = run["seq"]
+    result["control_revision"] = run["control_revision"]
+    result["approvals"] = approval_rows(conn, run["id"])
+    result["reconciliation_required"] = run["status"] == "INTERRUPTED" and bool(unknown_intents(conn, run["id"]))
     result["cancel_requested"] = cancel_requested(conn, run["id"])
     result["nodes"] = [dict(row) for row in conn.execute("""
         SELECT node_id,stage_id,title,kind,outcome,
-               CASE WHEN outcome='skipped' THEN 'SKIPPED' ELSE status END AS status,error_code
-               FROM execution_nodes WHERE run_id=? ORDER BY node_id
+               CASE WHEN outcome='skipped' THEN 'SKIPPED'
+                    WHEN status='PENDING' AND EXISTS (SELECT 1 FROM execution_approvals a
+                        WHERE a.run_id=n.run_id AND a.node_id=n.node_id AND a.status='PENDING')
+                    THEN 'WAITING_APPROVAL' ELSE status END AS status,error_code
+               FROM execution_nodes n WHERE run_id=? ORDER BY node_id
     """, (run["id"],))]
     result["artifacts"] = artifacts(conn, run["id"])
     binding = conn.execute("SELECT binding_json FROM execution_bindings WHERE id=?", (run["binding_id"],)).fetchone()
-    ir = json.loads(binding["binding_json"])["ir"]
+    from .controls import MAX_RETRIES
+    from .compiler import PROFILE
+
+    bound = json.loads(binding["binding_json"])
+    ir = bound["ir"]
+    result["accepts_guidance"] = bound["configuration"].get("profile_revision", PROFILE) != PROFILE if "configuration" in bound else False
+    retries = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
+                           (run["id"],)).fetchone()[0]
+    result["retry_available"] = (bool(ir["source"]["workflow_revision_id"]) and run["status"] in {"FAILED", "INTERRUPTED"}
+        and not result["cancel_requested"] and retries < MAX_RETRIES and run["error_code"] not in {
+            "APPROVAL_DENIED", "APPROVAL_EXPIRED", "CHECKPOINT_EVIDENCE_INVALID", "EXECUTION_SOURCE_NOT_CURRENT",
+        })
     if ir["source"]["workflow_revision_id"]:
         result["stages"] = ir["stages"]
     sessions = conn.execute("""SELECT * FROM execution_agent_sessions WHERE run_id=?
@@ -200,7 +229,36 @@ def snapshot(conn, run):
     return result
 
 
-def events(conn, run_id, after):
-    rows = conn.execute("SELECT body_json FROM run_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 200",
-                        (run_id, after))
+def unknown_intents(conn, run_id):
+    return conn.execute("""SELECT activity_id, attempt_id, tool FROM execution_tool_intents
+                           WHERE run_id=? AND completion_status IS NULL ORDER BY activity_id""", (run_id,)).fetchall()
+
+
+def track_intent(conn, run, attempt, event_type, payload, activity_id):
+    if event_type == "tool.started":
+        conn.execute("INSERT INTO execution_tool_intents VALUES (?,?,?,?,NULL)",
+                     (run["id"], activity_id, attempt["id"], payload["tool"]))
+    elif event_type == "tool.completed" and payload.get("code") != "PROCESS_EXIT_UNCONFIRMED":
+        conn.execute("""UPDATE execution_tool_intents SET completion_status=?
+                        WHERE run_id=? AND attempt_id=? AND activity_id=?""",
+                     (payload["status"], run["id"], attempt["id"], activity_id))
+
+
+def track_model_reservation(conn, run, event_type, payload, activity_id):
+    if event_type == "model.started" and "reservation_tokens" in payload:
+        # 预留计入同一个 Run，多个节点或重试也共用总额度。
+        count, tokens = conn.execute("""SELECT COUNT(*), COALESCE(SUM(COALESCE(settled_tokens,reservation_tokens)),0)
+            FROM execution_model_reservations WHERE run_id=?""", (run["id"],)).fetchone()
+        reservation = payload["reservation_tokens"]
+        if count >= 28 or tokens + reservation > 96000:
+            raise ExecutionFailure("RUN_MODEL_BUDGET_EXCEEDED")
+        conn.execute("INSERT INTO execution_model_reservations VALUES (?,?,?,NULL)", (run["id"], activity_id, reservation))
+    elif event_type == "model.completed" and type(payload.get("total_tokens")) is int:
+        conn.execute("UPDATE execution_model_reservations SET settled_tokens=? WHERE run_id=? AND activity_id=?",
+                     (payload["total_tokens"], run["id"], activity_id))
+
+
+def events(conn, run_id, after, limit=200):
+    rows = conn.execute("SELECT body_json FROM run_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
+                        (run_id, after, limit))
     return [json.loads(row[0]) for row in rows]

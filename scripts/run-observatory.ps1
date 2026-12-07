@@ -7,7 +7,7 @@
 #
 # 示例：
 #   .\scripts\run-observatory.ps1
-#   .\scripts\run-observatory.ps1 -Port 8011 -ExecutionConfig .\execution.ef.json
+#   .\scripts\run-observatory.ps1 -Port 8011
 
 [CmdletBinding()]
 param(
@@ -31,10 +31,7 @@ $DataDir = [System.IO.Path]::GetFullPath($DataDir)
 [System.IO.Directory]::CreateDirectory($DataDir) | Out-Null
 
 if ($ExecutionConfig) {
-    $ExecutionConfig = [System.IO.Path]::GetFullPath($ExecutionConfig)
-    if (-not (Test-Path -LiteralPath $ExecutionConfig -PathType Leaf)) {
-        throw "未找到执行配置文件：$ExecutionConfig"
-    }
+    throw "EXTERNAL_AGENT_EXECUTOR_REMOVED：历史观测服务不接受执行配置。请在 FlowStudio 中绑定并启动原生 Run。"
 }
 
 if ($Python -and ($Python.Contains("\") -or $Python.Contains("/") -or (Test-Path -LiteralPath $Python))) {
@@ -80,7 +77,6 @@ $arguments = @(
     "--port", $Port,
     "--data-dir", $DataDir
 )
-if ($ExecutionConfig) { $arguments += @("--execution-config", $ExecutionConfig) }
 
 Write-Host "启动 E/F 观测工作台：http://${HostAddress}:$Port/" -ForegroundColor Cyan
 Write-Host "数据目录：$DataDir"

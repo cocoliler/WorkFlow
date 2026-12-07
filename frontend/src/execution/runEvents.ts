@@ -24,7 +24,7 @@ export function readRunEvent(data: string, projectId: string, runId: string, aft
 
 export function cancelState(status: string, code: string | null, requested: boolean) {
   if (status === 'INTERRUPTED' && code === 'EXECUTION_CANCELED') return 'canceled';
-  if (status !== 'QUEUED' && status !== 'RUNNING') return 'unavailable';
+  if (!['QUEUED', 'RUNNING', 'PAUSING', 'PAUSED', 'WAITING_USER'].includes(status)) return 'unavailable';
   return requested ? 'requested' : 'available';
 }
 

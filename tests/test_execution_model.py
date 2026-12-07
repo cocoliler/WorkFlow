@@ -73,6 +73,18 @@ def test_tool_stream_round_trip_shape_and_fragment_assembly():
     assert (reply.input_tokens, reply.output_tokens, reply.total_tokens, reply.finish_reason) == (230, 15, 245, "tool_calls")
 
 
+def test_direct_structured_output_requests_json_without_tools():
+    def observe(request):
+        body = json.loads(request.content)
+        assert body["response_format"] == {"type": "json_object"}
+        assert "tools" not in body and "tool_choice" not in body
+
+    wire = sse(chunk({"content": '{"title":"record"}'}), chunk(finish="stop", usage=USAGE))
+    result = provider(wire, observe=observe).complete([{"role": "user", "content": "Return a JSON object"}],
+                                                       [], max_tokens=64, deadline=monotonic() + 3, cancelled=lambda: False)
+    assert json.loads(result.text) == {"title": "record"}
+
+
 def test_usage_only_chunk_and_incomplete_tool_suppression():
     wire = sse(
         chunk(call('{"path":"report')),

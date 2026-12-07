@@ -3,6 +3,7 @@ from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .compiler import ordered_nodes
+from .controls import Deferred
 from .runtime import ExecutionFailure
 
 
@@ -21,7 +22,7 @@ def stage_predecessors(ir):
     return required
 
 
-def execute_graph(ir, run_node, skip_node, *, cancelled, abort):
+def execute_graph(ir, run_node, skip_node, *, cancelled, abort, checkpoint=None, pausing=lambda: False):
     """调度已校验的图。显式工作流可并行两个已就绪节点。"""
     incoming, artifact_inputs = defaultdict(list), defaultdict(list)
     for edge in ir["control_edges"]:
@@ -33,9 +34,18 @@ def execute_graph(ir, run_node, skip_node, *, cancelled, abort):
     nodes = {node["node_id"]: node for node in ir["nodes"]}
     pending = dict.fromkeys(ordered_nodes(ir))
     active, outcomes, evidence = {}, {}, {}
+    deferred = []
     if not pending:
         raise ExecutionFailure("WORKFLOW_STALLED")
     workers = 2 if ir["source"]["workflow_revision_id"] else 1
+
+    def record(node_id, artifacts, outcome):
+        outcomes[node_id] = outcome
+        evidence.update({(node_id, item["deliverable_id"]): {**item, "node_id": node_id} for item in artifacts})
+
+    for node_id, result in (checkpoint or {}).items():
+        del pending[node_id]
+        record(node_id, *result)
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="workflow-node") as workers_pool:
         try:
@@ -43,7 +53,8 @@ def execute_graph(ir, run_node, skip_node, *, cancelled, abort):
                 if cancelled():
                     raise ExecutionFailure("EXECUTION_CANCELED")
                 progressed = False
-                for node_id in list(pending):
+                paused = pausing()
+                for node_id in (() if paused else list(pending)):
                     edges = incoming[node_id]
                     frozen = nodes[node_id].get("required_predecessors", [])
                     upstream = [edge["from"] for edge in edges]
@@ -73,16 +84,20 @@ def execute_graph(ir, run_node, skip_node, *, cancelled, abort):
                     done, _ = wait(active, timeout=0.05, return_when=FIRST_COMPLETED)
                     for future in sorted(done, key=active.__getitem__):
                         node_id = active.pop(future)
-                        artifacts, outcome = future.result()
-                        outcomes[node_id] = outcome
-                        evidence.update({(node_id, item["deliverable_id"]): {**item, "node_id": node_id}
-                                         for item in artifacts})
+                        try:
+                            record(node_id, *future.result())
+                        except Deferred as waiting:
+                            deferred.append(waiting)
+                elif paused or (deferred and not progressed):
+                    return deferred
                 elif pending and not progressed:
                     raise ExecutionFailure("WORKFLOW_STALLED")
         except BaseException:
             abort.set()
             raise
 
+    if deferred:
+        return deferred
     end = next((node_id for node_id, node in nodes.items() if node.get("kind") == "end"), None)
     if end is not None and outcomes[end] != "success":
         raise ExecutionFailure("WORKFLOW_END_INACTIVE")

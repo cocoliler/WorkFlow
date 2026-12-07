@@ -16,11 +16,12 @@ CREATE TABLE IF NOT EXISTS execution_runs (
     plan_revision_id TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
     correlation_id TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('QUEUED','RUNNING','SUCCEEDED','FAILED','INTERRUPTED')),
+    status TEXT NOT NULL CHECK (status IN ('QUEUED','RUNNING','PAUSING','PAUSED','WAITING_USER','SUCCEEDED','FAILED','INTERRUPTED')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     error_code TEXT,
     seq INTEGER NOT NULL DEFAULT 0,
+    control_revision INTEGER NOT NULL DEFAULT 0,
     UNIQUE(project_id, idempotency_key),
     FOREIGN KEY(project_id, binding_id) REFERENCES execution_bindings(project_id, id)
 );
@@ -43,7 +44,6 @@ CREATE TABLE IF NOT EXISTS execution_attempts (
     node_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('RUNNING','SUCCEEDED','FAILED','INTERRUPTED')),
-    UNIQUE(run_id, node_id),
     FOREIGN KEY(run_id, node_id) REFERENCES execution_nodes(run_id, node_id)
 );
 CREATE TABLE IF NOT EXISTS run_events (
@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS execution_cancel_requests (
     requested_at TEXT NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS execution_attempts_current ON execution_attempts(run_id, node_id)
+    WHERE status='RUNNING';
 CREATE UNIQUE INDEX IF NOT EXISTS execution_attempts_scope ON execution_attempts(run_id, node_id, id);
 CREATE TABLE IF NOT EXISTS execution_agent_sessions (
     agent_id TEXT PRIMARY KEY NOT NULL,
@@ -94,3 +96,66 @@ CREATE TABLE IF NOT EXISTS execution_agent_sessions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS execution_agent_sessions_root ON execution_agent_sessions(attempt_id)
     WHERE parent_agent_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS execution_commands (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    command_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    PRIMARY KEY(run_id, command_id)
+);
+CREATE TABLE IF NOT EXISTS execution_approvals (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    subject_hash TEXT NOT NULL,
+    subject_json TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('PENDING','APPROVED','DENIED','EXPIRED','CANCELED')),
+    UNIQUE(run_id, node_id, subject_hash),
+    FOREIGN KEY(run_id, node_id) REFERENCES execution_nodes(run_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS execution_instructions (
+    seq INTEGER NOT NULL,
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    id TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('run','node','agent')),
+    target_id TEXT,
+    text TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('guidance','change_request')),
+    request_hash TEXT NOT NULL,
+    PRIMARY KEY(run_id, id)
+);
+CREATE TABLE IF NOT EXISTS execution_instruction_receipts (
+    run_id TEXT NOT NULL,
+    instruction_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES execution_agent_sessions(agent_id),
+    PRIMARY KEY(run_id, instruction_id, agent_id),
+    FOREIGN KEY(run_id, instruction_id) REFERENCES execution_instructions(run_id, id)
+);
+CREATE TABLE IF NOT EXISTS execution_tool_intents (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    activity_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL REFERENCES execution_attempts(id),
+    tool TEXT NOT NULL,
+    completion_status TEXT,
+    PRIMARY KEY(run_id, activity_id)
+);
+CREATE TABLE IF NOT EXISTS execution_leases (
+    run_id TEXT PRIMARY KEY REFERENCES execution_runs(id),
+    owner_id TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_model_reservations (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    activity_id TEXT NOT NULL,
+    reservation_tokens INTEGER NOT NULL,
+    settled_tokens INTEGER,
+    PRIMARY KEY(run_id, activity_id)
+);
+CREATE TABLE IF NOT EXISTS execution_deliveries (
+    run_id TEXT PRIMARY KEY REFERENCES execution_runs(id),
+    manifest_hash TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    accepted_at TEXT
+);
