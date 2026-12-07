@@ -22,9 +22,10 @@ from .se_contracts.generated import (
     WorkflowNode,
     WorkflowOutput,
     WorkflowType,
+    workflow_hash,
 )
 from .workflow_checks import inspect
-from .workflow_compiler import compile_plan_tasks
+from .workflow_compiler import compile_frozen_plan
 
 # 作用域命名空间；换掉它会让所有既有草稿变成"另一份草稿"
 _NAMESPACE = UUID("2f7f1b1a-8c4e-5c67-9a3e-6d0f4b2c1a90")
@@ -52,9 +53,10 @@ class WorkflowService:
         self.repo = repo
 
     @staticmethod
-    def _definition(graph, *, workflow_id, revision, workflow_type, plan_revision_id, spec_revision_id):
+    def _definition(graph, *, project_id, workflow_id, revision, workflow_type, plan_revision_id, spec_revision_id):
         payload = {
             "workflow_id": workflow_id,
+            "project_id": project_id,
             "revision": revision,
             "workflow_type": workflow_type,
             "spec_revision_id": spec_revision_id,
@@ -83,19 +85,29 @@ class WorkflowService:
 
         wid = scope_id(pid, workflow_type, plan_revision_id)
         self.repo.require_refs(pid, plan_revision_id, spec_revision_id)
+        if plan_revision_id:
+            if workflow_type == WorkflowType.SOFTWARE_DEVELOPMENT:
+                raise ApiError("VALIDATION_FAILED", "工程工作流由冻结计划派生，请使用 from-plan 接口")
+            plan, _, _ = self.repo.plan_source(pid, plan_revision_id)
+            if spec_revision_id and spec_revision_id != plan["spec_revision_id"]:
+                raise ApiError("VALIDATION_FAILED", "工作流规格与冻结计划的来源规格不一致")
+            spec_revision_id = plan["spec_revision_id"]
         current = self.repo.current(pid, wid)
         expected = current["revision"] if current else 0
-        definition = self._definition(graph, workflow_id=wid, revision=expected + 1, workflow_type=workflow_type,
+        definition = self._definition(graph, project_id=pid, workflow_id=wid, revision=expected + 1, workflow_type=workflow_type,
                                       plan_revision_id=plan_revision_id, spec_revision_id=spec_revision_id)
         return self.repo.put(pid, workflow_id=wid, definition=definition, report=inspect(definition),
                              expected_revision=expected, name=name, request_id=request_id)
 
     def save(self, pid, wid, graph, expected_revision, *, name=None, request_id=None):
         current = self.repo.get(pid, wid)
-        definition = self._definition(graph, workflow_id=wid, revision=expected_revision + 1,
+        definition = self._definition(graph, project_id=pid, workflow_id=wid, revision=expected_revision + 1,
                                       workflow_type=current["workflow_type"],
                                       plan_revision_id=current["plan_revision_id"],
                                       spec_revision_id=current["spec_revision_id"])
+        if (current["plan_revision_id"] and current["workflow_type"] == WorkflowType.SOFTWARE_DEVELOPMENT
+                and workflow_hash(definition) != current["content_hash"]):
+            raise ApiError("REVISION_CONFLICT", "请在统一的任务草稿中修改工程任务与依赖，然后冻结并重新生成工作流")
         return self.repo.put(pid, workflow_id=wid, definition=definition, report=inspect(definition),
                              expected_revision=expected_revision, name=name, request_id=request_id)
 
@@ -103,16 +115,18 @@ class WorkflowService:
                   request_id=None):
         """从冻结计划确定性地生成工作流；同一计划重复生成是原地覆盖。"""
 
-        tasks, spec_revision_id = self.repo.plan_tasks(pid, plan_revision_id)
-        if not tasks:
+        plan, content, _ = self.repo.plan_source(pid, plan_revision_id)
+        if not plan["proposal"]["tasks"]:
             raise ApiError("RESULT_NOT_READY", "该计划没有任务，无法生成工作流", status=409)
         wid = scope_id(pid, workflow_type, plan_revision_id)
         current = self.repo.current(pid, wid)
         expected = current["revision"] if current else 0
-        definition = compile_plan_tasks(
-            tasks, workflow_id=wid, revision=expected + 1, workflow_type=workflow_type,
-            plan_revision_id=plan_revision_id, spec_revision_id=spec_revision_id,
-        )
+        try:
+            definition = compile_frozen_plan(plan, content, workflow_id=wid, revision=expected + 1,
+                                             workflow_type=workflow_type)
+        except (KeyError, ValueError) as error:
+            raise ApiError("RESULT_NOT_READY", "无法从该冻结计划生成完整工作流", status=409,
+                           issues=[{"path": "/plan_revision_id", "message": str(error)}]) from None
         return self.repo.put(pid, workflow_id=wid, definition=definition, report=inspect(definition),
                              expected_revision=expected, name=name, request_id=request_id)
 

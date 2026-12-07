@@ -9,8 +9,9 @@
 """
 
 from .se_contracts.generated import NODE_SPECS, NodeType, WorkflowDefinition, WorkflowReadiness
+from .workflow_compiler import PROJECTION_VERSION
 
-RULES_VERSION = "structure-1"
+RULES_VERSION = "structure-2"
 
 
 def _issue(code, path, message):
@@ -120,6 +121,29 @@ def _scope_report(scope, nodes, edges):
     return errors, warnings
 
 
+def _projected_bindings(definition):
+    scopes = [("/data_bindings", definition.nodes, definition.data_bindings)]
+    scopes.extend((f"/modules/{module.module_id}/data_bindings", module.nodes, module.data_bindings)
+                  for module in definition.modules)
+    task_nodes = {node.node_id: node for _, nodes, _ in scopes for node in nodes if node.type is NodeType.TASK}
+    for prefix, nodes, bindings in scopes:
+        targets = {node.node_id: {field for port in node.inputs for field in port.fields}
+                   for node in nodes if node.type is NodeType.TASK}
+        slots = set()
+        for index, binding in enumerate(bindings):
+            path = f"{prefix}/{index}"
+            target = binding.target
+            key = (target.node_id, target.field)
+            if target.field not in targets.get(target.node_id, ()) or key in slots:
+                yield _issue("BINDING_TARGET", f"{path}/target", "消费任务的输入槽位不存在或重复")
+            slots.add(key)
+            source = binding.source
+            if source.kind == "node_output":
+                producer = task_nodes.get(source.node_id)
+                if producer is None or source.field not in {item.id for item in producer.config.deliverables}:
+                    yield _issue("BINDING_OUTPUT", f"{path}/source", "找不到生产任务或该任务的交付物")
+
+
 def inspect(definition: WorkflowDefinition) -> dict:
     """结构错误与就绪状态；`valid` 只表示没有硬错误。"""
 
@@ -128,6 +152,8 @@ def inspect(definition: WorkflowDefinition) -> dict:
         scope_errors, scope_warnings = _scope_report(scope, nodes, edges)
         errors.extend(scope_errors)
         warnings.extend(scope_warnings)
+    if definition.execution_policy.get("plan_projection") == PROJECTION_VERSION:
+        errors.extend(_projected_bindings(definition))
 
     referenced = {node.config.module_id for node in definition.nodes if node.type is NodeType.SUBFLOW}
     for module in definition.modules:

@@ -5,7 +5,8 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
 from .orchestration import OrchestrationLimitError, build_plan
-from .se_contracts import PlanningConfig, TaskProposal, sha256_hex
+from .repository import plan_content_hash
+from .se_contracts import PlanningConfig, TaskProposal
 
 
 def derive(proposal, spec, policy):
@@ -166,8 +167,7 @@ class PlanningReview:
     def preparation(self, pid, plan_id, request_id, *, record=False):
         plan = self.repo.get_plan(pid, plan_id)
         source = self.planning.spec_handoff.read(pid, plan["spec_revision_id"])
-        fields = ("spec_revision_id", "spec_hash", "proposal", "derivation", "confirmed_assumption_ids", "mode")
-        if plan["spec_hash"] != source["revision"]["content_hash"] or sha256_hex({k: plan[k] for k in fields}) != plan["plan_hash"]:
+        if plan["spec_hash"] != source["revision"]["content_hash"] or plan_content_hash(plan) != plan["plan_hash"]:
             raise ApiError("REVISION_CONFLICT", "规格或冻结计划摘要不一致")
         with self.repo.store._write() as conn:
             current = self.repo.version_state(conn, plan)

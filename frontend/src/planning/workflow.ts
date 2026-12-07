@@ -58,6 +58,13 @@ export type Draft = {
   updated_at: string;
   definition: Definition;
   validation: Validation;
+  source_state?: {
+    stale: boolean;
+    superseded: boolean;
+    source_matches: boolean;
+    needs_regeneration: boolean;
+    mode: 'REAL' | 'TEST' | null;
+  };
 };
 
 export type Version = {

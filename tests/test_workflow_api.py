@@ -3,14 +3,19 @@
 import json
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
+from backend.planning.repository import plan_content_hash
+from backend.planning.se_contracts import TaskProposal
+from backend.planning.se_contracts.generated.tasks import TaskProposal as MirroredTaskProposal
 from backend.platform.contracts import timestamp
 from backend.planning.workflow_service import scope_id
+from spec_handoff import content_hash
 
 
 def task_node(node_id="T1", name="设计"):
@@ -37,6 +42,17 @@ def graph(*, task_name="设计", extra_edges=()):
             *extra_edges,
         ],
     }
+
+
+def test_exported_contracts_keep_upstream_digests_and_share_task_model():
+    mirror = Path(__file__).resolve().parents[1] / "backend/planning/se_contracts/generated"
+    manifest = json.loads((mirror / "_manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest["modules"]) == set(manifest["source_sha256"])
+    for name, digest in manifest["source_sha256"].items():
+        header, source = (mirror / f"{name}.py").read_text(encoding="utf-8").split("\n\n", 1)
+        assert header.startswith("# AUTO-GENERATED FILE")
+        assert sha256(source.encode("utf-8")).hexdigest() == digest, name
+    assert TaskProposal is MirroredTaskProposal
 
 
 class WorkflowApiTest(unittest.TestCase):
@@ -205,29 +221,35 @@ def plan_task(task_id, *, stage="build", dependencies=()):
     }
 
 
-def seed_plan(app, project_id, tasks):
-    """直接落一份冻结计划：生成工作流只需要 plan_json 与引用行。"""
-
-    spec_id, plan_id, run_id, now = str(uuid4()), str(uuid4()), str(uuid4()), timestamp()
+def seed_plan(app, project_id, tasks, *, revision=1, spec_id=None, mode="TEST"):
+    """使用冻结计划的摘要格式创建隔离的接口测试数据。"""
+    plan_id, run_id, now = str(uuid4()), str(uuid4()), timestamp()
+    content = {"requirements": [{"id": "R-01"}, {"id": "R-02"}]}
+    spec_hash = content_hash(content)
     with app.state.planning.repo.store._write() as conn:
-        conn.execute("""INSERT INTO project_spec_revisions
-            (id,project_id,session_id,draft_id,review_id,revision,confirmed_at,content_hash,content_json)
-            VALUES (?,?,?,?,?,?,?,?,?)""",
-                     (spec_id, project_id, str(uuid4()), "draft-1", "review-1", 1, now, "a" * 64, "{}"))
+        if spec_id is None:
+            spec_id = str(uuid4())
+            conn.execute("""INSERT INTO project_spec_revisions
+                (id,project_id,session_id,draft_id,review_id,revision,confirmed_at,content_hash,content_json)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                         (spec_id, project_id, str(uuid4()), "draft-1", "review-1", revision, now,
+                          spec_hash, json.dumps(content)))
+        plan = {"id": plan_id, "project_id": project_id, "run_id": run_id, "mode": mode, "revision": revision,
+                "spec_revision_id": spec_id, "spec_hash": spec_hash, "confirmed_assumption_ids": [],
+                "derivation": {"validation_report": {"valid": True}},
+                "proposal": {"schema_version": "1.0", "tasks": tasks, "blocking_questions": []}}
+        plan["plan_hash"] = plan_content_hash(plan)
         conn.execute("INSERT INTO plan_revision_refs(id,project_id,spec_revision_id,plan_hash) VALUES (?,?,?,?)",
-                     (plan_id, project_id, spec_id, "b" * 64))
+                     (plan_id, project_id, spec_id, plan["plan_hash"]))
         conn.execute("""INSERT INTO planning_jobs
             (id,project_id,spec_revision_id,spec_hash,mode,fixture_id,config_json,status,command_key,
              request_hash,request_id,retry_of,created_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                     (run_id, project_id, spec_id, "a" * 64, "REAL", None, "{}", "SUCCEEDED",
+                     (run_id, project_id, spec_id, spec_hash, mode, None, "{}", "SUCCEEDED",
                       "seed-" + run_id, "c" * 64, "seed", None, now))
-        plan = {"id": plan_id, "project_id": project_id, "run_id": run_id, "mode": "REAL", "revision": 1,
-                "spec_revision_id": spec_id,
-                "proposal": {"schema_version": "1.0", "tasks": tasks, "blocking_questions": []}}
         conn.execute("""INSERT INTO planning_frozen_revisions
             (id,project_id,run_id,mode,revision,apply_hash,plan_json,draft_id) VALUES (?,?,?,?,?,?,?,?)""",
-                     (plan_id, project_id, run_id, "REAL", 1, "d" * 64, json.dumps(plan), None))
+                     (plan_id, project_id, run_id, mode, revision, "d" * 64, json.dumps(plan), None))
     return plan_id
 
 
@@ -248,6 +270,10 @@ class FromPlanTest(unittest.TestCase):
         body = {"plan_revision_id": plan_id, **overrides}
         return self.client.post(self.base + "/workflow-drafts/from-plan", json=body,
                                 headers={"Idempotency-Key": str(uuid4())})
+
+    def freeze(self, draft):
+        return self.client.post(self.base + f"/workflow-drafts/{draft['id']}/versions",
+                                json={"expected_revision": draft["revision"]})
 
     def test_small_plan_compiles_flat(self):
         plan_id = seed_plan(self.app, self.pid, [
@@ -286,6 +312,100 @@ class FromPlanTest(unittest.TestCase):
         runtime = self.from_plan(plan_id, workflow_type="application_runtime").json()
         assert runtime["id"] != build_time["id"]
         assert runtime["workflow_type"] == "application_runtime"
+
+    def test_module_cycle_is_split_without_changing_task_edges(self):
+        tasks = [
+            plan_task("D1", stage="design"),
+            plan_task("B1", dependencies=("D1",)),
+            plan_task("D2", stage="design", dependencies=("B1",)),
+            plan_task("B2", dependencies=("D2",)),
+            *(plan_task(f"QA{i}", stage="test") for i in range(5)),
+        ]
+        response = self.from_plan(seed_plan(self.app, self.pid, tasks))
+        assert response.status_code == 200, response.text
+        draft = response.json()
+        assert draft["validation"]["valid"]
+        definition = draft["definition"]
+        assert definition["modules"]
+        groups = {node["node_id"]: node["task_refs"] for node in definition["nodes"]}
+        expanded = {(source, target) for edge in definition["edges"]
+                    for source in groups[edge["source_node_id"]] for target in groups[edge["target_node_id"]]}
+        for module in definition["modules"]:
+            ids = set(module["task_refs"])
+            expanded.update((edge["source_node_id"], edge["target_node_id"]) for edge in module["edges"]
+                            if edge["source_node_id"] in ids and edge["target_node_id"] in ids)
+        assert expanded == {(parent, task["task_id"]) for task in tasks for parent in task["dependencies"]}
+        assert sorted(ref for refs in groups.values() for ref in refs) == sorted(task["task_id"] for task in tasks)
+
+    def test_cross_module_bindings_keep_both_tasks_and_disambiguate_deliverables(self):
+        producers = [plan_task(f"D{i}", stage="design") for i in range(1, 9)]
+        for producer in producers:
+            producer["deliverables"] = [{"id": "report", "text": producer["task_id"]}]
+        consumer = plan_task("B1", dependencies=[task["task_id"] for task in producers])
+        consumer["inputs"] = [
+            {"kind": "task", "task_id": "D1", "deliverable_id": "report"},
+            {"kind": "task", "task_id": "D2", "deliverable_id": "report"},
+            {"kind": "spec", "requirement_id": "R-02"},
+        ]
+        consumer["source_requirement_ids"] = ["R-01", "R-02"]
+        response = self.from_plan(seed_plan(self.app, self.pid, [*producers, consumer]))
+        assert response.status_code == 200, response.text
+        draft = response.json()
+        assert draft["validation"]["valid"]
+        module = next(module for module in draft["definition"]["modules"] if module["task_refs"] == ["B1"])
+        assert [(item["source"], item["target"]) for item in module["data_bindings"]] == [
+            ({"kind": "node_output", "node_id": "D1", "field": "report"}, {"node_id": "B1", "field": "input-1"}),
+            ({"kind": "node_output", "node_id": "D2", "field": "report"}, {"node_id": "B1", "field": "input-2"}),
+            ({"kind": "spec_field", "pointer": "/requirements/1"}, {"node_id": "B1", "field": "input-3"}),
+        ]
+        assert next(node for node in module["nodes"] if node["node_id"] == "B1")["requirement_refs"] == ["R-01", "R-02"]
+
+    def test_plan_linked_workflow_cannot_diverge_from_task_plan(self):
+        plan_id = seed_plan(self.app, self.pid, [plan_task("T1")])
+        draft = self.from_plan(plan_id).json()
+        assert self.client.post(self.base + "/workflow-drafts", json={
+            "plan_revision_id": plan_id, "definition": graph(),
+        }).status_code == 422
+        response = self.client.post(self.base + f"/workflow-drafts/{draft['id']}", json={
+            "expected_revision": draft["revision"], "definition": graph(task_name="不一致"),
+        })
+        assert response.status_code == 409
+        assert self.from_plan(plan_id).json()["content_hash"] == draft["content_hash"]
+
+    def test_superseded_and_stale_workflows_remain_readable_and_cannot_freeze(self):
+        tasks = [plan_task("T1")]
+        draft = self.from_plan(seed_plan(self.app, self.pid, tasks, mode="REAL")).json()
+        frozen = self.freeze(draft)
+        assert frozen.status_code == 200, frozen.text
+        version = frozen.json()
+        assert version["source_state"]["status"] == "AWAITING_EXECUTION_BINDING"
+        assert version["source_state"]["design_frozen"]
+        assert version["validation"]["readiness"]["execution_ready"] is False
+        url = self.base + f"/workflow-drafts/{draft['id']}/versions/{version['id']}"
+
+        seed_plan(self.app, self.pid, tasks, revision=2, spec_id=draft["spec_revision_id"], mode="REAL")
+        state = self.client.get(url).json()["source_state"]
+        assert state["superseded"] and not state["stale"]
+        assert self.freeze(draft).status_code == 409
+
+        current = self.from_plan(seed_plan(self.app, self.pid, tasks, revision=3)).json()
+        latest = self.freeze(current).json()
+        assert latest["source_state"]["status"] == "PREVIEW_ONLY"
+        historical = self.client.get(url).json()
+        assert historical["source_state"]["stale"]
+        assert historical["source_state"]["status"] == "PREVIEW_ONLY"
+        assert historical["content_hash"] == version["content_hash"]
+
+    def test_mismatched_spec_digest_blocks_workflow_freeze(self):
+        draft = self.from_plan(seed_plan(self.app, self.pid, [plan_task("T1")])).json()
+        with self.app.state.planning.repo.store._write() as conn:
+            conn.execute("UPDATE project_spec_revisions SET content_json=? WHERE id=?",
+                         ("{}", draft["spec_revision_id"]))
+        url = self.base + f"/workflow-drafts/{draft['id']}"
+        preview = self.client.get(url).json()
+        assert preview["validation"]["valid"]
+        assert not preview["source_state"]["source_matches"]
+        assert self.freeze(draft).status_code == 409
 
     def test_unknown_plan_is_not_found(self):
         response = self.from_plan(str(uuid4()))

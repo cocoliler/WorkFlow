@@ -11,6 +11,12 @@ ACTIVE = ("QUEUED", "RUNNING")
 QUEUE_CAPACITY = 10
 # 版本号必须递增且只追加：已发布的迁移文件不得修改
 MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"))
+PLAN_CONTENT_FIELDS = ("spec_revision_id", "spec_hash", "proposal", "derivation",
+                       "confirmed_assumption_ids", "mode")
+
+
+def plan_content_hash(plan):
+    return sha256_hex({key: plan[key] for key in PLAN_CONTENT_FIELDS})
 
 
 def _elapsed_ms(started_at, finished_at):
@@ -225,8 +231,7 @@ class PlanningRepository:
                     "spec_revision_id": row["spec_revision_id"], "spec_hash": row["spec_hash"],
                     "proposal": draft["proposal"] if draft else json.loads(row["result_json"])["proposal"], "derivation": derivation,
                     "confirmed_assumption_ids": assumptions, "created_at": timestamp()}
-            plan["plan_hash"] = sha256_hex({name: plan[name] for name in (
-                "spec_revision_id", "spec_hash", "proposal", "derivation", "confirmed_assumption_ids", "mode")})
+            plan["plan_hash"] = plan_content_hash(plan)
             self.plan_refs.register_in(conn, {name: plan[name] for name in (
                 "id", "project_id", "spec_revision_id", "plan_hash")}, request_id)
             if draft:

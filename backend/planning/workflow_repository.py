@@ -12,7 +12,10 @@ import json
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
-from .se_contracts.generated import workflow_hash
+from spec_handoff import content_hash
+from .repository import PLAN_CONTENT_FIELDS, PlanningRepository, plan_content_hash
+from .se_contracts.generated import WorkflowDefinition, workflow_hash
+from .workflow_compiler import PROJECTION_VERSION, compile_frozen_plan
 
 DEFAULT_VIEWPORT = {"x": 0.0, "y": 0.0, "zoom": 1.0}
 
@@ -38,6 +41,61 @@ class WorkflowRepository:
                 "positions": json.loads(row["positions_json"]),
                 "viewport": json.loads(row["viewport_json"])}
 
+    @staticmethod
+    def _plan_source(conn, pid, plan_id, spec_id=None):
+        row = conn.execute("""SELECT p.plan_json, p.revision, p.mode, r.plan_hash, r.spec_revision_id AS registered_spec_id,
+                                     s.content_hash, s.content_json
+                              FROM planning_frozen_revisions p
+                              JOIN plan_revision_refs r ON r.project_id=p.project_id AND r.id=p.id
+                              JOIN project_spec_revisions s ON s.project_id=r.project_id AND s.id=r.spec_revision_id
+                              WHERE p.project_id=? AND p.id=?""", (pid, plan_id)).fetchone()
+        if row is None:
+            raise ApiError("NOT_FOUND", "找不到项目冻结计划")
+        plan = json.loads(row["plan_json"])
+        content = json.loads(row["content_json"])
+        state = PlanningRepository.version_state(conn, {
+            "project_id": pid, "revision": row["revision"], "mode": row["mode"],
+            "spec_revision_id": row["registered_spec_id"],
+        })
+        state["source_matches"] = (
+            plan.get("project_id") == pid and plan.get("id") == plan_id
+            and plan.get("revision") == row["revision"] and plan.get("mode") == row["mode"]
+            and plan.get("spec_revision_id") == row["registered_spec_id"]
+            and (spec_id is None or spec_id == row["registered_spec_id"])
+            and plan.get("spec_hash") == row["content_hash"] == content_hash(content)
+            and all(field in plan for field in PLAN_CONTENT_FIELDS)
+            and plan.get("plan_hash") == row["plan_hash"] == plan_content_hash(plan)
+        )
+        state["mode"] = row["mode"]
+        state["plan_valid"] = (plan.get("derivation") or {}).get("validation_report", {}).get("valid") is True
+        return plan, content, state
+
+    def _with_source(self, conn, pid, view, *, frozen=False):
+        definition = view["definition"]
+        plan_id, spec_id = definition["plan_revision_id"], definition["spec_revision_id"]
+        state = {"stale": False, "superseded": False, "source_matches": False, "mode": None, "plan_valid": False}
+        if plan_id:
+            _, _, state = self._plan_source(conn, pid, plan_id, spec_id)
+            state["source_matches"] = bool(spec_id) and state["source_matches"]
+        elif spec_id:
+            row = conn.execute("""SELECT content_hash, content_json, revision,
+                                         (SELECT MAX(revision) FROM project_spec_revisions WHERE project_id=?) AS head
+                                  FROM project_spec_revisions WHERE project_id=? AND id=?""",
+                               (pid, pid, spec_id)).fetchone()
+            if row:
+                state["stale"] = row["revision"] != row["head"]
+                state["source_matches"] = row["content_hash"] == content_hash(json.loads(row["content_json"]))
+        projection = definition["execution_policy"].get("plan_projection") == PROJECTION_VERSION
+        engineering_ready = (frozen and bool(plan_id) and definition["workflow_type"] == "software_development"
+                             and projection and state["mode"] == "REAL" and state["source_matches"] and state["plan_valid"]
+                             and not (state["stale"] or state["superseded"]) and view["validation"]["valid"])
+        view["source_state"] = {
+            **state, "design_frozen": frozen, "engineering_plan_ready": engineering_ready,
+            "status": "AWAITING_EXECUTION_BINDING" if engineering_ready else "PREVIEW_ONLY",
+            "needs_regeneration": bool(plan_id) and definition["workflow_type"] == "software_development" and not projection,
+        }
+        return view
+
     def current(self, pid, wid):
         with self.store.connect() as conn:
             row = conn.execute("SELECT * FROM workflow_drafts WHERE project_id=? AND id=?", (pid, wid)).fetchone()
@@ -49,7 +107,7 @@ class WorkflowRepository:
             row = conn.execute("SELECT * FROM workflow_drafts WHERE project_id=? AND id=?", (pid, wid)).fetchone()
             if row is None:
                 raise ApiError("NOT_FOUND", "找不到项目工作流草稿")
-            return self._view(row)
+            return self._with_source(conn, pid, self._view(row))
 
     def list(self, pid, workflow_type=None, limit=30):
         with self.store.connect() as conn:
@@ -60,7 +118,7 @@ class WorkflowRepository:
             else:
                 rows = conn.execute("""SELECT * FROM workflow_drafts WHERE project_id=?
                                        ORDER BY updated_at DESC,id DESC LIMIT ?""", (pid, limit))
-            return [self._view(row) for row in rows]
+            return [self._with_source(conn, pid, self._view(row)) for row in rows]
 
     def require_refs(self, pid, plan_revision_id=None, spec_revision_id=None):
         """外键错误只会抛 IntegrityError；先显式检查，返回可定位的 400。"""
@@ -78,17 +136,10 @@ class WorkflowRepository:
                     raise ApiError("VALIDATION_FAILED", f"{label}不存在",
                                    issues=[{"path": f"/{column}", "message": f"项目内找不到该{label}"}])
 
-    def plan_tasks(self, pid, plan_revision_id):
-        """冻结计划里的任务与规格版本；生成工作流时只信任已冻结的版本。"""
-
+    def plan_source(self, pid, plan_revision_id):
         with self.store.connect() as conn:
             self.projects.require_in(conn, pid)
-            row = conn.execute("SELECT plan_json FROM planning_frozen_revisions WHERE project_id=? AND id=?",
-                               (pid, plan_revision_id)).fetchone()
-            if row is None:
-                raise ApiError("NOT_FOUND", "找不到项目冻结计划")
-            plan = json.loads(row["plan_json"])
-        return list((plan.get("proposal") or {}).get("tasks") or []), plan.get("spec_revision_id")
+            return self._plan_source(conn, pid, plan_revision_id)
 
     def put(self, pid, *, workflow_id, definition, report, expected_revision, name=None, request_id=None):
         """按 CAS 写入草稿；`expected_revision=0` 表示新建。内容未变则不升版本。"""
@@ -104,8 +155,10 @@ class WorkflowRepository:
             if current != expected_revision:
                 raise ApiError("REVISION_CONFLICT", "工作流草稿已变化，请刷新后重试",
                                detail={"current_revision": current})
-            if row is not None and row["content_hash"] == digest and (name is None or name == row["name"]):
-                return self._view(row)
+            spec_id = str(definition.spec_revision_id) if definition.spec_revision_id else None
+            if (row is not None and row["content_hash"] == digest and row["spec_revision_id"] == spec_id
+                    and (name is None or name == row["name"])):
+                return self._with_source(conn, pid, self._view(row))
             revision = current + 1
             if row is None:
                 conn.execute("""INSERT INTO workflow_drafts
@@ -117,13 +170,14 @@ class WorkflowRepository:
                               str(definition.workflow_type), name, stored, validation, digest, revision, now, now))
             else:
                 conn.execute("""UPDATE workflow_drafts SET definition_json=?,validation_json=?,content_hash=?,
-                                revision=?,updated_at=?,name=COALESCE(?,name) WHERE project_id=? AND id=?""",
-                             (stored, validation, digest, revision, now, name, pid, workflow_id))
+                                revision=?,updated_at=?,name=COALESCE(?,name),spec_revision_id=?
+                                WHERE project_id=? AND id=?""",
+                             (stored, validation, digest, revision, now, name, spec_id, pid, workflow_id))
             append_event(conn, pid, "planning", "workflow.saved",
                          {"workflow_id": workflow_id, "revision": revision, "workflow_type": str(definition.workflow_type),
                           "valid": report["valid"], "content_hash": digest}, request_id)
-            return self._view(conn.execute("SELECT * FROM workflow_drafts WHERE project_id=? AND id=?",
-                                           (pid, workflow_id)).fetchone())
+            saved = conn.execute("SELECT * FROM workflow_drafts WHERE project_id=? AND id=?", (pid, workflow_id)).fetchone()
+            return self._with_source(conn, pid, self._view(saved))
 
     def freeze(self, pid, wid, expected_revision, *, name=None, request_id=None):
         """把当前草稿固化成只读版本；结构无效时拒绝，内容相同则不重复冻结。"""
@@ -140,10 +194,27 @@ class WorkflowRepository:
             if not report["valid"]:
                 raise ApiError("RESULT_NOT_READY", "工作流存在结构错误，修复后才能冻结版本", status=409,
                                issues=[{"path": item["path"], "message": item["message"]} for item in report["errors"]])
+            draft = self._with_source(conn, pid, self._view(row))
+            source = draft["source_state"]
+            linked = row["plan_revision_id"] or row["spec_revision_id"]
+            if source["stale"] or source["superseded"] or (linked and not source["source_matches"]):
+                raise ApiError("REVISION_CONFLICT", "工作流来源已过期、被替代或摘要不一致", detail=source)
+            definition = WorkflowDefinition.model_validate(draft["definition"])
+            if (workflow_hash(definition) != row["content_hash"]
+                    or draft["definition"]["plan_revision_id"] != row["plan_revision_id"]
+                    or draft["definition"]["spec_revision_id"] != row["spec_revision_id"]):
+                raise ApiError("REVISION_CONFLICT", "工作流内容摘要或来源引用不一致")
+            if row["plan_revision_id"] and row["workflow_type"] == "software_development":
+                if source["needs_regeneration"]:
+                    raise ApiError("REVISION_CONFLICT", "旧版工作流需要按权威任务计划重新生成")
+                plan, content, _ = self._plan_source(conn, pid, row["plan_revision_id"], row["spec_revision_id"])
+                authoritative = compile_frozen_plan(plan, content, workflow_id=wid)
+                if workflow_hash(authoritative) != row["content_hash"]:
+                    raise ApiError("REVISION_CONFLICT", "工作流与权威任务计划不一致，请重新生成")
             latest = conn.execute("SELECT * FROM workflow_versions WHERE workflow_id=? ORDER BY revision DESC LIMIT 1",
                                   (wid,)).fetchone()
             if latest is not None and latest["content_hash"] == row["content_hash"]:
-                return self._view(latest)
+                return self._with_source(conn, pid, self._view(latest), frozen=True)
             version = latest["revision"] + 1 if latest else 1
             version_id, now = new_id(), timestamp()
             conn.execute("""INSERT INTO workflow_versions
@@ -154,7 +225,8 @@ class WorkflowRepository:
             append_event(conn, pid, "planning", "workflow.frozen",
                          {"workflow_id": wid, "version_id": version_id, "revision": version,
                           "content_hash": row["content_hash"]}, request_id)
-            return self._view(conn.execute("SELECT * FROM workflow_versions WHERE id=?", (version_id,)).fetchone())
+            frozen = conn.execute("SELECT * FROM workflow_versions WHERE id=?", (version_id,)).fetchone()
+            return self._with_source(conn, pid, self._view(frozen), frozen=True)
 
     def versions(self, pid, wid, limit=50):
         with self.store.connect() as conn:
@@ -170,7 +242,7 @@ class WorkflowRepository:
                                (wid, version_id)).fetchone()
             if row is None:
                 raise ApiError("NOT_FOUND", "找不到工作流冻结版本")
-            return self._view(row)
+            return self._with_source(conn, pid, self._view(row), frozen=True)
 
     def layout(self, pid, wid):
         with self.store.connect() as conn:

@@ -51,6 +51,11 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
   }, [load]);
 
   const draft = drafts.find((row) => row.id === selectedId);
+  const source = draft?.source_state;
+  const sourceBlock = source?.stale ? '来源规格已过期'
+    : source?.superseded ? '来源计划已被替代'
+    : (draft?.plan_revision_id || draft?.spec_revision_id) && source && !source.source_matches ? '来源摘要不一致'
+    : source?.needs_regeneration ? '请按计划重新生成' : '';
 
   useEffect(() => {
     setScope(MAIN);
@@ -129,7 +134,7 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
       <span className="muted">{draft ? planLabel(plans, draft.plan_revision_id) : '尚未生成'}</span>
     </div>
     {!drafts.length && <section className="empty"><h2>还没有工作流</h2>
-      <p>选择一个冻结计划后生成：任务会变成 `task` 节点，依赖变成控制边，超过 8 个任务时按阶段折叠成模块。</p></section>}
+      <p>选择冻结计划以生成节点工作流。可折叠的任务组支持下钻。</p></section>}
     {draft && <>
       <div className="workflow-bar">
         <label>工作流草稿<select value={draft.id} onChange={(event) => setSelectedId(event.target.value)}>
@@ -139,8 +144,10 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
           {readinessLabel(draft.validation)}
         </span>
         <span className="muted">{draft.workflow_type === 'application_runtime' ? '运行期视图' : '构建期主线'}</span>
+        {source?.mode === 'TEST' && <span className="badge">模拟规划</span>}
+        {sourceBlock && <span className="badge plan_invalid">{sourceBlock}</span>}
         <button disabled={!layoutDirty || busy} onClick={persistLayout}>保存布局</button>
-        <button disabled={busy || !draft.validation.valid} onClick={freeze}>冻结版本</button>
+        <button disabled={busy || !draft.validation.valid || Boolean(sourceBlock)} onClick={freeze}>冻结版本</button>
       </div>
       <div className="workflow-crumbs">
         <button type="button" aria-current={scope === MAIN ? 'page' : undefined}
