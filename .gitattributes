@@ -1,0 +1,18 @@
+# Keep source, tests, documents, and executable scripts identical across Windows
+# and non-Windows clones. Binary evidence is declared explicitly.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.7z binary
+*.pdf binary
+
+# Unified-diff context lines are intentionally whitespace-only.
+observatory/cases/desktop-todo/patches/*.patch -whitespace
