@@ -3,8 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Query, Request
 
 from backend.discussions.errors import ApiError
-from backend.discussions.project_design import design_view, frozen, module_view
-from spec_handoff import content_hash
+from backend.discussions.project_design import design_view
 
 from .contracts import EventEnvelope, EventPage, Project, ProjectCreate, ProjectUpdate, SignedSpecRevision
 
@@ -52,20 +51,12 @@ def create_router(services, spec_handoff, discussion):
 
     def planning_source(project_id, revision_id, request):
         request.state.project_id = str(project_id)
-        prepared = spec_handoff.read(str(project_id), str(revision_id))
-        revision = prepared["revision"]
-        package = frozen(discussion, revision["session_id"], revision["draft_id"])
-        package_hash = prepared["manifest"].get("design_package_hash")
-        if (package_hash and (not package or package_hash != content_hash(package))) or (
-            package and (package["source"]["project_id"] != str(project_id)
-                         or content_hash(package["spec"]) != revision["content_hash"])
-        ):
-            raise ApiError("REVISION_CONFLICT", "设计包与规划规格版本不一致", status=409)
-        return prepared, package
+        return spec_handoff.planning_source(str(project_id), str(revision_id))
 
     @router.get(planning_path)
     def get_planning_input(project_id: UUID, revision_id: UUID, request: Request, summary: bool = False):
-        prepared, package = planning_source(project_id, revision_id, request)
+        source = planning_source(project_id, revision_id, request)
+        prepared, package = source.handoff, source.package
         revision = prepared["revision"]
         content = revision["content"]
         design = design_view(package) if package else None
@@ -74,17 +65,15 @@ def create_router(services, spec_handoff, discussion):
             if design:
                 design["traceability"] = {key: value for key, value in design["traceability"].items()
                                           if key != "requirements"}
-            return {"revision": {**revision, "content": content}, "spec_content": content, "design": design}
+            return {"revision": {**revision, "content": content}, "spec_content": content, "design": design,
+                    "planning_context": source.provenance}
         if package is None:
             return prepared
         return {**prepared, "spec_content": content, "design": design}
 
     @router.get(planning_path + "/modules/{module_id}")
     def get_planning_module(project_id: UUID, revision_id: UUID, module_id: str, request: Request):
-        _, package = planning_source(project_id, revision_id, request)
-        if package is None:
-            raise ApiError("NOT_FOUND", "此历史规格没有结构化模块视图", status=404)
-        return module_view(package, module_id)
+        return planning_source(project_id, revision_id, request).module_context(module_id, include_review=True)
 
     @router.get("/{project_id}/events", response_model=EventPage)
     def project_events(project_id: UUID, request: Request, after: int = Query(default=0, ge=0),

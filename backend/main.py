@@ -12,6 +12,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .demo import create_demo_router
 from .discussions.application import DiscussionService
 from .discussions.errors import error_body
+from .discussions.project_design import read_frozen
 from .discussions.repository import DiscussionRepository
 from .discussions.routes import install as install_discussions
 from .observation.api import create_router as create_observation_router
@@ -56,7 +57,10 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         register_signed=register_signed,
         register_handoff=register_handoff,
     )
-    spec_handoff = SpecHandoffService(services.specs, repository.engineering_state)
+    spec_handoff = SpecHandoffService(
+        services.specs, repository.engineering_state,
+        lambda session_id, draft_id: read_frozen(repository, session_id, draft_id),
+    )
     discussion = DiscussionService(
         repository, engineering=LocalEngineering(services, spec_handoff), model_settings=settings.models,
     )

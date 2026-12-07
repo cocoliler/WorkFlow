@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -12,6 +13,8 @@ from jsonschema import Draft202012Validator
 from backend.initial_drafts.contracts import working_module_id
 from backend.initial_drafts.generation import initial_strategy
 from backend.main import create_app
+from backend.planning.pm.providers.fixture import TestFixtureProvider as FixtureProvider
+from backend.planning.pm.types import ProviderResponse
 from backend.roles.provider import Completion
 from backend.roles.simulation import SimulationProvider
 from backend.discussions.project_design import validate_design
@@ -20,6 +23,7 @@ from backend.initial_drafts.validation import InitialDraftQualityGate
 from spec_handoff import content_hash
 from test_delivery_targets import start_discussion
 from test_engineering_handoff import act, check, endpoint
+from test_planning_service import await_status, load_fixture, run_job
 from test_spec_patch import apply, key, sign
 
 
@@ -54,10 +58,12 @@ def use_fixture_provider(monkeypatch, names, criterion):
         ids = [working_module_id(request.session_id, name) for name in names]
         if request.kind == "initial_outline" and data.get("action") == "CREATE_OUTLINE":
             modules = [{"id": ident, "name": name, "text": f"负责{name}的用户操作与结果反馈。",
-                        "status": "proposed", "source_seqs": [1], "acceptance_criteria": [criterion]}
+                        "status": "proposed", "source_seqs": [1], "acceptance_criteria": [criterion],
+                        "interfaces": [f"{name}的业务接口"]}
                        for ident, name in zip(ids, names)]
             if len(modules) > 1:
                 modules[1]["parent_id"] = ids[0]
+                modules[1]["depends_on"] = [ids[0]]
                 modules[0]["interacts_with"] = [ids[1]]
                 modules[1]["interacts_with"] = [ids[0]]
             data["content"]["modules"] = modules
@@ -160,7 +166,15 @@ def test_design_freeze_export_planning_and_restart(database, monkeypatch, name, 
         summary = client.get(planning, params={"summary": True}).json()
         assert "requirements" not in summary["spec_content"]
         assert "requirements" not in summary["design"]["traceability"]
-        assert client.get(planning + f"/modules/{module_id}").json()["module"] == scoped["module"]
+        assert summary["planning_context"]["design_package_hash"] == manifest["design_package_hash"]
+        detail = client.get(planning + f"/modules/{module_id}").json()
+        assert detail["module"] == scoped["module"]
+        assert detail["planning_context"] == summary["planning_context"]
+        assert detail["confirmed_decisions"] == []
+        if len(names) > 1:
+            peer = detail["related_interfaces"][0]
+            assert peer["id"] == child["id"] and peer["interfaces"]
+            assert peer["relations"] == ["downstream", "interface_peer"]
         foreign = create_project(client, "其他项目")
         assert client.get(planning.replace(pid, foreign)).status_code == 404
         assert client.get(planning + "/modules/unknown").status_code == 404
@@ -177,6 +191,10 @@ def test_design_freeze_export_planning_and_restart(database, monkeypatch, name, 
         with app.state.discussion.repo.connect() as conn:
             conn.execute("UPDATE project_design_packages SET content='{}' WHERE draft_id=?", (draft_id,))
         assert client.get(planning).status_code == 409
+        refused = client.post(f"/api/v1/projects/{pid}/planning-runs", headers=key(), json={
+            "spec_revision_id": revision["id"], "mode": "TEST", "fixture_id": "campus",
+        })
+        assert refused.status_code == 409
         assert client.get(url + "/archive").status_code == 409
         assert client.get(path + "/export").json() == spec
 
@@ -257,8 +275,30 @@ def test_only_business_interactions_allow_cycles_and_references_are_local():
 def test_architecture_approval_creates_reviewed_version_with_user_evidence(database, monkeypatch):
     name, names, criterion = CASES[-1]
     use_fixture_provider(monkeypatch, names, criterion)
-    with TestClient(create_app(database)) as client:
-        path, state = open_design(client, create_project(client, name), name, names, criterion)
+    observed = []
+
+    class RecordingProvider(FixtureProvider):
+        async def complete_json(self, *, messages, **kwargs):
+            material = json.loads(messages[1]["content"])
+            observed.append(material)
+            if len(observed) == 1:
+                return ProviderResponse(content="{", finish_reason="length")
+            ids = [item["id"] for item in material["spec"]["requirements"]]
+            task = load_fixture("course-selection")["tasks"][0]
+            task.update(name="通信功能与验收", description="实现并验收项目通信场景。", source_requirement_ids=ids,
+                        inputs=[{"kind": "spec", "requirement_id": rid} for rid in ids])
+            return ProviderResponse(content=json.dumps({
+                "schema_version": "1.0", "tasks": [task], "blocking_questions": [],
+            }), finish_reason="stop")
+
+    @asynccontextmanager
+    async def provider_factory(settings, mode, fixture):
+        yield RecordingProvider(fixture_id=fixture, fixtures={fixture: ProviderResponse(content="{}", finish_reason="stop")})
+
+    app = create_app(database, planning_provider_factory=provider_factory)
+    with TestClient(app) as client:
+        pid = create_project(client, name)
+        path, state = open_design(client, pid, name, names, criterion)
         state = start_discussion(client, path, state)
         old = f"{path}/drafts/{state['active_draft']['draft_id']}/design-package"
         route = old + "/decisions/ADR-01"
@@ -275,8 +315,51 @@ def test_architecture_approval_creates_reviewed_version_with_user_evidence(datab
         new = f"{path}/drafts/{current['active_draft']['draft_id']}/design-package"
         result = client.get(new).json()["decisions"][0]
         assert result["status"] == "accepted" and len(result["source_seqs"]) == 2
+        report = check(client, path, current)
         assert sign(client, path, current)["decision"]["ok"]
         assert client.get(new).json()["decisions"] == [result]
+        state = client.get(path).json()
+        handoff = act(client, endpoint(path, state), state, report, "submit", expected_revision=0)
+        assert handoff.status_code == 200, handoff.text
+        base = f"/api/v1/projects/{pid}"
+        spec = client.get(base + "/spec-revisions").json()[0]
+        source = app.state.spec_handoff.planning_source(pid, spec["id"])
+        summary = source.global_context()
+        assert summary["spec_summary"]["goals"] == spec["content"]["goals"]
+        assert summary["design"]["project_type"] is None
+        assert [row["id"] for row in summary["design"]["confirmed_decisions"]] == ["ADR-01"]
+        module_ids = [row["id"] for row in summary["design"]["module_index"]]
+        scoped = source.module_context(module_ids[1])
+        assert [row["id"] for row in scoped["confirmed_decisions"]] == ["ADR-01"]
+        assert scoped["requirements"][0]["id"] in scoped["requirement_sources"]
+        assert "module_topic" not in scoped and "review_findings" not in scoped
+        unrelated = source.module_context(module_ids[-1])
+        assert unrelated["requirements"] == [] and unrelated["confirmed_decisions"] == []
+
+        job = run_job(client, base, spec, fixture="campus")
+        run = await_status(client, base, job)
+        assert run["status"] == "SUCCEEDED", run
+        assert run["mode"] == "TEST" and run["planning_context"] == source.provenance
+        first, repair = observed
+        assert first["spec"] == spec["content"]
+        assert first["design_context"] == repair["design_context"] == source.prompt_context()
+        assert repair["repair"]
+        assert "business_flows" not in first["design_context"]["design"]
+        assert "engineering_context" not in first and "traceability" not in first["design_context"]
+        assert "acceptance_criteria" not in first["design_context"]["design"]["module_index"][0]
+        apply_url = base + f"/planning-runs/{run['id']}/apply"
+        applied = client.post(apply_url, json={"expected_revision": 0})
+        assert applied.status_code == 200, applied.text
+        plan = applied.json()
+        assert plan["planning_context"] == job["planning_context"]
+        prepared = client.get(base + f"/planning-plans/{plan['id']}/execution-preparation")
+        assert prepared.status_code == 200, prepared.text
+        assert prepared.json()["plan_hash"] == plan["plan_hash"]
+        assert "planning_context" not in prepared.json()
+        with app.state.discussion.repo.connect() as conn:
+            wrong = {**job["planning_context"], "design_package_hash": "0" * 64}
+            conn.execute("UPDATE planning_jobs SET context_json=? WHERE id=?", (json.dumps(wrong), run["id"]))
+        assert client.post(apply_url, json={"expected_revision": 0}).status_code == 409
 
 
 def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(database, monkeypatch):

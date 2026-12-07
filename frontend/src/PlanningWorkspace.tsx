@@ -20,6 +20,7 @@ type Task = {
 };
 type Run = {
   id: string; spec_revision_id: string; spec_hash: string; mode: Mode; fixture_id?: string; status: string;
+  planning_context?: { mode: 'DESIGN_PACKAGE' | 'SPEC_ONLY'; module_count: number } | null;
   result?: {
     proposal?: { tasks: Task[]; blocking_questions: string[] };
     error?: { code: string; message: string }; elapsed_ms: number; uncovered_requirement_ids?: string[];
@@ -215,6 +216,8 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     {selectedRun && <section aria-label="规划结果">
       <h2>{applied ? '已应用' : labels[selectedRun.status]} · {modeLabels[selectedRun.mode]}</h2>
       <p>输入规格 {selectedSpec ? `v${selectedSpec.revision} · ${selectedSpec.content.product_name}` : selectedRun.spec_revision_id}</p>
+      <p>{selectedRun.planning_context?.mode === 'DESIGN_PACKAGE'
+        ? `设计包规划 · ${selectedRun.planning_context.module_count} 个模块` : '普通规格规划'}</p>
       {selectedRun.result?.error && <p>{selectedRun.result.error.code} · {selectedRun.result.error.message}</p>}
       {!!selectedRun.result?.uncovered_requirement_ids?.length && <p>未覆盖需求 {selectedRun.result.uncovered_requirement_ids.join('、')}</p>}
       {!!selectedRun.result?.attempts?.length && <details><summary>模型尝试 · {selectedRun.result.elapsed_ms} ms</summary>

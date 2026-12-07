@@ -10,13 +10,16 @@ from .se_contracts import sha256_hex
 ACTIVE = ("QUEUED", "RUNNING")
 QUEUE_CAPACITY = 10
 # 版本号必须递增且只追加：已发布的迁移文件不得修改
-MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"))
+MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"), (4, "schema_v4.sql"))
 PLAN_CONTENT_FIELDS = ("spec_revision_id", "spec_hash", "proposal", "derivation",
                        "confirmed_assumption_ids", "mode")
 
 
 def plan_content_hash(plan):
-    return sha256_hex({key: plan[key] for key in PLAN_CONTENT_FIELDS})
+    content = {key: plan[key] for key in PLAN_CONTENT_FIELDS}
+    if "planning_context" in plan:
+        content["planning_context"] = plan["planning_context"]
+    return sha256_hex(content)
 
 
 def _elapsed_ms(started_at, finished_at):
@@ -62,6 +65,7 @@ class PlanningRepository:
         for name in ("command_key", "request_hash", "request_id"):
             result.pop(name)
         result["config"] = json.loads(result.pop("config_json"))
+        result["planning_context"] = json.loads(result.pop("context_json") or "null")
         result["result"] = json.loads(result.pop("result_json") or "null")
         return result
 
@@ -75,7 +79,7 @@ class PlanningRepository:
             return [self._view(row) for row in conn.execute(
                 "SELECT * FROM planning_jobs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT ?", (pid, limit))]
 
-    def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, retry_of=None):
+    def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, *, context=None, retry_of=None):
 
         payload = {"project_id": project_id, "spec_revision_id": spec["id"], "spec_hash": spec["content_hash"],
                    "mode": mode, "fixture_id": fixture_id, "config_json": config.to_json(), "retry_of": retry_of}
@@ -98,11 +102,12 @@ class PlanningRepository:
             if conn.execute("SELECT count(*) FROM planning_jobs WHERE status IN ('QUEUED','RUNNING')").fetchone()[0] >= QUEUE_CAPACITY:
                 raise ApiError("QUEUE_FULL", "规划队列已满")
             job = {**payload, "id": new_id(), "status": "QUEUED", "command_key": key, "request_hash": digest,
-                   "request_id": request_id, "created_at": timestamp()}
+                   "request_id": request_id, "created_at": timestamp(),
+                   "context_json": json.dumps(context, ensure_ascii=False) if context else None}
             conn.execute("""INSERT INTO planning_jobs(id,project_id,spec_revision_id,spec_hash,mode,fixture_id,
-                            config_json,status,command_key,request_hash,request_id,retry_of,created_at)
+                            config_json,status,command_key,request_hash,request_id,retry_of,created_at,context_json)
                             VALUES (:id,:project_id,:spec_revision_id,:spec_hash,:mode,:fixture_id,
-                            :config_json,:status,:command_key,:request_hash,:request_id,:retry_of,:created_at)""", job)
+                            :config_json,:status,:command_key,:request_hash,:request_id,:retry_of,:created_at,:context_json)""", job)
             append_event(conn, project_id, "planning", "planning.queued",
                          {"run_id": job["id"], "spec_revision_id": spec["id"], "mode": mode, "retry_of": retry_of}, request_id)
             return self._view(self._row(conn, project_id, job["id"]))
@@ -231,6 +236,8 @@ class PlanningRepository:
                     "spec_revision_id": row["spec_revision_id"], "spec_hash": row["spec_hash"],
                     "proposal": draft["proposal"] if draft else json.loads(row["result_json"])["proposal"], "derivation": derivation,
                     "confirmed_assumption_ids": assumptions, "created_at": timestamp()}
+            if row["context_json"]:
+                plan["planning_context"] = json.loads(row["context_json"])
             plan["plan_hash"] = plan_content_hash(plan)
             self.plan_refs.register_in(conn, {name: plan[name] for name in (
                 "id", "project_id", "spec_revision_id", "plan_hash")}, request_id)

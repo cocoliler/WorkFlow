@@ -198,7 +198,7 @@ async def generate_proposal(
     return await _generate_proposal(
         spec, config, mode, provider,
         fixture_id=fixture_id, monotonic=monotonic, sleep=sleep,
-        estimate_input_tokens=estimate_input_tokens, validate_graph=False,
+        estimate_input_tokens=estimate_input_tokens, validate_graph=False, design_context=None,
     )
 
 
@@ -209,6 +209,7 @@ async def generate_validated_proposal(
     provider: LLMProvider,
     *,
     fixture_id: str | None = None,
+    design_context: dict | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     estimate_input_tokens: Callable[[Sequence[Message]], int] = estimate_input_tokens,
@@ -217,7 +218,7 @@ async def generate_validated_proposal(
     return await _generate_proposal(
         spec, config, mode, provider,
         fixture_id=fixture_id, monotonic=monotonic, sleep=sleep,
-        estimate_input_tokens=estimate_input_tokens, validate_graph=True,
+        estimate_input_tokens=estimate_input_tokens, validate_graph=True, design_context=design_context,
     )
 
 
@@ -232,6 +233,7 @@ async def _generate_proposal(
     sleep: Callable[[float], Awaitable[None]],
     estimate_input_tokens: Callable[[Sequence[Message]], int],
     validate_graph: bool,
+    design_context: dict | None,
 ) -> ProposalResult:
     """用同一循环处理结构修复、图修复与可重试的传输失败。"""
     snapshot_started = _snapshot_clock()
@@ -273,7 +275,7 @@ async def _generate_proposal(
         limits = provider.model_limits(model)
         if not isinstance(limits, ModelLimits):
             raise ValueError("模型限额无效")
-        initial_prompt = build_prompt(spec, config, validate_graph=validate_graph)
+        initial_prompt = build_prompt(spec, config, validate_graph=validate_graph, design_context=design_context)
     except BudgetError as error:
         return result(error=_run_error(error.code, str(error)))
     except (ValueError, TypeError):

@@ -1,4 +1,4 @@
-"""Design Spec 契约：需求有稳定 ID 与可验收条件，是 PM Agent 的唯一定义输入。"""
+"""Design Spec 契约：为 PM Agent 提供权威需求 ID 与可验收条件。"""
 
 from __future__ import annotations
 

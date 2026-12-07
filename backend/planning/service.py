@@ -10,7 +10,7 @@ from .pm.providers.deepseek import _contains_credential
 from .provider import FIXTURES, open_provider
 from .queue import PlanningQueue, PlanningQueueFull
 from .repository import QUEUE_CAPACITY
-from .se_contracts import PlanningConfig, PlanningMode, SpecRevision, TaskProposal
+from .se_contracts import PlanningConfig, PlanningMode, SpecRevision, TaskProposal, canonical_json
 from .se_contracts.constants import PLANNING_DEADLINE_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -75,10 +75,11 @@ class PlanningService:
     def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id, constraints=()):
         if mode == "TEST" and fixture_id not in FIXTURES:
             raise ApiError("VALIDATION_FAILED", "未登记的规划 fixture")
-        spec = self.spec_handoff.read(pid, spec_id)["revision"]
+        source = self.spec_handoff.planning_source(pid, spec_id)
         config = PlanningConfig(model=self.settings.planning_model if mode == "REAL" else "fixture",
                                 granularity=granularity, planning_constraints=list(constraints))
-        return self.repo.enqueue(pid, spec, mode, fixture_id, config, key, request_id)
+        return self.repo.enqueue(pid, source.revision, mode, fixture_id, config, key, request_id,
+                                 context=source.provenance)
 
     def get(self, pid, rid):
         return self.repo.get(pid, rid)
@@ -99,16 +100,27 @@ class PlanningService:
 
     def retry(self, pid, rid, key, request_id):
         prior = self.repo.get(pid, rid)
-        spec = self.spec_handoff.read(pid, prior["spec_revision_id"])["revision"]
+        source = self._source(prior)
         config = PlanningConfig.model_validate(prior["config"])
         if prior["mode"] == "REAL" and config.model != self.settings.planning_model:
             raise ApiError("REVISION_CONFLICT", "已配置模型发生变化，请发起一次新规划")
-        return self.repo.enqueue(pid, spec, prior["mode"], prior["fixture_id"], config, key, request_id, retry_of=rid)
+        return self.repo.enqueue(pid, source.revision, prior["mode"], prior["fixture_id"], config, key, request_id,
+                                 retry_of=rid, context=prior["planning_context"])
+
+    def _source(self, run):
+        source = self.spec_handoff.planning_source(run["project_id"], run["spec_revision_id"])
+        if source.revision["content_hash"] != run["spec_hash"]:
+            raise ApiError("REVISION_CONFLICT", "规划所绑定的规格摘要不一致")
+        pinned = run.get("planning_context")
+        if pinned is not None and pinned != source.provenance:
+            raise ApiError("REVISION_CONFLICT", "规划所绑定的设计上下文摘要不一致", status=409)
+        return source
 
     def _spec(self, run):
-        row = self.spec_handoff.read(run["project_id"], run["spec_revision_id"])["revision"]
-        if row["content_hash"] != run["spec_hash"]:
-            raise ApiError("REVISION_CONFLICT", "规划所绑定的规格摘要不一致")
+        return self._revision_model(self._source(run).revision)
+
+    @staticmethod
+    def _revision_model(row):
         return SpecRevision.model_validate({
             "id": row["id"], "spec_id": row["project_id"], "revision": row["revision"], "content": row["content"],
             "hash": row["content_hash"], "created_at": row["confirmed_at"],
@@ -150,15 +162,18 @@ class PlanningService:
                 raise asyncio.CancelledError()
             if run["mode"] == "REAL" and not self.settings.api_key:
                 return "FAILED", _failure("MODEL_AUTH", "后端未配置 DEEPSEEK_API_KEY")
-            spec = self._spec(run)
+            source = self._source(run)
+            spec = self._revision_model(source.revision)
+            design_context = source.prompt_context() if run.get("planning_context") is not None else None
             config = PlanningConfig.model_validate(run["config"])
             if run["mode"] == "REAL" and any(_contains_credential(value, self.settings.api_key)
-                                                for value in (spec.content.to_json(), config.to_json())):
+                                                for value in (spec.content.to_json(), config.to_json(),
+                                                              canonical_json(design_context))):
                 return "FAILED", _failure("MODEL_INPUT_CREDENTIAL", "规划输入含模型凭据，请修订并重新签收")
             async with asyncio.timeout(PLANNING_DEADLINE_SECONDS):
                 async with self.provider_factory(self.settings, run["mode"], run["fixture_id"]) as provider:
                     result = await generate_validated_proposal(spec, config, PlanningMode(run["mode"]), provider,
-                                                               fixture_id=run["fixture_id"])
+                                                               fixture_id=run["fixture_id"], design_context=design_context)
             return self._outcome(spec, result)
         finally:
             with self._lock:

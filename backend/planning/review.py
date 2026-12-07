@@ -166,7 +166,10 @@ class PlanningReview:
 
     def preparation(self, pid, plan_id, request_id, *, record=False):
         plan = self.repo.get_plan(pid, plan_id)
-        source = self.planning.spec_handoff.read(pid, plan["spec_revision_id"])
+        if "planning_context" in plan:
+            source = self.planning._source(plan).handoff
+        else:
+            source = self.planning.spec_handoff.read(pid, plan["spec_revision_id"])
         if plan["spec_hash"] != source["revision"]["content_hash"] or plan_content_hash(plan) != plan["plan_hash"]:
             raise ApiError("REVISION_CONFLICT", "规格或冻结计划摘要不一致")
         with self.repo.store._write() as conn:

@@ -185,6 +185,10 @@ def test_real_provider_protocol_repairs_and_cancels_without_network(tmp_path, ex
         assert result["status"] == "SUCCEEDED", result
         assert result["mode"] == "REAL" and not result["fixture_id"]
         assert observed[0]["spec"] == examples[1] and observed[1]["repair"]
+        assert result["planning_context"]["mode"] == "SPEC_ONLY"
+        assert result["planning_context"]["reason"] == "MISSING_DESIGN_PACKAGE"
+        assert result["planning_context"]["design_package_hash"] is None
+        assert all("design_context" not in material for material in observed)
         assert result["result"]["attempts"][0]["error_code"] == "MODEL_TRUNCATED"
 
         mode["reply"] = "invalid"
