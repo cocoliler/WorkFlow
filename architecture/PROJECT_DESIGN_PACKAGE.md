@@ -8,6 +8,8 @@
 
 独立评审核对冻结稿。评审上下文提供模块索引、有限的模块正文、业务流程索引和候选决策。报告可引用模块、需求、决策和正文条目，并保留问题 ID、严重程度、负责角色、关闭条件及来源。签收校验新评审记录的候选正文摘要。现有 Verdict 继续用于协议和历史。设计包将非阻断建议显示为 `PASS_WITH_WARNINGS`，将必须修复的阻断项显示为 `REVISE_REQUIRED`。
 
+复杂项目的模块专题和独立评审使用按模块隔离的输入，每个会话最多并行三个调用。冻结前的分段成稿和评审复用讨论租约及持久化检查点。模型分片写入后汇总到同一个候选规格，通过原结构、证据和版本检查后才能进入签收。
+
 成功签收在事务内写入原签收正文、原摘要、冻结设计包及其独立摘要。集成应用在同一事务登记项目规格版本。设计包由冻结候选、其绑定的工作稿和同版评审组装。Markdown、模块视图和 ZIP 从同一设计包派生。工程就绪检查和正式提交继续使用已有门禁、版本校验和回执。模块与业务关系由规划侧作为设计输入使用，开发任务及其执行依赖由下游规划生成。
 
 ## 读取接口
@@ -17,6 +19,7 @@
 | `GET /api/v1/discussions/{session}/drafts/{draft}/design-package` | 候选或签收版本的全局视图、模块索引、评审状态和来源。旧签收版本返回 `status: legacy` |
 | `GET …/design-package/modules/{module}` | 此版模块、父子和业务关系、需求与验收、全局约束、关联流程、风险、决策和评审发现 |
 | `GET …/design-package/archive` | 已签收设计包 ZIP |
+| `POST …/design-package/decisions/{decision}` | 带幂等键、理由和版本的架构决策审批，生成待重新评审的候选修订 |
 | `GET /api/v1/projects/{project}/spec-revisions/{revision}/planning-input` | 同项目的签收规格、修订摘要、设计全局视图，可用 `?summary=true` 省去需求正文及逐条追踪 |
 | `GET …/planning-input/modules/{module}` | 同项目签收版本的模块视图 |
 | `GET /api/v1/discussions/{session}/export?draft_id=…` | 原 v1.0 输出 |

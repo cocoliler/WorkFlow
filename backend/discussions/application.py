@@ -868,7 +868,9 @@ class DiscussionService:
                     raise ApiError("VALIDATION_FAILED", "候选稿未通过下游导入预检", status=422,
                                    issues=[item.as_dict() for item in report.errors])
                 if session.drafts and session.drafts[-1].input_version == session.input_version:
-                    updated = retain_design_links(output.draft_content, session.drafts[-1].content)
+                    decided_ids = {item.patch_metadata["decision_id"] for item in session.drafts
+                                   if item.patch_metadata and "decision_id" in item.patch_metadata}
+                    updated = retain_design_links(output.draft_content, session.drafts[-1].content, decided_ids)
                     output = replace(output, draft_content=updated)
                 initial = session.initial_draft
                 working = (WorkingDraft.model_validate(initial.content).content
@@ -1215,6 +1217,7 @@ class DiscussionService:
             "initial_draft": self._outline_view(initial_draft, session) if initial_draft else None,
             "awaiting_draft_direction": getattr(session, "awaiting_draft_direction", False),
             "adaptive_draft": self.repo.adaptive_draft_progress(session.session_id, session.input_version),
+            "design_progress": self.repo.design_stage_progress(session.session_id, session.input_version),
             "working_draft_checkpoint": {
                 "input_version": checkpoint.input_version,
                 "product_name": preview["product_name"],

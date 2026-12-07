@@ -294,12 +294,12 @@ class DiscussionRepository(SQLiteStore):
             conn.execute("UPDATE discussion_role_token_budget SET charged_tokens=charged_tokens-?+? WHERE session_id=?",
                          (reserved, used, session_id))
 
-    def write_adaptive_draft(self, session_id, task_id, input_version, snapshot_key, owner, state) -> None:
+    def write_adaptive_draft(self, session_id, task_id, input_version, snapshot_key, owner, state, *, status="clarifying") -> None:
         with self._write() as conn:
             self._check_lease(conn, session_id, owner)
             if not conn.execute(
-                "SELECT 1 FROM discussion_sessions WHERE id=? AND input_version=? AND deleted_at IS NULL AND status='clarifying'",
-                (session_id, input_version),
+                "SELECT 1 FROM discussion_sessions WHERE id=? AND input_version=? AND deleted_at IS NULL AND status=?",
+                (session_id, input_version, status),
             ).fetchone():
                 raise LeaseLost(session_id)
             conn.execute(
@@ -312,7 +312,8 @@ class DiscussionRepository(SQLiteStore):
     def adaptive_draft_progress(self, session_id, input_version) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT state FROM adaptive_drafts WHERE session_id=? AND input_version=? ORDER BY changed_at DESC LIMIT 1",
+                "SELECT state FROM adaptive_drafts WHERE session_id=? AND input_version=?"
+                " AND json_extract(state, '$.design_stage') IS NULL ORDER BY changed_at DESC LIMIT 1",
                 (session_id, input_version),
             ).fetchone()
         if not row:
@@ -321,6 +322,20 @@ class DiscussionRepository(SQLiteStore):
         return {**{key: state[key] for key in ("status", "strategy", "calls", "recoveries", "usage", "active_unit", "error")},
                 "completed": list(state["units"]), "total": len(state.get("plan", ())),
                 "elapsed_ms": state.get("elapsed_ms", 0)}
+
+    def design_stage_progress(self, session_id, input_version):
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state FROM adaptive_drafts WHERE session_id=? AND input_version=?"
+                " AND json_extract(state, '$.design_stage') IS NOT NULL ORDER BY changed_at DESC LIMIT 1",
+                (session_id, input_version),
+            ).fetchone()
+        if row is None:
+            return None
+        state = json.loads(row[0])
+        completed = set(state["units"]) - {"final"}
+        return {"stage": state["design_stage"], "status": state["status"], "completed": len(completed),
+                "unfinished": len(state["attempts"].keys() - completed)}
 
     def activity_marker(self, session_id: str) -> tuple[Any, ...]:
         with self.connect() as conn:

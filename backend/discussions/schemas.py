@@ -351,6 +351,13 @@ class AdaptiveDraftProgress(_Strict):
     elapsed_ms: int
 
 
+class DesignStageProgress(_Strict):
+    stage: Literal["candidate", "module_review"]
+    status: Literal["running", "paused", "complete"]
+    completed: int
+    unfinished: int
+
+
 class SessionView(_Strict):
     export_url: str | None = None
     id: str
@@ -378,6 +385,7 @@ class SessionView(_Strict):
     awaiting_draft_direction: bool = False
     working_draft_checkpoint: WorkingDraftCheckpoint | None = None
     adaptive_draft: AdaptiveDraftProgress | None = None
+    design_progress: DesignStageProgress | None = None
     has_working_draft_history: bool = False
     scorecard: ScorecardView | None = None
     drafts: list[DraftHistoryItem] = Field(default_factory=list)

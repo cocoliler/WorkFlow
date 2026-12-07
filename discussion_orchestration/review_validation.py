@@ -58,8 +58,22 @@ def review_problem(session, draft, review):
         if isinstance(entry, Mapping) and isinstance(entry.get("id"), str)
     }
     targets = draft.content.keys() | requirements.keys()
+    modules = set()
     if working := session.working_base_of(draft):
-        targets |= {item["id"] for item in working.content["content"].get("modules", ())}
+        modules = {item["id"] for item in working.content["content"].get("modules", ())}
+        targets |= modules
+    for module_id, report in review.module_reviews.items():
+        if (module_id not in modules or not isinstance(report, Mapping)
+                or report.get("verdict") not in {"PASS", "REVISE", "NEEDS_INPUT"}
+                or not isinstance(report.get("finding_ids"), (tuple, list))
+                or any(not isinstance(key, str) or key not in keys for key in report["finding_ids"])
+                or not isinstance(report.get("source_seqs"), (tuple, list))
+                or any(type(seq) is not int or seq < 1 for seq in report["source_seqs"])):
+            return mismatch, "模块评审必须关联当前冻结稿及其发现"
+        if problem := citation_problem(session, report["source_seqs"], None):
+            return problem
+        if superseded.intersection(report["source_seqs"]):
+            return ReasonCode.CROSS_SESSION_REFERENCE, "模块评审不能引用已替换的回答"
     targets |= {item["id"] for item in draft.content.get("design_decisions", ())}
     for item in findings:
         key = finding_key(item)

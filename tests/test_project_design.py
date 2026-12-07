@@ -1,3 +1,4 @@
+import asyncio
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -121,6 +122,10 @@ def test_design_freeze_export_planning_and_restart(database, monkeypatch, name, 
             assert child["id"] in scoped["module"]["child_ids"]
             assert child["interacts_with"] == [module_id]
             assert candidate["decisions"][0]["status"] == "proposed"
+        if len(names) >= 4:
+            assert scoped["module_topic"]["text"]
+            assert scoped["module_review"]["verdict"] == "PASS"
+            assert len(candidate["review"]["module_reviews"]) == len(names)
         report = check(client, path, state)
         signed = sign(client, path, state)
         assert signed["decision"]["ok"], signed
@@ -247,3 +252,68 @@ def test_only_business_interactions_allow_cycles_and_references_are_local():
             "id": "ADR-1", "topic": "架构", "conclusion": "采用设计 A", "rationale": "可行",
             "source_seqs": [1], "status": "accepted",
         }]}, (), (), {1})
+
+
+def test_architecture_approval_creates_reviewed_version_with_user_evidence(database, monkeypatch):
+    name, names, criterion = CASES[-1]
+    use_fixture_provider(monkeypatch, names, criterion)
+    with TestClient(create_app(database)) as client:
+        path, state = open_design(client, create_project(client, name), name, names, criterion)
+        state = start_discussion(client, path, state)
+        old = f"{path}/drafts/{state['active_draft']['draft_id']}/design-package"
+        route = old + "/decisions/ADR-01"
+        approval = {"action": "accept", "reason": "经团队核对，接受该职责划分。",
+                    "expected_state_version": state["state_version"]}
+        headers = key()
+        first = client.post(route, json=approval, headers=headers)
+        assert first.status_code == 200 and first.json()["decision"]["ok"], first.text
+        assert client.post(route, json=approval, headers=headers).json() == first.json()
+        assert client.post(route, json=approval, headers=key()).status_code == 409
+        assert client.get(old).json()["decisions"][0]["status"] == "proposed"
+        current = client.get(path).json()
+        assert current["status"] == "awaiting_confirmation"
+        new = f"{path}/drafts/{current['active_draft']['draft_id']}/design-package"
+        result = client.get(new).json()["decisions"][0]
+        assert result["status"] == "accepted" and len(result["source_seqs"]) == 2
+        assert sign(client, path, current)["decision"]["ok"]
+        assert client.get(new).json()["decisions"] == [result]
+
+
+def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(database, monkeypatch):
+    name, names, criterion = CASES[-1]
+    use_fixture_provider(monkeypatch, names, criterion)
+    base = SimulationProvider.complete
+    active = maximum = 0
+
+    async def complete(self, request, messages):
+        nonlocal active, maximum
+        if ":topic:" in request.logical_task_id:
+            active += 1
+            maximum = max(active, maximum)
+            try:
+                await asyncio.sleep(0.01)
+                return await base(self, request, messages)
+            finally:
+                active -= 1
+        result = await base(self, request, messages)
+        if request.kind != "review" or not request.logical_task_id.endswith(
+            ":module:" + working_module_id(request.session_id, names[-1])
+        ):
+            return result
+        body = json.loads(result.content)
+        body.update(verdict="REVISE", findings=[{
+            "issue_id": "module-blocker", "severity": "blocking", "source_seqs": [1],
+            "description": "尚未说明设备会话的隔离规则。", "owner_role": request.allowed_roles[0],
+            "target_item": request.draft.design_context["module_index"][0]["id"],
+            "closure_condition": "明确不同设备重连时的可观察会话行为。", "status": "open",
+        }])
+        return Completion(json.dumps(body, ensure_ascii=False))
+
+    monkeypatch.setattr(SimulationProvider, "complete", complete)
+    with TestClient(create_app(database)) as client:
+        path, state = open_design(client, create_project(client, name), name, names, criterion)
+        state = start_discussion(client, path, state)
+        assert 2 <= maximum <= 3
+        assert state["active_draft"]["review_verdict"] == "revise"
+        response = sign(client, path, state)
+        assert not response["decision"]["ok"]

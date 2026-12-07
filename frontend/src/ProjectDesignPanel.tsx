@@ -5,7 +5,8 @@ import type { DraftEntry, Requirement, WorkingDraftContent } from './discussions
 type ModuleIndex = { id: string; name: string; parent_id: string | null; child_ids: string[];
   depends_on: string[]; interacts_with: string[] };
 type Decision = { id: string; topic: string; conclusion: string; rationale: string; status: string;
-  alternatives: string[]; tradeoffs: string[]; source_seqs: number[] };
+  alternatives: string[]; tradeoffs: string[]; source_seqs: number[]; reconsiderable?: boolean };
+type Approval = 'accept' | 'reject' | 'defer';
 type DesignSummary = {
   status: 'candidate' | 'signed';
   source: { draft_version: number; working_draft_id: string | null };
@@ -29,6 +30,8 @@ type ModuleDetail = {
   open_questions: WorkingDraftContent['open_questions'];
   decisions: Decision[];
   review_findings: { finding_id: string; summary: string; close_condition: string; source_seqs: number[] }[];
+  module_review?: { verdict: 'PASS' | 'REVISE' | 'NEEDS_INPUT'; finding_ids: string[]; source_seqs: number[] } | null;
+  module_topic?: { text: string; source_seqs: number[] } | null;
   change?: { status: 'added' | 'modified'; fields: Record<string, { before: unknown; after: unknown }>; source_seqs: number[] } | null;
 };
 
@@ -54,13 +57,50 @@ function Lines({ title, items }: { title: string; items?: string[] }) {
   return <section><h4>{title}</h4><ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul></section>;
 }
 
-function Decisions({ items, locate }: { items: Decision[]; locate: (seq: number) => void }) {
+function Decisions({ items, locate, approve }: {
+  items: Decision[]; locate: (seq: number) => void;
+  approve?: (id: string, action: Approval, reason: string) => Promise<void>;
+}) {
   return <>{items.map(item => <details className="draft-context" key={item.id}>
     <summary>{item.topic} · {decisionLabels[item.status] ?? item.status}</summary>
     <p>{item.conclusion}</p><p>{item.rationale}</p>
     <Lines title="备选方案" items={item.alternatives} /><Lines title="取舍与风险" items={item.tradeoffs} />
     <Sources seqs={item.source_seqs} locate={locate} />
+    {approve && !item.id.startsWith('@') && item.status !== 'superseded'
+      && (item.status === 'proposed' || item.reconsiderable !== false)
+      && <DecisionControls item={item} approve={approve} />}
   </details>)}</>;
+}
+
+function DecisionControls({ item, approve }: {
+  item: Decision; approve: (id: string, action: Approval, reason: string) => Promise<void>;
+}) {
+  const [reason, setReason] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  async function submit(action: Approval) {
+    setPending(true);
+    setError('');
+    try {
+      await approve(item.id, action, reason.trim());
+      setReason('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '暂时无法保存审批');
+    } finally {
+      setPending(false);
+    }
+  }
+  return <section aria-label="架构决策审批">
+    <label>审批理由<textarea rows={2} maxLength={800} value={reason} disabled={pending}
+      onChange={event => setReason(event.target.value)} /></label>
+    <div className="action-row">
+      {([['accept', 'accepted', '采纳'], ['reject', 'rejected', '否决'], ['defer', 'deferred', '延后']] as const)
+        .filter(([, status]) => status !== item.status).map(([action, , label]) => <button type="button" key={action}
+          disabled={pending || !reason.trim()} onClick={() => void submit(action)}>{label}</button>)}
+    </div>
+    <p className="room-meta">保存后生成新候选版本并送审。</p>
+    {error && <p role="alert">{error}</p>}
+  </section>;
 }
 
 export function ModuleActions({ name, onDiscuss, onEdit, busy }: {
@@ -85,12 +125,19 @@ export function ModuleActions({ name, onDiscuss, onEdit, busy }: {
   </>;
 }
 
-export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRequirement, onDiscuss, onEdit, busy }: {
+export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRequirement, onDiscuss, onEdit, busy, approvalVersion, onApproved }: {
   sessionId: string; draftId: string; refresh?: string; locate: (seq: number) => void;
   showRequirement: (id: string) => void; onDiscuss?: (moduleId: string) => void;
-  onEdit?: (moduleId: string, text: string) => void; busy: boolean;
+  onEdit?: (moduleId: string, text: string) => void; busy: boolean; approvalVersion?: number;
+  onApproved?: () => void;
 }) {
   const path = `${discussionPath(sessionId)}/drafts/${encodeURIComponent(draftId)}/design-package`;
+  const approve = approvalVersion === undefined || busy ? undefined : async (id: string, action: Approval, reason: string) => {
+    const result = await api<{ decision: { ok: boolean; message?: string } }>(`${path}/decisions/${encodeURIComponent(id)}`,
+      { action, reason, expected_state_version: approvalVersion }, crypto.randomUUID());
+    if (!result.decision.ok) throw new Error(result.decision.message || '当前状态无法审批此决策');
+    onApproved?.();
+  };
   const [summary, setSummary] = useState<DesignSummary | { status: 'legacy' }>();
   const [id, select] = useState('');
   const [detail, setDetail] = useState<ModuleDetail>();
@@ -175,9 +222,17 @@ export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRe
       {module.flows.map(flow => <section key={flow.id}><h4>{flow.text}</h4>
         <ol>{flow.steps.map(step => <li key={step.id}>{names.get(step.module_id)} · {step.text} → {step.outcome}</li>)}</ol>
       </section>)}
-      <Decisions items={module.decisions} locate={locate} />
+      <Decisions items={module.decisions} locate={locate} approve={approve} />
       <Lines title="风险" items={module.risks.map(item => item.text)} />
       <Lines title="待确认" items={module.open_questions.map(item => item.question)} />
+      {module.module_topic && <details><summary>自动专题建议</summary>
+        <p>{module.module_topic.text}</p>
+        <Sources seqs={module.module_topic.source_seqs} locate={locate} />
+      </details>}
+      {module.module_review && <p>
+        模块独立评审 · {reviewLabels[module.module_review.verdict === 'REVISE' ? 'REVISE_REQUIRED' : module.module_review.verdict]}
+        <Sources seqs={module.module_review.source_seqs} locate={locate} />
+      </p>}
       {!!module.review_findings.length && <section><h4>模块评审</h4><ul>{module.review_findings.map(item =>
         <li key={item.finding_id}>{item.summary} · {item.close_condition} <Sources seqs={item.source_seqs} locate={locate} /></li>)}</ul></section>}
       <ModuleActions name={module.module.name} busy={busy}
@@ -194,7 +249,7 @@ export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRe
       <ul>{summary.flow_index.map(flow => <li key={flow.id}>{flow.text} {flow.module_ids.map(navigateModule)}</li>)}</ul>
     </details>}
     {!!summary.decisions.length && <details className="draft-context"><summary>设计决策</summary>
-      <Decisions items={summary.decisions} locate={locate} />
+      <Decisions items={summary.decisions} locate={locate} approve={approve} />
     </details>}
     {(summary.design.risks.length + summary.design.constraints.length + summary.design.assumptions.length + summary.design.open_questions.length > 0) &&
       <details className="draft-context"><summary>风险、约束与待确认事项</summary>

@@ -548,14 +548,15 @@ class DiscussionEngine:
         return self._enter_phase(session, Phase.DRAFTING)
 
     def publish_validated_patch(self, session: DiscussionSession, draft: DraftRevision, *, working: bool,
-                                description: str) -> Decision:
+                                description: str, decision_id: str | None = None) -> Decision:
         """Application service supplies a validated, server-versioned artifact."""
         if session.tasks or session.status not in {
             SessionStatus.DISCUSSING, SessionStatus.AWAITING_CONFIRMATION, SessionStatus.COMPLETED,
         }:
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前讨论阶段不能发布补丁版本")
         approval = self._append(session, Role.USER, MessageKind.DECISION, f"确认应用规格补丁：{description}",
-                                item_refs=(draft.draft_id,), source_seqs=draft.source_seqs)
+                                item_refs=(draft.draft_id, decision_id) if decision_id else (draft.draft_id,),
+                                source_seqs=tuple(seq for seq in draft.source_seqs if seq <= session.last_seq))
         draft.patch_metadata = {**draft.patch_metadata, "user_approval_seq": approval.seq}
         for prior in session.drafts:
             prior.current = False
@@ -888,6 +889,9 @@ class DiscussionEngine:
                 ReasonCode.REVIEW_NOT_PASSED,
                 "；".join(code.value for code in blockers),
             )
+
+        if review.module_reviews and any(item.severity == Severity.BLOCKING for item in review.findings):
+            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "模块评审仍有未解决的阻断项")
 
         self._transition(session, SessionStatus.COMPLETED)
         session.waiting_for = WaitingFor.NONE

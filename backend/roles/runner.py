@@ -180,6 +180,8 @@ class RoleRunner:
                             request.kind == "agenda" and number == self.MAX_ATTEMPTS
                         ))
                         result.output = output.model_dump(mode="json")
+                        if adaptive_draft and response.module_topics:
+                            result.output["module_topics"] = dict(response.module_topics)
                     except ValidationError as exc:
                         error = "invalid_output"
                         diagnostic = _validation_diagnostic(request, exc)

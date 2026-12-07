@@ -264,6 +264,8 @@ export type Session = {
   active_draft: Draft | null;
   initial_draft?: InitialDraft | null;
   working_draft_checkpoint?: WorkingDraftCheckpoint | null;
+  design_progress?: { stage: 'candidate' | 'module_review'; status: 'running' | 'paused' | 'complete';
+    completed: number; unfinished: number } | null;
   adaptive_draft?: {
     status: 'running' | 'paused' | 'blocked' | 'complete';
     strategy: 'single' | 'continued' | 'staged' | 'incremental';

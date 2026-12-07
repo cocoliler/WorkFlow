@@ -47,6 +47,7 @@ EXPECTED_ROUTES = {
     ("GET", "/api/v1/discussions/{session_id}/drafts/{draft_id}/engineering-handoff/bundle"),
     ("GET", "/api/v1/discussions/{session_id}/drafts/{draft_id}/design-package"),
     ("GET", "/api/v1/discussions/{session_id}/drafts/{draft_id}/design-package/archive"),
+    ("POST", "/api/v1/discussions/{session_id}/drafts/{draft_id}/design-package/decisions/{decision_id}"),
     ("GET", "/api/v1/discussions/{session_id}/drafts/{draft_id}/design-package/modules/{module_id}"),
     ("GET", "/api/v1/discussions/{session_id}/activity"),
     ("GET", "/api/v1/discussions/{session_id}/events"),

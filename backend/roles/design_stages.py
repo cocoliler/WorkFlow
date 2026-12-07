@@ -1,0 +1,390 @@
+"""Resumable, bounded drafting and independent review of design modules."""
+
+import asyncio
+import json
+from hashlib import sha256
+
+from pydantic import ValidationError
+
+from backend.initial_drafts.contracts import DesignDecision
+from .contracts import (
+    SPEC_SCHEMA, DirectedAnswer, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
+    check_source_map, check_sources, normalize_scribe, validate_output, _json_object,
+)
+from .prompt_builder import retry_messages
+from .provider import CONTEXT_ERRORS, Completion, ProviderError
+from .runner import _validation_diagnostic
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _decode(raw):
+    value = json.loads(raw, object_pairs_hook=_json_object)
+    if not isinstance(value, dict):
+        raise RoleRuleError("设计阶段必须返回 JSON 对象")
+    return value
+
+
+def _encoded_schema(properties, required):
+    return _json({"properties": properties, "required": required, "$defs": SPEC_SCHEMA["$defs"]})
+
+
+GLOBAL_FIELDS = {key: value for key, value in SPEC_SCHEMA["properties"].items() if key != "requirements"}
+FOUNDATION_SCHEMA = _encoded_schema(GLOBAL_FIELDS, [key for key in SPEC_SCHEMA["required"] if key != "requirements"])
+REQUIREMENTS_SCHEMA = _encoded_schema({"requirements": SPEC_SCHEMA["properties"]["requirements"]}, ["requirements"])
+RECOVERABLE = {*CONTEXT_ERRORS, "output_truncated", "timeout", "invalid_output"}
+
+
+class DesignStages:
+    def __init__(self, provider, repository, owner):
+        self.provider = provider
+        self.repo = repository
+        self.owner = owner
+
+    async def complete(self, request, messages):
+        drafting = request.kind == "draft"
+        modules = ([entry.content for entry in request.working_review.entries if entry.section == "modules"]
+                   if drafting and request.working_review else
+                   (request.draft.design_context or {}).get("module_index", ()) if request.draft else ())
+        complex_design = len(modules) >= 4 or bool(request.working_review and request.working_review.from_staged_outline)
+        known_requirements = (len(request.draft.source_map) if request.draft else len(request.previous_requirement_ids))
+        split_candidate = complex_design or known_requirements > 24
+        key = sha256(_json(["design/v1", getattr(self.provider, "model", None), messages, modules]).encode()).hexdigest()
+        sid, task = request.session_id, request.logical_task_id
+        stage = "candidate" if drafting else "module_review"
+        state = self.repo.read_adaptive_draft(sid, task, key) or {
+            "design_stage": stage, "units": {}, "attempts": {}, "status": "running",
+        }
+        units = state["units"]
+        budgeted = hasattr(self.provider, "complete_section")
+        visible = {message.seq for message in request.messages}
+        gate = asyncio.Semaphore(3)
+        usage = {}
+        if "final" in units:
+            return Completion(_json(units["final"]), module_topics=state.get("module_topics"))
+        state["status"] = "running"
+
+        def save():
+            self.repo.write_adaptive_draft(sid, task, request.input_version, key, self.owner, state,
+                                           status="discussing" if drafting else "reviewing")
+
+        def charge(completion):
+            for field, amount in (completion.usage or {}).items():
+                if isinstance(amount, int):
+                    usage[field] = usage.get(field, 0) + amount
+
+        async def run_unit(name, call, validate):
+            if name in units:
+                return units[name]
+            async with gate:
+                for retry in range(2):
+                    state["attempts"][name] = state["attempts"].get(name, 0) + 1
+                    save()
+                    try:
+                        async with asyncio.timeout(50):
+                            response = await call(retry_diagnostic if retry else None)
+                        charge(response)
+                        result = validate(response.content)
+                    except TimeoutError:
+                        code, retry_diagnostic = "timeout", "上一请求超时，简明完成本段"
+                    except ProviderError as exc:
+                        for field, amount in (exc.usage or {}).items():
+                            if isinstance(amount, int):
+                                usage[field] = usage.get(field, 0) + amount
+                        code, retry_diagnostic = exc.code, exc.diagnostic or exc.code
+                    except (ValueError, TypeError, KeyError) as exc:
+                        code = "invalid_output"
+                        retry_diagnostic = (str(exc) if isinstance(exc, RoleRuleError) else
+                                            _validation_diagnostic(request, exc) if isinstance(exc, ValidationError) else
+                                            "JSON 字段结构无效")
+                    else:
+                        units[name] = result
+                        save()
+                        return result
+                    if retry or code not in RECOVERABLE:
+                        raise ProviderError(code, diagnostic=f"{name}: {retry_diagnostic}", usage=usage)
+
+        async def parallel(calls):
+            # Await all in-flight units before reporting a failure. Successful siblings stay checkpointed.
+            results = await asyncio.gather(*calls, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            return results
+
+        async def section(contract, data, diagnostic, budget=4800):
+            prompt = [{"role": "system", "content": contract + "。只输出 JSON。来源只使用给定 seq。未知信息保留为空或待确认。"},
+                      {"role": "user", "content": _json({**data, "上次校验反馈": diagnostic})}]
+            return await self.provider.complete_section(request, prompt, budget)
+
+        def evidence(seqs):
+            return [{"seq": message.seq, "role": message.role, "text": message.text[:1800]}
+                    for message in request.messages if message.seq in seqs]
+
+        working = request.working_review
+        globals_seqs = {m.seq for m in request.messages if m.role == "user"}
+        if working:
+            globals_seqs.update(seq for entry in (*working.goals, *working.constraints)
+                                for seq in entry.content.get("source_seqs", ()))
+
+        def module_context(module):
+            mid = module["id"]
+            refs = {mid, module.get("parent_id"), *module.get("depends_on", ()), *module.get("interacts_with", ()),
+                    *module.get("scenario_ids", ()), *module.get("risk_ids", ())}
+            entries = [item.content for item in working.entries if item.target_id in refs
+                       or (item.section == "business_flows" and any(
+                           step.get("module_id") == mid for step in item.content.get("steps", ())))][:12] if working else []
+            seqs = globals_seqs | {seq for entry in entries for seq in entry.get("source_seqs", ())}
+            return {"module": module, "related_design": entries, "evidence": evidence(seqs)}
+
+        async def module_topic(module):
+            mid = module["id"]
+            specialist = "architect" if "architect" in request.allowed_roles else next(iter(request.allowed_roles), "product")
+            context = module_context(module)
+            sub = request.model_copy(update={
+                "logical_task_id": f"{task}:topic:{mid}", "role": specialist, "kind": "statement",
+                "draft": None, "working_review": None, "issues": [], "initial_outline": None, "host_feedback": (),
+                "directed": DirectedPrompt(kind="focused_analysis", draft_item_id=mid),
+                "focus": "检查这个模块的职责、接口、风险和可观察验收条件，给出供成稿参考的建议。",
+                "draft_excerpt": [_json(context)],
+                "consensus": [], "user_input": "用户目标和业务约束见给定依据。",
+                "messages": [m for m in request.messages if m.seq in {row["seq"] for row in context["evidence"]}],
+            })
+            def validate(raw):
+                return validate_output(sub, raw).model_dump(mode="json")
+            prompt = build_messages(sub)
+            return await run_unit(f"topic:{mid}", lambda feedback: self.provider.complete(
+                sub, retry_messages(prompt, feedback) if feedback else prompt), validate)
+
+        def complete_result(value):
+            units["final"] = value
+            state["status"] = "complete"
+            save()
+            return Completion(_json(value), usage or None, state.get("module_topics"))
+
+        try:
+            if drafting:
+                topics = await parallel(module_topic(module) for module in modules) if complex_design else []
+                if topics:
+                    state["module_topics"] = {module["id"]: note for module, note in zip(modules, topics, strict=True)}
+                if not budgeted or not split_candidate and not state.get("segmented"):
+                    try:
+                        if topics:
+                            request = request.model_copy(update={"draft_excerpt": [*request.draft_excerpt,
+                                *[f"{module['name']}：{note['text']}" for module, note in zip(modules, topics, strict=True)]]})
+                            messages = build_messages(request)
+                        async with asyncio.timeout(45):
+                            response = await self.provider.complete(request, messages)
+                        charge(response)
+                        return complete_result(validate_output(request, response.content).model_dump(mode="json"))
+                    except (ProviderError, ValueError, TimeoutError) as exc:
+                        if not budgeted or (isinstance(exc, ProviderError) and exc.code not in RECOVERABLE):
+                            raise
+                        state["segmented"] = True
+                        save()
+                return complete_result(await self._compose(request, modules, topics, module_context, globals_seqs,
+                                                           evidence, visible, run_unit, section, parallel))
+            return complete_result(await self._review(request, messages, modules, run_unit, parallel))
+        except (ValueError, TypeError, KeyError) as exc:
+            state["status"] = "paused"
+            save()
+            diagnostic = str(exc) if isinstance(exc, RoleRuleError) else "设计阶段结果无法通过结构校验"
+            raise ProviderError("invalid_output", diagnostic=diagnostic, usage=usage) from None
+        except Exception:
+            state["status"] = "paused"
+            save()
+            raise
+
+    async def _compose(self, request, modules, topics, module_context, global_seqs, evidence, visible,
+                       run_unit, section, parallel):
+        global_context = {"evidence": evidence(global_seqs), "consensus": request.consensus,
+                          "module_index": [{"id": item["id"], "name": item["name"]} for item in modules],
+                          "constraints": [item.content for item in request.working_review.constraints] if request.working_review else []}
+        foundation_prompt = ("撰写全局规格，不撰写需求条目。返回 text、source_seqs、content 和可选的 "
+                             "agreements、alternatives、disagreements、assumptions、risks。content 字段符合 " + FOUNDATION_SCHEMA)
+        def foundation(raw):
+            value = _decode(raw)
+            normalize_scribe(value)
+            content = value.get("content")
+            if not isinstance(content, dict) or set(content) != GLOBAL_FIELDS.keys():
+                raise RoleRuleError("全局段必须逐项返回规格字段，需求单独生成")
+            # A local validator uses the same field limits, without requiring the separately generated requirements.
+            from jsonschema import Draft202012Validator
+            schema = {"type": "object", "properties": GLOBAL_FIELDS, "required": list(GLOBAL_FIELDS)}
+            if error := next(Draft202012Validator(schema).iter_errors(content), None):
+                raise RoleRuleError(f"全局段 {list(error.absolute_path)}: {error.validator}")
+            value.update(DirectedAnswer.model_validate({key: value[key] for key in ("text", "source_seqs", "plain_summary")
+                                                         if key in value}).model_dump(exclude_none=True))
+            check_sources(value["source_seqs"], visible)
+            return value
+        base = await run_unit("global-spec", lambda diagnostic: section(foundation_prompt, global_context, diagnostic), foundation)
+        previous = request.draft
+        prior_scopes = (previous.design_context or {}).get("requirement_scopes", {}) if previous else {}
+        previous_items = (previous.content["requirements"] if previous else [{"id": rid} for rid in request.previous_requirement_ids])
+        existing = {item["id"] for item in previous_items}
+        by_module = {item["id"]: [] for item in modules}
+        by_module[None] = []
+        for item in previous_items:
+            owner = next((mid for mid in prior_scopes.get(item["id"], {}).get("module_ids", ()) if mid in by_module), None)
+            by_module[owner].append(item)
+
+        async def requirements(module, note):
+            mid = module["id"] if module else None
+            context = module_context(module) if module else global_context
+            allowed = {item["id"] for item in by_module[mid]}
+            result = []
+            for offset in range(0, max(1, len(allowed)), 8):
+                previous_page = by_module[mid][offset:offset + 8]
+                page_ids = {item["id"] for item in previous_page}
+                for page in range(24):
+                    name = f"requirements:{mid or 'global'}:{offset // 8}:{page}"
+                    prompt = ("仅撰写当前范围的需求。返回 requirements、source_map（每条需求对应消息序号数组）、"
+                              "requirement_changes（删除或合并时填写 previous_id、replacement_ids、reason）和布尔 more。"
+                              "可用 design_decisions 保留带依据的建议，包含 id、topic、conclusion、rationale、"
+                              "source_seqs、当前段 requirement_ids、module_ids 及 proposed 或 deferred 状态。"
+                              "最多 12 条。省略在此前页已覆盖的需求。旧 ID 必须原样沿用。"
+                              "如果仍有未输出的需求则 more=true。没有本范围需求可以返回空数组。契约 " + REQUIREMENTS_SCHEMA)
+                    data = {**context, "scope": "module" if mid else "global", "topic": note,
+                            "previous": previous_page if page == 0 else [],
+                            "covered": [item["text"][:140] for part in result for item in part["requirements"]]}
+                    def parse(raw):
+                        candidate = _decode(raw)
+                        items = candidate.get("requirements")
+                        mapping = candidate.get("source_map")
+                        if (not isinstance(items, list) or not isinstance(mapping, dict) or len(items) > 12
+                                or not isinstance(candidate.get("more", False), bool)
+                                or (not items and candidate.get("more"))):
+                            raise RoleRuleError("需求段数量、来源映射或分页状态无效")
+                        if items:
+                            check_source_map({**base["content"], "requirements": items}, mapping, visible)
+                        elif mapping:
+                            raise RoleRuleError("空需求段不可引用需求来源")
+                        changes = [RequirementChange.model_validate(item) for item in candidate.get("requirement_changes", ())]
+                        changed = {item.previous_id for item in changes}
+                        if len(changes) != len(changed) or changed - page_ids or set(mapping).intersection(existing) - page_ids:
+                            raise RoleRuleError("旧需求 ID 只能在所属分片中修改")
+                        if set(mapping).intersection(existing).intersection(
+                            item["id"] for part in result for item in part["requirements"]
+                        ):
+                            raise RoleRuleError("不要重复写入上一页已有的需求")
+                        for item in changes:
+                            if set(item.replacement_ids) - (mapping.keys() | existing):
+                                raise RoleRuleError("变更记录引用了未知需求")
+                        for item in candidate.get("design_decisions", ()):
+                            decision = DesignDecision.model_validate(item)
+                            check_sources(decision.source_seqs, visible)
+                            if (decision.status not in {"proposed", "deferred"}
+                                    or set(decision.module_ids) - (by_module.keys() - {None})
+                                    or set(decision.requirement_ids) - (mapping.keys() | existing)):
+                                raise RoleRuleError("分段决策只能引用本项目设计，采纳状态需要用户确认")
+                        if page == 0:
+                            if not page_ids <= mapping.keys() | changed:
+                                raise RoleRuleError("已有需求必须保留 ID 或明确记录变更")
+                        return candidate
+                    part = await run_unit(name, lambda diagnostic: section(prompt, data, diagnostic), parse)
+                    result.append(part)
+                    if not part.get("more"):
+                        break
+                else:
+                    raise ProviderError("design_page_limit", diagnostic="需求分片未能在预算内收敛")
+            return mid, result
+
+        slices = await parallel([requirements(None, None), *(requirements(module, note) for module, note in zip(
+            modules, topics or [None] * len(modules), strict=True))])
+        requirements_all, changes, decisions, source_map, scopes = [], [], [], {}, {}
+        for mid, parts in slices:
+            for ordinal, part in enumerate(parts):
+                key = sha256(_json([mid, ordinal]).encode()).hexdigest()[:12]
+                renames = {item["id"]: item["id"] if item["id"] in existing else f"REQ-{key}-{index + 1}"
+                           for index, item in enumerate(part["requirements"])}
+                for item in part["requirements"]:
+                    rid = renames[item["id"]]
+                    requirements_all.append({**item, "id": rid})
+                    source_map[rid] = part["source_map"][item["id"]]
+                    inherited = prior_scopes.get(rid)
+                    scopes[rid] = inherited if inherited else ({"module_ids": [mid], "scope": "modules"} if mid else {"scope": "global"})
+                changes.extend({**item, "replacement_ids": [renames.get(rid, rid) for rid in item["replacement_ids"]]}
+                               for item in part.get("requirement_changes", ()))
+                decisions.extend({**item, "id": f"ADR-{key}-{index + 1}",
+                                  "requirement_ids": [renames.get(rid, rid) for rid in item.get("requirement_ids", ())]}
+                                 for index, item in enumerate(part.get("design_decisions", ())))
+        candidate = {**base, "content": {**base["content"], "requirements": requirements_all}, "source_map": source_map,
+                     "requirement_scopes": scopes, "requirement_changes": changes, "design_decisions": decisions,
+                     "source_seqs": list(dict.fromkeys([*base["source_seqs"], *(seq for seqs in source_map.values() for seq in seqs)]))}
+        return validate_output(request, _json(candidate)).model_dump(mode="json")
+
+    async def _review(self, request, messages, modules, run_unit, parallel):
+        design = request.draft.design_context
+        scopes = design.get("requirement_scopes", {})
+        detail = {item["id"]: item for item in design.get("module_details", ())}
+        async def module_review(module):
+            mid = module["id"]
+            source_map = {rid: seqs for rid, seqs in request.draft.source_map.items() if mid in scopes.get(rid, {}).get("module_ids", ())}
+            context = {"module_index": [module], "module_details": [detail.get(mid, module)],
+                       "design_decisions": [item for item in design.get("design_decisions", ()) if mid in item.get("module_ids", ())]}
+            draft = request.draft.model_copy(update={"design_context": context, "source_map": source_map,
+                "content": {**request.draft.content, "requirements": [item for item in request.draft.content["requirements"]
+                                                                    if item["id"] in source_map]}})
+            seqs = {seq for group in source_map.values() for seq in group} | set(detail.get(mid, {}).get("source_seqs", ()))
+            sub = request.model_copy(update={"draft": draft, "issues": [], "logical_task_id": f"{request.logical_task_id}:module:{mid}",
+                "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
+                "messages": [m for m in request.messages if m.seq in seqs or m.role == "user"]})
+            def validate(raw):
+                output = validate_output(sub, raw)
+                report = output.model_dump(mode="json")
+                allowed = {mid, *source_map, *(item["id"] for item in context["design_decisions"])}
+                for item in report["findings"]:
+                    if item["target_item"] not in allowed:
+                        item["target_item"] = mid
+                return report
+            prompt = build_messages(sub)
+            return mid, await run_unit(f"review:{mid}", lambda feedback: self.provider.complete(
+                sub, retry_messages(prompt, feedback) if feedback else prompt), validate)
+
+        local = await parallel(module_review(module) for module in modules)
+        def global_review(raw):
+            return validate_output(request, raw).model_dump(mode="json")
+        overview = [{"module_id": mid, "verdict": review["verdict"],
+                     "findings": [item["description"][:160] for item in review["findings"][:3]]}
+                    for mid, review in local]
+        data = json.loads(messages[1]["content"])
+        if len(data["draft"]["content"]["requirements"]) > 30:
+            for item in data["draft"]["content"]["requirements"]:
+                item["text"] = item["text"][:240]
+                item["acceptance_criteria"] = [value[:180] for value in item["acceptance_criteria"][:3]]
+            for message in data["messages"]:
+                if message["role"] != "user":
+                    message["text"] = message["text"][:280]
+        global_prompt = [messages[0], {**messages[1], "content": _json(data)},
+                         {"role": "user", "content": _json({"独立模块评审摘要": overview})}]
+        global_result = await run_unit("review:global", lambda feedback: self.provider.complete(
+            request, retry_messages(global_prompt, feedback) if feedback else global_prompt), global_review)
+        combined = {**global_result, "findings": list(global_result["findings"]), "module_reviews": {}}
+        tracked = {item["issue_id"]: index for index, item in enumerate(combined["findings"])}
+        for mid, review in local:
+            finding_ids = []
+            new_blocker = False
+            for finding in review["findings"]:
+                key = f"module-{sha256(_json([mid, finding['issue_id']]).encode()).hexdigest()[:24]}"
+                finding_ids.append(key)
+                blocking = finding["severity"] == "blocking" and finding["status"] == "open"
+                if key not in tracked:
+                    combined["findings"].append({**finding, "issue_id": key})
+                    new_blocker |= blocking
+                elif blocking:
+                    previous = combined["findings"][tracked[key]]
+                    if previous["severity"] == "blocking":
+                        combined["findings"][tracked[key]] = {**previous, "status": "open",
+                            "description": finding["description"], "source_seqs": finding["source_seqs"]}
+                        new_blocker = True
+            combined["module_reviews"][mid] = {"verdict": review["verdict"], "finding_ids": finding_ids,
+                                               "source_seqs": review["source_seqs"]}
+            if review["verdict"] == "NEEDS_INPUT" and new_blocker:
+                combined["verdict"] = "NEEDS_INPUT"
+                combined["questions"] = list(dict.fromkeys([*combined["questions"], *review["questions"]]))
+        if combined["verdict"] == "PASS" and any(item["severity"] == "blocking" and item["status"] == "open"
+                                                 for item in combined["findings"]):
+            combined["verdict"] = "REVISE"
+        return ReviewOutput.model_validate(combined).model_dump(mode="json")

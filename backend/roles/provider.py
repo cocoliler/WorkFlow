@@ -28,6 +28,7 @@ class Completion:
 
     content: str
     usage: Usage | None = None
+    module_topics: Mapping[str, dict] | None = None
 
 
 class ProviderError(Exception):

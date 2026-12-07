@@ -46,7 +46,7 @@ from .impact_service import command_report, read_reports, run_analysis
 from .observability import RunLinkAction, artifacts, event_page, link_run, metrics, run_links, snapshot
 from .patch_generation import generate_patch
 from .patch_service import patch_command, preview_patch, read_patches
-from .project_design import archive, design_view, module_view, read as read_design
+from .project_design import DecisionApproval, approve_decision, archive, design_view, module_view, read as read_design
 from .spec_patch import PatchCommand, PatchGeneration, PatchProposal, SpecPatch
 from .repository import DiscussionRepository, StorageBusy, VersionConflict
 from .schemas import (
@@ -257,6 +257,19 @@ def create_router(
         return service.draft(_uuid(session_id, "session_id"), draft_id)
 
     design_path = "/discussions/{session_id}/drafts/{draft_id}/design-package"
+
+    @router.post(design_path + "/decisions/{decision_id}")
+    def decide_architecture(session_id: str, draft_id: str, decision_id: str, body: DecisionApproval,
+                            request: Request, background_tasks: BackgroundTasks,
+                            idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+                            service: DiscussionService = service_dep):
+        sid = _uuid(session_id, "session_id")
+        replay = (f"POST /api/v1/discussions/{sid}/drafts/{draft_id}/design-package/decisions/{decision_id}",
+                  _require_key(idempotency_key), _canonical_hash(body))
+        status, payload = approve_decision(service, sid, draft_id, decision_id, body, replay, _request_id(request))
+        if agents is not None and payload["decision"]["ok"]:
+            background_tasks.add_task(agents.run, service, sid)
+        return JSONResponse(payload, status_code=status)
 
     @router.get(design_path)
     def get_design_package(session_id: str, draft_id: str, service: DiscussionService = service_dep):

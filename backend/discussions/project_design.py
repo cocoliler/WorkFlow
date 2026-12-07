@@ -1,16 +1,66 @@
 """Project Design Package assembled from a single versioned candidate."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from io import BytesIO
 import json
 from hashlib import sha256
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from backend.initial_drafts.contracts import DesignDecision, RequirementScope, WorkingDraftContent
+from typing import Literal
+
+from pydantic import Field
+
+from backend.initial_drafts.contracts import DesignDecision, DraftModel, Positive, RequirementScope, Text, WorkingDraftContent
 from backend.initial_drafts.validation import InitialDraftQualityGate
 from spec_handoff import DraftSpec, content_hash
 
 from .errors import ApiError
+from .spec_patch import content_hash as candidate_hash
+
+
+class DecisionApproval(DraftModel):
+    action: Literal["accept", "reject", "defer"]
+    reason: Text = Field(max_length=800)
+    expected_state_version: Positive
+
+
+def approve_decision(service, session_id, draft_id, decision_id, command, replay, request_id):
+    if recorded := service._replay(*replay):
+        return recorded
+    service._reject_model_credential(command.reason)
+    session, meta = service._load(session_id)
+    if recorded := service._check_version(session_id, command.expected_state_version, meta, replay=replay):
+        return recorded
+    draft = session.current_draft
+    if not draft or draft.draft_id != draft_id or draft.input_version != session.input_version:
+        raise ApiError("REVISION_CONFLICT", "请选择当前版本中的设计决策", status=409)
+    if session.status.value != "awaiting_confirmation":
+        raise ApiError("REVISION_CONFLICT", "请在候选规格评审完成后处理设计决策", status=409)
+    decisions = list(draft.content.get("design_decisions", ()))
+    index = next((index for index, item in enumerate(decisions) if item["id"] == decision_id), None)
+    if index is None:
+        raise ApiError("NOT_FOUND", "该版本没有此设计决策", status=404)
+    original = decisions[index]
+    status = {"accept": "accepted", "reject": "rejected", "defer": "deferred"}[command.action]
+    if status == original["status"] or original["status"] == "superseded" or (
+        original["status"] != "proposed" and not original.get("reconsiderable", True)
+    ):
+        raise ApiError("REVISION_CONFLICT", "当前决策状态不支持此操作", status=409)
+    approval_seq = session.last_seq + 1
+    decisions[index] = {**original, "status": status, "source_seqs": [*original["source_seqs"], approval_seq]}
+    next_content = {**draft.content, "design_decisions": decisions}
+    next_version = draft.version + 1
+    result = replace(draft, draft_id=f"{session_id}-v{next_version}", version=next_version,
+                     parent_id=draft_id, review_id=None, current=True, content=next_content,
+                     source_seqs=tuple(dict.fromkeys((*draft.source_seqs, approval_seq))),
+                     patch_metadata={"content_hash": candidate_hash(next_content), "review_scope": "targeted",
+                                     "review_focus": [decision_id], "decision_id": decision_id})
+    label = {"accepted": "采纳", "rejected": "否决", "deferred": "延后"}[status]
+    decision = service.engine.publish_validated_patch(
+        session, result, working=False, description=f"{label}设计决策 {decision_id}。{command.reason}",
+        decision_id=decision_id)
+    return service._commit(session, meta, decision, action="apply_spec_patch", idempotency=replay, request_id=request_id,
+                           payload={"draft_id": result.draft_id, "decision_id": decision_id, "decision_status": status})
 
 
 def working_base(session, draft):
@@ -33,7 +83,7 @@ def review_context(session, draft):
         "module_index": [{"id": item.id, "name": item.name, "parent_id": item.parent_id,
                           "interacts_with": list(item.interacts_with), "depends_on": list(item.depends_on)}
                          for item in modules],
-        "module_details": [item.model_dump(mode="json", exclude_defaults=True) for item in modules[:6]],
+        "module_details": [item.model_dump(mode="json", exclude_defaults=True) for item in modules],
         "requirement_scopes": {item["id"]: scope.model_dump(mode="json") for item in draft.content.get("requirements", ())
                                if (scope := parse_scope(item)).module_ids or scope.constraint_ids},
         "design_decisions": list(draft.content.get("design_decisions", ())),
@@ -76,7 +126,7 @@ def validate_design(content, module_ids, constraint_ids, source_seqs, decision_s
     return decisions
 
 
-def retain_design_links(content, parent):
+def retain_design_links(content, parent, decided_ids=()):
     """Carry explicit design metadata forward when a scribe omits an unchanged item."""
     prior = {item["id"]: item for item in parent.get("requirements", ())}
     scope_fields = {"scope", "module_ids", "constraint_ids"}
@@ -85,7 +135,8 @@ def retain_design_links(content, parent):
         if not scope_fields.intersection(item) and (previous := prior.get(item["id"])) else item
         for item in content["requirements"]
     ]
-    decisions = list(content.get("design_decisions", ()))
+    confirmed = {item["id"]: item for item in parent.get("design_decisions", ()) if item["id"] in decided_ids}
+    decisions = [confirmed.get(item["id"], item) for item in content.get("design_decisions", ())]
     current_ids = {item["id"] for item in decisions}
     decisions.extend(item for item in parent.get("design_decisions", ()) if item["id"] not in current_ids)
     return {**content, "requirements": requirements, **({"design_decisions": decisions} if decisions else {})}
@@ -104,6 +155,7 @@ def review_summary(review):
         "findings": [asdict(item) for item in review.findings],
         "verified_findings": [asdict(item) for item in review.verified_findings],
         "questions": list(review.questions),
+        "module_reviews": review.module_reviews,
     }
 
 
@@ -196,6 +248,7 @@ def assemble(session, draft, spec=None, *, signed_at=None, secret=""):
             "removed_requirement_ids": list(parsed.removed_requirement_ids),
             "patch_lineage": draft.patch_metadata.get("lineage", {}) if draft.patch_metadata else {},
             "module_changes": module_changes(session, draft, linked, working.modules),
+            "module_topics": draft.content.get("module_topics", {}),
             "consensus": list(draft.agreements), "alternatives": list(draft.alternatives),
             "disagreements": list(draft.disagreements), "candidate_assumptions": list(draft.assumptions),
             "candidate_risks": [{"id": item.item_id, "text": item.text, "must_handle": item.must_handle}
@@ -282,6 +335,8 @@ def module_view(package, module_id):
         "decisions": [item for item in package["decisions"] if item["id"] in module["decision_ids"]],
         "review_findings": [item for item in (package["review"] or {}).get("findings", ())
                             if item["target_item"] in review_targets],
+        "module_review": (package["review"] or {}).get("module_reviews", {}).get(module_id),
+        "module_topic": package["traceability"].get("module_topics", {}).get(module_id),
     }
 
 

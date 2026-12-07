@@ -158,13 +158,21 @@ class DiscussionBudgetProvider:
         self.model = provider.model
 
     async def complete(self, request, messages):
-        reservation = _tokens(messages) + self.provider.output_budget(request)
+        return await self._complete(request, messages, self.provider.output_budget(request),
+                                    lambda: self.provider.complete(request, messages))
+
+    async def complete_section(self, request, messages, budget):
+        budget = min(budget, self.provider.max_tokens, self.provider.draft_capabilities[1])
+        return await self._complete(request, messages, budget, lambda: self.provider.complete_draft(messages, budget))
+
+    async def _complete(self, request, messages, budget, call):
+        reservation = _tokens(messages) + budget
         session_id = request.session_id
         if not self.repo.reserve_role_tokens(session_id, self.owner, reservation, SESSION_TOKENS):
             raise ProviderError("discussion_budget_exhausted")
         usage = None
         try:
-            response = await self.provider.complete(request, messages)
+            response = await call()
             usage = response.usage
             return response
         except ProviderError as exc:

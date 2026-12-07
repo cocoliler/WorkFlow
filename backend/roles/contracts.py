@@ -461,6 +461,39 @@ class ScribeOutput(IntegrationOutput):
     design_decisions: list[DesignDecision] = Field(default_factory=list)
 
 
+def normalize_scribe(payload):
+    """Normalize wire variants while leaving the shared spec and evidence checks authoritative."""
+    content = payload.get("content")
+    if not isinstance(content, dict):
+        return
+    content.setdefault("schema_version", "1.0")
+    content.setdefault("supplemental_text", "")
+    for field, schema in SPEC_SCHEMA["properties"].items():
+        if schema.get("type") == "array" and not schema.get("minItems"):
+            content.setdefault(field, [])
+    for field in ("agreements", "alternatives", "disagreements", "assumptions", "risks"):
+        payload.setdefault(field, [])
+    source_map = payload.setdefault("source_map", {})
+    scopes = payload.setdefault("requirement_scopes", {})
+    if not isinstance(content.get("requirements"), list) or not isinstance(source_map, dict) or not isinstance(scopes, dict):
+        return
+    for item in content["requirements"]:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        rid = item["id"]
+        inline = item.pop("source_seqs", None)
+        if inline is not None:
+            if rid in source_map and source_map[rid] != inline:
+                raise RoleRuleError("source_map disagrees with inline requirement evidence")
+            source_map[rid] = inline
+        inline_scope = {key: item.pop(key) for key in ("module_ids", "constraint_ids", "scope") if key in item}
+        if inline_scope:
+            existing = scopes.setdefault(rid, {})
+            if not isinstance(existing, dict) or any(key in existing and existing[key] != value for key, value in inline_scope.items()):
+                raise RoleRuleError("requirement_scopes disagrees with inline scope")
+            existing.update(inline_scope)
+
+
 HISTORICAL_FINDING_FIELDS = {"target_item", "severity", "closure_condition", "owner_role", "kind"}
 
 
@@ -488,8 +521,15 @@ class ReviewSummary(RoleOutput):
     question_options: QuestionOptions = Field(default_factory=dict)
 
 
+class ModuleReview(Contract):
+    verdict: Literal["PASS", "REVISE", "NEEDS_INPUT"]
+    finding_ids: list[Text]
+    source_seqs: Seqs
+
+
 class ReviewOutput(ReviewSummary):
     findings: list[Finding]
+    module_reviews: dict[Text, ModuleReview] = Field(default_factory=dict)
 
 
 class Reassessment(Contract):
@@ -897,6 +937,12 @@ def check_review(request, output, visible):
     if output.draft_id != draft.id:
         raise RoleRuleError("review must identify the frozen draft")
     design = draft.design_context or {}
+    if output.module_reviews.keys() - {item["id"] for item in design.get("module_index", ())}:
+        raise RoleRuleError("module_reviews contains an unknown module")
+    for report in output.module_reviews.values():
+        check_sources(report.source_seqs, visible)
+        if set(report.finding_ids) - {item.issue_id for item in output.findings}:
+            raise RoleRuleError("module_reviews contains an unknown finding")
     targets = draft.source_map.keys() | draft.content.keys() | {
         item["id"] for item in (*design.get("module_index", ()), *design.get("design_decisions", ()))
     }
@@ -1069,6 +1115,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         if request.kind == "integration":
             for field in ("content", "source_map", "requirement_changes"):
                 payload.pop(field, None)
+        if request.kind == "draft":
+            normalize_scribe(payload)
         if request.kind == "scoring":
             for field in ("target_roles", "issue_ids", "questions", "question_options"):
                 if payload.get(field) in ([], {}):

@@ -257,6 +257,8 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
       {view === 'design' && draft && session && !collapsed && !inactive && <ProjectDesignPanel
         key={draft.draft_id} sessionId={session.id} draftId={draft.draft_id}
         refresh={`${latestReview?.review_id ?? ''}:${signed}`} busy={busy}
+        approvalVersion={current && !signed && session.status === 'awaiting_confirmation' ? session.state_version : undefined}
+        onApproved={() => select(null)}
         locate={seq => inDiscussion(() => locate(seq))} showRequirement={showRequirement}
         onDiscuss={current && discussModule ? id => inDiscussion(() => discussModule(id)) : undefined}
         onEdit={current && draft.based_on_working_draft_id === workingDraft?.draft_id && editModule

@@ -135,7 +135,7 @@ def sign_off(
                 "当前草稿没有同版本的签收评审",
             )
         )
-    elif review.verdict is Verdict.PASS:
+    elif review.verdict is Verdict.PASS or review.module_reviews:
         blocking_findings = [
             item for item in review.findings if item.severity is ReviewSeverity.BLOCKING
         ]

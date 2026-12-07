@@ -329,7 +329,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           setSession((current) => current?.id === next.id && (current.state_version > next.state_version || (
             current.state_version === next.state_version && current.export_url === next.export_url &&
             JSON.stringify(current.participants) === JSON.stringify(next.participants) &&
-            JSON.stringify(current.adaptive_draft) === JSON.stringify(next.adaptive_draft)
+            JSON.stringify(current.adaptive_draft) === JSON.stringify(next.adaptive_draft) &&
+            JSON.stringify(current.design_progress) === JSON.stringify(next.design_progress)
           )) ? current : next);
           saveStorage(sessionKey, next.id);
           // The working draft is present in the snapshot and can render while history is loading.
@@ -1516,6 +1517,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   {waitingForAgenda ? '本次初稿输出已截断，当前没有可恢复的章节记录。点击「重试 Agent」重新开始初稿任务。' : '模型输出超过长度上限。'}
                 </p>}
                 {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
+                {session.design_progress && session.design_progress.status !== 'complete' && <p>
+                  {session.design_progress.stage === 'candidate' ? '分段成稿' : '模块独立评审'}
+                  {' · '}已保存 {session.design_progress.completed} 项
+                  {session.design_progress.status === 'paused' && '，重试会继续未完成项。'}
+                </p>}
                 {session.waiting_for === 'role_results' && !paused && !autoExchange && <p>收到角色结果后，会显示在讨论中。</p>}
               </div></div>
               {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? '重试 Agent' : '继续执行 Agent'}</button>}

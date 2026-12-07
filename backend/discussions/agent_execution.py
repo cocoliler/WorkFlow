@@ -173,11 +173,13 @@ class AgentExecution:
         if len(self._prompt_meters) > 2 * self.MAX_ACTIVE_SESSIONS:
             self._prompt_meters.popitem(last=False)
         from backend.roles.adaptive_draft import AdaptiveDraftEngine, DiscussionBudgetProvider
+        from backend.roles.design_stages import DesignStages
 
         adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS)
                     if self.mode == "real" and hasattr(provider, "complete_draft") else None)
         if adaptive:
             provider = DiscussionBudgetProvider(provider, service.repo, owner)
+        design_stages = DesignStages(provider, service.repo, owner)
         runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
         while jobs:
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)
@@ -199,8 +201,21 @@ class AgentExecution:
                                       role=job.role, task_kind=job.kind):
                     yield
 
+            def staged(job):
+                if job.kind == "draft" and (adaptive or job.request.working_review and (
+                    job.request.working_review.from_staged_outline or
+                    sum(item.section == "modules" for item in job.request.working_review.entries) >= 4
+                )):
+                    return design_stages
+                if job.kind == "review":
+                    draft = job.request.draft
+                    modules = (draft.design_context or {}).get("module_index", ())
+                    if len(modules) >= 4 or modules and len(draft.source_map) > 36:
+                        return design_stages
+                return adaptive if job.request.initial_task else None
+
             results = await asyncio.gather(*(runner.run(job.request, validation_diagnostic=diagnostic,
-                                                       adaptive_draft=adaptive if job.request.initial_task else None,
+                                                       adaptive_draft=staged(job),
                                                        observation=lambda count, job=job, number=number: observe(job, number, count),
                                                        **self._directed_run_options(service, job))
                                              for job, (number, diagnostic) in zip(jobs, starts)), return_exceptions=True)
@@ -631,7 +646,9 @@ class AgentExecution:
                                      revision=draft.version, content=spec.to_content(),
                                      source_map={req.requirement_id: list(req.source_seqs) for req in spec.requirements},
                                      analysis=AgentExecution._message_analysis(draft),
-                                     design_context=review_context(session, draft) if kind == "review" else None)
+                                     design_context=review_context(session, draft) if kind == "review" else
+                                     {"requirement_scopes": review_context(session, draft)["requirement_scopes"]}
+                                     if kind == "draft" else None)
         initial = getattr(session, "initial_draft", None)
         targets_frozen = focus and task and task.focus_draft_id and task.focus_draft_id != task.working_draft_id
         if (kind in {"agenda", "initial_outline", "review"} or targets_frozen or directed_prompt
@@ -658,8 +675,8 @@ class AgentExecution:
             if snapshot:
                 cited.update(seq for seqs in snapshot.source_map.values() for seq in seqs)
                 if snapshot.design_context:
-                    cited.update(seq for item in (*snapshot.design_context["module_details"],
-                                                  *snapshot.design_context["design_decisions"])
+                    cited.update(seq for item in (*snapshot.design_context.get("module_details", ()),
+                                                  *snapshot.design_context.get("design_decisions", ()))
                                  for seq in item.get("source_seqs", ()))
                 if draft.patch_metadata and draft.patch_metadata.get("user_approval_seq"):
                     cited.add(draft.patch_metadata["user_approval_seq"])
@@ -782,6 +799,7 @@ class AgentExecution:
                        "verdict": output["verdict"].lower(), "questions": output["questions"],
                        "source_seqs": output["source_seqs"],
                        "plain_summary": output.get("plain_summary"),
+                       "module_reviews": output.get("module_reviews", {}),
                        "question_options": output.get("question_options", {}),
                        "findings": findings["open"], "verified_findings": findings["closed"]}
             action = "submit_review"
@@ -922,6 +940,8 @@ class AgentExecution:
                 payload["draft_decisions"] = output.get("draft_decisions", [])
             elif task.kind == TaskKind.DRAFT:
                 payload["draft_content"] = build_draft_content(output)
+                if output.get("module_topics"):
+                    payload["draft_content"]["module_topics"] = output["module_topics"]
                 payload["item_refs"] = list(output["source_map"])
                 # 分歧记录随草稿版本落库，导出 DesignSpecContent 时不会带出。
                 payload["agreements"] = output.get("agreements", [])

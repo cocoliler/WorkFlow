@@ -75,6 +75,10 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
 
 def encode_task(request):
     data = request.model_dump(mode="json", exclude_none=True)
+    if request.draft and request.draft.design_context:
+        design = data["draft"]["design_context"]
+        if "module_details" in design:
+            design["module_details"] = design["module_details"][:6]
     data["allowed_roles"] = sorted(data["allowed_roles"])
     constraints = {}
     nested = {}
