@@ -153,12 +153,17 @@ def _run(workspace, tool, app, cases, emit, canceled, secret):
     identity = {"tool": tool, "operation": "smoke" if smoke else "check"}
     activity = new_id()
     emit("tool.started", identity, activity)
+
+    def publish_progress(frame):
+        if not _private(frame["text"], secret):
+            emit("tool.output.delta", {**identity, **frame}, activity)
+
     try:
         scratch = _Workspace(prepare_workspace(workspace / "verification", activity))
         scratch.write("app.pyz", app)
         scratch.write("verification-cases.json", _json_bytes(cases))
         code, output, duration = delivery_process.run(scratch.root, "--smoke" if smoke else "--check",
-                                                      cancelled=canceled)
+                                                      cancelled=canceled, on_progress=publish_progress)
         try:
             content = output.decode("utf-8")
             if _private(content, secret):
@@ -168,7 +173,6 @@ def _run(workspace, tool, app, cases, emit, canceled, secret):
             raise ExecutionFailure("PYTHON_VERIFICATION_PROCESS_FAILED") from None
         if not isinstance(report, dict):
             raise ExecutionFailure("PYTHON_VERIFICATION_PROCESS_FAILED")
-        emit("tool.output", {"summary": "验证子进程已返回", "exit_code": code}, activity)
     except ExecutionFailure as error:
         emit("tool.completed", {**identity, "status": "FAILED", "code": error.code}, activity)
         raise

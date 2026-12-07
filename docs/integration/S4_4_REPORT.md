@@ -10,6 +10,8 @@
 
 ## 接入方式
 
+评审门禁和复审配置更新见 [S4 评审、验证与工程接入](S4_REVIEW_AND_GIT.md#评审和复审)。
+
 先签收规格并冻结当前 REAL 计划，在「执行」页选中该计划。上传或粘贴 `workflow-definition/v1` JSON 并确认后启动。可通过 `POST /api/v1/projects/{project_id}/execution-bindings` 的 `workflow` 字段绑定同一份定义。留空时继续执行旧冻结计划。显式定义随绑定冻结，修改定义须生成新绑定。
 
 | 能力 | 当前实现 |

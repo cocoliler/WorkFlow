@@ -11,12 +11,12 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import controls, delivery_build, delivery_manifest, delivery_profile, journal, model_nodes
+from . import controls, delivery_build, delivery_manifest, delivery_profile, git_base, journal, model_nodes
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, compile_ir, deepseek_resource,
                        digest, dump, validate_executor)
 from .graph_runner import execute_graph
-from .real_runtime import _private, execute_real_node
+from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
 from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
 from .workflow import compile_workflow, workflow_resources
 from .workflow_operations import execute_builtin
@@ -29,7 +29,8 @@ CANCELED = "EXECUTION_CANCELED"
 
 
 class ExecutionService:
-    def __init__(self, store, services, review, *, enabled, model=None, model_secret='', delivery_enabled=False):
+    def __init__(self, store, services, review, *, enabled, model=None, model_secret='',
+                 delivery_enabled=False, git_repositories=None):
         self.store = store
         self.services = services
         self.review = review
@@ -37,6 +38,7 @@ class ExecutionService:
         self.model = model
         self.model_secret = model_secret
         self.delivery_enabled = delivery_enabled
+        self.git_repositories = git_repositories or {}
         self._active = {}
         self._active_lock = Lock()
         db = store.db_path.resolve()
@@ -103,8 +105,13 @@ class ExecutionService:
         return json.loads(row["binding_json"])
 
     def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None, allow_delegation=False,
-             workflow=None):
+             workflow=None, git_source=None):
         validate_executor(executor)
+        if git_source is not None:
+            if workflow is None or mode != "DEEPSEEK" or check is None:
+                raise ApiError("GIT_BASE_MODE_UNSUPPORTED", "Git 源码修改需要显式工作流和 DeepSeek 静态验收", status=422)
+            if workflow.delivery is not None:
+                raise ApiError("GIT_BASE_BUILD_UNSUPPORTED", "Git 源码修改支持静态验收，当前构建配置无法执行该源码", status=422)
         configuration, resource = self._profile(mode, check, allow_delegation)
         package = self.review.preparation(pid, plan_id, request_id)
         if mode == "DEEPSEEK" and len(package["tasks"]) > MAX_DEEPSEEK_NODES:
@@ -122,6 +129,9 @@ class ExecutionService:
             if _private(dump(ir["delivery"]), self.model_secret):
                 raise ApiError("VALIDATION_FAILED", "构建验收数据不能包含密钥", status=422)
             configuration = {**configuration, "delivery_environment": delivery_build.profile_fingerprint(self.delivery_enabled)}
+        if git_source is not None:
+            snapshot = git_base.bind(self.git_repositories, git_source, ir, check, self.model_secret)
+            configuration = {**configuration, "base_snapshot": snapshot}
         ir_hash, configuration_hash = digest(ir), digest(configuration)
         lookup = (pid, plan_id, ir_hash, configuration_hash)
         with self.store._write() as conn:
@@ -149,6 +159,8 @@ class ExecutionService:
         ir = binding["ir"]
         if "delivery" in ir:
             configuration = {**configuration, "delivery_environment": delivery_build.profile_fingerprint(self.delivery_enabled)}
+        if stored["base_snapshot"]["kind"] == "git":
+            configuration = {**configuration, "base_snapshot": stored["base_snapshot"]}
         if ir["source"]["workflow_revision_id"]:
             kinds = {node["kind"] for node in ir["nodes"]}
             valid_resources = ir["resource_bindings"] == workflow_resources(kinds, resource)
@@ -158,16 +170,32 @@ class ExecutionService:
                 or not valid_resources or digest(ir) != binding["ir_hash"]):
             raise ApiError("EXECUTION_BINDING_CHANGED", "执行绑定完整性或本机配置发生变化，请重新绑定", status=409)
 
+    def _git_baseline(self, configuration):
+        snapshot = configuration["base_snapshot"]
+        if snapshot["kind"] == "git":
+            return git_base.verify(self.git_repositories, snapshot, self.model_secret)
+
+    @staticmethod
+    def _enqueued(conn, pid, binding_id, key):
+        prior = conn.execute("SELECT * FROM execution_runs WHERE project_id=? AND idempotency_key=?",
+                             (pid, key)).fetchone()
+        if prior:
+            if prior["binding_id"] != binding_id:
+                raise ApiError("IDEMPOTENCY_CONFLICT", "此请求已绑定其他执行配置")
+            return journal.snapshot(conn, prior)
+
     def enqueue(self, pid, binding_id, key, request_id):
-        with self.store._write() as conn:
-            prior = conn.execute("SELECT * FROM execution_runs WHERE project_id=? AND idempotency_key=?",
-                                 (pid, key)).fetchone()
-            if prior:
-                if prior["binding_id"] != binding_id:
-                    raise ApiError("IDEMPOTENCY_CONFLICT", "此请求已绑定其他执行配置")
-                return journal.snapshot(conn, prior)
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            if prior := self._enqueued(conn, pid, binding_id, key):
+                return prior
             binding = self._binding(conn, pid, binding_id)
-            self._require_binding_config(binding)
+        self._require_binding_config(binding)
+        # Git 寄存库读取在 SQLite 写事务外完成，调度前还会重新核对。
+        self._git_baseline(binding["configuration"])
+        with self.store._write() as conn:
+            if prior := self._enqueued(conn, pid, binding_id, key):
+                return prior
             ir = binding["ir"]
             self._require_current(conn, ir["source"])
             pending = conn.execute("""SELECT COUNT(*) FROM execution_runs WHERE
@@ -197,7 +225,8 @@ class ExecutionService:
             rows = conn.execute(f"""SELECT {journal.RUN_SUMMARY} FROM execution_runs WHERE project_id=?
                                    ORDER BY created_at DESC,id DESC LIMIT ?""", (pid, limit))
             return {"enabled": self.enabled, "real_enabled": self.model is not None,
-                    "delivery_enabled": self.delivery_enabled, "items": [dict(row) for row in rows]}
+                    "delivery_enabled": self.delivery_enabled, "git_repositories": sorted(self.git_repositories),
+                    "items": [dict(row) for row in rows]}
 
     def get(self, pid, run_id):
         with self.store.connect() as conn:
@@ -266,7 +295,7 @@ class ExecutionService:
     def _retry(self, conn, run, reconciled):
         binding = self._verify_binding(conn, run)
         if (not binding["ir"]["source"]["workflow_revision_id"]
-                or run["error_code"] in {"APPROVAL_DENIED", "APPROVAL_EXPIRED", "CHECKPOINT_EVIDENCE_INVALID"}):
+                or run["error_code"] in controls.REBIND_REQUIRED_ERRORS):
             raise ApiError("EXECUTION_REBIND_REQUIRED", "请核对工作区并重新绑定工作流", status=409)
         run_id = run["id"]
         count = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
@@ -320,11 +349,15 @@ class ExecutionService:
             if at_seq is not None and not 1 <= at_seq <= run["seq"]:
                 raise ApiError("VALIDATION_FAILED", "回放序号超出当前运行范围", status=422)
             row = conn.execute("SELECT * FROM execution_evidence WHERE run_id=? AND id=?", (run_id, artifact_id)).fetchone()
-            if row is None or (at_seq is not None and not conn.execute("""SELECT 1 FROM run_events WHERE run_id=? AND seq<=?
-                AND json_extract(body_json,'$.type')='artifact.registered'
-                AND json_extract(body_json,'$.payload.artifact_id')=?""", (run_id, at_seq, artifact_id)).fetchone()):
+            registration = conn.execute("""SELECT json_extract(body_json,'$.payload.git_change') FROM run_events
+                WHERE run_id=? AND seq<=? AND json_extract(body_json,'$.type')='artifact.registered'
+                AND json_extract(body_json,'$.payload.artifact_id')=?""",
+                                        (run_id, at_seq or run["seq"], artifact_id)).fetchone()
+            if row is None or at_seq is not None and registration is None:
                 raise ApiError("NOT_FOUND", "当前运行或回放位置没有此产物", status=404)
             artifact = dict(row)
+            if registration and registration[0]:
+                artifact["git_change"] = json.loads(registration[0])
         if not download:
             return artifact, None
         try:
@@ -520,8 +553,15 @@ class ExecutionService:
                                 VALUES (?,?,?,?,?,?,?)""", (artifact["id"], run["id"], node["node_id"],
                                                             artifact["deliverable_id"], artifact["path"],
                                                             artifact["sha256"], artifact["size_bytes"]))
-                journal.append(conn, run, "artifact.registered", {"artifact_id": artifact["id"],
-                               "deliverable_id": artifact["deliverable_id"]}, node=node, attempt=attempt)
+                payload = {"artifact_id": artifact["id"], "deliverable_id": artifact["deliverable_id"]}
+                if change := artifact.get("git_change"):
+                    payload["git_change"] = change
+                    preview = _clip(change["diff"], MAX_DIFF_BYTES)
+                    journal.append(conn, run, "artifact.diff", {**payload, "git_change": {
+                        key: value for key, value in change.items() if key != "diff"
+                    }, "diff": preview, "sha256": artifact["sha256"], "truncated": preview != change["diff"]},
+                                   node=node, attempt=attempt)
+                journal.append(conn, run, "artifact.registered", payload, node=node, attempt=attempt)
             status = {"status": "SUCCEEDED"}
             artifact_ids = [item["id"] for item in evidence]
             if node["kind"] == "agent" or artifact_ids:
@@ -580,6 +620,7 @@ class ExecutionService:
         if content_hash(spec["content"]) != source["spec_hash"]:
             raise ApiError("EXECUTION_BINDING_CHANGED", "签收规格内容与绑定摘要不符")
         requirements = {item["id"]: item for item in spec["content"]["requirements"]}
+        baseline = self._git_baseline(configuration)
         run_workspace, checkpoint = self._checkpoint(run)
         nodes = {node["node_id"]: node for node in ir["nodes"]}
         resources = {item["binding_id"]: item for item in ir["resource_bindings"]}
@@ -591,7 +632,8 @@ class ExecutionService:
 
         def run_node(node_id, inputs):
             return self._execute_node(run, nodes[node_id], ir, resources, configuration, requirements,
-                                      run_workspace, inputs, isolated=isolated, cancelled=cancelled)
+                                      run_workspace, inputs, isolated=isolated, cancelled=cancelled,
+                                      baseline=baseline)
 
         def pausing():
             with self.store.connect() as conn:
@@ -655,7 +697,7 @@ class ExecutionService:
         return data
 
     def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,
-                      isolated, cancelled):
+                      isolated, cancelled, baseline=None):
         source = ir["source"]
         node_id = ir_node["node_id"]
         is_agent = ir_node["kind"] == "agent"
@@ -681,6 +723,9 @@ class ExecutionService:
         workspace = prepare_workspace(run_workspace / "nodes", attempt["id"]) if isolated else run_workspace
         if isolated:
             inputs = self._stage_inputs(run_workspace, workspace, inputs)
+        base_files = baseline.files_for(node_id) if baseline else {}
+        if base_files:
+            inputs = [*inputs, *baseline.stage(workspace, base_files)]
 
         def emit(event_type, payload, activity_id=None, *, child=None):
             with self.store._write() as conn:
@@ -721,6 +766,20 @@ class ExecutionService:
                 evidence = execute_node(workspace, **arguments)
             else:
                 guidance, checker, port_checks = None, None, None
+                if base_files:
+                    arguments["node"] = {**ir_node, "output_ports": [
+                        {**port, "description": f"{port.get('description', '')} Git path: {base_files[port['id']]['path']}."}
+                        if port["id"] in base_files else port for port in ir_node["output_ports"]
+                    ]}
+                    guidance = ("In workspace inputs, git-base identifies the original committed file for "
+                                "the output with the same deliverable ID. Read it using read_content. "
+                                "Write its full changed text to that output. The host verifies the original "
+                                "digest and publishes the diff. Use null as expected_sha256 for your first candidate.")
+
+                    def checker(artifacts):
+                        return [{"deliverable_id": item["deliverable_id"], "code": "GIT_BASE_NO_CHANGE"}
+                                for item in artifacts if item["deliverable_id"] in base_files
+                                and item["sha256"] == base_files[item["deliverable_id"]]["sha256"]]
                 if delivery is not None:
                     mapped_ports = {row["from_port"]: row["to_port"] for row in ir["data_bindings"]
                                     if row["to_node"] == delivery["check_node_id"] and row.get("from_node") == node_id}
@@ -762,6 +821,9 @@ class ExecutionService:
             raise ExecutionFailure("VERIFICATION_MISSING_EVIDENCE")
         if cancelled():
             raise ExecutionFailure(CANCELED)
+        if base_files:
+            self._git_baseline(configuration)
+            evidence = baseline.changes(workspace, base_files, evidence)
         if isolated:
             evidence = [{**item, "path": f"nodes/{attempt['id']}/{item['path']}"} for item in evidence]
         self._finish_node(run, node, attempt, evidence, source, profile, outcome)

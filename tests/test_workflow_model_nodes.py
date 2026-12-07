@@ -65,7 +65,9 @@ def test_llm_and_semantic_review_use_read_only_structured_outputs(project, monke
         if decision == "invalid":
             assert result["error_code"] == "STRUCTURED_MODEL_OUTPUT_INVALID"
             return
-        assert result["status"] == "SUCCEEDED"
+        assert result["status"] == ("SUCCEEDED" if decision == "pass" else "FAILED")
+        if decision == "changes_required":
+            assert result["error_code"] == "REVIEW_CHANGES_REQUIRED"
         by_id = {node["node_id"]: node for node in result["nodes"]}
         assert by_id["route"]["outcome"] == decision
         assert by_id["dev"]["status"] == ("SUCCEEDED" if decision == "pass" else "SKIPPED")

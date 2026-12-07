@@ -204,7 +204,7 @@ def snapshot(conn, run):
     """, (run["id"],))]
     result["artifacts"] = artifacts(conn, run["id"])
     binding = conn.execute("SELECT binding_json FROM execution_bindings WHERE id=?", (run["binding_id"],)).fetchone()
-    from .controls import MAX_RETRIES
+    from .controls import MAX_RETRIES, REBIND_REQUIRED_ERRORS
     from .compiler import PROFILE
 
     bound = json.loads(binding["binding_json"])
@@ -213,9 +213,7 @@ def snapshot(conn, run):
     retries = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
                            (run["id"],)).fetchone()[0]
     result["retry_available"] = (bool(ir["source"]["workflow_revision_id"]) and run["status"] in {"FAILED", "INTERRUPTED"}
-        and not result["cancel_requested"] and retries < MAX_RETRIES and run["error_code"] not in {
-            "APPROVAL_DENIED", "APPROVAL_EXPIRED", "CHECKPOINT_EVIDENCE_INVALID", "EXECUTION_SOURCE_NOT_CURRENT",
-        })
+        and not result["cancel_requested"] and retries < MAX_RETRIES and run["error_code"] not in REBIND_REQUIRED_ERRORS)
     if ir["source"]["workflow_revision_id"]:
         result["stages"] = ir["stages"]
     sessions = conn.execute("""SELECT * FROM execution_agent_sessions WHERE run_id=?

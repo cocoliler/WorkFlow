@@ -13,6 +13,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .demo import create_demo_router
 from .execution.api import create_router as create_execution_router
 from .execution.model import DeepSeekToolProvider
+from .execution.git_base import REPOSITORIES_ENV, repositories_from_environment
 from .execution.service import ExecutionService
 from .discussions.application import DiscussionService
 from .discussions.errors import error_body
@@ -72,7 +73,8 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
     execution = ExecutionService(store, services, review,
                                  enabled=os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE") == "1",
                                  model=model, model_secret=execution_key,
-                                 delivery_enabled=os.getenv("FLOWSTUDIO_ENABLE_PYTHON_DELIVERY") == "1")
+                                 delivery_enabled=os.getenv("FLOWSTUDIO_ENABLE_PYTHON_DELIVERY") == "1",
+                                 git_repositories=repositories_from_environment(os.getenv(REPOSITORIES_ENV)))
     observation = ObservationService(store, services.projects, services.execution)
     owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
 

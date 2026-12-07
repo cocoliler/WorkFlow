@@ -16,6 +16,7 @@ from backend.planning.pm.providers.fixture import TestFixtureProvider as Fixture
 from backend.planning.pm.types import ProviderResponse
 from backend.planning.se_contracts import PlanningMode
 from test_delivery_targets import key
+from test_execution_control import command
 from test_native_execution import freeze, wait_run
 from test_planning_service import await_status, run_job
 from test_workflow_review import CASES, fixture_file, handed
@@ -39,6 +40,16 @@ def graph(variant):
                                   edge("dev", "build"), edge("build", "end")],
                 "data_bindings": [bind("design", "patch", "build", "design-file"),
                                   bind("dev", "patch", "build", "dev-file")]}
+    if variant.startswith("direct"):
+        return {
+            "schema_version": "workflow-definition/v1",
+            "nodes": [*common[:3], node("review", "review", required_names=[
+                "task_id" if variant == "direct_pass" else "missing_field",
+            ]), node("end", "end")],
+            "stages": [{"stage_id": "work", "node_ids": ["start", "design", "review", "dev", "end"]}],
+            "control_edges": [edge("start", "design"), edge("design", "review"), edge("review", "dev"), edge("dev", "end")],
+            "data_bindings": [bind("design", "patch", "review", "document")],
+        }
     return {"schema_version": "workflow-definition/v1",
             "nodes": [*common,
                       node("review", "review", required_names=[{"model": "title", "pass": "task_id"}.get(variant, "missing_field")]),
@@ -55,7 +66,7 @@ def graph(variant):
                               bind("dev", "patch", "build", "code"), bind("test", "report", "build", "verification")]}
 
 
-@pytest.mark.parametrize("variant", ["pass", "changes_required", "parallel", "model"])
+@pytest.mark.parametrize("variant", ["pass", "changes_required", "parallel", "model", "direct_pass", "direct_block"])
 def test_bound_workflow_routes_and_packages_verified_artifacts(tmp_path, monkeypatch, variant):
     monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE", "1")
     if variant == "model":
@@ -130,12 +141,20 @@ def test_bound_workflow_routes_and_packages_verified_artifacts(tmp_path, monkeyp
         assert started.status_code == 202, started.text
         run_path = base + "/execution-runs/" + started.json()["id"]
         state = wait_run(client, run_path)
-        assert state["status"] == "SUCCEEDED", state
+        rejected = variant in {"changes_required", "direct_block"}
+        assert state["status"] == ("FAILED" if rejected else "SUCCEEDED"), state
+        if rejected:
+            assert state["error_code"] == "REVIEW_CHANGES_REQUIRED"
+            assert state["retry_available"] is False
+            retry = command(client, run_path, state, "retry")
+            assert retry.status_code == 409 and retry.json()["error"]["code"] == "EXECUTION_REBIND_REQUIRED"
         assert state["stages"] == binding["ir"]["stages"]
         nodes = {row["node_id"]: row for row in state["nodes"]}
         if variant == "parallel":
             assert len(workspaces) == 2
             assert len({path.name for path in workspaces}) == 2
+        elif variant.startswith("direct"):
+            assert nodes["review"]["outcome"] == ("pass" if variant == "direct_pass" else "changes_required")
         else:
             assert nodes["route"]["outcome"] == ("pass" if variant == "model" else variant)
         events = [json.loads(line[6:]) for line in client.get(run_path + "/events?follow=false").text.splitlines()
@@ -145,6 +164,11 @@ def test_bound_workflow_routes_and_packages_verified_artifacts(tmp_path, monkeyp
         if variant == "changes_required":
             assert [nodes[node]["status"] for node in ("dev", "test", "build")] == ["SKIPPED"] * 3
             assert not any(item["deliverable_id"] == "package" for item in state["artifacts"])
+        elif variant.startswith("direct"):
+            assert nodes["dev"]["status"] == ("SUCCEEDED" if variant == "direct_pass" else "SKIPPED")
+            assert any(item["node_id"] == "review" and item["deliverable_id"] == "report" for item in state["artifacts"])
+            if variant == "direct_block":
+                assert not any(event["node_id"] == "dev" and event["type"] == "node.started" for event in events)
         else:
             [artifact] = [item for item in state["artifacts"] if item["deliverable_id"] == "package"]
             path = _io_path(tmp_path / "workflow.sqlite3.execution" / state["id"] / artifact["path"])
@@ -153,6 +177,11 @@ def test_bound_workflow_routes_and_packages_verified_artifacts(tmp_path, monkeyp
                 assert archive.testzip() is None
                 assert "manifest.json" in archive.namelist()
                 assert len(archive.namelist()) == 3
+        if variant in {"direct_pass", "changes_required"}:
+            report = client.get(base + "/runs/" + state["id"] + "/report").json()
+            path = report["critical_path"]
+            after_review = "dev" if variant == "direct_pass" else "route"
+            assert path[path.index("review") + 1] == after_review
         if variant == "model":
             assert read_inputs == [source]
     with TestClient(create_app(db)) as client:

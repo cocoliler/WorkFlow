@@ -54,7 +54,7 @@ def test_review_produces_verified_report_and_condition_routes(tmp_path, source, 
     events = []
     artifact = add(workspace, "source.py", source)
     [report], outcome = run(workspace, "review", [artifact], events=events, required=required)
-    assert outcome == "success"
+    assert outcome == expected
     data = _Workspace(workspace).read(report["path"])
     body = json.loads(data)
     assert body["decision"] == expected
@@ -66,6 +66,7 @@ def test_review_produces_verified_report_and_condition_routes(tmp_path, source, 
     assert {event[2] for event in events if event[0] == "tool.started"} == {
         event[2] for event in events if event[0] == "tool.completed"
     }
+    assert any(name == "review.completed" and facts["outcome"] == expected for name, facts, _ in events)
     assert any(name == "condition.resolved" and facts["outcome"] == expected for name, facts, _ in events)
 
 

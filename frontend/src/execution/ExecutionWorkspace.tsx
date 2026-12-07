@@ -10,9 +10,28 @@ import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
 
 type Plan = { id: string; revision: number; plan_hash: string };
-type RunList = { enabled: boolean; real_enabled: boolean; delivery_enabled?: boolean; items: RunSummary[] };
+type RunList = {
+  enabled: boolean;
+  real_enabled: boolean;
+  delivery_enabled?: boolean;
+  git_repositories?: string[];
+  items: RunSummary[];
+};
+type GitFile = { node_id: string; output_port: string; path: string };
 type RunMode = 'FIXTURE' | 'DEEPSEEK';
 const views = [['launch', '新建运行'], ['history', '运行历史']] as const;
+
+function parseGitFiles(text: string): GitFile[] | null {
+  try {
+    const files: unknown = JSON.parse(text);
+    if (!Array.isArray(files) || files.length < 1 || files.length > 16) return null;
+    return files.every(item => item && Object.keys(item).length === 3
+      && [item.node_id, item.output_port, item.path].every(value => typeof value === 'string' && value.trim()))
+      ? files : null;
+  } catch {
+    return null;
+  }
+}
 
 export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void }) {
   const { project, projectId } = useProject();
@@ -34,6 +53,8 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [workflowConfirmed, setWorkflowConfirmed] = useState(false);
   const [workflowLoading, setWorkflowLoading] = useState(false);
   const [workflowFileError, setWorkflowFileError] = useState('');
+  const [gitRepository, setGitRepository] = useState('');
+  const [gitFilesText, setGitFilesText] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -79,8 +100,15 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const workflowError = workflowFileError || (workflow.status === 'invalid' ? workflow.message : '')
     || (buildProfile && !runs?.delivery_enabled ? '本机尚未启用受控构建。' : '')
     || (buildProfile && (!online || checkKind !== 'python') ? '此构建配置需要 DeepSeek 和 Python 源码校验。' : '');
+  const gitFiles = useMemo(() => parseGitFiles(gitFilesText), [gitFilesText]);
+  const gitRepositories = runs?.git_repositories ?? [];
+  let gitError = '';
+  if (gitRepository && !gitRepositories.includes(gitRepository)) gitError = '本机已撤销这个 Git 仓库的登记。';
+  else if (gitRepository && (!online || workflow.status !== 'ready' || buildProfile)) {
+    gitError = 'Git 源码修改需要 DeepSeek、显式工作流和静态校验。';
+  } else if (gitRepository && !gitFiles) gitError = '请填写 1 至 16 条有效的 Agent 输出路径绑定。';
   const canStart = enabled && !project.archived_at && !!plan && (!online || (allowOnline && requiredNames !== null))
-    && !workflowLoading && !workflowError && (workflow.status === 'empty' || workflowConfirmed);
+    && !workflowLoading && !workflowError && !gitError && (workflow.status === 'empty' || workflowConfirmed);
 
   function resetWorkflowConfirmation() {
     setWorkflowConfirmed(false);
@@ -128,6 +156,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
         plan_revision_id: plan.id,
         executor: 'engineering.native',
         ...(workflow.status === 'ready' && { workflow: workflow.workflow }),
+        ...(gitRepository && gitFiles && { git_base: { repository_id: gitRepository, files: gitFiles } }),
         ...(online && {
           mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames },
           ...(allowDelegation && { allow_delegation: true }),
@@ -211,6 +240,31 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
             {(workflowText || workflowFileError || workflowLoading) &&
               <button type="button" disabled={busy} onClick={() => editWorkflow('')}>清除工作流定义</button>}
           </details>
+          {(gitRepositories.length > 0 || gitRepository) && <details className="execution-workflow-input">
+            <summary>现有 Git 源项目（可选）</summary>
+            <label className="execution-field">Git 源项目
+              <select value={gitRepository} disabled={busy} onChange={event => {
+                setGitRepository(event.target.value); setAllowOnline(false); setStartError('');
+              }}>
+                <option value="">空工作区</option>
+                {gitRepository && !gitRepositories.includes(gitRepository) &&
+                  <option value={gitRepository} disabled>{gitRepository}（已撤销）</option>}
+                {gitRepositories.map(repository => <option key={repository} value={repository}>{repository}</option>)}
+              </select>
+            </label>
+            {gitRepository && <>
+              <label className="execution-field">Agent 输出路径绑定
+                <textarea value={gitFilesText} rows={5} disabled={busy} maxLength={8192} spellCheck={false}
+                  placeholder={'[{"node_id":"dev","output_port":"patch","path":"src/app.py"}]'}
+                  aria-describedby="execution-git-help" aria-invalid={!!gitError}
+                  onChange={event => { setGitFilesText(event.target.value); setAllowOnline(false); setStartError(''); }} />
+              </label>
+              <p id="execution-git-help">
+                填写 JSON 数组，将工作流的 Agent 节点和输出端口对应到已提交的仓库相对路径。系统会从干净的 HEAD 读取源码。
+              </p>
+              {gitError && <p role="alert">{gitError}</p>}
+            </>}
+          </details>}
           <label className="execution-field">执行模式
             <select disabled={busy} value={mode} onChange={event => {
               setMode(event.target.value as RunMode); setAllowOnline(false); setStartError('');
@@ -249,7 +303,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
             </p>
             <label className="execution-check">
               <input type="checkbox" checked={allowOnline} disabled={busy} onChange={event => setAllowOnline(event.target.checked)} />
-              同意将冻结任务和相关证据发送给 DeepSeek。本次调用会消耗 API 额度。
+              同意将冻结任务、相关证据{gitRepository ? '及所选 Git 源码' : ''}发送给 DeepSeek。本次调用会消耗 API 额度。
             </label>
           </> : <p>{runs.enabled ? '验证模式通过本地测试模型读写文件和检查产物。' : '当前服务未开启本地文件验证。'}</p>}
           <button type="button" className="primary" disabled={!canStart || loading || busy || !!error}

@@ -1,6 +1,6 @@
 # S4.7 受控 Python Web 交付
 
-BuildProfile `python-web/v1` 面向签收规格明确要求 Web 应用的项目。工程 Agent 生成纯 Python 业务模块，工作台使用受管入口提供本机 Web 服务和 JSON 状态持久化。Windows 使用 Job Object 约束验证子进程的资源与进程数量，超时、子进程退出和工作区文件受独立检查。
+BuildProfile `python-web/v1` 面向签收规格明确要求 Web 应用的项目。工程 Agent 生成纯 Python 业务模块，工作台使用受管入口提供本机 Web 服务和 JSON 状态持久化。Windows 使用 Job Object 约束验证子进程的资源与进程数量，超时、子进程退出和工作区文件受独立检查。验证进度可在执行中查看和回放。 [实时验证进度](S4_REVIEW_AND_GIT.md#实时验证进度)
 
 ## 运行方式
 

@@ -77,14 +77,17 @@ def execute(workspace, node, inputs, provider, limits, emit, cancelled, secret):
                                  parse_constant=_non_finite, parse_float=_finite_float)
             if not isinstance(object_, dict) or not set(node.get("required_names", []) if not review else []) <= object_.keys():
                 raise ValueError
+            outcome = "success"
             if review:
                 lines = {item["artifact_id"]: max(1, len(item["content"].splitlines())) for item in granted}
                 value = read_review(object_, lines)
                 object_ = {"schema_version": SEMANTIC_SCHEMA, "node_id": node["node_id"], **value, "input_lines": lines}
-                emit("review.completed", {"findings": value["findings"], "status": "CHANGES_REQUIRED"
-                     if any(row["severity"] == "blocking" for row in value["findings"]) else "PASS"}, None)
+                outcome = "changes_required" if any(row["severity"] == "blocking" for row in value["findings"]) else "pass"
             port = "report" if review else "result"
-            return [_save(files, _file_name("model-output", node["node_id"]), port, _json_bytes(object_), guard)], "success"
+            result = _save(files, _file_name("model-output", node["node_id"]), port, _json_bytes(object_), guard)
+            if review:
+                emit("review.completed", {"findings": value["findings"], "status": outcome.upper(), "outcome": outcome}, None)
+            return [result], outcome
         except (ValueError, RecursionError, ValidationError):
             emit("verification.completed", {"status": "FAILED", "code": "STRUCTURED_MODEL_OUTPUT_INVALID"}, None)
             messages.append({"role": "user", "content": "The result was invalid. Use the requested JSON object, required fields, and only actual input IDs and lines."})

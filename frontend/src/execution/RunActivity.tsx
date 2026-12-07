@@ -32,7 +32,7 @@ const states: Record<string, string> = {
   WAITING_USER: '等待人工审批', WAITING_APPROVAL: '待审批',
 };
 const nodeKinds: Record<string, string> = {
-  start: '开始', end: '结束', agent: 'Agent', review: '静态评审',
+  start: '开始', end: '结束', agent: 'Agent', review: '评审',
   condition: '分支判断', tool: '校验工具', build: '打包', human: '人工审批', llm: '结构化模型',
 };
 const names: Record<string, string> = {
@@ -48,9 +48,9 @@ const names: Record<string, string> = {
   'node.failed': '任务失败', 'node.blocked': '任务阻塞', 'node.skipped': '已跳过任务',
   'condition.selected': '已选择分支', 'condition.resolved': '已选择分支',
   'workflow.check.completed': '工作流校验完成',
-  'workflow.package.completed': '工作流打包完成', 'review.completed': '独立语义评审完成',
+  'workflow.package.completed': '工作流打包完成', 'review.completed': '评审完成',
   'delivery.verification.completed': '软件构建验证通过', 'delivery.manifest.created': '已生成交付清单',
-  'delivery.accepted': '用户已验收', 'tool.output': '工具输出',
+  'delivery.accepted': '用户已验收', 'tool.output': '工具输出', 'tool.output.delta': '工具输出',
   'attempt.started': '开始尝试', 'attempt.completed': '尝试结束',
   'agent.started': '开始 Agent', 'agent.completed': 'Agent 完成', 'agent.failed': 'Agent 失败',
   'agent.model.retrying': '模型输出截断，有限重试', 'agent.repair.requested': '请求修复', 'agent.message': 'Agent 说明',
@@ -64,6 +64,16 @@ const names: Record<string, string> = {
 };
 
 export function runStatus(status: string) { return states[status] ?? status; }
+
+const errorLabels: Record<string, string> = {
+  REVIEW_CHANGES_REQUIRED: '评审要求修改',
+  REVIEW_REPAIR_EVIDENCE_INVALID: '复审需要同类型的有效修订文件',
+  REVIEW_REPAIRED_INPUT_STALE: '下游绑定了复审前的旧产物',
+};
+
+function ErrorCode({ code }: { code: string }) {
+  return errorLabels[code] ? <span title={code}>{errorLabels[code]}</span> : <code>{code}</code>;
+}
 
 function terminalStatus(status: string) {
   return status === 'SUCCEEDED' || status === 'FAILED' || status === 'INTERRUPTED';
@@ -210,7 +220,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
       <p className="execution-status" role="status">
         {cancellation === 'canceled' ? '已取消' : runStatus(snapshot.status)}
         {cancellation === 'requested' && ' · 正在取消'}
-        {snapshot.error_code && cancellation !== 'canceled' && <> · <code>{snapshot.error_code}</code></>}
+        {snapshot.error_code && cancellation !== 'canceled' && <> · <ErrorCode code={snapshot.error_code} /></>}
       </p>
       <dl className="execution-meta">
         <dt>运行 ID</dt><dd><code>{snapshot.id}</code></dd>
@@ -249,12 +259,12 @@ function WorkflowNodes({ nodes, stages }: { nodes: WorkflowNode[]; stages?: Work
         <h4 className="execution-stage-title">{group.stageId ? <>阶段 <code>{group.stageId}</code></> : '未分组'}</h4>}
       <ul className="execution-list">
         {group.nodes.map(node => {
-          const outcome = node.kind === 'condition' ? workflowOutcomeLabel(node.outcome) : null;
+          const outcome = node.kind === 'condition' || node.kind === 'review' ? workflowOutcomeLabel(node.outcome) : null;
           return <li id={nodeAnchor(node.node_id)} key={node.node_id}>
             <strong>{node.title}</strong>
             {node.kind && nodeKinds[node.kind] && <> · {nodeKinds[node.kind]}</>}
-            {' · '}{runStatus(node.status)}
-            {outcome && <> · 分支 {outcome}</>}
+            {' · '}{node.kind === 'review' && outcome ? '已出具报告' : runStatus(node.status)}
+            {outcome && <> · {node.kind === 'condition' ? '分支' : '评审结果'} {outcome}</>}
           </li>;
         })}
       </ul>
@@ -307,16 +317,24 @@ function AgentSessions({ sessions }: { sessions: AgentSession[] }) {
 }
 
 function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: Set<string> }) {
-  const { type, timestamp, node_id: nodeId, agent_id: agentId, parent_agent_id: parentAgentId, payload } = event;
+  const { type, timestamp, node_id: nodeId, agent_id: agentId, parent_agent_id: parentAgentId,
+    activity_id: activityId, payload } = event;
   const usage = modelUsage(event);
+  const toolAnchor = typeof activityId === 'string' && activityId ? 'execution-tool-' + activityId : undefined;
+  const toolOutput = type === 'tool.output.delta';
   const nodeLink = typeof nodeId === 'string' && nodeId ? '#' + encodeURIComponent(nodeAnchor(nodeId)) : null;
   const canceled = type === 'run.interrupted' && payload.code === 'EXECUTION_CANCELED';
-  const outcome = type === 'condition.selected' || type === 'condition.resolved'
+  const outcome = ['review.completed', 'condition.selected', 'condition.resolved', 'node.succeeded'].includes(type)
     ? workflowOutcomeLabel(payload.outcome ?? payload.selected) : null;
-  return <li>
+  let title = type === 'node.succeeded' && outcome ? '节点完成' : names[type] ?? type;
+  const change = payload.git_change;
+  const gitPath = type === 'artifact.diff' && typeof change === 'object' && change !== null
+    && 'path' in change && typeof change.path === 'string' ? change.path : null;
+  if (gitPath) title = 'Git 补丁已验证';
+  return <li id={type === 'tool.started' ? toolAnchor : undefined}>
     <small><time dateTime={timestamp}>{new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false })}</time></small>
     <div>
-      <strong>{canceled ? '运行已取消' : names[type] ?? type}</strong>
+      <strong>{canceled ? '运行已取消' : title}</strong>
       {nodeLink && <> · <a href={nodeLink}><code>{nodeId}</code></a></>}
       {outcome && <> · {outcome}</>}
       {agentId && <> · {knownAgents.has(agentId)
@@ -326,13 +344,16 @@ function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: S
         : <span>{parentAgentId ? '子 Agent' : 'Agent'} <code>{agentId.slice(0, 8)}</code></span>}</>}
       {typeof payload.model === 'string' && <> · <code>{payload.model}</code></>}
       {typeof payload.tool === 'string' && <> · <code>{payload.tool}</code></>}
-      {typeof payload.code === 'string' && !canceled && <> · <code>{payload.code}</code></>}
+      {toolOutput && toolAnchor && <> · <a href={'#' + encodeURIComponent(toolAnchor)}>查看工具调用</a></>}
+      {typeof payload.code === 'string' && !canceled && <> · <ErrorCode code={payload.code} /></>}
       {typeof payload.exit_code === 'number' && <> · 退出码 {payload.exit_code}</>}
       {typeof payload.summary === 'string' && <div>{payload.summary}</div>}
       {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）</>}
-      {['agent.message', 'instruction.received'].includes(type) && typeof payload.text === 'string' && <div>{payload.text}</div>}
+      {(toolOutput || type === 'agent.message' || type === 'instruction.received')
+        && typeof payload.text === 'string' && <div>{payload.text}</div>}
       {type === 'artifact.diff' && typeof payload.diff === 'string' && <details className="execution-diff">
-        <summary>查看变更{typeof payload.deliverable_id === 'string' && <> · <code>{payload.deliverable_id}</code></>}</summary>
+        <summary>查看变更{gitPath ? <> · <code>{gitPath}</code></> :
+          typeof payload.deliverable_id === 'string' && <> · <code>{payload.deliverable_id}</code></>}</summary>
         <pre><code>{payload.diff}</code></pre>
         {payload.truncated === true && <small>仅显示部分差异</small>}
       </details>}

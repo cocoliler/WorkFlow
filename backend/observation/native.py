@@ -6,6 +6,7 @@ import json
 
 from backend.discussions.errors import ApiError
 from backend.execution import journal
+from backend.execution.graph_runner import edge_matches, review_routes
 
 TERMINAL = {"SUCCEEDED", "FAILED", "INTERRUPTED", "CANCELED"}
 KNOWN_EVENT_FAMILIES = {"run", "node", "attempt", "agent", "tool", "model", "artifact", "workflow",
@@ -219,9 +220,13 @@ class Projection:
         durations = {row["task_id"]: row["duration_ms"] for row in tasks
                      if row["duration_ms"] is not None and row["status"] != "SKIPPED"}
         parents = {node_id: set() for node_id in durations}
-        for edge in self.binding["ir"]["control_edges"]:
+        ir = self.binding["ir"]
+        review_ids = {row["task_id"] for row in tasks if row["kind"] == "review"}
+        routers = review_routes(ir, review_ids)
+        for edge in ir["control_edges"]:
             source, target = edge["from"], edge["to"]
-            if source in durations and target in durations and self.tasks[source].get("outcome") == edge["on"]:
+            if (source in durations and target in durations
+                    and edge_matches(edge, self.tasks[source].get("outcome"), review_ids, routers)):
                 parents[target].add(source)
         measured = {}
         for node_id in TopologicalSorter(parents).static_order():

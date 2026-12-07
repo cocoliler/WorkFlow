@@ -76,3 +76,71 @@ def test_ordinary_join_does_not_bypass_a_skipped_required_check():
     execute_graph(ir, run, skipped.append, cancelled=lambda: False, abort=Event())
     assert executed == ["design", "route", "end"]
     assert skipped == ["test", "build"]
+
+
+def test_rejected_review_blocks_any_join_even_with_another_success():
+    ir = definition([("entry", "review", "success"), ("entry", "diagnostics", "success"),
+                     ("review", "end", "success"), ("diagnostics", "end", "success")])
+    next(row for row in ir["nodes"] if row["node_id"] == "review")["kind"] = "review"
+    next(row for row in ir["nodes"] if row["node_id"] == "end")["kind"] = "end"
+    executed, skipped = [], []
+
+    def run(node, _):
+        executed.append(node)
+        return [], "changes_required" if node == "review" else "success"
+
+    with pytest.raises(ExecutionFailure, match="REVIEW_CHANGES_REQUIRED"):
+        execute_graph(ir, run, skipped.append, cancelled=lambda: False, abort=Event())
+    assert "end" not in executed
+    assert skipped == ["end"]
+
+
+def test_review_stage_gate_blocks_a_separate_success_path():
+    ir = definition([("start", "review", "success"), ("start", "stage-two", "success"),
+                     ("review", "end", "success"), ("stage-two", "end", "success")])
+    ir["stages"] = [
+        {"stage_id": "one", "node_ids": ["start", "review"], "gate": None},
+        {"stage_id": "two", "node_ids": ["stage-two", "end"], "gate": "all_required_succeeded"},
+    ]
+    next(node for node in ir["nodes"] if node["node_id"] == "review")["kind"] = "review"
+    executed, skipped = [], []
+
+    def run(node, _):
+        executed.append(node)
+        return [], "changes_required" if node == "review" else "success"
+
+    with pytest.raises(ExecutionFailure, match="REVIEW_CHANGES_REQUIRED"):
+        execute_graph(ir, run, skipped.append, cancelled=lambda: False, abort=Event())
+    assert executed == ["start", "review"]
+    assert skipped == ["stage-two", "end"]
+
+
+@pytest.mark.parametrize("outcome", ["success", "changes_required"])
+def test_review_verdict_is_required_from_a_resumed_run(outcome):
+    ir = definition([("start", "review", "success"), ("review", "end", "success")])
+    next(node for node in ir["nodes"] if node["node_id"] == "review")["kind"] = "review"
+    expected = "CHECKPOINT_EVIDENCE_INVALID" if outcome == "success" else "REVIEW_CHANGES_REQUIRED"
+
+    def unexpected(*_):
+        pytest.fail("a rejected or legacy review checkpoint activated a successor")
+
+    with pytest.raises(ExecutionFailure, match=expected):
+        execute_graph(ir, unexpected, lambda *_: None, cancelled=lambda: False, abort=Event(),
+                      checkpoint={"review": ([], outcome), "start": ([], "success")})
+
+
+def test_build_stays_blocked_on_an_explicit_negative_edge():
+    ir = definition([("start", "review", "success"), ("review", "build", "changes_required"),
+                     ("build", "end", "success")])
+    for row in ir["nodes"]:
+        if row["node_id"] in {"review", "build", "end"}:
+            row["kind"] = row["node_id"]
+    skipped = []
+
+    def run(node, _):
+        assert node in {"start", "review"}
+        return [], "changes_required" if node == "review" else "success"
+
+    with pytest.raises(ExecutionFailure, match="REVIEW_CHANGES_REQUIRED"):
+        execute_graph(ir, run, skipped.append, cancelled=lambda: False, abort=Event())
+    assert skipped == ["build", "end"]

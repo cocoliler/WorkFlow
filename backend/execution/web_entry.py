@@ -11,6 +11,7 @@ from time import monotonic
 from urllib.request import ProxyHandler, Request, build_opener
 
 MAX_BYTES = 64 * 1024
+PROGRESS_PREFIX = "flowstudio-progress/1"
 PAGE = """<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>本地应用</title><body><main><h1>本地应用</h1>
@@ -131,8 +132,14 @@ def server(port, state):
     return result
 
 
-def run_checks(cases, root):
+def emit_progress(stage, *counts):
+    # 进度帧只含本验证器的固定阶段和计数，报告 JSON 仍单独写到 stdout。
+    print(PROGRESS_PREFIX, stage, *counts, file=sys.stderr, flush=True)
+
+
+def run_checks(cases, root, progress):
     results = []
+    progress("suite-ready", len(cases))
     for i, case in enumerate(cases):
         state = root / f"verification-state-{i}.json"
         first_failure = None
@@ -149,31 +156,37 @@ def run_checks(cases, root):
                 break
         results.append({"case_id": case["id"], "steps": len(case["steps"]), "status": "FAIL" if first_failure else "PASS",
                         **({"failure": first_failure} if first_failure else {})})
+        progress("case-fail" if first_failure else "case-pass", i + 1, len(cases))
     print(encode({"checks": results}).decode("ascii"))
     return 0 if all(row["status"] == "PASS" for row in results) else 1
 
 
-def run_smoke(case, state):
+def run_smoke(case, state, progress):
     with server(0, state) as httpd:
         worker = Thread(target=httpd.serve_forever, daemon=True)
         worker.start()
         try:
+            progress("http-ready")
             opener = build_opener(ProxyHandler({}))
             root = f"http://127.0.0.1:{httpd.server_port}"
             with opener.open(root + "/health", timeout=2) as response:
-                if json.load(response) != {"ok": True}:
+                if response.status != 200 or json.load(response) != {"ok": True}:
                     return 1
+            progress("http-health")
             with opener.open(root, timeout=2) as response:
-                if b'id="app"' not in response.read(MAX_BYTES):
+                if response.status != 200 or b'id="app"' not in response.read(MAX_BYTES):
                     return 1
-            for step in case["steps"]:
+            progress("http-home")
+            for index, step in enumerate(case["steps"], start=1):
                 request = Request(root + "/api/action", data=encode(step["request"]),
                                   headers={"Content-Type": "application/json"}, method="POST")
                 with opener.open(request, timeout=2) as response:
                     if response.status != 200 or encode(json.loads(response.read(MAX_BYTES + 1))) != encode(step["expected"]):
                         return 1
+                progress("http-step", index, len(case["steps"]))
             if not state.is_file() or not isinstance(json.loads(state.read_bytes()), dict):
                 return 1
+            progress("state-written")
         finally:
             httpd.shutdown()
             worker.join(timeout=2)
@@ -189,6 +202,7 @@ def main():
     mode.add_argument("--check", nargs="?", const="verification-cases.json")
     mode.add_argument("--smoke", nargs="?", const="verification-cases.json")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--workflow-progress", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     if options.serve:
         with server(options.port, Path("state.json")) as app:
@@ -201,9 +215,10 @@ def main():
     cases_file = Path(options.smoke or options.check).absolute()
     with cases_file.open("rb") as stream, TemporaryDirectory(dir=cases_file.parent) as root:
         cases = json.loads(stream.read(MAX_BYTES + 1))
+        progress = emit_progress if options.workflow_progress else lambda *_: None
         if options.smoke:
-            return run_smoke(cases[0], Path(root) / "smoke-state.json")
-        return run_checks(cases, Path(root))
+            return run_smoke(cases[0], Path(root) / "smoke-state.json", progress)
+        return run_checks(cases, Path(root), progress)
 
 
 if __name__ == "__main__":

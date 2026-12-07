@@ -1,11 +1,13 @@
 from copy import deepcopy
+from threading import Event
 
 import pytest
 from pydantic import ValidationError
 
 from backend.discussions.errors import ApiError
 from backend.execution.compiler import RESOURCE, compile_ir
-from backend.execution.graph_runner import stage_predecessors
+from backend.execution.graph_runner import execute_graph, stage_predecessors
+from backend.execution.runtime import ExecutionFailure
 from backend.execution.workflow import WORKFLOW_RESOURCES, WorkflowDefinition, compile_workflow
 
 
@@ -159,6 +161,83 @@ def test_reject_semantically_invalid_graphs(corruption):
         value["nodes"][2]["source_task_id"] = "T-design"
     elif corruption == "nonreview-check":
         value["nodes"][6]["required_names"] = ["must-not-use"]
+    with pytest.raises(ApiError) as error:
+        compile_definition(value)
+    assert error.value.code == "INVALID_EXECUTION_GRAPH"
+
+
+def repair_definition():
+    value = definition()
+    value["nodes"] = [node for node in value["nodes"] if node["node_id"] not in {"decision", "report"}]
+    value["nodes"].extend([
+        {"node_id": "repair", "kind": "llm"},
+        {"node_id": "recheck", "kind": "review", "review_resolves": "review", "required_names": ["task_id"]},
+    ])
+    next(node for node in value["nodes"] if node["node_id"] == "implement")["join"] = "any"
+    value["stages"][0]["node_ids"] = ["enter", "design", "review", "repair", "recheck"]
+    value["stages"][1]["node_ids"] = ["implement", "archive", "finish"]
+    value["control_edges"] = [
+        _edge("enter", "design"), _edge("design", "review"), _edge("review", "implement", "pass"),
+        _edge("review", "repair", "changes_required"), _edge("repair", "recheck"),
+        _edge("recheck", "implement", "pass"), _edge("implement", "archive"), _edge("archive", "finish"),
+    ]
+    value["data_bindings"] = [
+        _bind("design", "contract", "review", "contract"),
+        _bind("repair", "result", "recheck", "contract"),
+        _bind("implement", "script", "archive", "implementation"),
+    ]
+    return value
+
+
+@pytest.mark.parametrize("case", ["initial-pass", "repaired", "still-blocked", "unchanged", "stale-input", "different-format"])
+def test_compiled_revision_runs_only_when_its_review_passes(case):
+    frozen = package()
+    if case == "repaired":
+        frozen["tasks"][1]["inputs"] = []
+    ir = compile_workflow(frozen, WorkflowDefinition.model_validate(repair_definition()), RESOURCE)
+    executed = []
+
+    def run(node, inputs):
+        executed.append(node)
+        if node == "design":
+            path = "original.py" if case == "different-format" else "original.json"
+            return [{"deliverable_id": "contract", "sha256": "original", "path": path}], "success"
+        if node == "review":
+            assert inputs[0]["sha256"] == "original"
+            return [], "pass" if case == "initial-pass" else "changes_required"
+        if node == "repair":
+            digest = "original" if case == "unchanged" else "updated"
+            return [{"deliverable_id": "result", "sha256": digest, "path": "revised.json"}], "success"
+        if node == "recheck":
+            assert inputs[0]["sha256"] == "updated"
+            return [], "changes_required" if case == "still-blocked" else "pass"
+        if node == "implement":
+            return [{"deliverable_id": "script"}], "success"
+        return [], "success"
+
+    callbacks = {"cancelled": lambda: False, "abort": Event()}
+    failure = {"still-blocked": "REVIEW_CHANGES_REQUIRED", "unchanged": "REVIEW_REPAIR_EVIDENCE_INVALID",
+               "stale-input": "REVIEW_REPAIRED_INPUT_STALE", "different-format": "REVIEW_REPAIR_EVIDENCE_INVALID"}.get(case)
+    if failure:
+        with pytest.raises(ExecutionFailure, match=failure):
+            execute_graph(ir, run, lambda *_: None, **callbacks)
+        assert "implement" not in executed
+        assert "archive" not in executed
+    else:
+        execute_graph(ir, run, lambda *_: None, **callbacks)
+        assert executed[-3:] == ["implement", "archive", "finish"]
+    assert ("repair" in executed) == (case != "initial-pass")
+
+
+@pytest.mark.parametrize("corruption", ["same-input", "other-criteria", "no-negative-edge"])
+def test_compiler_rejects_rechecks_that_cannot_close_the_original_findings(corruption):
+    value = repair_definition()
+    if corruption == "same-input":
+        value["data_bindings"][1] = _bind("design", "contract", "recheck", "contract")
+    elif corruption == "other-criteria":
+        value["nodes"][-1]["required_names"] = ["irrelevant"]
+    elif corruption == "no-negative-edge":
+        value["control_edges"][3]["on"] = "pass"
     with pytest.raises(ApiError) as error:
         compile_definition(value)
     assert error.value.code == "INVALID_EXECUTION_GRAPH"

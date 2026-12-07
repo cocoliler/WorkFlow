@@ -12,6 +12,7 @@ from backend.discussions.errors import ApiError
 from backend.planning.api import require_key
 from backend.platform.contracts import Contract
 from .compiler import EXECUTOR, dump
+from .git_base import GitBase
 from .workflow import WorkflowDefinition
 
 
@@ -37,6 +38,7 @@ class BindRequest(Contract):
     check: StaticCheck | None = None
     allow_delegation: bool = Field(default=False, strict=True)
     workflow: WorkflowDefinition | None = None
+    git_base: GitBase | None = None
 
     @model_validator(mode="after")
     def validate_mode(self):
@@ -99,7 +101,8 @@ def create_router(execution):
         return execution.bind(scope(request, project_id), str(body.plan_revision_id), body.executor,
                               request.state.request_id, mode=body.mode,
                               check=body.check.model_dump() if body.check else None,
-                              allow_delegation=body.allow_delegation, workflow=body.workflow)
+                              allow_delegation=body.allow_delegation, workflow=body.workflow,
+                              git_source=body.git_base)
 
     @router.post("/execution-runs", status_code=202)
     def start(project_id: UUID, body: StartRequest, request: Request,

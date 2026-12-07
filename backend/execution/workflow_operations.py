@@ -81,8 +81,7 @@ def _check_sources(files, node, inputs, guard, secret):
         "decision": "changes_required" if failed else "pass", "checks": checks,
     }
     result = _save(files, _file_name("builtin-report", node["node_id"]), "report", _json_bytes(report), guard)
-    # 审查本身产出真实结果。是否通过由绑定该报告的条件节点选择。
-    return [result], "success"
+    return [result], report["decision"] if node["kind"] == "review" else "success"
 
 
 def _review_route(files, node, inputs, guard, secret):
@@ -200,6 +199,8 @@ def execute_builtin(workspace, *, node, inputs, emit, cancelled, secret=""):
         return result
 
     artifacts, outcome = _activity(emit, "tool", {"tool": _TOOLS[kind]}, invoke, deadline)
+    if kind == "review":
+        emit("review.completed", {"status": outcome.upper(), "outcome": outcome}, None)
     if kind == "condition":
         emit("condition.resolved", {"outcome": outcome, "report_artifact_id": inputs[0]["id"]}, None)
     return artifacts, outcome

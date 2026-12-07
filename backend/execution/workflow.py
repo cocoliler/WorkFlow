@@ -44,6 +44,7 @@ class WorkflowNode(Contract):
     required_names: list[CheckName] = Field(default_factory=list, max_length=16)
     prompt: str | None = Field(default=None, min_length=1, max_length=1600, pattern=r"\S")
     review_mode: Literal["semantic"] | None = None
+    review_resolves: Identifier | None = None
 
 
 class WorkflowStage(Contract):
@@ -121,7 +122,11 @@ def _control_graph(definition, nodes, stages):
             raise invalid_graph("开始节点不能有入边，结束节点不能有出边")
         if source in parents[target]:
             raise invalid_graph("同一对节点之间不能有重复控制边")
-        allowed = {"pass", "changes_required"} if kinds[source] == "condition" else {"success"}
+        allowed = {"success"}
+        if kinds[source] in {"review", "condition"}:
+            allowed.update(("pass", "changes_required"))
+        if kinds[source] == "condition":
+            allowed.remove("success")
         if outcome not in allowed:
             raise invalid_graph("控制边结果与源节点类型不符")
         parents[target].add(source)
@@ -161,8 +166,8 @@ def _nodes_and_tasks(definition, legacy_nodes):
             raise invalid_graph("仅 Agent 节点可绑定冻结任务")
         if node.required_names and node.kind not in {"review", "tool", "llm"}:
             raise invalid_graph("当前节点不可指定检查名称")
-        if node.review_mode and node.kind != "review":
-            raise invalid_graph("仅 Review 节点可使用语义评审")
+        if (node.review_mode or node.review_resolves) and node.kind != "review":
+            raise invalid_graph("仅 Review 节点可使用语义评审或复审")
         if node.prompt and node.kind != "llm" and not node.review_mode:
             raise invalid_graph("仅直接模型与语义评审节点可填写模型任务")
         if len(set(node.required_names)) != len(node.required_names):
@@ -193,6 +198,7 @@ def _builtin_node(row):
         **({"required_names": sorted(row.required_names)} if row.kind in {"review", "tool", "llm"} else {}),
         **({"prompt": row.prompt} if row.prompt else {}),
         **({"review_mode": row.review_mode, "model_budget": WORKFLOW_RESOURCES["llm"]["budget"]} if row.review_mode else {}),
+        **({"review_resolves": row.review_resolves} if row.review_resolves else {}),
     }
 
 
@@ -262,6 +268,43 @@ def _compile_data(definition, nodes, task_nodes, legacy, ancestors):
     return sorted(bindings, key=lambda row: (row["to_node"], row["to_port"], row.get("from_node", ""), row.get("from_port", "")))
 
 
+def _validate_review_repairs(nodes, edges, data, ancestors):
+    reviews = [node for node in nodes.values() if node.get("review_resolves")]
+    if not reviews:
+        return
+    inputs = defaultdict(dict)
+    for binding in data:
+        if binding["type"] == "artifact_ref":
+            inputs[binding["to_node"]][binding["to_port"]] = (binding["from_node"], binding["from_port"])
+    targets = set()
+    for node in reviews:
+        node_id, target = node["node_id"], node["review_resolves"]
+        original = nodes.get(target)
+        if (target not in ancestors[node_id] or original["kind"] != "review"
+                or original.get("review_resolves") or target in targets):
+            raise invalid_graph("每项原始评审仅支持一条前向复审路径")
+        targets.add(target)
+        if (node.get("review_mode") != original.get("review_mode")
+                or node["required_names"] != original["required_names"] or inputs[node_id].keys() != inputs[target].keys()):
+            raise invalid_graph("复审必须沿用原评审模式、检查项和输入端口")
+        if node.get("review_mode"):
+            objective = original.get("prompt") or original["objective"]
+            if node.get("prompt", objective) != objective:
+                raise invalid_graph("语义复审必须沿用原评审目标")
+            node["prompt"] = objective
+
+        routers = {key for key, value in nodes.items() if value["kind"] == "condition"
+                   and list(inputs[key].values()) == [(target, "report")]}
+        rework = {edge["to"] for edge in edges if edge["on"] == "changes_required"
+                  and edge["from"] in routers | {target}}
+        changed = [source for port, (source, from_port) in inputs[node_id].items()
+                   if (source, from_port) != inputs[target][port]]
+        if not changed or any(nodes[source]["kind"] not in {"agent", "llm"}
+                              or target not in ancestors[source] or not rework & (ancestors[source] | {source})
+                              for source in changed):
+            raise invalid_graph("复审须消费需修改分支产出的修订内容")
+
+
 def compile_workflow(package, definition: WorkflowDefinition, resource=RESOURCE):
     """以冻结任务为唯一来源，校验显式编排并生成稳定的执行绑定内容。"""
     legacy = compile_ir(package, resource)
@@ -271,10 +314,11 @@ def compile_workflow(package, definition: WorkflowDefinition, resource=RESOURCE)
     edges, ancestors = _control_graph(definition, definitions, stages)
     nodes = _compile_nodes(definitions, task_nodes, legacy, ancestors)
     data = _compile_data(definition, nodes, task_nodes, legacy, ancestors)
+    _validate_review_repairs(nodes, edges, data, ancestors)
     revision = {
         "schema_version": definition.schema_version,
         **({"delivery": definition.delivery.model_dump(mode="json")} if definition.delivery else {}),
-        "nodes": [{**row.model_dump(exclude={key for key in ("prompt", "review_mode") if getattr(row, key) is None}),
+        "nodes": [{**row.model_dump(exclude={key for key in ("prompt", "review_mode", "review_resolves") if getattr(row, key) is None}),
                    "required_names": sorted(row.required_names)}
                   for _, row in sorted(definitions.items())],
         "stages": stages,
