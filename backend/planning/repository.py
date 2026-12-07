@@ -10,7 +10,7 @@ from .se_contracts import sha256_hex
 ACTIVE = ("QUEUED", "RUNNING")
 QUEUE_CAPACITY = 10
 # 版本号必须递增且只追加：已发布的迁移文件不得修改
-MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"), (4, "schema_v4.sql"))
+MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"), (4, "schema_v4.sql"), (5, "schema_v5.sql"))
 PLAN_CONTENT_FIELDS = ("spec_revision_id", "spec_hash", "proposal", "derivation",
                        "confirmed_assumption_ids", "mode")
 
@@ -19,6 +19,8 @@ def plan_content_hash(plan):
     content = {key: plan[key] for key in PLAN_CONTENT_FIELDS}
     if "planning_context" in plan:
         content["planning_context"] = plan["planning_context"]
+    if "staged_plan" in plan:
+        content["staged_plan"] = plan["staged_plan"]
     return sha256_hex(content)
 
 
@@ -67,6 +69,15 @@ class PlanningRepository:
         result["config"] = json.loads(result.pop("config_json"))
         result["planning_context"] = json.loads(result.pop("context_json") or "null")
         result["result"] = json.loads(result.pop("result_json") or "null")
+        if state := json.loads(result.pop("stage_state_json") or "null"):
+            result["stage_progress"] = {
+                "revision": state["revision"], "phase": state["phase"],
+                "blueprint": state["blueprint"], "completed_packages": list(state["modules"]),
+                "active_units": state["running"] if result["status"] == "RUNNING" else [],
+                "attempts": len(state["attempts"]),
+                "accounted_tokens": sum(item["accounted_tokens"] for item in state["attempts"]),
+                "failure": state.get("failure"),
+            }
         return result
 
     def get(self, pid, rid):
@@ -79,7 +90,8 @@ class PlanningRepository:
             return [self._view(row) for row in conn.execute(
                 "SELECT * FROM planning_jobs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT ?", (pid, limit))]
 
-    def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, *, context=None, retry_of=None):
+    def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, *, context=None,
+                retry_of=None, strategy="DIRECT", requested_strategy="auto"):
 
         payload = {"project_id": project_id, "spec_revision_id": spec["id"], "spec_hash": spec["content_hash"],
                    "mode": mode, "fixture_id": fixture_id, "config_json": config.to_json(), "retry_of": retry_of}
@@ -87,6 +99,8 @@ class PlanningRepository:
                   "granularity": config.granularity.value}
         if config.planning_constraints:
             intent["constraints"] = config.planning_constraints
+        if requested_strategy != "auto":
+            intent["strategy"] = requested_strategy
         digest = sha256_hex(intent)
         with self.store._write() as conn:
             previous = conn.execute(
@@ -97,20 +111,50 @@ class PlanningRepository:
                 return self._view(previous)
             if self.projects.require_in(conn, project_id)["archived_at"]:
                 raise ApiError("REVISION_CONFLICT", "请先恢复归档项目")
-            if retry_of and self._row(conn, project_id, retry_of)["status"] not in ("FAILED", "CANCELED"):
+            prior = self._row(conn, project_id, retry_of) if retry_of else None
+            if prior and prior["status"] not in ("FAILED", "CANCELED"):
                 raise ApiError("REVISION_CONFLICT", "仅失败或已取消运行可重试")
+            if prior and prior["strategy"] == "STAGED" and conn.execute(
+                "SELECT 1 FROM planning_jobs WHERE project_id=? AND retry_of=?", (project_id, retry_of)
+            ).fetchone():
+                raise ApiError("REVISION_CONFLICT", "此分阶段运行已有后续重试，请从最新运行恢复")
             if conn.execute("SELECT count(*) FROM planning_jobs WHERE status IN ('QUEUED','RUNNING')").fetchone()[0] >= QUEUE_CAPACITY:
                 raise ApiError("QUEUE_FULL", "规划队列已满")
             job = {**payload, "id": new_id(), "status": "QUEUED", "command_key": key, "request_hash": digest,
                    "request_id": request_id, "created_at": timestamp(),
-                   "context_json": json.dumps(context, ensure_ascii=False) if context else None}
+                   "context_json": json.dumps(context, ensure_ascii=False) if context else None,
+                   "strategy": prior["strategy"] if prior else strategy,
+                   "stage_state_json": prior["stage_state_json"] if prior else None}
             conn.execute("""INSERT INTO planning_jobs(id,project_id,spec_revision_id,spec_hash,mode,fixture_id,
-                            config_json,status,command_key,request_hash,request_id,retry_of,created_at,context_json)
+                            config_json,status,command_key,request_hash,request_id,retry_of,created_at,context_json,
+                            strategy,stage_state_json)
                             VALUES (:id,:project_id,:spec_revision_id,:spec_hash,:mode,:fixture_id,
-                            :config_json,:status,:command_key,:request_hash,:request_id,:retry_of,:created_at,:context_json)""", job)
+                            :config_json,:status,:command_key,:request_hash,:request_id,:retry_of,:created_at,:context_json,
+                            :strategy,:stage_state_json)""", job)
             append_event(conn, project_id, "planning", "planning.queued",
                          {"run_id": job["id"], "spec_revision_id": spec["id"], "mode": mode, "retry_of": retry_of}, request_id)
             return self._view(self._row(conn, project_id, job["id"]))
+
+    def stages(self, pid, rid):
+        with self.store.connect() as conn:
+            return json.loads(self._row(conn, pid, rid)["stage_state_json"] or "null")
+
+    def checkpoint(self, pid, rid, expected, state, unit, event):
+        with self.store._write() as conn:
+            row = self._row(conn, pid, rid)
+            if row["status"] != "RUNNING":
+                return False
+            previous = json.loads(row["stage_state_json"] or "null")
+            if (previous or {}).get("revision", 0) != expected:
+                raise ApiError("REVISION_CONFLICT", "阶段检查点版本已变化", status=409)
+            conn.execute("UPDATE planning_jobs SET stage_state_json=? WHERE project_id=? AND id=?",
+                         (json.dumps(state, ensure_ascii=False), pid, rid))
+            if event:
+                append_event(conn, pid, "planning", "planning.stage", {
+                    "run_id": rid, "phase": state["phase"], "unit": unit, "state": event,
+                    "revision": state["revision"], "completed_package_count": len(state["modules"]),
+                }, row["request_id"])
+            return True
 
     @staticmethod
     def flag_stale(conn, signed, request_id):
@@ -232,12 +276,15 @@ class PlanningRepository:
             if head != expected:
                 raise ApiError("REVISION_CONFLICT", "已冻结计划发生变化，请先重新审核当前版本",
                                detail={"current_revision": head})
+            outcome = json.loads(row["result_json"])
             plan = {"id": new_id(), "project_id": pid, "run_id": rid, "mode": row["mode"], "revision": head + 1,
                     "spec_revision_id": row["spec_revision_id"], "spec_hash": row["spec_hash"],
-                    "proposal": draft["proposal"] if draft else json.loads(row["result_json"])["proposal"], "derivation": derivation,
+                    "proposal": draft["proposal"] if draft else outcome["proposal"], "derivation": derivation,
                     "confirmed_assumption_ids": assumptions, "created_at": timestamp()}
             if row["context_json"]:
                 plan["planning_context"] = json.loads(row["context_json"])
+            if outcome.get("staged_plan") and plan["proposal"] == outcome.get("proposal"):
+                plan["staged_plan"] = outcome["staged_plan"]
             plan["plan_hash"] = plan_content_hash(plan)
             self.plan_refs.register_in(conn, {name: plan[name] for name in (
                 "id", "project_id", "spec_revision_id", "plan_hash")}, request_id)

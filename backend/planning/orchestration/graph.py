@@ -126,6 +126,29 @@ def kahn_batches(
     return batches, processed
 
 
+def reduce_control_dependencies(tasks: Sequence[Task]) -> list[Task]:
+    """保留所有直接产物依赖和同一任务偏序，仅删去可经其他路径到达的控制边。"""
+    graph = scan_dependencies(tasks)
+    batches, processed = kahn_batches(list(graph.parents), graph.children)
+    if graph.issues or processed != len(tasks):
+        return list(tasks)
+    ancestors: dict[str, set[str]] = {}
+    for layer in batches:
+        for task_id in layer:
+            ancestors[task_id] = set(graph.parents[task_id]).union(
+                *(ancestors[parent] for parent in graph.parents[task_id]))
+    reduced = []
+    for task in tasks:
+        parents = task.dependencies
+        data_parents = {item.task_id for item in task.inputs if item.kind == "task"}
+        dependencies = [
+            parent for parent in parents
+            if parent in data_parents or not any(parent in ancestors[other] for other in parents if other != parent)
+        ]
+        reduced.append(task if dependencies == parents else task.model_copy(update={"dependencies": dependencies}))
+    return reduced
+
+
 def find_cycles(
     nodes: Sequence[str], children: Mapping[str, Sequence[str]]
 ) -> list[list[str]]:

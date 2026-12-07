@@ -15,6 +15,7 @@ class PlanningRequest(Contract):
     spec_revision_id: UUID
     mode: Literal["REAL", "TEST"] = "REAL"
     fixture_id: str | None = None
+    strategy: Literal["auto", "direct", "staged"] = "auto"
     granularity: Granularity = Granularity.STANDARD
     planning_constraints: list[BodyText] = Field(default_factory=list, max_length=MAX_SPEC_CONSTRAINTS)
 
@@ -54,7 +55,8 @@ def create_router(planning):
               key: UUID | None = Header(alias="Idempotency-Key", default=None)):
         request.state.project_id = str(project_id)
         return planning.create(str(project_id), str(body.spec_revision_id), body.mode, body.fixture_id,
-                               body.granularity, require_key(key), request.state.request_id, body.planning_constraints)
+                               body.granularity, require_key(key), request.state.request_id, body.planning_constraints,
+                               strategy=body.strategy)
 
     @router.get("/planning-runs/{run_id}")
     def get_run(project_id: UUID, run_id: UUID, request: Request):

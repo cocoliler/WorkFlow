@@ -21,6 +21,12 @@ type Task = {
 type Run = {
   id: string; spec_revision_id: string; spec_hash: string; mode: Mode; fixture_id?: string; status: string;
   planning_context?: { mode: 'DESIGN_PACKAGE' | 'SPEC_ONLY'; module_count: number } | null;
+  strategy?: 'DIRECT' | 'STAGED';
+  stage_progress?: {
+    phase: string; completed_packages: string[]; active_units: string[]; attempts: number; accounted_tokens: number;
+    blueprint: { packages: { id: string; name: string }[] } | null;
+    failure?: { unit: string; message: string };
+  };
   result?: {
     proposal?: { tasks: Task[]; blocking_questions: string[] };
     error?: { code: string; message: string }; elapsed_ms: number; uncovered_requirement_ids?: string[];
@@ -34,6 +40,11 @@ type Options = { fixtures: string[]; real_configured: boolean; model: string };
 const labels: Record<string, string> = {
   QUEUED: '排队中', RUNNING: '规划中', SUCCEEDED: '待审核', NEEDS_INPUT: '待补充',
   FAILED: '失败', CANCELED: '已取消',
+};
+const stageLabels: Record<string, string> = {
+  understanding: '读取项目设计', blueprint: '构建实施骨架', modules: '细化工作包',
+  reconciliation: '协调依赖与工程校验', repair: '局部修复', completed: '校验完成',
+  failed: '阶段失败', needs_input: '等待补充',
 };
 const modeLabels = { REAL: '真实模型', TEST: '固定样例' };
 const active = (run: Run) => run.status === 'QUEUED' || run.status === 'RUNNING';
@@ -109,6 +120,7 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   const [runs, setRuns] = useState<Run[]>([]);
   const [plans, setPlans] = useState<Record<Mode, Plan[]>>({ REAL: [], TEST: [] });
   const [mode, setMode] = useWorkspaceState<Mode>('planning.mode', () => 'REAL');
+  const [strategy, setStrategy] = useWorkspaceState<'auto' | 'direct' | 'staged'>('planning.strategy', () => 'auto');
   const [fixture, setFixture] = useWorkspaceState('planning.fixture', () => '');
   const [selected, selectRun] = useWorkspaceState('planning.run', () => '');
   const [constraints, setConstraints] = useWorkspaceState('planning.constraints', () => '');
@@ -120,6 +132,7 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   const selectedSpec = specs.find(spec => spec.id === selectedRun?.spec_revision_id);
   useEffect(() => { showSpec(specs.find(row => row.id === specId)); }, [specs, specId, showSpec]);
   const proposal = selectedRun?.result?.proposal;
+  const progress = selectedRun?.stage_progress;
   const applied = selectedRun && plans[selectedRun.mode].find(plan => plan.run_id === selectedRun.id);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -190,7 +203,7 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     {!!specs.length ? <form className="backend-section" onSubmit={event => {
       event.preventDefault();
       if (!specId || busy || handoff?.id !== specId || !handoff.ready) return;
-      void command<Run>('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : {}) },
+      void command<Run>('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : { strategy }) },
         run => openRun(run.id));
     }}>
       <label>签收规格<select value={specId} onChange={event => { selectSpec(event.target.value); onSelectSpec(); }}>
@@ -200,6 +213,10 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
         <option value="REAL">真实模型</option><option value="TEST">固定样例</option>
       </select></label>
       {mode === 'REAL' && options && <p>{options.real_configured ? options.model : '后端未配置模型密钥。'}</p>}
+      {mode === 'REAL' && <label>规划路径<select value={strategy} onChange={event => setStrategy(event.target.value as typeof strategy)}>
+        <option value="auto">自动选择</option><option value="direct">直接规划</option>
+        <option value="staged">渐进式规划</option>
+      </select></label>}
       {mode === 'TEST' && <label>固定样例<select value={fixture} onChange={event => setFixture(event.target.value)} required>
         <option value="">选择样例</option>{options?.fixtures.map(item => <option key={item}>{item}</option>)}
       </select></label>}
@@ -218,6 +235,15 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
       <p>输入规格 {selectedSpec ? `v${selectedSpec.revision} · ${selectedSpec.content.product_name}` : selectedRun.spec_revision_id}</p>
       <p>{selectedRun.planning_context?.mode === 'DESIGN_PACKAGE'
         ? `设计包规划 · ${selectedRun.planning_context.module_count} 个模块` : '普通规格规划'}</p>
+      {progress && <section aria-label="规划阶段">
+        <p role="status">{stageLabels[progress.phase] ?? progress.phase}
+          {progress.blueprint && ` · ${progress.completed_packages.length}/${progress.blueprint.packages.length} 个工作包`}</p>
+        {!!progress.blueprint?.packages.length && <ul>{progress.blueprint.packages.map(item => <li key={item.id}>
+          {item.name} · {progress.failure?.unit === item.id ? '待恢复' :
+            progress.active_units.includes(item.id) ? '处理中' : progress.completed_packages.includes(item.id) ? '已校验' : '待处理'}
+        </li>)}</ul>}
+        {progress.attempts > 0 && <p>{progress.attempts} 次调用 · 已核算 {progress.accounted_tokens} Token</p>}
+      </section>}
       {selectedRun.result?.error && <p>{selectedRun.result.error.code} · {selectedRun.result.error.message}</p>}
       {!!selectedRun.result?.uncovered_requirement_ids?.length && <p>未覆盖需求 {selectedRun.result.uncovered_requirement_ids.join('、')}</p>}
       {!!selectedRun.result?.attempts?.length && <details><summary>模型尝试 · {selectedRun.result.elapsed_ms} ms</summary>
@@ -229,7 +255,8 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
         <li key={index}>{issue.path} · {issue.message}</li>)}</ul>}
       {active(selectedRun) && <button disabled={busy} onClick={() => void command('/planning-runs/' + selectedRun.id + '/cancel', {}, () => {})}>取消规划</button>}
       {['FAILED', 'CANCELED'].includes(selectedRun.status) && <button disabled={busy}
-        onClick={() => void command<Run>('/planning-runs/' + selectedRun.id + '/retry', {}, run => openRun(run.id))}>重试规划</button>}
+        onClick={() => void command<Run>('/planning-runs/' + selectedRun.id + '/retry', {}, run => openRun(run.id))}>
+        {selectedRun.strategy === 'STAGED' ? '从检查点恢复' : '重试规划'}</button>}
       {!!proposal?.blocking_questions.length && <ul>{proposal.blocking_questions.map(question => <li key={question}>{question}</li>)}</ul>}
       {proposal && <>
         <p>{proposal.tasks.length} 个候选任务</p>

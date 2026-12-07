@@ -7,6 +7,7 @@ from backend.discussions.errors import ApiError
 from .orchestration import build_plan
 from .pm.planner import GraphFailure, ProposalKind, generate_validated_proposal
 from .pm.providers.deepseek import _contains_credential
+from .pm.staged import StagedPlanner, choose_strategy
 from .provider import FIXTURES, open_provider
 from .queue import PlanningQueue, PlanningQueueFull
 from .repository import QUEUE_CAPACITY
@@ -72,14 +73,15 @@ class PlanningService:
         return {"real_configured": bool(self.settings.api_key), "model": self.settings.planning_model,
                 "fixtures": sorted(FIXTURES)}
 
-    def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id, constraints=()):
+    def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id, constraints=(), *, strategy="auto"):
         if mode == "TEST" and fixture_id not in FIXTURES:
             raise ApiError("VALIDATION_FAILED", "未登记的规划 fixture")
         source = self.spec_handoff.planning_source(pid, spec_id)
         config = PlanningConfig(model=self.settings.planning_model if mode == "REAL" else "fixture",
                                 granularity=granularity, planning_constraints=list(constraints))
         return self.repo.enqueue(pid, source.revision, mode, fixture_id, config, key, request_id,
-                                 context=source.provenance)
+                                 context=source.provenance, strategy=choose_strategy(source, mode, strategy),
+                                 requested_strategy=strategy)
 
     def get(self, pid, rid):
         return self.repo.get(pid, rid)
@@ -172,6 +174,13 @@ class PlanningService:
                 return "FAILED", _failure("MODEL_INPUT_CREDENTIAL", "规划输入含模型凭据，请修订并重新签收")
             async with asyncio.timeout(PLANNING_DEADLINE_SECONDS):
                 async with self.provider_factory(self.settings, run["mode"], run["fixture_id"]) as provider:
+                    if run["strategy"] == "STAGED":
+                        def checkpoint(expected, state, unit, event):
+                            if not self.repo.checkpoint(*key, expected, state, unit, event):
+                                raise asyncio.CancelledError()
+
+                        return await StagedPlanner(source, spec, config, provider, self.repo.stages(*key),
+                                                   checkpoint, secret=self.settings.api_key).run()
                     result = await generate_validated_proposal(spec, config, PlanningMode(run["mode"]), provider,
                                                                fixture_id=run["fixture_id"], design_context=design_context)
             return self._outcome(spec, result)
