@@ -12,7 +12,9 @@ from pydantic import Field, FiniteFloat
 
 from backend.platform.contracts import Contract
 from .se_contracts.generated import NODE_SPECS, WorkflowType
+from .se_contracts.generated.base import Identifier
 from .workflow_checks import RULES_VERSION
+from .workflow_node_policy import WORKFLOW_NODES
 from .workflow_service import WorkflowGraph
 
 NODE_KEY = r"^[A-Za-z][A-Za-z0-9_:-]{0,95}$"
@@ -30,6 +32,7 @@ class FromPlanRequest(Contract):
     plan_revision_id: UUID
     workflow_type: WorkflowType = WorkflowType.SOFTWARE_DEVELOPMENT
     name: str | None = Field(default=None, min_length=1, max_length=80)
+    flow_id: Identifier | None = None
 
 
 class WorkflowSave(Contract):
@@ -82,8 +85,12 @@ def create_router(workflows):
     def from_plan(project_id: UUID, body: FromPlanRequest, request: Request):
         # 必须声明在 /workflow-drafts/{workflow_id} 之前：否则 "from-plan" 会被当成 UUID。
         return workflows.from_plan(scope(request, project_id), str(body.plan_revision_id),
-                                   workflow_type=body.workflow_type, name=body.name,
+                                   workflow_type=body.workflow_type, flow_id=body.flow_id, name=body.name,
                                    request_id=request.state.request_id)
+
+    @router.get("/planning-plans/{plan_id}/runtime-flows")
+    def runtime_flows(project_id: UUID, plan_id: UUID, request: Request):
+        return workflows.runtime_flows(scope(request, project_id), str(plan_id))
 
     @router.get("/workflow-drafts/{workflow_id}")
     def get_draft(project_id: UUID, workflow_id: UUID, request: Request):
@@ -133,6 +140,8 @@ def create_spec_router():
             {"type": str(spec.type), "display_name": spec.display_name, "category": spec.category,
              "description": spec.description, "icon_key": spec.icon_key,
              "input_ports": list(spec.input_ports), "output_ports": list(spec.output_ports),
+             "workflow_types": [kind.value for kind, nodes in WORKFLOW_NODES.items() if spec.type in nodes],
+             "config_schema": spec.config_schema, "validation_rules": list(spec.validation_rules),
              "execution_support": str(spec.execution_support)}
             for spec in NODE_SPECS.values()
         ]}

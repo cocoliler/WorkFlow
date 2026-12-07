@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from graphlib import CycleError, TopologicalSorter
 
 from .se_contracts.generated.base import sha256_hex
 from .se_contracts.generated.constants import MAX_TASKS
@@ -20,6 +21,8 @@ DEFAULT_MAX_PARALLEL = 3
 DEFAULT_MAX_INLINE_TASKS = 8
 DEFAULT_MAX_MODULE_TASKS = 12
 PROJECTION_VERSION = "plan-dag-2"
+PACKAGE_PROJECTION = "work-packages-1"
+ENGINEERING_PROJECTIONS = {PROJECTION_VERSION, PACKAGE_PROJECTION}
 
 _SPEC_INPUT = WorkflowInput(id="input-spec", name="设计规格", kind="spec_revision")
 
@@ -195,6 +198,8 @@ def compile_workflow(
 ) -> WorkflowDefinition:
     if max_inline_tasks < 1 or max_module_tasks < 1:
         raise ValueError("工作流分组上限必须为正整数")
+    if workflow_type != WorkflowType.SOFTWARE_DEVELOPMENT:
+        raise ValueError("工程任务编译器只接受工程工作流类型")
     tasks = proposal.tasks
     positions = requirement_positions or {}
     chunks, refined = _chunks(tasks, max_module_tasks) if len(tasks) > max_inline_tasks else ([], False)
@@ -232,8 +237,80 @@ def compile_plan_tasks(tasks: Sequence[Task], **kwargs) -> WorkflowDefinition:
 
 def compile_frozen_plan(plan, content, **kwargs) -> WorkflowDefinition:
     positions = {item["id"]: index for index, item in enumerate(content.get("requirements", []))}
-    return compile_workflow(
-        TaskProposal.model_validate(plan["proposal"]), spec_revision_id=plan["spec_revision_id"],
-        plan_revision_id=plan["id"], project_id=plan["project_id"],
-        requirement_positions=positions, **kwargs,
+    proposal = TaskProposal.model_validate(plan["proposal"])
+    source = {"spec_revision_id": plan["spec_revision_id"], "plan_revision_id": plan["id"],
+              "project_id": plan["project_id"]}
+    if staged := plan.get("staged_plan"):
+        return _compile_packages(proposal.tasks, staged, positions, **source, **kwargs)
+    return compile_workflow(proposal, requirement_positions=positions, **source, **kwargs)
+
+
+def plan_projection(plan):
+    return PACKAGE_PROJECTION if plan.get("staged_plan") else PROJECTION_VERSION
+
+
+def _compile_packages(tasks, staged, positions, *, workflow_id, project_id, spec_revision_id, plan_revision_id,
+                      revision=0):
+    """L0 展示工作包关系，L1 中的实际任务控制边和跨包边保留在各自的契约里。"""
+    blueprint = staged["blueprint"]
+    packages = {item["id"]: item for item in blueprint["packages"]}
+    owners = staged["task_packages"]
+    used = {task.task_id for task in tasks}
+    if set(owners) != used or set(owners.values()) != set(packages):
+        raise ValueError("工作包与冻结任务的归属不一致")
+    ids = {key: _unique_id(f"package-{key}", used) for key in packages}
+    groups = defaultdict(list)
+    for task in tasks:
+        groups[owners[task.task_id]].append(task)
+
+    nodes, modules, dependencies, boundary_edges = [], [], {}, []
+    for key, package in packages.items():
+        module_id = ids[key]
+        members = groups[key]
+        internal = {}
+        upstream = set()
+        for task in members:
+            internal[task.task_id] = []
+            for parent in task.dependencies:
+                if owners[parent] == key:
+                    internal[task.task_id].append(parent)
+                    continue
+                source_module = ids[owners[parent]]
+                upstream.add(source_module)
+                boundary_edges.append({
+                    "source_module_id": source_module, "source_task_id": parent,
+                    "target_module_id": module_id, "target_task_id": task.task_id,
+                })
+        dependencies[module_id] = sorted(upstream)
+        name, summary = package["name"], package["objective"][:2000]
+        refs = list(internal)
+        scope_nodes, scope_edges, _ = _scope([task_node(task) for task in members], internal,
+                                              used=set(used), inputs=[])
+        modules.append(WorkflowModule(
+            module_id=module_id, name=name, summary=summary, task_refs=refs,
+            nodes=scope_nodes, edges=scope_edges, data_bindings=_task_bindings(members, positions),
+        ))
+        nodes.append(SubflowNode(
+            node_id=module_id, name=name, task_refs=refs,
+            requirement_refs=list(dict.fromkeys(ref for task in members for ref in task.source_requirement_ids)),
+            config=SubflowConfig(module_id=module_id, name=name, summary=summary, task_count=len(refs)),
+            inputs=[Port(port="in")], outputs=[Port(port="result")],
+        ))
+    try:
+        tuple(TopologicalSorter(dependencies).static_order())
+    except CycleError:
+        raise ValueError("冻结工作包之间存在循环，无法生成实施骨架") from None
+    nodes, edges, outputs = _scope(nodes, dependencies, used=used, inputs=[_SPEC_INPUT])
+    return WorkflowDefinition(
+        workflow_id=workflow_id, project_id=project_id, plan_revision_id=plan_revision_id,
+        spec_revision_id=spec_revision_id, workflow_type=WorkflowType.SOFTWARE_DEVELOPMENT, revision=revision,
+        nodes=nodes, edges=edges, modules=modules, inputs=[_SPEC_INPUT], outputs=outputs,
+        execution_policy={
+            "plan_projection": PACKAGE_PROJECTION, "module_edges": "overview_only",
+            "boundary_edges": boundary_edges, "blueprint": {
+                "integration_strategy": blueprint["integration_strategy"],
+                "delivery_strategy": blueprint["delivery_strategy"],
+            },
+            "work_packages": {ids[key]: key for key in packages},
+        },
     )

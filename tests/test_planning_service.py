@@ -31,7 +31,7 @@ def load_fixture(name):
     return json.loads((FIXTURES / (name + ".json")).read_text(encoding="utf-8"))
 
 
-def seed(client, app, content, *, handed=True):
+def seed(client, app, content, *, handed=True, design_package=None):
     """Install a signed and frozen test input; the discussion gate has its own end-to-end suite."""
     pid = client.post("/api/v1/projects", json={"name": content["product_name"]}, headers=key()).json()["id"]
     session = client.post(f"/api/v1/projects/{pid}/discussions", json={"idea": content["background"]},
@@ -52,7 +52,20 @@ def seed(client, app, content, *, handed=True):
                         "review_id": review, "content_hash": digest, "signed_at": now, "draft_version": 1,
                         "input_version": 1, "engineering_context_hash": content_hash({}),
                         "requirement_sources": {item["id"]: [1] for item in content["requirements"]}}
-            bundle = export_handoff_bundle(source, manifest=manifest, engineering_context={})
+            context = {}
+            if design_package:
+                package = {
+                    **design_package,
+                    "source": {"project_id": pid, "session_id": sid, "draft_id": draft,
+                               "input_version": 1, "signed_at": now},
+                    "review": {"id": review}, "spec": content,
+                }
+                manifest["design_package_hash"] = content_hash(package)
+                context["design_package"] = {field: value for field, value in package.items() if field != "spec"}
+                manifest["engineering_context_hash"] = content_hash(context)
+                conn.execute("INSERT INTO project_design_packages VALUES (?,?,?,?)",
+                             (sid, draft, json.dumps(package), manifest["design_package_hash"]))
+            bundle = export_handoff_bundle(source, manifest=manifest, engineering_context=context)
             conn.execute("INSERT INTO engineering_handoff_bundles VALUES (?,?,?)", (sid, draft, bundle))
             receipt = {"status": "SUCCEEDED", "project_id": pid, "spec_revision_id": spec["id"], "spec_revision": 1,
                        "spec_hash": digest, "bundle_id": bundle_id, "submission_id": submission_id, "planning": {}}

@@ -166,7 +166,21 @@ def test_stage_retry_keeps_validated_modules_and_resolves_exact_artifacts(app_in
         assert done["stage_progress"]["accounted_tokens"] >= 5 * 600
         frozen = client.post(base + f"/planning-runs/{done['id']}/apply", json={"expected_revision": 0})
         assert frozen.status_code == 200, frozen.text
-        assert frozen.json()["staged_plan"] == result["staged_plan"]
+        plan = frozen.json()
+        assert plan["staged_plan"] == result["staged_plan"]
+        response = client.post(base + "/workflow-drafts/from-plan", json={"plan_revision_id": plan["id"]})
+        assert response.status_code == 200, response.text
+        workflow = response.json()
+        definition = workflow["definition"]
+        assert [item["name"] for item in definition["modules"]] == ["Core", "Audit", "Delivery"]
+        policy = definition["execution_policy"]
+        assert policy["module_edges"] == "overview_only"
+        assert [(edge["source_task_id"], edge["target_task_id"]) for edge in policy["boundary_edges"]] == [
+            (task["task_id"], tasks[-1]["task_id"]) for task in tasks[:2]
+        ]
+        persisted = client.post(base + f"/workflow-drafts/{workflow['id']}/versions",
+                                json={"expected_revision": workflow["revision"]})
+        assert persisted.status_code == 200, persisted.text
         events = client.get(base + "/events?limit=100").json()["items"]
         stages = [event["payload"] for event in events if event["event_type"] == "planning.stage"]
         assert any(row["phase"] == "reconciliation" and row["state"] == "validating" for row in stages)

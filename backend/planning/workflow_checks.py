@@ -8,10 +8,13 @@
 结构有效。本模块据此给出三态，`execution_ready` 在 P5 之前恒为 False。
 """
 
-from .se_contracts.generated import NODE_SPECS, NodeType, WorkflowDefinition, WorkflowReadiness
-from .workflow_compiler import PROJECTION_VERSION
+from urllib.parse import urlsplit
 
-RULES_VERSION = "structure-2"
+from .se_contracts.generated import NODE_SPECS, NodeType, WorkflowDefinition, WorkflowReadiness, WorkflowType
+from .workflow_compiler import ENGINEERING_PROJECTIONS
+from .workflow_node_policy import WORKFLOW_NODES
+
+RULES_VERSION = "structure-3"
 
 
 def _issue(code, path, message):
@@ -144,6 +147,27 @@ def _projected_bindings(definition):
                     yield _issue("BINDING_OUTPUT", f"{path}/source", "找不到生产任务或该任务的交付物")
 
 
+def _node_types(definition):
+    allowed = WORKFLOW_NODES[definition.workflow_type]
+    for scope, nodes, _ in _scopes(definition):
+        prefix = "/nodes" if scope == "main" else f"/modules/{scope}/nodes"
+        for index, node in enumerate(nodes):
+            path = f"{prefix}/{index}"
+            if node.type not in allowed:
+                yield _issue("NODE_WORKFLOW_TYPE", f"{path}/type", "此节点类型不适用于当前工作流")
+            if definition.workflow_type == WorkflowType.APPLICATION_RUNTIME and node.task_refs:
+                yield _issue("RUNTIME_TASK_REFERENCE", f"{path}/task_refs", "运行期节点应引用设计步骤或需求")
+            if node.type == NodeType.HTTP:
+                sensitive = {"authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "x-auth-token"}
+                try:
+                    address = urlsplit(node.config.url)
+                    unsafe = address.username is not None or address.password is not None
+                except ValueError:
+                    unsafe = True
+                if unsafe or any(header.lower().strip() in sensitive for header in node.config.headers):
+                    yield _issue("HTTP_AUTH_MATERIAL", f"{path}/config", "HTTP 节点配置应通过运行器绑定鉴权")
+
+
 def inspect(definition: WorkflowDefinition) -> dict:
     """结构错误与就绪状态；`valid` 只表示没有硬错误。"""
 
@@ -152,7 +176,8 @@ def inspect(definition: WorkflowDefinition) -> dict:
         scope_errors, scope_warnings = _scope_report(scope, nodes, edges)
         errors.extend(scope_errors)
         warnings.extend(scope_warnings)
-    if definition.execution_policy.get("plan_projection") == PROJECTION_VERSION:
+    errors.extend(_node_types(definition))
+    if definition.execution_policy.get("plan_projection") in ENGINEERING_PROJECTIONS:
         errors.extend(_projected_bindings(definition))
 
     referenced = {node.config.module_id for node in definition.nodes if node.type is NodeType.SUBFLOW}

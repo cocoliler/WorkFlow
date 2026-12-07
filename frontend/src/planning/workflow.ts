@@ -1,5 +1,14 @@
 export type Point = { x: number; y: number };
 export type Port = { port: string; fields?: string[] };
+export type WorkflowKind = 'software_development' | 'application_runtime';
+export type RuntimeFlow = { id: string; name: string; step_count: number; configured: boolean };
+
+type BoundaryEdge = {
+  source_module_id: string;
+  source_task_id: string;
+  target_module_id: string;
+  target_task_id: string;
+};
 
 export type WorkflowNode = {
   node_id: string;
@@ -35,6 +44,15 @@ export type Definition = {
   nodes: WorkflowNode[];
   edges: ControlEdge[];
   modules: WorkflowModule[];
+  execution_policy?: {
+    module_edges?: 'overview_only';
+    boundary_edges?: BoundaryEdge[];
+    blueprint?: { integration_strategy: string; delivery_strategy: string };
+    runtime_design?: {
+      flow_id: string;
+      step_sources: Record<string, { id: string; module_id: string; outcome: string }>;
+    };
+  };
 };
 
 export type Issue = { code: string; path: string; message: string };
@@ -92,6 +110,8 @@ export type NodeSpec = {
   input_ports: string[];
   output_ports: string[];
   execution_support: string;
+  workflow_types?: WorkflowKind[];
+  config_schema?: { required?: string[] };
 };
 
 export const MAIN = 'main';

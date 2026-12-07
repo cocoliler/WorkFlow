@@ -70,7 +70,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         spec_handoff, settings.models, planning_provider_factory,
     )
     review = PlanningReview(planning)
-    workflows = WorkflowService(WorkflowRepository(store, services.projects))
+    workflows = WorkflowService(WorkflowRepository(store, services.projects), spec_handoff)
     observation = ObservationService(store, services.projects, services.execution)
     owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
 

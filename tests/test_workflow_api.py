@@ -104,6 +104,13 @@ class WorkflowApiTest(unittest.TestCase):
         first = self.create().json()
         runtime = self.create(workflow_type="application_runtime").json()
         assert runtime["id"] != first["id"]
+        assert not runtime["validation"]["valid"]
+        assert {"NODE_WORKFLOW_TYPE", "RUNTIME_TASK_REFERENCE"} <= {
+            item["code"] for item in runtime["validation"]["errors"]
+        }
+        rejected = self.client.post(self.base + f"/workflow-drafts/{runtime['id']}/versions",
+                                    json={"expected_revision": runtime["revision"]})
+        assert rejected.status_code == 409
 
     def test_unknown_plan_revision_is_rejected(self):
         response = self.create(plan_revision_id=str(uuid4()))
@@ -221,10 +228,13 @@ def plan_task(task_id, *, stage="build", dependencies=()):
     }
 
 
-def seed_plan(app, project_id, tasks, *, revision=1, spec_id=None, mode="TEST"):
+def seed_plan(app, project_id, tasks, *, revision=1, spec_id=None, mode="TEST", staged_plan=None):
     """使用冻结计划的摘要格式创建隔离的接口测试数据。"""
     plan_id, run_id, now = str(uuid4()), str(uuid4()), timestamp()
-    content = {"requirements": [{"id": "R-01"}, {"id": "R-02"}]}
+    example = Path(__file__).resolve().parents[1] / "spec_handoff/samples/campus-meeting.spec.json"
+    content = json.loads(example.read_text(encoding="utf-8"))
+    content["requirements"] = [{**item, "id": f"R-0{index}"}
+                               for index, item in enumerate(content["requirements"][:2], start=1)]
     spec_hash = content_hash(content)
     with app.state.planning.repo.store._write() as conn:
         if spec_id is None:
@@ -238,6 +248,8 @@ def seed_plan(app, project_id, tasks, *, revision=1, spec_id=None, mode="TEST"):
                 "spec_revision_id": spec_id, "spec_hash": spec_hash, "confirmed_assumption_ids": [],
                 "derivation": {"validation_report": {"valid": True}},
                 "proposal": {"schema_version": "1.0", "tasks": tasks, "blocking_questions": []}}
+        if staged_plan is not None:
+            plan["staged_plan"] = staged_plan
         plan["plan_hash"] = plan_content_hash(plan)
         conn.execute("INSERT INTO plan_revision_refs(id,project_id,spec_revision_id,plan_hash) VALUES (?,?,?,?)",
                      (plan_id, project_id, spec_id, plan["plan_hash"]))
@@ -306,12 +318,34 @@ class FromPlanTest(unittest.TestCase):
         assert any(node["type"] == "subflow" for node in draft["definition"]["nodes"])
         assert draft["validation"]["valid"] is True
 
-    def test_runtime_type_is_a_separate_draft(self):
+    def test_work_package_overview_preserves_partial_cross_package_edges(self):
+        tasks = [plan_task("A1"), plan_task("A2"), plan_task("B1", dependencies=("A1",)),
+                 plan_task("B2", dependencies=("B1",))]
+        staged = {"task_packages": {"A1": "A", "A2": "A", "B1": "B", "B2": "B"}, "blueprint": {
+            "packages": [{"id": "A", "name": "索引服务", "objective": "建立查询接口"},
+                         {"id": "B", "name": "查询应用", "objective": "提供查询与验收"}],
+            "integration_strategy": "首个接口完成后接入查询", "delivery_strategy": "提交验收记录",
+        }}
+        pid = seed_plan(self.app, self.pid, tasks, staged_plan=staged)
+        response = self.from_plan(pid)
+        assert response.status_code == 200, response.text
+        draft = response.json()
+        definition = draft["definition"]
+        assert [item["name"] for item in definition["modules"]] == ["索引服务", "查询应用"]
+        assert definition["execution_policy"]["boundary_edges"] == [{
+            "source_module_id": "package-A", "source_task_id": "A1",
+            "target_module_id": "package-B", "target_task_id": "B1",
+        }]
+        module = definition["modules"][1]
+        assert any(edge["source_node_id"] == "B1" and edge["target_node_id"] == "B2" for edge in module["edges"])
+        assert self.freeze(draft).status_code == 200
+
+    def test_plan_without_design_handoff_cannot_be_relabelled_as_runtime(self):
         plan_id = seed_plan(self.app, self.pid, [plan_task("T1")])
         build_time = self.from_plan(plan_id).json()
-        runtime = self.from_plan(plan_id, workflow_type="application_runtime").json()
-        assert runtime["id"] != build_time["id"]
-        assert runtime["workflow_type"] == "application_runtime"
+        runtime = self.from_plan(plan_id, workflow_type="application_runtime")
+        assert runtime.status_code == 409, runtime.text
+        assert [draft["id"] for draft in self.client.get(self.base + "/workflow-drafts").json()] == [build_time["id"]]
 
     def test_module_cycle_is_split_without_changing_task_edges(self):
         tasks = [
@@ -427,3 +461,7 @@ class NodeSpecCatalogTest(unittest.TestCase):
         assert task_spec["input_ports"] == ["in"]
         assert task_spec["output_ports"] == ["result"]
         assert task_spec["execution_support"] == "declared"
+        assert task_spec["workflow_types"] == ["software_development"]
+        llm_spec = next(item for item in payload["items"] if item["type"] == "llm")
+        assert llm_spec["workflow_types"] == ["application_runtime"]
+        assert llm_spec["config_schema"]["required"] == ["model_ref", "prompt_template"]
