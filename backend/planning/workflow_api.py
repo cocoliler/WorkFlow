@@ -70,9 +70,10 @@ def create_router(workflows):
 
     @router.get("/workflow-drafts")
     def list_drafts(project_id: UUID, request: Request, workflow_type: WorkflowType | None = None,
-                    limit: int = Query(default=30, ge=1, le=50)):
+                    limit: int = Query(default=30, ge=1, le=50), plan_revision_id: UUID | None = None):
         return workflows.list(scope(request, project_id),
-                              str(workflow_type) if workflow_type else None, limit)
+                              str(workflow_type) if workflow_type else None, limit,
+                              str(plan_revision_id) if plan_revision_id else None)
 
     @router.post("/workflow-drafts")
     def create(project_id: UUID, body: WorkflowCreate, request: Request):

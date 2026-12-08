@@ -1,8 +1,9 @@
 import { api } from '../apiClient';
 import type { Draft, NodeSpec, RuntimeFlow, Version, WorkflowLayout } from './workflow';
 
-export function listDrafts(root: string, signal?: AbortSignal): Promise<Draft[]> {
-  return api<Draft[]>(root + '/workflow-drafts?limit=50', undefined, undefined, signal);
+export function listDrafts(root: string, planId: string, signal?: AbortSignal): Promise<Draft[]> {
+  return api<Draft[]>(root + '/workflow-drafts?limit=50&plan_revision_id=' + encodeURIComponent(planId),
+    undefined, undefined, signal);
 }
 
 export function listSpecs(signal?: AbortSignal): Promise<NodeSpec[]> {

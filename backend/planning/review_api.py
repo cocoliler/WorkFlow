@@ -6,7 +6,9 @@ from pydantic import Field, FiniteFloat, model_validator
 
 from backend.platform.contracts import Contract
 from .api import ApplyRequest
+from .changes import ChangeRequest, PlanningChanges
 from .se_contracts import TaskProposal
+from .se_contracts.base import Identifier
 
 
 class DraftSource(Contract):
@@ -23,10 +25,15 @@ class DraftSource(Contract):
 class DraftUpdate(Contract):
     expected_revision: int = Field(ge=1)
     proposal: TaskProposal
+    package_id: Identifier | None = None
 
 
 class FreezeRequest(ApplyRequest):
     expected_draft_revision: int = Field(ge=1)
+
+
+class ConfirmChange(Contract):
+    expected_revision: int = Field(ge=1, strict=True)
 
 
 class Point(Contract):
@@ -53,6 +60,7 @@ class LayoutRequest(Contract):
 
 def create_router(review):
     router = APIRouter(prefix="/api/v1/projects/{project_id}", tags=["planning-review"])
+    changes = PlanningChanges(review)
 
     def scope(request, project_id):
         request.state.project_id = str(project_id)
@@ -74,7 +82,20 @@ def create_router(review):
     @router.post("/planning-drafts/{draft_id}/tasks")
     def save(project_id: UUID, draft_id: UUID, body: DraftUpdate, request: Request):
         return review.save(scope(request, project_id), str(draft_id), body.expected_revision,
-                           body.proposal, request.state.request_id)
+                           body.proposal, request.state.request_id, package_id=body.package_id)
+
+    @router.get("/planning-drafts/{draft_id}/workflow-preview")
+    def workflow_preview(project_id: UUID, draft_id: UUID, request: Request):
+        return review.workflow_preview(scope(request, project_id), str(draft_id))
+
+    @router.post("/planning-drafts/{draft_id}/change-previews")
+    async def preview_change(project_id: UUID, draft_id: UUID, body: ChangeRequest, request: Request):
+        return await changes.preview(scope(request, project_id), str(draft_id), body, request.state.request_id)
+
+    @router.post("/planning-drafts/{draft_id}/change-previews/{change_id}/apply")
+    def apply_change(project_id: UUID, draft_id: UUID, change_id: UUID, body: ConfirmChange, request: Request):
+        return changes.apply(scope(request, project_id), str(draft_id), str(change_id), body.expected_revision,
+                             request.state.request_id)
 
     @router.post("/planning-drafts/{draft_id}/freeze")
     def freeze(project_id: UUID, draft_id: UUID, body: FreezeRequest, request: Request):

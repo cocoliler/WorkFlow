@@ -19,15 +19,19 @@ export function Lines({ label, value, onChange, disabled, error }: {
     onBlur={() => { if (value.some((line) => !line.trim())) onChange(value.filter((line) => line.trim())); }} /></Field>;
 }
 
-export function Issues({ issues, focus, warning = false }: { issues: Issue[]; focus?(index: number): void; warning?: boolean }) {
+export function Issues({ issues, focus, warning = false }: {
+  issues: Issue[]; focus?(index: number, taskId?: string): void; warning?: boolean;
+}) {
   if (!issues.length) return null;
   const label = warning ? '校验警告' : '校验问题';
   return <section className={warning ? 'issues warnings' : 'issues'} aria-label={label}>
     <h3>{issues.length} 项{label}</h3>
-    <ul>{issues.map(({ path, message }, index) => {
+    <ul>{issues.map(({ path, message, task_ids }, index) => {
       const task = /^\/tasks\/(\d+)(?:\/|$)/.exec(path);
       return <li key={index}>
-        {task && focus ? <button className="link" onClick={() => focus(Number(task[1]))}>{path}</button> : <code>{path}</code>}
+        {(task || task_ids?.length) && focus
+          ? <button className="link" onClick={() => focus(task ? Number(task[1]) : -1, task_ids?.[0])}>定位</button>
+          : <code>{path}</code>}
         <span>{message}</span>
       </li>;
     })}</ul>
@@ -42,8 +46,15 @@ const optionalLists = [
 ] as const;
 type SpecList = typeof overviewLists[number] | typeof acceptanceLists[number] | typeof optionalLists[number];
 
-export function SpecEditor({ spec, issues, setSpec }: { spec: Spec; issues: Issue[]; setSpec(spec: Spec): void }) {
+export function SpecEditor({ spec, issues, setSpec, focusRequirementId }: {
+  spec: Spec; issues: Issue[]; setSpec(spec: Spec): void; focusRequirementId?: string;
+}) {
   const [showMissing, setShowMissing] = useState(false);
+  const focusedRequirement = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    focusedRequirement.current?.focus({ preventScroll: true });
+    focusedRequirement.current?.scrollIntoView({ block: 'nearest' });
+  }, [spec, focusRequirementId]);
   const showAll = showMissing || issues.length <= 2;
   function error(path: string, label: string) {
     const problem = issues.find((issue) => issue.path === path || issue.path.startsWith(path + '/'));
@@ -102,7 +113,9 @@ export function SpecEditor({ spec, issues, setSpec }: { spec: Spec; issues: Issu
       {spec.requirements.length > 0 && requirementIssue && <p className="spec-error">{requirementIssue.message}</p>}
       {spec.requirements.map((requirement, index) => {
         const path = '/requirements/' + index;
-        return <div key={index} className="spec-requirement">
+        const focused = focusRequirementId === requirement.id;
+        return <div key={index} className="spec-requirement" ref={focused ? focusedRequirement : undefined}
+          tabIndex={focused ? -1 : undefined} role={focused ? 'group' : undefined} aria-label={focused ? requirement.id : undefined}>
           <div className="spec-grid spec-requirement-meta">
             <Field label="需求 ID" error={error(path + '/id', '需求 ID')}><input value={requirement.id}
               onChange={(event) => update(index, { id: event.target.value })} /></Field>

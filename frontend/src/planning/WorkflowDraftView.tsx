@@ -4,17 +4,16 @@ import { WorkflowFlow } from './workflow-canvas';
 import './workflow.css';
 import { createFromPlan, freezeDraft, listDrafts, listRuntimeFlows, listSpecs, readLayout, saveLayout } from './workflow-api';
 import {
-  MAIN, draftSummary, emptyLayout, layoutKey, nodeLabel, planLabel, readinessLabel,
+  MAIN, draftSummary, emptyLayout, layoutKey, nodeLabel, readinessLabel,
   resolvePositions, savedViewport, scopeGraph,
   type Draft, type NodeSpec, type Point, type RuntimeFlow, type WorkflowKind, type WorkflowLayout,
 } from './workflow';
 
 const text = (cause: unknown) => cause instanceof Error ? cause.message : '操作失败';
 
-export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDirty }: {
+export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty }: {
   root: string;
-  plans: { id: string; revision: number }[];
-  planId: string | null;
+  planId: string;
   onError(message: string): void;
   onNotice(message: string): void;
   onDirty(flag: boolean): void;
@@ -23,7 +22,6 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [specs, setSpecs] = useState<NodeSpec[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [sourcePlan, setSourcePlan] = useState(planId ?? '');
   const [kind, setKind] = useState<WorkflowKind>('software_development');
   const [runtimeChoices, setRuntimeChoices] = useState<{ planId: string; items: RuntimeFlow[] } | null>(null);
   const [flowId, setFlowId] = useState('');
@@ -34,19 +32,17 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => { if (planId) setSourcePlan(planId); }, [planId]);
   useEffect(() => { onDirty(layoutDirty); }, [layoutDirty, onDirty]);
   useEffect(() => () => onDirty(false), [onDirty]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
-    const [rows, catalog] = await Promise.all([listDrafts(root, signal), listSpecs(signal)]);
+    const [rows, catalog] = await Promise.all([listDrafts(root, planId, signal), listSpecs(signal)]);
     if (signal?.aborted) return;
     setDrafts(rows);
     setSpecs(catalog);
     const matching = rows.filter((row) => row.workflow_type === kind);
-    setSelectedId((id) => matching.some((row) => row.id === id) ? id
-      : matching.find((row) => row.plan_revision_id === sourcePlan)?.id ?? matching[0]?.id ?? null);
-  }, [root, sourcePlan, kind]);
+    setSelectedId((id) => matching.some((row) => row.id === id) ? id : matching[0]?.id ?? null);
+  }, [root, planId, kind]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -55,19 +51,19 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
   }, [load]);
 
   useEffect(() => {
-    if (kind !== 'application_runtime' || !sourcePlan) return;
+    if (kind !== 'application_runtime') return;
     const controller = new AbortController();
-    void listRuntimeFlows(root, sourcePlan, controller.signal).then((items) => {
+    void listRuntimeFlows(root, planId, controller.signal).then((items) => {
       if (controller.signal.aborted) return;
-      setRuntimeChoices({ planId: sourcePlan, items });
+      setRuntimeChoices({ planId, items });
       setFlowId(items.find((item) => item.configured)?.id ?? '');
     }).catch((cause) => { if (!controller.signal.aborted) onError(text(cause)); });
     return () => controller.abort();
-  }, [root, sourcePlan, kind]);
+  }, [root, planId, kind]);
 
-  const visibleDrafts = drafts.filter((row) => row.workflow_type === kind);
+  const visibleDrafts = drafts.filter((row) => row.workflow_type === kind && row.plan_revision_id === planId);
   const draft = visibleDrafts.find((row) => row.id === selectedId);
-  const choices = runtimeChoices?.planId === sourcePlan ? runtimeChoices.items : [];
+  const choices = runtimeChoices?.planId === planId ? runtimeChoices.items : [];
   const runtimeFlow = choices.find((item) => item.id === flowId && item.configured);
   const source = draft?.source_state;
   const sourceBlock = source?.stale ? '来源规格已过期'
@@ -114,9 +110,9 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
   }
 
   function generate() {
-    if (!sourcePlan || (kind === 'application_runtime' && !runtimeFlow)) return;
+    if (kind === 'application_runtime' && !runtimeFlow) return;
     void run(async () => {
-      const row = await createFromPlan(root, sourcePlan, kind === 'application_runtime' ? flowId : undefined);
+      const row = await createFromPlan(root, planId, kind === 'application_runtime' ? flowId : undefined);
       setDrafts((rows) => [row, ...rows.filter((item) => item.id !== row.id)]);
       setSelectedId(row.id);
       onNotice('已生成工作流草稿 r' + row.revision + '。');
@@ -155,10 +151,6 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
         <option value="software_development">工程工作流</option>
         <option value="application_runtime">运行期工作流</option>
       </select></label>
-      <label>来源计划<select value={sourcePlan} onChange={(event) => setSourcePlan(event.target.value)}>
-        <option value="">选择冻结计划</option>
-        {plans.map((plan) => <option key={plan.id} value={plan.id}>计划 v{plan.revision}</option>)}
-      </select></label>
       {kind === 'application_runtime' && <label>签收业务流程<select value={choices.length ? flowId : ''}
         onChange={(event) => setFlowId(event.target.value)}>
         <option value="">选择流程</option>
@@ -166,10 +158,9 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
           {item.name}{item.configured ? '' : ' · 缺少节点声明'}
         </option>)}
       </select></label>}
-      <button className="primary" disabled={!sourcePlan || busy || (kind === 'application_runtime' && !runtimeFlow)} onClick={generate}>
+      <button className="primary" disabled={busy || (kind === 'application_runtime' && !runtimeFlow)} onClick={generate}>
         {draft ? '从来源更新' : '生成工作流'}
       </button>
-      <span className="muted">{draft ? planLabel(plans, draft.plan_revision_id) : '尚未生成'}</span>
     </div>
     {!visibleDrafts.length && <section className="empty"><h2>还没有工作流</h2>
       <p>{kind === 'application_runtime' ? '选择带节点声明的签收业务流程以生成设计图。'
@@ -177,9 +168,9 @@ export function WorkflowDraftView({ root, plans, planId, onError, onNotice, onDi
     {draft && <>
       <div className="workflow-bar">
         <label>工作流草稿<select value={draft.id} onChange={(event) => setSelectedId(event.target.value)}>
-          {visibleDrafts.map((row) => <option key={row.id} value={row.id}>{planLabel(plans, row.plan_revision_id)}
-            {row.definition.execution_policy?.runtime_design && ' · ' + row.definition.execution_policy.runtime_design.flow_id}
-            {' · ' + draftSummary(row)}</option>)}
+          {visibleDrafts.map((row) => <option key={row.id} value={row.id}>
+            {row.definition.execution_policy?.runtime_design && row.definition.execution_policy.runtime_design.flow_id + ' · '}
+            {draftSummary(row)}</option>)}
         </select></label>
         <span className={'badge ' + (draft.validation.valid ? 'plan_valid' : 'plan_invalid')}>
           {readinessLabel(draft.validation)}

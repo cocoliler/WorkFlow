@@ -23,13 +23,15 @@ export type Plan = { schema_version: '1.0'; tasks: Task[]; blocking_questions: s
 export type Point = { x: number; y: number };
 export type Layout = { revision: number; positions: Record<string, Point>;
   notes: { id: string; text: string; position: Point }[]; viewport?: (Point & { zoom: number }) | null };
-export type Issue = { path: string; message: string };
+export type Issue = { path: string; message: string; code?: string; task_ids?: string[] };
 export type Derivation = { input_hash: string; parallel_batches: string[][]; edges: Orchestration['edges']; validation_report: {
   valid: boolean; errors: Issue[]; warnings: Issue[]; coverage: { covered_ids: string[]; uncovered_ids: string[] };
 } };
-export type Draft = { id: string; run_id: string; spec_revision_id: string; revision: number;
+export type WorkPackage = { id: string; name: string; objective: string; task_ids: string[] };
+export type Draft = { id: string; run_id: string; spec_revision_id: string; revision: number; work_packages?: WorkPackage[];
   proposal: Plan; derivation: Derivation; frozen_plan_id: string | null; mode: 'REAL' | 'TEST' };
 export type Frozen = { id: string; run_id: string; spec_revision_id: string; revision: number;
+  staged_plan?: { task_packages: Record<string, string>; blueprint: { packages: Omit<WorkPackage, 'task_ids'>[] } };
   proposal: Plan; derivation: Derivation; confirmed_assumption_ids: string[]; mode: 'REAL' | 'TEST' };
 export type Requirement = { id: string; text: string; kind: 'functional' | 'nonfunctional'; priority: 'must' | 'should' | 'could'; acceptance_criteria: string[] };
 export type SpecContent = {
@@ -41,6 +43,14 @@ export type Spec = { id: string; revision: number; session_id: string; draft_id:
 export type Orchestration = { batches: string[][]; edges: { source: string; target: string }[] };
 
 export const maxEdges = 1000;
+
+export function workPackages(draft?: Draft, frozen?: Frozen): WorkPackage[] {
+  if (draft) return draft.work_packages ?? [];
+  const staged = frozen?.staged_plan;
+  return staged?.blueprint.packages.map((item) => ({ ...item,
+    task_ids: frozen!.proposal.tasks.filter((task) => staged.task_packages[task.task_id] === item.id)
+      .map((task) => task.task_id) })) ?? [];
+}
 
 export function linkError(plan: Plan, source: string, target: string): string | undefined {
   const tasks = new Map(plan.tasks.map((task) => [task.task_id, task]));

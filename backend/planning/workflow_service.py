@@ -76,8 +76,8 @@ class WorkflowService:
                 for item in error.errors()
             ]) from None
 
-    def list(self, pid, workflow_type=None, limit=30):
-        return self.repo.list(pid, workflow_type, limit)
+    def list(self, pid, workflow_type=None, limit=30, plan_revision_id=None):
+        return self.repo.list(pid, workflow_type, limit, plan_revision_id)
 
     def get(self, pid, wid):
         return self.repo.get(pid, wid)

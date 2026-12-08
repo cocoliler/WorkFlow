@@ -10,7 +10,8 @@ from .se_contracts import sha256_hex
 ACTIVE = ("QUEUED", "RUNNING")
 QUEUE_CAPACITY = 10
 # 版本号必须递增且只追加：已发布的迁移文件不得修改
-MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"), (4, "schema_v4.sql"), (5, "schema_v5.sql"))
+MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"), (4, "schema_v4.sql"),
+              (5, "schema_v5.sql"), (6, "schema_v6.sql"))
 PLAN_CONTENT_FIELDS = ("spec_revision_id", "spec_hash", "proposal", "derivation",
                        "confirmed_assumption_ids", "mode")
 
@@ -89,6 +90,19 @@ class PlanningRepository:
             self.projects.require_in(conn, pid)
             return [self._view(row) for row in conn.execute(
                 "SELECT * FROM planning_jobs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT ?", (pid, limit))]
+
+    def activity(self, pid, rid, after, limit):
+        with self.store.connect() as conn:
+            self._row(conn, pid, rid)
+            rows = conn.execute("""SELECT seq,envelope_json FROM platform_events
+                WHERE project_id=? AND seq>? AND json_extract(envelope_json,'$.source')='planning'
+                    AND json_extract(envelope_json,'$.payload.run_id')=?
+                    AND json_extract(envelope_json,'$.event_type') IN
+                        ('planning.queued','planning.started','planning.stage','planning.finished')
+                ORDER BY seq LIMIT ?""", (pid, after, rid, limit + 1)).fetchall()
+        page = rows[:limit]
+        return {"items": [json.loads(row["envelope_json"]) for row in page],
+                "next_cursor": page[-1]["seq"] if page else after, "has_more": len(rows) > limit}
 
     def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, *, context=None,
                 retry_of=None, strategy="DIRECT", requested_strategy="auto"):

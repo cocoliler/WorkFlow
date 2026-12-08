@@ -63,6 +63,12 @@ def create_router(planning):
         request.state.project_id = str(project_id)
         return planning.get(str(project_id), str(run_id))
 
+    @router.get("/planning-runs/{run_id}/activity")
+    def activity(project_id: UUID, run_id: UUID, request: Request, after: int = Query(default=0, ge=0),
+                 limit: int = Query(default=50, ge=1, le=100)):
+        request.state.project_id = str(project_id)
+        return planning.repo.activity(str(project_id), str(run_id), after, limit)
+
     @router.post("/planning-runs/{run_id}/cancel")
     def cancel(project_id: UUID, run_id: UUID, request: Request):
         request.state.project_id = str(project_id)

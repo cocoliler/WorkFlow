@@ -17,6 +17,7 @@ type Data = {
   hasOut: boolean;
   moduleId?: string;
   detail?: string;
+  connectable?: boolean;
 };
 
 type FlowNode = Node<Data, 'workflow'>;
@@ -26,7 +27,8 @@ const Drill = createContext<((moduleId: string) => void) | null>(null);
 function WorkflowCard({ data }: NodeProps<FlowNode>) {
   const drill = useContext(Drill);
   return <div className="workflow-node" data-kind={data.kind}>
-    {data.hasIn && <Handle type="target" position={Position.Left} style={{ opacity: 0 }} />}
+    {data.hasIn && <Handle type="target" position={Position.Left} isConnectable={data.connectable}
+      style={{ opacity: data.connectable ? 1 : 0 }} />}
     <div className="workflow-node-head">
       <span className="workflow-node-kind">{data.typeName}</span>
       {data.moduleId && <button type="button" className="nodrag nopan workflow-drill" title="下钻到模块"
@@ -34,7 +36,8 @@ function WorkflowCard({ data }: NodeProps<FlowNode>) {
     </div>
     <strong>{data.title || '未命名节点'}</strong>
     {data.detail && <span className="workflow-node-detail">{data.detail}</span>}
-    {data.hasOut && <Handle type="source" position={Position.Right} style={{ opacity: 0 }} />}
+    {data.hasOut && <Handle type="source" position={Position.Right} isConnectable={data.connectable}
+      style={{ opacity: data.connectable ? 1 : 0 }} />}
   </div>;
 }
 
@@ -53,9 +56,12 @@ type Props = {
   move(id: string, position: CanvasPoint): void;
   viewportChange(viewport: CanvasPoint & { zoom: number }): void;
   drill(moduleId: string): void;
+  canMove?(node: WorkflowNode): boolean;
+  connect?(source: string, target: string): void;
 };
 
-function Graph({ scope, nodes, edges, positions, viewport, selected, specs, theme, select, move, viewportChange, drill }: Props) {
+function Graph({ scope, nodes, edges, positions, viewport, selected, specs, theme, select, move, viewportChange,
+                 canMove, connect }: Props) {
   const [drag, setDrag] = useState<Map<string, CanvasPoint>>(() => new Map());
   // 视口只在挂载时取一次：之后用户平移/缩放会写回 props.viewport，但不应触发重新适配。
   const [initial] = useState(() => viewport ?? null);
@@ -63,17 +69,19 @@ function Graph({ scope, nodes, edges, positions, viewport, selected, specs, them
     const taskCount = Number(node.config?.task_count ?? 0);
     return {
       id: node.node_id, type: 'workflow', position: positions[node.node_id] ?? { x: 0, y: 0 },
+      draggable: canMove?.(node),
       data: {
         title: node.name, typeName: nodeLabel(specs, node.type), kind: nodeCategory(specs, node.type),
         hasIn: (node.inputs?.length ?? 0) > 0 || node.type !== 'start',
         hasOut: (node.outputs?.length ?? 0) > 0 || node.type !== 'end',
+        connectable: node.type === 'task' && Boolean(connect),
         moduleId: node.type === 'subflow' ? String(node.config?.module_id ?? '') || undefined : undefined,
         detail: node.type === 'subflow' ? taskCount + ' 个任务'
           : (node.task_refs?.length ?? 0) ? '任务 ' + node.task_refs?.join('、') : undefined,
       },
       selected: selected === node.node_id, ariaLabel: node.name,
     };
-  }), [nodes, positions, selected, specs]);
+  }), [nodes, positions, selected, specs, canMove, connect]);
 
   const rendered = useMemo(() => base.map((node) => {
     const moved = drag.get(node.id);
@@ -108,7 +116,8 @@ function Graph({ scope, nodes, edges, positions, viewport, selected, specs, them
   return <div className="workflow-flow">
     <ReactFlow<FlowNode, Edge> nodes={rendered} edges={flowEdges} nodeTypes={nodeTypes} colorMode={theme}
       defaultViewport={initial ?? undefined} fitView={!initial} fitViewOptions={{ padding: 0.25, maxZoom: 1 }}
-      minZoom={0.2} maxZoom={2} nodesConnectable={false} deleteKeyCode={null}
+      minZoom={0.2} maxZoom={2} nodesConnectable={Boolean(connect)} deleteKeyCode={null}
+      onConnect={({ source, target }) => { if (source && target) connect?.(source, target); }}
       panOnDrag={[1, 2]} selectionOnDrag={false} selectNodesOnDrag={false}
       onNodesChange={changed} onNodeClick={(_, node) => select(node.id)}
       onPaneClick={() => select(null)} onMoveEnd={(_: unknown, next: Viewport) => viewportChange(next)}>

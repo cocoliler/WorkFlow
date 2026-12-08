@@ -7,11 +7,13 @@ import { paneCss, usePaneSize } from '../PaneResize';
 import { useProject } from '../ProjectContext';
 import { useWorkspaceMemory, useWorkspaceState } from '../workspaceMemory';
 import { Issues, Lines, TaskEditor } from './forms';
-import { linkError, listSpecs, removeTask, type Draft, type Frozen, type Layout, type Plan, type Spec, type Task } from './plan';
+import { linkError, listSpecs, removeTask, workPackages, type Draft, type Frozen, type Layout, type Plan, type Spec, type Task } from './plan';
 import { BatchPanel, TaskNavigator } from './workspace-panels';
+import { ChangePanel } from './ChangePanel';
 
 const WorkflowCanvas = lazy(() => import('./canvas').then(module => ({ default: module.WorkflowCanvas })));
 const WorkflowDraftView = lazy(() => import('./WorkflowDraftView').then(module => ({ default: module.WorkflowDraftView })));
+const DraftNodeGraph = lazy(() => import('./DraftNodeGraph').then(module => ({ default: module.DraftNodeGraph })));
 
 export type Origin = { run_id: string } | { parent_plan_id: string };
 export type OpenSpec = (sessionId: string, draftId: string, requirementId?: string) => void;
@@ -35,8 +37,9 @@ function downloadPlan(plan: Plan) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActivity, versionSlot, canvas }: {
-  root: string; origin: Origin | null; openSpec: OpenSpec; openActivity: () => void; versionSlot: HTMLDivElement | null; canvas: boolean; onOpenOrigin: () => void;
+export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, openActivity, outlineSlot }: {
+  root: string; origin: Origin | null; traceRequirement(spec: Spec, requirementId: string): void; openActivity: () => void;
+  outlineSlot: HTMLDivElement | null; onOpenOrigin: () => void;
 }) {
   const { theme } = useTheme();
   const storageKey = 'workflow.review.' + root;
@@ -51,14 +54,14 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
     try { return sessionStorage.getItem(storageKey) ?? ''; } catch { return ''; }
   });
   const [selected, setSelected] = useWorkspaceState<string | null>('plan.selected', () => null);
+  const [scopePackage, setScopePackage] = useWorkspaceState<string | null>('plan.package', () => null);
   const [locate, setLocate] = useState<{ id: string } | null>(null);
   const [editing, setEditing] = useWorkspaceState<Task | null>('plan.editing', () => null);
   const [layout, setLayout] = useWorkspaceState<Layout>('plan.layout', () => emptyLayout);
   const [layoutDirty, setLayoutDirty] = useWorkspaceState('plan.layoutDirty', () => false);
   const [layoutReady, setLayoutReady] = useWorkspaceState('plan.layoutReady', () => false);
 
-  const [navigator, showNavigator] = useWorkspaceState('plan.navigator', () => true);
-  const [layer, setLayer] = useWorkspaceState<'tasks' | 'workflow'>('plan.layer', () => 'tasks');
+  const [view, setView] = useWorkspaceState<'canvas' | 'workflow' | 'table'>('plan.view', () => 'canvas');
   const [workflowDirty, setWorkflowDirty] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [assumptions, setAssumptions] = useWorkspaceState<string[]>('plan.assumptions', () => []);
@@ -73,6 +76,8 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
   const draft = drafts.find(row => row.id === current && !row.frozen_plan_id);
   const frozen = plans.find(row => row.id === current);
   const item = draft ?? frozen;
+  const packages = workPackages(draft, frozen);
+  const activePackage = packages.find(row => row.id === scopePackage);
   const spec = specs.find(row => row.id === item?.spec_revision_id);
   const latest = specs.at(-1);
   const task = editing ?? item?.proposal.tasks.find(row => row.task_id === selected);
@@ -80,7 +85,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
   const head = item ? plans.find(row => row.mode === item.mode)?.revision ?? 0 : 0;
   const low = new Map(item?.proposal.tasks.flatMap(row => row.assumptions.filter(a => a.impact === 'low').map(a => [a.id, a] as const)));
   const stale = Boolean(item && latest && item.spec_revision_id !== latest.id);
-  const dirty = Boolean(editing || layoutDirty || questions) || (canvas && layer === 'workflow' && workflowDirty);
+  const dirty = Boolean(editing || layoutDirty || questions || workflowDirty);
 
   useLayoutEffect(() => { memory.set(projectId + ':plan.dirty', dirty); }, [memory, projectId, dirty]);
 
@@ -125,7 +130,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
     observed.current = current;
     if (changed) {
       setImpact(null); setPrepared(null); setLayout(emptyLayout); setLayoutReady(false); setLayoutDirty(false);
-      setSelected(null); setEditing(null); setQuestions(null); setLocate(null); setAssumptions([]);
+      setSelected(null); setScopePackage(null); setEditing(null); setQuestions(null); setLocate(null); setAssumptions([]);
     }
     if (current && (changed || !layoutDirty)) {
       try { sessionStorage.setItem(storageKey, current); } catch { /* Selection stays in this tab. */ }
@@ -143,25 +148,60 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
     finally { setBusy(false); }
   }
 
-  function saveProposal(proposal: Plan, nextSelection = selected) {
+  function acceptDraft(updated: Draft, nextSelection = selected) {
+    setDrafts(rows => rows.map(row => row.id === updated.id ? updated : row));
+    const ids = new Set(updated.proposal.tasks.map(row => row.task_id));
+    setLayout(previous => ({ ...previous, positions: Object.fromEntries(
+      Object.entries(previous.positions).filter(([id]) => ids.has(id)),
+    ) }));
+    setEditing(null); setQuestions(null); setSelected(nextSelection && ids.has(nextSelection) ? nextSelection : null);
+    setAssumptions([]);
+  }
+
+  function saveProposal(proposal: Plan, nextSelection = selected, packageId?: string) {
     if (!draft) return;
     void perform(async () => {
-      const updated = await api<Draft>(root + '/planning-drafts/' + draft.id + '/tasks', { expected_revision: draft.revision, proposal });
-      setDrafts(rows => rows.map(row => row.id === updated.id ? updated : row));
-      setLayout(previous => ({ ...previous, positions: Object.fromEntries(Object.entries(previous.positions)
-        .filter(([id]) => updated.proposal.tasks.some(row => row.task_id === id))) }));
-      setEditing(null); setQuestions(null); setSelected(nextSelection); setAssumptions([]); setNotice('已重新编排。');
+      const updated = await api<Draft>(root + '/planning-drafts/' + draft.id + '/tasks',
+        { expected_revision: draft.revision, proposal, package_id: packageId });
+      acceptDraft(updated, nextSelection); setNotice('已更新任务与依赖。');
     });
   }
 
   function select(id: string | null) {
     if (editing && id !== editing.task_id && !window.confirm('放弃任务详情中的未保存修改？')) return false;
     if (editing && id !== editing.task_id) setEditing(null);
-    setSelected(id); if (id) setInspecting(true);
+    setSelected(id);
+    if (id) {
+      setScopePackage(packages.find(item => item.task_ids.includes(id))?.id ?? null);
+      setInspecting(true);
+    }
     return true;
   }
 
-  function locateTask(id: string) { if (select(id)) setLocate({ id }); }
+  function choosePackage(id: string | null) {
+    if (!select(null)) return;
+    setScopePackage(id); setLocate(null); setInspecting(Boolean(id));
+  }
+
+  function switchView(next: typeof view) {
+    if (view === 'workflow' && workflowDirty && !window.confirm('切换并放弃未保存的工作流布局？')) return;
+    setView(next);
+  }
+
+  function locateTask(id: string) {
+    if (!select(id)) return;
+    if (view === 'workflow' && (frozen || !report?.valid)) switchView('canvas');
+    setLocate({ id });
+  }
+
+  function connectTasks(source: string, target: string) {
+    if (!draft || busy) return;
+    const problem = linkError(draft.proposal, source, target);
+    if (problem) { setError(problem); return; }
+    if (editing && !window.confirm('保存连线并放弃任务详情中的未保存修改？')) return;
+    saveProposal({ ...draft.proposal, tasks: draft.proposal.tasks.map(row =>
+      row.task_id === target ? { ...row, dependencies: [...row.dependencies, source] } : row) });
+  }
   function saveLayout() {
     if (!layoutDirty || !layoutReady) return;
     void perform(async () => {
@@ -176,24 +216,34 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
   const taskPath = '/tasks/' + taskIndex;
   const taskIssues = report?.errors.filter(issue => issue.path === taskPath || issue.path.startsWith(taskPath + '/')) ?? [];
   const availableTasks = item?.proposal.tasks.filter(row =>
+    (!activePackage || activePackage.task_ids.includes(row.task_id)) &&
     [row.task_id, row.name, row.assigned_role].some(value => value.toLowerCase().includes(filter.trim().toLowerCase()))) ?? [];
-  return <section className={'workflow-review' + (expanded && layer === 'tasks' ? ' is-expanded' : '')} data-unsaved-plan={dirty}>
-    <header className="workspace-heading"><div><h1>{frozen ? '历史计划 v' + frozen.revision : canvas ? (layer === 'workflow' ? '节点工作流' : '任务画布') : '任务规划'}</h1>
+  const focusIssue = (index: number, taskId?: string) => {
+    const row = item?.proposal.tasks.find(task => task.task_id === taskId) ?? item?.proposal.tasks[index];
+    if (row) locateTask(row.task_id);
+  };
+  const canInspectPlan = Boolean(task || activePackage) && !(frozen && view === 'workflow');
+  const showInspector = inspecting && canInspectPlan;
+  const target = task && taskIndex >= 0 ? { kind: 'task' as const, id: task.task_id, label: task.name }
+    : !task && activePackage ? { kind: 'package' as const, id: activePackage.id, label: activePackage.name } : null;
+  return <section className={'workflow-review' + (expanded && view === 'canvas' ? ' is-expanded' : '')} data-unsaved-plan={dirty}>
+    <header className="workspace-heading"><div><h1>规划工作台</h1>
       {spec && <p className="muted">签收规格 v{spec.revision} · {spec.content.product_name}</p>}
       </div><div className="actions">
         <button disabled={!item} onClick={() => { if (item) downloadPlan(item.proposal); }}>导出任务 JSON</button>
         {draft && <button className="primary" disabled={busy || draft.proposal.tasks.length >= 100}
           onClick={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}>手动创建任务</button>}
       </div></header>
-    {versionSlot && createPortal(<details className="panel backend-panel" open><summary>版本与布局</summary>
-      <div className="actions"><label>当前计划<select aria-label="选择规划版本" value={current} onChange={event => {
+    {outlineSlot && item && createPortal(<TaskNavigator tasks={item.proposal.tasks} packages={packages} selected={selected}
+      activePackage={scopePackage} locate={locateTask} selectPackage={choosePackage} />, outlineSlot)}
+    <div className="plan-bar plan-version-bar"><label>当前计划<select aria-label="选择规划版本" value={current} onChange={event => {
         if (!dirty || window.confirm('切换版本并放弃未保存的修改？')) setCurrent(event.target.value);
       }}>
         <option value="">选择计划</option>
         {drafts.filter(row => !row.frozen_plan_id).map(row => <option key={row.id} value={row.id}>审核草稿 r{row.revision} · {row.mode}</option>)}
         {plans.map(row => <option key={row.id} value={row.id}>冻结 v{row.revision} · {row.mode}</option>)}
       </select></label>
-      <button disabled={!layoutDirty || busy || !layoutReady} onClick={saveLayout}>保存布局</button>
+      {(!frozen || view !== 'workflow') && <button disabled={!layoutDirty || busy || !layoutReady} onClick={saveLayout}>保存布局</button>}
       {frozen && <button disabled={stale || busy} onClick={() => {
         if (dirty && !window.confirm('派生草稿并放弃未保存的布局？')) return;
         void perform(async () => {
@@ -201,7 +251,6 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
           await load(); setCurrent(row.frozen_plan_id ?? row.id);
         });
       }}>从此版本派生草稿</button>}</div>
-    </details>, versionSlot)}
     {error && <p role="alert" className="spec-error">{error} <button onClick={() => void perform(async () => {
       if (dirty && !window.confirm('重新读取并放弃未保存的修改？')) return;
       await load(); if (current) await readLayout(current);
@@ -221,50 +270,50 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
       {prepared && <p role="status">{prepared.status === 'AWAITING_EXECUTION_MODULE' ? '规划已冻结，等待执行模块接入。' : '执行准备仅供预览。'}
         {' '}<a href={'/api/v1' + root + '/planning-plans/' + current + '/execution-preparation'}>查看契约 JSON</a></p>}
       <div className="plan-bar">
-        {task && layer === 'tasks' && <button type="button" aria-expanded={inspecting} onClick={() => setInspecting(!inspecting)}>
+        {canInspectPlan && <button type="button" aria-expanded={inspecting} onClick={() => setInspecting(!inspecting)}>
           {inspecting ? '收起任务详情' : '展开任务详情'}
         </button>}
-        {canvas && <span className="layer-switch" role="group" aria-label="画布层次">
-          <button type="button" aria-pressed={layer === 'tasks'} onClick={() => setLayer('tasks')}>任务画布</button>
-          <button type="button" aria-pressed={layer === 'workflow'} onClick={() => {
-            if (layer === 'tasks' && editing && !window.confirm('切换到节点工作流并放弃任务详情中的未保存修改？')) return;
-            if (layer === 'tasks') setEditing(null);
-            setLayer('workflow');
-          }}>节点工作流</button>
-        </span>}
-        {canvas && layer === 'tasks' && <button className="navigator-toggle" aria-pressed={navigator} onClick={() => showNavigator(!navigator)}>任务索引</button>}
-        {canvas && layer === 'tasks' && <button aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '退出沉浸' : '沉浸画布'}</button>}
+        <span className="layer-switch" role="group" aria-label="规划视图">
+          {([['canvas', '任务画布'], ['workflow', '节点工作流'], ['table', '任务表']] as const).map(([id, label]) =>
+            <button key={id} type="button" aria-pressed={view === id} onClick={() => switchView(id)}>{label}</button>)}
+        </span>
+        {view === 'canvas' && <button aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '退出沉浸' : '沉浸画布'}</button>}
         <span className={'badge ' + (report.valid ? 'plan_valid' : 'plan_invalid')}>{report.valid ? '编排有效' : '计划有校验问题'}</span>
-        <span className="badge server">服务端编排</span>
-        <span className="muted">{item.proposal.tasks.length} 项任务 · 覆盖 {report.coverage.covered_ids.length}</span>
+        <span className="muted">{item.proposal.tasks.length} 项任务 · 覆盖 {report.coverage.covered_ids.length}/{spec?.content.requirements.length ?? report.coverage.covered_ids.length + report.coverage.uncovered_ids.length} 项需求</span>
         {draft && <button className="reorchestrate" disabled={busy} onClick={() => saveProposal(item.proposal)}>重新编排</button>}
       </div>
-      <Issues issues={report.errors} focus={index => { const row = item.proposal.tasks[index]; if (row) locateTask(row.task_id); }} />
-      <Issues issues={report.warnings} warning />
+      {!!(report.errors.length || report.warnings.length) && <details className="plan-diagnostics" open={!report.valid}>
+        <summary>校验诊断 · {report.errors.length + report.warnings.length} 项</summary>
+        <Issues issues={report.errors} focus={focusIssue} />
+        <Issues issues={report.warnings} focus={focusIssue} warning />
+      </details>}
       {!!draft?.proposal.blocking_questions.length && <section className="panel form-panel">
         <Lines label="待处理问题" value={questions ?? draft.proposal.blocking_questions} onChange={setQuestions} />
         <button disabled={!questions || busy} onClick={() => saveProposal({ ...draft.proposal,
           blocking_questions: questions?.map(text => text.trim()).filter(Boolean) ?? [] })}>保存问题处理结果</button>
       </section>}
-      <div className={'plan-grid' + (task && inspecting && (!canvas || layer === 'tasks') ? ' inspecting' : '') + (canvas && layer === 'tasks' && navigator ? ' with-navigator' : '')} style={paneCss('--task-inspector-px', inspectorSize.width)}>
-        {canvas && layer === 'tasks' && navigator && <TaskNavigator tasks={item.proposal.tasks} result={derivation} selected={selected} locate={locateTask} />}
-        {canvas ? (layer === 'workflow' ? <Suspense fallback={<p>正在加载工作流…</p>}>
-          <WorkflowDraftView root={root} plans={plans.map((plan) => ({ id: plan.id, revision: plan.revision }))}
-            planId={frozen?.id ?? null} onError={setError} onNotice={setNotice} onDirty={setWorkflowDirty} />
-        </Suspense> : <Suspense fallback={<p>正在加载画布…</p>}>
+      <div className={'plan-grid' + (showInspector ? ' inspecting' : '')} style={paneCss('--task-inspector-px', inspectorSize.width)}>
+        {view === 'workflow' ? <Suspense fallback={<p>正在加载工作流…</p>}>
+          {draft ? <DraftNodeGraph key={draft.id} root={root} draft={draft} layout={layout} selected={selected}
+            packageId={scopePackage} locate={locate} select={select} selectPackage={choosePackage}
+            move={(id, point) => { setLayout(value => ({ ...value, positions: { ...value.positions, [id]: point } })); setLayoutDirty(true); }}
+            resetPositions={ids => {
+              const reset = new Set(ids);
+              if (!ids.some(id => id in layout.positions)) return;
+              setLayout(value => ({ ...value, positions: Object.fromEntries(Object.entries(value.positions)
+                .filter(([id]) => !reset.has(id))) }));
+              setLayoutDirty(true);
+            }}
+            connect={!busy ? connectTasks : undefined} switchToTasks={() => switchView('canvas')} />
+            : frozen && <WorkflowDraftView key={frozen.id} root={root} planId={frozen.id}
+              onError={setError} onNotice={setNotice} onDirty={setWorkflowDirty} />}
+        </Suspense> : view === 'canvas' ? <Suspense fallback={<p>正在加载画布…</p>}>
           {layoutReady && <WorkflowCanvas key={current} plan={item.proposal} layout={layout} selected={selected}
             readonly={!draft || busy} theme={theme} batches={derivation?.batches} locateRequest={locate}
             select={select} setLayout={update => { setLayout(update); setLayoutDirty(true); }}
             addTask={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}
-            connect={(source, target) => {
-              if (!draft || busy) return;
-              const problem = linkError(draft.proposal, source, target);
-              if (problem) { setError(problem); return; }
-              if (editing && !window.confirm('保存连线并放弃任务详情中的未保存修改？')) return;
-              saveProposal({ ...draft.proposal, tasks: draft.proposal.tasks.map(row =>
-                row.task_id === target ? { ...row, dependencies: [...row.dependencies, source] } : row) });
-            }} notice={setNotice} />}
-        </Suspense>) : <section className="panel task-table" aria-label="任务列表">
+            connect={connectTasks} notice={setNotice} />}
+        </Suspense> : <section className="panel task-table" aria-label="任务列表">
           <label>筛选任务<input type="search" value={filter} onChange={event => setFilter(event.target.value)} /></label>
           <table><thead><tr><th>任务</th><th>阶段</th><th>建议角色</th><th>上游</th></tr></thead>
             <tbody>{availableTasks.map(row => <tr key={row.task_id} className={row.task_id === selected ? 'selected' : ''}>
@@ -272,8 +321,9 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
               <td>{row.stage}</td><td>{row.assigned_role}</td><td>{row.dependencies.length}</td>
             </tr>)}</tbody></table>
         </section>}
-        {task && inspecting && (!canvas || layer === 'tasks') && <InspectorRegion label="规划任务检查器"
+        {showInspector && <InspectorRegion label="规划检查器"
           resize={inspectorSize.handle('调整任务检查器宽度')}>
+          {task && <>
           <TaskEditor key={task.task_id} task={task} tasks={item.proposal.tasks} readonly={!draft || busy} issues={[]}
             patch={fields => setEditing({ ...task, ...fields })}
             connect={source => {
@@ -296,14 +346,28 @@ export function WorkflowReview({ root, origin, onOpenOrigin, openSpec, openActiv
               if (!draft) return;
               const rows = draft.proposal.tasks;
               saveProposal({ ...draft.proposal, tasks: taskIndex < 0 ? [...rows, task] :
-                rows.map(row => row.task_id === task.task_id ? task : row) }, task.task_id);
+                rows.map(row => row.task_id === task.task_id ? task : row) },
+                task.task_id, taskIndex < 0 ? activePackage?.id : undefined);
             }} />
           {!!taskIssues.length && <Issues issues={taskIssues} />}
-          {spec && <section className="panel form-panel"><h3>需求来源</h3>{task.source_requirement_ids.map(id =>
-            <button key={id} onClick={() => openSpec(spec.session_id, spec.draft_id, id)}>{id} · {spec.content.requirements.find(row => row.id === id)?.text ?? id}</button>)}</section>}
+          {spec && <section className="panel form-panel"><h3>需求来源</h3>{task.source_requirement_ids.map(id => {
+            const requirement = spec.content.requirements.find(row => row.id === id);
+            return requirement
+              ? <button key={id} onClick={() => traceRequirement(spec, id)}>{id} · {requirement.text}</button>
+              : <p key={id}>{id} · 签收规格中无此需求</p>;
+          })}</section>}
+          </>}
+          {!task && activePackage && <section className="panel form-panel">
+            <h3>{activePackage.name}</h3><p>{activePackage.objective}</p>
+            <ul>{activePackage.task_ids.map((id) => <li key={id}><button className="link" onClick={() => locateTask(id)}>
+              {item.proposal.tasks.find(row => row.task_id === id)?.name ?? id}</button></li>)}</ul>
+          </section>}
+          {draft && target && <ChangePanel key={draft.id + ':' + target.kind + ':' + target.id} root={root} draft={draft}
+            target={target} disabled={stale || Boolean(editing || questions || busy)}
+            onApplied={(updated) => { acceptDraft(updated); setNotice('已应用并校验局部变更。'); }} />}
         </InspectorRegion>}
       </div>
-      {derivation && (!canvas || layer === 'tasks') && <BatchPanel result={derivation} tasks={item.proposal.tasks} select={locateTask} />}
+      {derivation && <BatchPanel result={derivation} tasks={item.proposal.tasks} select={locateTask} />}
       {draft && <section className="panel form-panel" aria-label="冻结确认">
         {Array.from(low.values()).map(row => <label key={row.id}><input type="checkbox" checked={assumptions.includes(row.id)}
           onChange={event => setAssumptions(event.target.checked ? [...assumptions, row.id] : assumptions.filter(id => id !== row.id))} /> 确认假设 · {row.text}</label>)}

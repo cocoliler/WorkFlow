@@ -47,6 +47,7 @@ export type Definition = {
   execution_policy?: {
     module_edges?: 'overview_only';
     boundary_edges?: BoundaryEdge[];
+    work_packages?: Record<string, string>;
     blueprint?: { integration_strategy: string; delivery_strategy: string };
     runtime_design?: {
       flow_id: string;

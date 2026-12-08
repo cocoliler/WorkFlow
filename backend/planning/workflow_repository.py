@@ -129,15 +129,18 @@ class WorkflowRepository:
                 raise ApiError("NOT_FOUND", "找不到项目工作流草稿")
             return self._with_source(conn, pid, self._view(row))
 
-    def list(self, pid, workflow_type=None, limit=30):
+    def list(self, pid, workflow_type=None, limit=30, plan_revision_id=None):
         with self.store.connect() as conn:
             self.projects.require_in(conn, pid)
+            predicates, arguments = ["project_id=?"], [pid]
             if workflow_type:
-                rows = conn.execute("""SELECT * FROM workflow_drafts WHERE project_id=? AND workflow_type=?
-                                       ORDER BY updated_at DESC,id DESC LIMIT ?""", (pid, workflow_type, limit))
-            else:
-                rows = conn.execute("""SELECT * FROM workflow_drafts WHERE project_id=?
-                                       ORDER BY updated_at DESC,id DESC LIMIT ?""", (pid, limit))
+                predicates.append("workflow_type=?")
+                arguments.append(workflow_type)
+            if plan_revision_id:
+                predicates.append("plan_revision_id=?")
+                arguments.append(plan_revision_id)
+            rows = conn.execute("SELECT * FROM workflow_drafts WHERE " + " AND ".join(predicates)
+                                + " ORDER BY updated_at DESC,id DESC LIMIT ?", (*arguments, limit))
             return [self._with_source(conn, pid, self._view(row)) for row in rows]
 
     def require_refs(self, pid, plan_revision_id=None, spec_revision_id=None):

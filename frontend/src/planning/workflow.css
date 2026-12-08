@@ -13,7 +13,7 @@
     background: var(--surface); min-height: 460px;
   }
   .workflow-body.inspecting { grid-template-columns: minmax(0, 1fr) minmax(232px, 318px); }
-  .workflow-flow { position: relative; min-height: 460px; }
+  .workflow-flow { position: relative; height: 460px; }
   .workflow-flow .react-flow__node { font-size: 12px; }
 
   .workflow-node {
