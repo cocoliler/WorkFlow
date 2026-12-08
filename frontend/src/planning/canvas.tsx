@@ -9,7 +9,7 @@ import { linkError, type Plan } from './plan';
 import { CanvasMap, CanvasNavigation, useMiniMap } from './canvas-navigation';
 import { arrangeNodes, exportCanvas, noteSize, taskSize, type CanvasNode, type TaskNode, type NoteNode } from './canvas-tools';
 import type { RelationInspection } from './PlanningInspector';
-import type { Layout, Point } from './plan';
+import type { Issue, Layout, Point } from './plan';
 
 function TaskCard({ data }: NodeProps<TaskNode>) {
   return <div className="task-card" data-tone={data.batch === undefined ? undefined : data.batch % 4}>
@@ -54,12 +54,14 @@ type Props = {
   connect(source: string, target: string): void; notice(message: string): void;
   toolbarSlot: HTMLDivElement | null;
   startAnnotation: boolean;
+  changeKinds?: Record<string, 'added' | 'updated'>;
+  diagnostic?: Issue;
   inspectRelation(value: RelationInspection | null): boolean;
   consumeAnnotation(): void;
 };
 
 function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest, select, setLayout,
-                 addTask, connect, notice, toolbarSlot, startAnnotation, consumeAnnotation, inspectRelation }: Props) {
+                 addTask, connect, notice, toolbarSlot, startAnnotation, consumeAnnotation, inspectRelation, changeKinds, diagnostic }: Props) {
   const [hand, setHand] = useState(false);
   const minimap = useMiniMap();
   const [placing, setPlacing] = useState(startAnnotation);
@@ -86,11 +88,14 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
         priority: { high: '高', medium: '中', low: '低' }[task.priority], batch: batchByTask.get(task.task_id) },
       position: Object.hasOwn(layout.positions, task.task_id) ? layout.positions[task.task_id]
         : defaultPositions.get(task.task_id) ?? { x: (index % 3) * 320, y: Math.floor(index / 3) * 140 },
+      className: [changeKinds?.[task.task_id] && 'version-' + changeKinds[task.task_id],
+        diagnostic && (task.task_id === selected || diagnostic.task_ids?.includes(task.task_id) ||
+          diagnostic.edges?.some(edge => edge.source === task.task_id || edge.target === task.task_id)) && 'version-diagnostic'].filter(Boolean).join(' '),
       selected: selected === task.task_id, ariaLabel: task.name || '未命名任务',
     })),
     ...layout.notes.map((note): NoteNode => ({ id: note.id, type: 'note', position: note.position,
       ...noteSize, dragHandle: '.note-heading', data: { text: note.text }, selected: selected === note.id, ariaLabel: '注释' })),
-  ], [plan, layout.positions, layout.notes, selected, batchByTask, measurements, defaultPositions]);
+  ], [plan, layout.positions, layout.notes, selected, batchByTask, measurements, defaultPositions, changeKinds, diagnostic]);
   const nodes = useMemo(() => layoutNodes.map((node) => {
     const position = dragPositions.get(node.id);
     return position ? { ...node, position, dragging: true } : node;
@@ -99,8 +104,10 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
     .filter((source) => ids.has(source) && source !== task.task_id)
     .map((source) => ({
       id: JSON.stringify([source, task.task_id]), source, target: task.task_id,
+      className: diagnostic?.edges?.some(edge => edge.source === source && edge.target === task.task_id)
+        ? 'version-diagnostic-edge' : undefined,
       markerEnd: { type: MarkerType.ArrowClosed, color: '#64748b' }, style: { stroke: '#64748b', strokeWidth: 1.5 },
-    }))), [plan, ids]);
+    }))), [plan, ids, diagnostic]);
 
   useEffect(() => {
     if (!locateRequest) return;

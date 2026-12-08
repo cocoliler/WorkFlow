@@ -31,3 +31,15 @@ export function canApplyPreview(preview: { can_apply: boolean; base_revision: nu
                                 revision: number, kind: string, id: string) {
   return preview.can_apply && preview.base_revision === revision && preview.target_kind === kind && preview.target_id === id;
 }
+
+export function compareTasks(before: Task[], after: Task[]) {
+  const old = new Map(before.map(task => [task.task_id, task]));
+  const next = new Map(after.map(task => [task.task_id, task]));
+  return [...new Set([...old.keys(), ...next.keys()])].flatMap(id => {
+    const previous = old.get(id) ?? null;
+    const following = next.get(id) ?? null;
+    const fields = changedFields(previous, following);
+    return fields.length ? [{ task_id: id, kind: !previous ? 'added' as const : !following ? 'removed' as const : 'updated' as const,
+      before: previous, after: following, fields }] : [];
+  });
+}

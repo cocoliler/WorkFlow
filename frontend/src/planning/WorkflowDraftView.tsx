@@ -6,7 +6,7 @@ import { useTheme } from '../ThemeProvider';
 import { readCanvasViewport, writeCanvasViewport } from './canvas-navigation';
 import { WorkflowScopeDetails } from './WorkflowScopeDetails';
 import { findTask, issuesAt, scopedRelations } from './workflow-relations';
-import type { Spec, Task, WorkPackage } from './plan';
+import type { Issue, Spec, Task, WorkPackage } from './plan';
 import { WorkflowFlow } from './workflow-canvas';
 import './workflow.css';
 import { createFromPlan, freezeDraft, listDrafts, listRuntimeFlows, listSpecs, readLayout, saveLayout } from './workflow-api';
@@ -20,7 +20,7 @@ const text = (cause: unknown) => cause instanceof Error ? cause.message : 'Êìç‰Ω
 
 export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, locate, inspectorOpen,
                                     setInspectorOpen, inspectorWidth, inspectorResize, toolbarSlot,
-                                    packageId, setPackageId, selectTask, selectedTask, locateTask, markOverviewPackage, tasks, annotate, packages, spec, trace }: {
+                                    packageId, setPackageId, selectTask, selectedTask, locateTask, markOverviewPackage, tasks, annotate, packages, spec, trace, changeKinds, diagnostic }: {
   root: string;
   planId: string;
   onError(message: string): void;
@@ -38,6 +38,7 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
   selectedTask: string | null;
   locateTask(id: string): void;
   markOverviewPackage(id: string | null): void;
+  changeKinds?: Record<string, 'added' | 'updated'>; diagnostic?: Issue;
   tasks: Task[]; packages: WorkPackage[]; spec?: Spec; trace(id: string): void;
   annotate(): void;
 }) {
@@ -149,7 +150,8 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
   const currentPackage = kind === 'software_development' ? packages.find(pack => pack.id === (node?.type === 'subflow'
     ? packageOwners?.[String(node.config.module_id)] : packageId)) : undefined;
   const inspecting = inspectorOpen && Boolean(relation || node || currentPackage || inspectOverview);
-  const selectedIssues = node ? issuesAt(issues, (scope === MAIN ? '' : '/modules/' + scope) + '/nodes/' + graph.nodes.indexOf(node)) : [];
+  const selectedIssues: Issue[] = node ? issuesAt(issues, (scope === MAIN ? '' : '/modules/' + scope) + '/nodes/' + graph.nodes.indexOf(node)) : [];
+  if (diagnostic && currentTask) selectedIssues.push(diagnostic);
   function closeInspector() {
     if (relation) { setRelation(null); setRelationClosed(count => count + 1); }
     setInspectorOpen(false);
@@ -288,7 +290,8 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
       <div className={'workflow-body' + (inspecting ? ' inspecting' : '')}
         style={paneCss('--task-inspector-px', inspectorWidth)}>
         {layoutReady ? <WorkflowFlow key={draft.id} scope={scope} nodes={graph.nodes} relations={relations}
-          invalidNodes={invalidNodes} positions={positions} packages={packageOwners} tasks={kind === 'software_development' ? tasks : undefined} annotate={annotate}
+          invalidNodes={invalidNodes} positions={positions} changeKinds={kind === 'software_development' ? changeKinds : undefined}
+          diagnostic={kind === 'software_development' ? diagnostic : undefined} packages={packageOwners} tasks={kind === 'software_development' ? tasks : undefined} annotate={annotate}
           viewport={readCanvasViewport(viewportKey, scope) ?? (scope === MAIN ? savedViewport(layout.viewport) : null)}
           selected={selectedNode} focused={focused?.scope === scope ? focused : null} specs={specs} theme={theme}
           toolbarSlot={toolbarSlot} arrange={arrange} notice={onNotice}

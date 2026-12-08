@@ -1,11 +1,6 @@
-import { useEffect, useState } from 'react';
-import { api } from '../apiClient';
 import { TaskDiff } from './TaskDiff';
-import type { Impact, LayeredValidation, VersionDiff } from './plan';
+import type { Impact, Task, VersionDiff } from './plan';
 
-const layers = { structure: '结构', engineering_semantics: '工程语义',
-  engineering_contract: '工程契约', delivery: '交付就绪' };
-const states = { blocked: '阻断', pending: '待确认', warnings: '需复核', passed: '通过' };
 const unavailable: Record<string, string> = {
   LATEST_HANDOFF_PENDING: '最新签收规格需要完成工程交接。',
   TEST_BASE_REQUIRES_REAL_PLAN: '存在业务变化时，请使用真实规划版本作为增量基准。',
@@ -28,45 +23,22 @@ export function ImpactSummary({ impact }: { impact: Impact }) {
   </div>;
 }
 
-export function ReplanImpact({ impact, busy, start }: { impact: Impact; busy: boolean; start(): void }) {
+export function ReplanImpact({ impact, busy, start, tasks, locate }: {
+  impact: Impact; busy: boolean; start(): void; tasks: Task[]; locate(id: string): void;
+}) {
   return <section className="panel form-panel" aria-label="变更影响">
     <ImpactSummary impact={impact} />
+    {!!impact.affected_task_ids.length && <details><summary>定位受影响任务</summary><ul>{impact.affected_task_ids.map(id => {
+      const task = tasks.find(row => row.task_id === id);
+      return <li key={id}>{task ? <button className="inspection-link" onClick={() => locate(id)}>{task.name}</button> : <code>{id}</code>}
+        {' · '}{impact.direct_task_ids.includes(id) ? '直接影响' : '依赖传播'}</li>;
+    })}</ul></details>}
+    {!!impact.preserved_task_ids.length && <details><summary>查看保留任务</summary><ul>{impact.preserved_task_ids.map(id =>
+      <li key={id}>{tasks.find(row => row.task_id === id)?.name ?? id}</li>)}</ul></details>}
     {impact.replan_available && <button className="primary" disabled={busy} onClick={start}>发起增量规划</button>}
     {impact.replan_unavailable_reason && unavailable[impact.replan_unavailable_reason] &&
       <p role="status">{unavailable[impact.replan_unavailable_reason]}</p>}
   </section>;
-}
-
-export function LayeredChecks({ route, revision, focus }: {
-  route: string; revision: number; focus(index: number, taskId?: string): void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [report, setReport] = useState<LayeredValidation | null>(null);
-  const [error, setError] = useState('');
-  useEffect(() => {
-    if (!open) return;
-    const abort = new AbortController();
-    setReport(null); setError('');
-    void api<LayeredValidation>(route + '/validation', undefined, undefined, abort.signal)
-      .then(value => { if (!abort.signal.aborted) setReport(value); })
-      .catch(cause => { if (!abort.signal.aborted) setError(cause.message); });
-    return () => abort.abort();
-  }, [open, route, revision]);
-  return <details className="plan-diagnostics" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>四层校验</summary>
-    {open && (error ? <p role="alert">{error}</p> : report ? <ul className="plan-checks">
-      {report.layers.map(layer => <li key={layer.id}>
-        <strong>{layers[layer.id]} · {states[layer.status]}</strong>
-        {layer.issues.length > 0 && <ul>{layer.issues.map((issue, index) => {
-          const pathIndex = /^\/tasks\/(\d+)(?:\/|$)/.exec(issue.path);
-          return <li key={index}>{issue.message}
-            {(issue.task_ids?.length || pathIndex) && <button className="link"
-              onClick={() => focus(pathIndex ? Number(pathIndex[1]) : -1, issue.task_ids?.[0])}>定位</button>}
-          </li>;
-        })}</ul>}
-      </li>)}
-    </ul> : <p role="status">正在读取校验…</p>)}
-  </details>;
 }
 
 export function VersionChanges({ diff, acknowledged, confirm }: {

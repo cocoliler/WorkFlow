@@ -8,7 +8,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import { SidebarIcon } from '../SidebarIcon';
 import { CanvasMap, CanvasNavigation, useMiniMap } from './canvas-navigation';
-import type { Task } from './plan';
+import type { Issue, Task } from './plan';
 import type { RelationInspection } from './PlanningInspector';
 import { exportCanvas, type ExportNode } from './canvas-tools';
 import { nodeCategory, nodeLabel, workflowNodeSize, type BoundaryEdge, type Point, type WorkflowNode, type NodeSpec } from './workflow';
@@ -90,6 +90,8 @@ type Props = {
   nodes: WorkflowNode[];
   relations: Relation[];
   invalidNodes?: Set<string>;
+  changeKinds?: Record<string, 'added' | 'updated'>;
+  diagnostic?: Issue;
   positions: Record<string, Point>;
   viewport?: Viewport | null;
   selected: string | null;
@@ -115,7 +117,7 @@ type Props = {
   connect?(source: string, target: string): void;
 };
 
-function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, selected, focused, specs, theme, readonly = true,
+function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, selected, focused, specs, theme, readonly = true, changeKinds, diagnostic,
                  toolbarSlot, select, move, viewportChange, drill, arrange, notice, addTask, annotate, canMove, connect, boundary, tasks, packages, inspectRelation, relationClosed }: Props) {
   const [drag, setDrag] = useState<Map<string, Point>>(() => new Map());
   const [initial] = useState(() => viewport ?? null);
@@ -166,9 +168,14 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
   const decorated = useMemo(() => base.map(node => {
     const related = emphasized ? [emphasized.source, emphasized.target].includes(node.id) : focus?.nodes.has(node.id);
     const dim = Boolean(emphasized || focus) && !related;
+    const refs = node.data.node.task_refs ?? [];
+    const changed = refs.flatMap(id => changeKinds?.[id] ? [changeKinds[id]] : []);
+    const marked = diagnostic && (selected === node.id || refs.some(id => diagnostic.task_ids?.includes(id) ||
+      diagnostic.edges?.some(edge => edge.source === id || edge.target === id)));
     return { ...node, selected: selected === node.id, draggable: !hand && node.draggable,
-      className: dim ? 'is-dimmed' : related ? 'is-related' : '' };
-  }), [base, selected, emphasized, focus, hand]);
+      className: [dim ? 'is-dimmed' : related ? 'is-related' : '', changed.length && 'version-' + (changed.includes('updated') ? 'updated' : 'added'),
+        marked && 'version-diagnostic'].filter(Boolean).join(' ') };
+  }), [base, selected, emphasized, focus, hand, changeKinds, diagnostic]);
   const rendered = useMemo(() => decorated.map(node => {
     const position = drag.get(node.id);
     return position ? { ...node, position, dragging: true } : node;
@@ -177,7 +184,9 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
   const flowEdges = useMemo<FlowEdge[]>(() => relations.map(edge => {
     const related = emphasized ? emphasized.id === edge.id : focus?.edges.has(edge.id);
     const dim = Boolean(emphasized || focus) && !related;
-    const color = edge.issues.length ? 'var(--danger)' : related ? 'var(--accent)'
+    const marked = diagnostic?.edges?.some(link => byId.get(edge.source)?.task_refs?.includes(link.source) &&
+      byId.get(edge.target)?.task_refs?.includes(link.target));
+    const color = edge.issues.length || marked ? 'var(--danger)' : related ? 'var(--accent)'
       : edge.kind === 'data' ? 'var(--workflow-data)' : 'var(--workflow-wire)';
     return { id: edge.id, source: edge.source, target: edge.target, type: 'workflowRelation',
       sourceHandle: edge.kind === 'data' ? 'data-out' : undefined,
@@ -186,9 +195,9 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
       data: { relation: edge }, zIndex: related ? 1 : 0, selected: relation?.id === edge.id,
       markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16 },
       className: dim ? 'is-dimmed' : related ? 'is-related' : '',
-      style: { stroke: color, strokeWidth: related ? 2.5 : 1.6, strokeDasharray: edge.kind === 'data' ? '6 4'
-        : edge.kind === 'overview' ? '2 4' : undefined, opacity: dim ? .24 : 1 } };
-  }), [relations, byId, emphasized, focus, relation]);
+      style: { stroke: color, strokeWidth: related || marked ? 2.5 : 1.6, strokeDasharray: edge.kind === 'data' ? '6 4'
+        : edge.kind === 'overview' ? '2 4' : undefined, opacity: dim && !marked ? .24 : 1 } };
+  }), [relations, byId, emphasized, focus, relation, diagnostic]);
 
   useEffect(() => {
     if (!ready || !width || !focused || appliedLocation.current === focused) return;

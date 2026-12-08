@@ -8,20 +8,21 @@ import { WorkflowFlow } from './workflow-canvas';
 import { findTask, scopedRelations } from './workflow-relations';
 import { MAIN, layoutKey, resolvePositions, scopeGraph, type Definition, type NodeSpec, type WorkflowNode } from './workflow';
 import type { RelationInspection } from './PlanningInspector';
-import type { Draft, Layout, Point } from './plan';
+import type { Draft, Issue, Layout, Point } from './plan';
 import './workflow.css';
 
 const canMove = (node: WorkflowNode) => node.type === 'task';
 
 export function DraftNodeGraph({ root, draft, layout, selected, packageId, locate, select, selectPackage, move,
                                  resetPositions, restorePositions, connect, switchToTasks, toolbarSlot, locateTask, addTask, notice,
-                                 showPackage, annotate, inspectRelation, relationClosed }: {
+                                 showPackage, annotate, inspectRelation, relationClosed, changeKinds, diagnostic }: {
   root: string; draft: Draft; layout: Layout; selected: string | null; packageId: string | null;
   locate: { id: string } | null; select(id: string | null): boolean; selectPackage(id: string | null): void;
   move(id: string, point: Point): void; resetPositions(ids: string[]): void;
   restorePositions(positions: Record<string, Point>): void;
   connect?: (source: string, target: string) => void; switchToTasks(): void;
   toolbarSlot: HTMLDivElement | null; locateTask(id: string): void;
+  changeKinds?: Record<string, 'added' | 'updated'>; diagnostic?: Issue;
   inspectRelation(value: RelationInspection | null): boolean; relationClosed: number;
   addTask(): void; annotate(): void; notice(message: string): void; showPackage(id: string): boolean;
 }) {
@@ -95,7 +96,7 @@ export function DraftNodeGraph({ root, draft, layout, selected, packageId, locat
         setFit({ id: target });
       }} />
     </div>
-    <WorkflowFlow scope={scope} nodes={visible.nodes} relations={relations} positions={positions} invalidNodes={invalid}
+    <WorkflowFlow scope={scope} nodes={visible.nodes} relations={relations} positions={positions} invalidNodes={invalid} changeKinds={changeKinds} diagnostic={diagnostic}
       viewport={readCanvasViewport(path, scope)} focused={fit} selected={selected ?? card} specs={specs} theme={theme}
       readonly={!connect} toolbarSlot={toolbarSlot} notice={notice} tasks={draft.proposal.tasks} packages={owners} annotate={annotate}
       boundary={graph.execution_policy?.boundary_edges} inspectRelation={inspectRelation} relationClosed={relationClosed} addTask={connect && draft.proposal.tasks.length < 100 ? addTask : undefined}
