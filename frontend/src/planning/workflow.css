@@ -10,10 +10,10 @@
   .workflow-body {
     display: grid; grid-template-columns: minmax(0, 1fr);
     border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
-    background: var(--surface); min-height: 460px;
+    background: var(--surface); min-height: 0;
   }
   .workflow-body.inspecting { grid-template-columns: minmax(0, 1fr) minmax(232px, 318px); }
-  .workflow-flow { position: relative; height: 460px; }
+  .workflow-flow { position: relative; min-height: 0; min-width: 0; }
   .workflow-flow .react-flow__node { font-size: 12px; }
 
   .workflow-node {

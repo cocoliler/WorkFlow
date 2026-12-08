@@ -13,6 +13,7 @@ import { BatchPanel, TaskNavigator } from './workspace-panels';
 import { ChangePanel } from './ChangePanel';
 import { LayeredChecks, ReplanImpact, VersionChanges } from './PlanReviewTools';
 import { EngineeringPackagePanel } from './EngineeringPackagePanel';
+import { WorkspaceDialog } from './WorkspaceDialog';
 
 const WorkflowCanvas = lazy(() => import('./canvas').then(module => ({ default: module.WorkflowCanvas })));
 const WorkflowDraftView = lazy(() => import('./WorkflowDraftView').then(module => ({ default: module.WorkflowDraftView })));
@@ -38,9 +39,11 @@ function downloadPlan(plan: Plan) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, openActivity, outlineSlot, onReplanQueued }: {
+export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, openActivity, outlineSlot, onReplanQueued,
+                                  openLaunch, openHistory }: {
   root: string; origin: Origin | null; traceRequirement(spec: Spec, requirementId: string): void; openActivity: () => void;
   outlineSlot: HTMLDivElement | null; onOpenOrigin: () => void; onReplanQueued(id: string): void;
+  openLaunch(): void; openHistory(): void;
 }) {
   const { theme } = useTheme();
   const storageKey = 'workflow.review.' + root;
@@ -65,6 +68,9 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
   const [view, setView] = useWorkspaceState<'canvas' | 'workflow' | 'table'>('plan.view', () => 'canvas');
   const [workflowDirty, setWorkflowDirty] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [pendingVersion, setPendingVersion] = useState<string | null>(null);
+  const [canvasTools, setCanvasTools] = useState<HTMLDivElement | null>(null);
   const [assumptions, setAssumptions] = useWorkspaceState<string[]>('plan.assumptions', () => []);
   const [impact, setImpact] = useState<Impact | null>(null);
   const [diff, setDiff] = useState<{ route: string; revision: number; value: VersionDiff } | null>(null);
@@ -209,7 +215,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
 
   function locateTask(id: string) {
     if (!select(id)) return;
-    if (view === 'workflow' && (frozen || !report?.valid)) switchView('canvas');
+    if (view === 'workflow' && !report?.valid) switchView('canvas');
     setLocate({ id });
   }
 
@@ -239,7 +245,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
       const run = await api<{ id: string }>(reviewRoute + '/incremental-replans',
         { spec_revision_id: impact.current_spec_revision_id }, key);
       replanKeys.current.delete(intent);
-      onReplanQueued(run.id); setNotice('增量规划已排队，可在规划历史查看。');
+      setReviewOpen(false); onReplanQueued(run.id); setNotice('增量规划已排队');
     });
   }
 
@@ -252,82 +258,75 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     [row.task_id, row.name, row.assigned_role].some(value => value.toLowerCase().includes(filter.trim().toLowerCase()))) ?? [];
   const focusIssue = (index: number, taskId?: string) => {
     const row = item?.proposal.tasks.find(task => task.task_id === taskId) ?? item?.proposal.tasks[index];
-    if (row) locateTask(row.task_id);
+    if (row) { setReviewOpen(false); locateTask(row.task_id); }
   };
   const canInspectPlan = Boolean(task || activePackage) && !(frozen && view === 'workflow');
   const showInspector = inspecting && canInspectPlan;
   const target = task && taskIndex >= 0 ? { kind: 'task' as const, id: task.task_id, label: task.name }
     : !task && activePackage ? { kind: 'package' as const, id: activePackage.id, label: activePackage.name } : null;
-  return <section className={'workflow-review' + (expanded && view === 'canvas' ? ' is-expanded' : '')} data-unsaved-plan={dirty}>
-    <header className="workspace-heading"><div><h1>规划工作台</h1>
-      {spec && <p className="muted">签收规格 v{spec.revision} · {spec.content.product_name}</p>}
-      </div><div className="actions">
-        <button disabled={!item} onClick={() => { if (item) downloadPlan(item.proposal); }}>导出任务 JSON</button>
-        {draft && <button className="primary" disabled={busy || draft.proposal.tasks.length >= 100}
-          onClick={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}>手动创建任务</button>}
-      </div></header>
-    {outlineSlot && item && createPortal(<TaskNavigator tasks={item.proposal.tasks} packages={packages} selected={selected}
-      activePackage={scopePackage} locate={locateTask} selectPackage={choosePackage} />, outlineSlot)}
-    <div className="plan-bar plan-version-bar"><label>当前计划<select aria-label="选择规划版本" value={current} onChange={event => {
-        if (!dirty || window.confirm('切换版本并放弃未保存的修改？')) setCurrent(event.target.value);
+  return <section className={'workflow-review' + (expanded && view !== 'table' ? ' is-expanded' : '')} data-unsaved-plan={dirty}>
+    <header className="planning-command" aria-label="规划工作台">
+      <div className="planning-command-main">
+        <h1>规划工作台</h1>
+        <select aria-label="选择规划版本" value={current} onChange={event => {
+        if (dirty) setPendingVersion(event.target.value);
+        else setCurrent(event.target.value);
       }}>
         <option value="">选择计划</option>
         {drafts.filter(row => !row.frozen_plan_id).map(row => <option key={row.id} value={row.id}>{row.incremental ? '增量草稿' : '审核草稿'} r{row.revision} · {row.mode}</option>)}
         {plans.map(row => <option key={row.id} value={row.id}>冻结 v{row.revision} · {row.mode}</option>)}
-      </select></label>
-      {(!frozen || view !== 'workflow') && <button disabled={!layoutDirty || busy || !layoutReady} onClick={saveLayout}>保存布局</button>}
-      {frozen && <button disabled={stale || busy} onClick={() => {
+      </select>
+        {item && <div className="layer-switch" role="group" aria-label="规划视图">
+          {([['canvas', '任务画布'], ['workflow', '节点工作流'], ['table', '任务表']] as const).map(([id, label]) =>
+            <button key={id} type="button" aria-pressed={view === id} onClick={() => switchView(id)}>{label}</button>)}
+        </div>}
+      </div>
+      <div className="planning-command-actions">
+        <button type="button" className="planning-quiet" onClick={openHistory}>规划历史</button>
+        {item && <button type="button" className="planning-quiet" onClick={() => setReviewOpen(true)}>
+          {frozen ? '审核与交付' : '审核计划'}</button>}
+        <button type="button" className="primary" onClick={openLaunch}>发起规划</button>
+        {item && <details className="planning-more"><summary aria-label="更多操作" title="更多操作">···</summary>
+          <div onClick={event => {
+            if ((event.target as HTMLElement).closest('button')) event.currentTarget.parentElement?.removeAttribute('open');
+          }}>
+            <button onClick={() => downloadPlan(item.proposal)}>导出任务 JSON</button>
+            {frozen && <button disabled={stale || busy} onClick={() => {
         if (dirty && !window.confirm('派生草稿并放弃未保存的布局？')) return;
         void perform(async () => {
           const row = await api<Draft>(root + '/planning-drafts', { parent_plan_id: frozen.id });
           await load(); setCurrent(row.frozen_plan_id ?? row.id);
         });
-      }}>从此版本派生草稿</button>}</div>
+      }}>从此版本派生草稿</button>}
+            {draft && <button disabled={busy} onClick={() => saveProposal(item.proposal)}>重新编排</button>}
+            {draft && view !== 'canvas' && <button disabled={busy || draft.proposal.tasks.length >= 100}
+              onClick={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}>手动创建任务</button>}
+          </div>
+        </details>}
+      </div>
+    </header>
+    {outlineSlot && item && createPortal(<TaskNavigator tasks={item.proposal.tasks} packages={packages} selected={selected}
+      activePackage={scopePackage} locate={locateTask} selectPackage={choosePackage} />, outlineSlot)}
     {error && <p role="alert" className="spec-error">{error} <button onClick={() => void perform(async () => {
       if (dirty && !window.confirm('重新读取并放弃未保存的修改？')) return;
       await load(); if (current) await readLayout(current);
       setEditing(null); setQuestions(null);
     })}>重新读取</button></p>}
     {notice && <p role="status">{notice}</p>}
-    {!item && <section className="empty"><h2>暂无任务规划</h2><p>从左侧任务规划服务发起规划并打开候选。</p></section>}
+    {!item && <section className="planning-empty"><h2>暂无任务规划</h2><p>使用已签收规格发起规划，或从规划历史打开候选。</p></section>}
     {item && report && <>
-      {stale && <p role="status">输入规格已有新签收版本。<button onClick={openActivity}>重新规划</button></p>}
-      {frozen && head !== frozen.revision && <p>该版本已被 v{head} 替代。</p>}
-      {frozen && <><button onClick={() => void perform(async () =>
-        setImpact(await api<Impact>(root + '/planning-plans/' + current + '/impact')))}>查看变更影响</button>
-        <EngineeringPackagePanel key={frozen.id} route={reviewRoute} /></>}
-      {impact && <ReplanImpact impact={impact} busy={busy} start={queueReplan} />}
-      {incremental && (visibleDiff
-        ? <VersionChanges key={visibleDiff.diff_hash} diff={visibleDiff} acknowledged={reviewedDiff}
-          confirm={draft ? checked => setReviewedHash(checked ? visibleDiff.diff_hash : null) : undefined} />
-        : <p role={diffError ? 'alert' : 'status'}>{diffError || '正在读取增量差异…'}</p>)}
-      <div className="plan-bar">
+      <div className="planning-view-tools">
+        <div className="planning-canvas-tools" ref={setCanvasTools} />
+        {(!frozen || view !== 'workflow') && <button disabled={!layoutDirty || busy || !layoutReady} onClick={saveLayout}>保存布局</button>}
+        {view !== 'table' && <button type="button" aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? '退出沉浸' : '沉浸画布'}</button>}
         {canInspectPlan && <button type="button" aria-expanded={inspecting} onClick={() => setInspecting(!inspecting)}>
-          {inspecting ? '收起任务详情' : '展开任务详情'}
-        </button>}
-        <span className="layer-switch" role="group" aria-label="规划视图">
-          {([['canvas', '任务画布'], ['workflow', '节点工作流'], ['table', '任务表']] as const).map(([id, label]) =>
-            <button key={id} type="button" aria-pressed={view === id} onClick={() => switchView(id)}>{label}</button>)}
-        </span>
-        {view === 'canvas' && <button aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '退出沉浸' : '沉浸画布'}</button>}
-        <span className={'badge ' + (report.valid ? 'plan_valid' : 'plan_invalid')}>{report.valid ? '编排有效' : '计划有校验问题'}</span>
-        <span className="muted">{item.proposal.tasks.length} 项任务 · 覆盖 {report.coverage.covered_ids.length}/{spec?.content.requirements.length ?? report.coverage.covered_ids.length + report.coverage.uncovered_ids.length} 项需求</span>
-        {draft && <button className="reorchestrate" disabled={busy} onClick={() => saveProposal(item.proposal)}>重新编排</button>}
+          {inspecting ? '收起检查器' : '展开检查器'}</button>}
       </div>
-      <LayeredChecks key={reviewRoute} route={reviewRoute} revision={itemRevision} focus={focusIssue} />
-      {!!(report.errors.length || report.warnings.length) && <details className="plan-diagnostics" open={!report.valid}>
-        <summary>校验诊断 · {report.errors.length + report.warnings.length} 项</summary>
-        <Issues issues={report.errors} focus={focusIssue} />
-        <Issues issues={report.warnings} focus={focusIssue} warning />
-      </details>}
-      {!!draft?.proposal.blocking_questions.length && <section className="panel form-panel">
-        <Lines label="待处理问题" value={questions ?? draft.proposal.blocking_questions} onChange={setQuestions} />
-        <button disabled={!questions || busy} onClick={() => saveProposal({ ...draft.proposal,
-          blocking_questions: questions?.map(text => text.trim()).filter(Boolean) ?? [] })}>保存问题处理结果</button>
-      </section>}
       <div className={'plan-grid' + (showInspector ? ' inspecting' : '')} style={paneCss('--task-inspector-px', inspectorSize.width)}>
         {view === 'workflow' ? <Suspense fallback={<p>正在加载工作流…</p>}>
           {draft ? <DraftNodeGraph key={draft.id} root={root} draft={draft} layout={layout} selected={selected}
+            toolbarSlot={canvasTools}
             packageId={scopePackage} locate={locate} select={select} selectPackage={choosePackage}
             move={(id, point) => { setLayout(value => ({ ...value, positions: { ...value.positions, [id]: point } })); setLayoutDirty(true); }}
             resetPositions={ids => {
@@ -339,9 +338,14 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
             }}
             connect={!busy ? connectTasks : undefined} switchToTasks={() => switchView('canvas')} />
             : frozen && <WorkflowDraftView key={frozen.id} root={root} planId={frozen.id}
-              onError={setError} onNotice={setNotice} onDirty={setWorkflowDirty} />}
+              onError={setError} onNotice={setNotice} onDirty={setWorkflowDirty} locate={locate}
+              toolbarSlot={canvasTools}
+              packageId={scopePackage} setPackageId={setScopePackage} selectTask={select}
+              inspectorOpen={inspecting} setInspectorOpen={setInspecting} inspectorWidth={inspectorSize.width}
+              inspectorResize={inspectorSize.handle('调整节点检查器宽度')} />}
         </Suspense> : view === 'canvas' ? <Suspense fallback={<p>正在加载画布…</p>}>
           {layoutReady && <WorkflowCanvas key={current} plan={item.proposal} layout={layout} selected={selected}
+            toolbarSlot={canvasTools}
             readonly={!draft || busy} theme={theme} batches={derivation?.batches} locateRequest={locate}
             select={select} setLayout={update => { setLayout(update); setLayoutDirty(true); }}
             addTask={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}
@@ -400,7 +404,37 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
             onApplied={(updated) => { acceptDraft(updated); setNotice('已应用并校验局部变更。'); }} />}
         </InspectorRegion>}
       </div>
-      {derivation && <BatchPanel result={derivation} tasks={item.proposal.tasks} select={locateTask} />}
+      <footer className="planning-status">
+        <span className={report.valid ? 'status-ok' : 'status-error'}>{report.valid ? '编排有效' : '存在校验问题'}</span>
+        <span>{item.proposal.tasks.length} 项任务</span>
+        <span>需求覆盖 {report.coverage.covered_ids.length}/{spec?.content.requirements.length ?? report.coverage.covered_ids.length + report.coverage.uncovered_ids.length}</span>
+        {spec && <span>签收规格 v{spec.revision}</span>}
+        {stale && <span className="status-error">规格已更新</span>}
+        {dirty && <span className="status-error">有未保存修改</span>}
+      </footer>
+      <WorkspaceDialog title={frozen ? '审核与交付' : '审核计划'} open={reviewOpen} close={() => setReviewOpen(false)}>
+      {stale && <p role="status">输入规格已有新签收版本。<button onClick={() => { setReviewOpen(false); openActivity(); }}>重新规划</button></p>}
+      {frozen && head !== frozen.revision && <p>该版本已被 v{head} 替代。</p>}
+      {frozen && <><button onClick={() => void perform(async () =>
+        setImpact(await api<Impact>(root + '/planning-plans/' + current + '/impact')))}>查看变更影响</button>
+        <EngineeringPackagePanel key={frozen.id} route={reviewRoute} /></>}
+      {impact && <ReplanImpact impact={impact} busy={busy} start={queueReplan} />}
+      {incremental && (visibleDiff
+        ? <VersionChanges key={visibleDiff.diff_hash} diff={visibleDiff} acknowledged={reviewedDiff}
+          confirm={draft ? checked => setReviewedHash(checked ? visibleDiff.diff_hash : null) : undefined} />
+        : <p role={diffError ? 'alert' : 'status'}>{diffError || '正在读取增量差异…'}</p>)}
+      <LayeredChecks key={reviewRoute} route={reviewRoute} revision={itemRevision} focus={focusIssue} />
+      {!!(report.errors.length || report.warnings.length) && <details className="plan-diagnostics">
+        <summary>校验诊断 · {report.errors.length + report.warnings.length} 项</summary>
+        <Issues issues={report.errors} focus={focusIssue} />
+        <Issues issues={report.warnings} focus={focusIssue} warning />
+      </details>}
+      {!!draft?.proposal.blocking_questions.length && <section className="panel form-panel">
+        <Lines label="待处理问题" value={questions ?? draft.proposal.blocking_questions} onChange={setQuestions} />
+        <button disabled={!questions || busy} onClick={() => saveProposal({ ...draft.proposal,
+          blocking_questions: questions?.map(text => text.trim()).filter(Boolean) ?? [] })}>保存问题处理结果</button>
+      </section>}
+      {derivation && <BatchPanel result={derivation} tasks={item.proposal.tasks} select={id => { setReviewOpen(false); locateTask(id); }} />}
       {draft && <section className="panel form-panel" aria-label="冻结确认">
         {Array.from(low.values()).map(row => <label key={row.id}><input type="checkbox" checked={assumptions.includes(row.id)}
           onChange={event => setAssumptions(event.target.checked ? [...assumptions, row.id] : assumptions.filter(id => id !== row.id))} /> 确认假设 · {row.text}</label>)}
@@ -413,10 +447,20 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
                 expected_draft_revision: draft.revision, expected_revision: head, confirmed_assumption_ids: assumptions,
                 expected_diff_hash: draft.incremental ? visibleDiff?.diff_hash : undefined,
               });
-              await load(); setCurrent(saved.id); setNotice('已冻结计划 v' + saved.revision + '。');
+              await load(); setReviewOpen(false); setCurrent(saved.id); setNotice('已冻结计划 v' + saved.revision + '。');
             });
           } }}>确认冻结 v{head + 1}</button>
       </section>}
+      </WorkspaceDialog>
     </>}
+    <WorkspaceDialog title="切换规划版本" open={pendingVersion !== null} close={() => setPendingVersion(null)}>
+      <p>当前有未保存的修改。切换版本会放弃这些修改。</p>
+      <div className="actions"><button onClick={() => setPendingVersion(null)}>继续编辑</button>
+        <button className="primary" onClick={() => {
+          if (pendingVersion !== null) setCurrent(pendingVersion);
+          setPendingVersion(null);
+        }}>放弃修改并切换</button>
+      </div>
+    </WorkspaceDialog>
   </section>;
 }

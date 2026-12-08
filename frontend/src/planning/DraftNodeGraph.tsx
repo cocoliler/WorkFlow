@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api } from '../apiClient';
 import { useTheme } from '../ThemeProvider';
 import { listSpecs } from './workflow-api';
@@ -8,11 +9,12 @@ import type { Draft, Layout, Point } from './plan';
 import './workflow.css';
 
 export function DraftNodeGraph({ root, draft, layout, selected, packageId, locate, select, selectPackage, move,
-                                 resetPositions, connect, switchToTasks }: {
+                                 resetPositions, connect, switchToTasks, toolbarSlot }: {
   root: string; draft: Draft; layout: Layout; selected: string | null; packageId: string | null;
   locate: { id: string } | null; select(id: string | null): boolean; selectPackage(id: string | null): void;
   move(id: string, point: Point): void; resetPositions(ids: string[]): void;
   connect?: (source: string, target: string) => void; switchToTasks(): void;
+  toolbarSlot: HTMLDivElement | null;
 }) {
   const { theme } = useTheme();
   const [graph, setGraph] = useState<Definition | null>(null);
@@ -64,11 +66,10 @@ export function DraftNodeGraph({ root, draft, layout, selected, packageId, locat
     <div className="workflow-crumbs">
       <button type="button" onClick={() => { selectPackage(null); setFallbackScope(MAIN); }}>实施骨架</button>
       {visible.module && <span>{visible.module.name}</span>}
-      <button type="button" onClick={() => {
+      {toolbarSlot && createPortal(<button type="button" onClick={() => {
         resetPositions(visible.nodes.filter(node => node.type === 'task').map(node => node.node_id));
         setFit((count) => count + 1);
-      }}>自动布局</button>
-      <button type="button" onClick={() => setFit((count) => count + 1)}>适配画布</button>
+      }}>自动布局</button>, toolbarSlot)}
     </div>
     <WorkflowFlow key={fit} scope={scope} nodes={visible.nodes} edges={visible.edges} positions={positions}
       selected={selected} specs={specs} theme={theme} select={(id) => {

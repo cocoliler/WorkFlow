@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Background, Controls, Handle, MarkerType, MiniMap, Position, ReactFlow,
   ReactFlowProvider, useReactFlow, type Edge, type NodeChange, type NodeProps, type Viewport,
@@ -49,9 +50,11 @@ type Props = {
   batches?: string[][]; locateRequest: { id: string } | null;
   select(id: string | null): void; setLayout(apply: (current: Layout) => Layout): void; addTask(): void;
   connect(source: string, target: string): void; notice(message: string): void;
+  toolbarSlot: HTMLDivElement | null;
 };
 
-function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest, select, setLayout, addTask, connect, notice }: Props) {
+function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest, select, setLayout,
+                 addTask, connect, notice, toolbarSlot }: Props) {
   const [hand, setHand] = useState(false);
   const [placing, setPlacing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -193,7 +196,7 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
   }), [hand, placing, select, setLayout]);
 
   return <section className="graph" aria-label="工作流画布">
-    <div className="canvas-toolbar" role="group" aria-label="画布工具">
+    {toolbarSlot && createPortal(<div className="canvas-toolbar" role="group" aria-label="画布工具">
       {!readonly && <button aria-label="添加任务" title="添加任务" onClick={addTask}>+</button>}
       <>
         <button ref={noteTool} aria-label="添加注释" title="添加注释" aria-pressed={placing} onClick={() => { setPlacing(!placing); setHand(false); }}>▤</button>
@@ -202,7 +205,7 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
         <button aria-label="自动布局" title="自动布局" onClick={arrange} disabled={!plan.tasks.length}>▦</button>
       </>
       <button aria-label="导出 PNG" title="导出 PNG" onClick={() => void png()} disabled={!nodes.length || busy}>⇩</button>
-    </div>
+    </div>, toolbarSlot)}
     {placing && <p className="placement-tip" role="status">点击画布放置注释</p>}
     <div className={'flow' + (placing ? ' placing' : hand ? ' hand' : '')}>
       <NoteEditor.Provider value={noteEditor}>
