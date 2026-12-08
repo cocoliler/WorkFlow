@@ -12,11 +12,6 @@ from .runtime import ExecutionFailure
 APPROVAL_LIFETIME = timedelta(hours=24)
 MAX_APPROVALS = 128
 MAX_INSTRUCTIONS = 16
-MAX_RETRIES = 2
-REBIND_REQUIRED_ERRORS = frozenset({
-    "APPROVAL_DENIED", "APPROVAL_EXPIRED", "CHECKPOINT_EVIDENCE_INVALID", "EXECUTION_SOURCE_NOT_CURRENT",
-    "REVIEW_CHANGES_REQUIRED", "REVIEW_REPAIRED_INPUT_STALE", "REVIEW_REPAIR_EVIDENCE_INVALID", "GIT_BASE_MOVED",
-})
 
 
 class Deferred(Exception):
@@ -25,39 +20,6 @@ class Deferred(Exception):
     def __init__(self, reason, approval_id=None):
         self.reason = reason
         self.approval_id = approval_id
-
-
-def rows(conn, run_id):
-    approvals = conn.execute("""SELECT * FROM execution_approvals WHERE run_id=?
-                              ORDER BY rowid""", (run_id,)).fetchall()
-    return [approval_data(row) for row in approvals]
-
-
-def approval_data(row):
-    return {"id": row["id"], "node_id": row["node_id"], "status": row["status"],
-            "subject_hash": row["subject_hash"], "subject": json.loads(row["subject_json"]),
-            "expires_at": row["expires_at"]}
-
-
-def expire_approvals(conn, run, *, cancel=False):
-    """解除不会再继续的审批，避免历史授权被用于新的执行。"""
-    pending = conn.execute("""SELECT * FROM execution_approvals WHERE run_id=? AND
-                              status='PENDING' AND (expires_at<=? OR ?)""",
-                           (run["id"], timestamp(), int(cancel))).fetchall()
-    for row in pending:
-        _set_approval(conn, run, row, "CANCELED" if cancel else "EXPIRED")
-    return bool(pending)
-
-
-def _set_approval(conn, run, row, status):
-    conn.execute("UPDATE execution_approvals SET status=? WHERE id=?", (status, row["id"]))
-    journal.append(conn, run, "approval.resolved", {"approval_id": row["id"],
-                   "subject_hash": row["subject_hash"], "status": status},
-                   node=_node(conn, run["id"], row["node_id"]))
-
-
-def _node(conn, run_id, node_id):
-    return conn.execute("SELECT * FROM execution_nodes WHERE run_id=? AND node_id=?", (run_id, node_id)).fetchone()
 
 
 def gate(conn, run, node, subject):
@@ -96,7 +58,7 @@ def resolve(conn, run, approval_id, subject_hash, decision):
         raise ApiError("REVISION_CONFLICT", "审批已经处理或过期")
     if run["status"] not in journal.ACTIVE or journal.cancel_requested(conn, run["id"]):
         raise ApiError("REVISION_CONFLICT", "当前运行无法处理审批")
-    _set_approval(conn, run, row, status)
+    journal.set_approval(conn, run, row, status)
     if run["status"] == "WAITING_USER":
         journal.update_run(conn, run, "QUEUED")
 
@@ -118,7 +80,7 @@ def instruction(conn, run, body):
     scope, target = body["scope"], body["target_id"]
     node = None
     if scope == "node":
-        node = _node(conn, run["id"], target)
+        node = journal.get_node(conn, run["id"], target)
         if node is None or node["kind"] != "agent" or node["status"] not in {"PENDING", "RUNNING"}:
             raise ApiError("NOT_FOUND", "找不到可接收指令的节点")
     if scope == "agent":
@@ -126,7 +88,7 @@ def instruction(conn, run, body):
                              AND agent_id=? AND status IN ('RUNNING','QUEUED')""", (run["id"], target)).fetchone()
         if agent is None:
             raise ApiError("NOT_FOUND", "找不到可接收指令的会话")
-        node = _node(conn, run["id"], agent["node_id"])
+        node = journal.get_node(conn, run["id"], agent["node_id"])
     payload = {"instruction_id": instruction_id, "scope": scope, "target_id": target, "text": body["text"]}
     seq = journal.append(conn, run, "instruction.received", payload, node=node)
     if body["kind"] == "change_request":
@@ -154,16 +116,3 @@ def take_instructions(conn, run, node, attempt, agent_id, parent_id):
         journal.append(conn, run, "instruction.applied", {"instruction_id": row["id"]},
                        node=node, attempt=attempt, agent_id=agent_id, parent_agent_id=parent_id)
     return [row["text"] for row in pending]
-
-
-def close_instructions(conn, run):
-    """最后一次模型调用已经开始时收到的指导仍需得到明确反馈。"""
-    unapplied = conn.execute("""SELECT i.id FROM execution_instructions i
-        WHERE i.run_id=? AND i.kind='guidance' AND NOT EXISTS (
-           SELECT 1 FROM execution_instruction_receipts r WHERE r.run_id=i.run_id AND r.instruction_id=i.id
-        ) AND NOT EXISTS (SELECT 1 FROM run_events e WHERE e.run_id=i.run_id
-           AND json_extract(e.body_json,'$.type')='instruction.rejected'
-           AND json_extract(e.body_json,'$.payload.instruction_id')=i.id) ORDER BY i.seq""",
-        (run["id"],)).fetchall()
-    for row in unapplied:
-        journal.append(conn, run, "instruction.rejected", {"instruction_id": row["id"], "code": "NO_SAFE_MODEL_TURN"})

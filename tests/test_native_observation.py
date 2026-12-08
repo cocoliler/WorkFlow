@@ -4,6 +4,8 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from backend.platform.storage import SQLiteStore
+
 from test_execution_control import events, graph, launch, project, wait_status
 from test_native_execution import wait_run
 
@@ -47,6 +49,9 @@ def test_native_observation_and_replay_share_event_ids_without_legacy_service(pr
         assert report["metrics"]["token_input"] is None
         raw_evidence = client.get(observed + "/evidence").json()["evidence"]
         assert raw_evidence["summary"]["artifacts"]["validated"] == 1
+        assert raw_evidence["summary"]["replay_matches_snapshot"] is True
+        historic_evidence = client.get(observed + "/evidence", params={"at_seq": waiting["snapshot_seq"]})
+        assert historic_evidence.json()["evidence"]["summary"]["replay_matches_snapshot"] is None
         assert client.get(execution).json() == done
 
 
@@ -71,3 +76,26 @@ def test_artifact_download_checks_scope_time_and_content_hash(project, tmp_path)
         artifact_path = _io_path(tmp_path / "control.sqlite3.execution" / state["id"] / artifact["path"])
         artifact_path.write_text("tampered", encoding="utf-8")
         assert client.get(url, params={"download": True}).status_code == 409
+
+
+def test_observation_exposes_evidence_disagreement_and_rejects_a_journal_gap(project, tmp_path):
+    app, frozen = project
+    with TestClient(app()) as client:
+        base, plan = frozen(client)
+        path = launch(client, base, plan, graph(human=False))
+        state = wait_run(client, path)
+        assert state["status"] == "SUCCEEDED"
+        run_id = state["id"]
+        observed = base + "/runs/" + run_id
+        store = SQLiteStore(tmp_path / "control.sqlite3")
+        with store._write() as conn:
+            conn.execute("DELETE FROM execution_evidence WHERE run_id=?", (run_id,))
+        evidence = client.get(observed + "/evidence").json()["evidence"]
+        assert evidence["summary"]["replay_matches_snapshot"] is False
+
+        with store._write() as conn:
+            conn.execute("DELETE FROM run_events WHERE run_id=? AND seq=2", (run_id,))
+        for endpoint in (observed, observed + "/events", path + "/events?follow=false"):
+            response = client.get(endpoint)
+            assert response.status_code == 500
+            assert response.json()["error"]["code"] == "EXECUTION_JOURNAL_INVALID"

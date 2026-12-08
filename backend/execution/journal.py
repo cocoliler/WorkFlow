@@ -3,11 +3,34 @@ import json
 
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
-from .compiler import dump
+from .compiler import PROFILE, dump
 from .runtime import ExecutionFailure
 
 
 ACTIVE = {"QUEUED", "RUNNING", "PAUSING", "PAUSED", "WAITING_USER"}
+EXECUTING = {"RUNNING", "PAUSING"}
+RUN_EVENTS = {
+    "RUNNING": "run.started", "SUCCEEDED": "run.succeeded", "FAILED": "run.failed",
+    "INTERRUPTED": "run.interrupted", "QUEUED": "run.requeued", "PAUSED": "run.paused",
+    "PAUSING": "run.pause_requested", "WAITING_USER": "run.waiting_user",
+}
+RUN_TRANSITIONS = {
+    "QUEUED": {"RUNNING", "PAUSED", "FAILED", "INTERRUPTED"},
+    "RUNNING": {"PAUSING", "QUEUED", "WAITING_USER", "SUCCEEDED", "FAILED", "INTERRUPTED"},
+    "PAUSING": {"PAUSED", "FAILED", "INTERRUPTED"},
+    "WAITING_USER": {"QUEUED", "PAUSED", "INTERRUPTED"},
+    "PAUSED": {"INTERRUPTED"},
+}
+TRANSITION_EVENTS = {
+    "run.resumed": {("PAUSED", "QUEUED")},
+    "run.retry_requested": {("FAILED", "QUEUED"), ("INTERRUPTED", "QUEUED")},
+    "run.checkpoint_restored": {("RUNNING", "QUEUED"), ("PAUSING", "PAUSED")},
+}
+MAX_RETRIES = 2
+REBIND_REQUIRED_ERRORS = frozenset({
+    "APPROVAL_DENIED", "APPROVAL_EXPIRED", "CHECKPOINT_EVIDENCE_INVALID", "EXECUTION_SOURCE_NOT_CURRENT",
+    "REVIEW_CHANGES_REQUIRED", "REVIEW_REPAIRED_INPUT_STALE", "REVIEW_REPAIR_EVIDENCE_INVALID", "GIT_BASE_MOVED",
+})
 SESSION_ACTIVE = {"QUEUED", "RUNNING"}
 RUN_SUMMARY = "id, binding_id, plan_revision_id, status, created_at, updated_at, error_code"
 SESSION_END = {
@@ -131,15 +154,76 @@ def agent_event(conn, run, node, attempt, *, agent_id, parent_agent_id, event_ty
 
 
 def update_run(conn, run, status, error_code=None, *, event_type=None):
-    conn.execute("""UPDATE execution_runs SET status=?,updated_at=?,error_code=?,
-                    control_revision=control_revision+1 WHERE id=?""",
-                 (status, timestamp(), error_code, run["id"]))
-    event_type = event_type or {
-        "RUNNING": "run.started", "SUCCEEDED": "run.succeeded", "FAILED": "run.failed",
-        "INTERRUPTED": "run.interrupted", "QUEUED": "run.requeued", "PAUSED": "run.paused",
-        "PAUSING": "run.pause_requested", "WAITING_USER": "run.waiting_user",
-    }[status]
+    previous = run["status"]
+    if event_type is None:
+        if status not in RUN_TRANSITIONS.get(previous, ()):
+            raise ExecutionFailure("RUN_STATE_INVALID")
+        event_type = RUN_EVENTS[status]
+    elif (previous, status) not in TRANSITION_EVENTS.get(event_type, ()):
+        raise ExecutionFailure("RUN_STATE_INVALID")
+    changed = conn.execute("""UPDATE execution_runs SET status=?,updated_at=?,error_code=?,
+                              control_revision=control_revision+1 WHERE id=? AND project_id=? AND status=?""",
+                           (status, timestamp(), error_code, run["id"], run["project_id"], previous)).rowcount
+    if changed != 1:
+        raise ExecutionFailure("RUN_STATE_INVALID")
     append(conn, run, event_type, {"status": status, **({"code": error_code} if error_code else {})})
+
+
+def require_active_attempt(conn, run, node, attempt):
+    match = conn.execute("""SELECT 1 FROM execution_attempts AS a
+        JOIN execution_nodes AS n ON n.run_id=a.run_id AND n.node_id=a.node_id
+        JOIN execution_runs AS r ON r.id=a.run_id
+        WHERE r.project_id=? AND a.run_id=? AND a.node_id=? AND a.id=?
+          AND r.status IN ('RUNNING','PAUSING') AND n.status='RUNNING' AND a.status='RUNNING'""",
+        (run["project_id"], run["id"], node["node_id"], attempt["id"])).fetchone()
+    if match is None:
+        raise ExecutionFailure("ATTEMPT_NOT_ACTIVE")
+
+
+def approvals(conn, run_id):
+    approvals = conn.execute("""SELECT * FROM execution_approvals WHERE run_id=?
+                              ORDER BY rowid""", (run_id,)).fetchall()
+    return [approval_data(row) for row in approvals]
+
+
+def approval_data(row):
+    return {"id": row["id"], "node_id": row["node_id"], "status": row["status"],
+            "subject_hash": row["subject_hash"], "subject": json.loads(row["subject_json"]),
+            "expires_at": row["expires_at"]}
+
+
+def expire_approvals(conn, run, *, cancel=False):
+    """解除不会再继续的审批，避免历史授权被用于新的执行。"""
+    pending = conn.execute("""SELECT * FROM execution_approvals WHERE run_id=? AND
+                              status='PENDING' AND (expires_at<=? OR ?)""",
+                           (run["id"], timestamp(), int(cancel))).fetchall()
+    for row in pending:
+        set_approval(conn, run, row, "CANCELED" if cancel else "EXPIRED")
+    return bool(pending)
+
+
+def set_approval(conn, run, row, status):
+    conn.execute("UPDATE execution_approvals SET status=? WHERE id=?", (status, row["id"]))
+    append(conn, run, "approval.resolved", {"approval_id": row["id"],
+                   "subject_hash": row["subject_hash"], "status": status},
+                   node=get_node(conn, run["id"], row["node_id"]))
+
+
+def get_node(conn, run_id, node_id):
+    return conn.execute("SELECT * FROM execution_nodes WHERE run_id=? AND node_id=?", (run_id, node_id)).fetchone()
+
+
+def close_instructions(conn, run):
+    """最后一次模型调用已经开始时收到的指导仍需得到明确反馈。"""
+    unapplied = conn.execute("""SELECT i.id FROM execution_instructions i
+        WHERE i.run_id=? AND i.kind='guidance' AND NOT EXISTS (
+           SELECT 1 FROM execution_instruction_receipts r WHERE r.run_id=i.run_id AND r.instruction_id=i.id
+        ) AND NOT EXISTS (SELECT 1 FROM run_events e WHERE e.run_id=i.run_id
+           AND json_extract(e.body_json,'$.type')='instruction.rejected'
+           AND json_extract(e.body_json,'$.payload.instruction_id')=i.id) ORDER BY i.seq""",
+        (run["id"],)).fetchall()
+    for row in unapplied:
+        append(conn, run, "instruction.rejected", {"instruction_id": row["id"], "code": "NO_SAFE_MODEL_TURN"})
 
 
 def mark_unfinished(conn, run, status, code):
@@ -174,8 +258,6 @@ def mark_unfinished(conn, run, status, code):
             node_status = "BLOCKED"
         conn.execute("UPDATE execution_nodes SET status=?,error_code=? WHERE run_id=? AND node_id=?",
                      (node_status, code, run["id"], row["node_id"]))
-    from .controls import close_instructions, expire_approvals
-
     expire_approvals(conn, run, cancel=True)
     close_instructions(conn, run)
     update_run(conn, run, status, code)
@@ -185,28 +267,27 @@ def cancel_requested(conn, run_id):
     return conn.execute("SELECT 1 FROM execution_cancel_requests WHERE run_id=?", (run_id,)).fetchone() is not None
 
 
-def snapshot(conn, run):
-    result = {key: run[key] for key in RUN_SUMMARY.split(", ")}
-    from .controls import rows as approval_rows
-
-    result["snapshot_seq"] = run["seq"]
-    result["control_revision"] = run["control_revision"]
-    result["approvals"] = approval_rows(conn, run["id"])
-    result["reconciliation_required"] = run["status"] == "INTERRUPTED" and bool(unknown_intents(conn, run["id"]))
-    result["cancel_requested"] = cancel_requested(conn, run["id"])
-    result["nodes"] = [dict(row) for row in conn.execute("""
+def node_snapshots(conn, run_id):
+    return [dict(row) for row in conn.execute("""
         SELECT node_id,stage_id,title,kind,outcome,
                CASE WHEN outcome='skipped' THEN 'SKIPPED'
                     WHEN status='PENDING' AND EXISTS (SELECT 1 FROM execution_approvals a
                         WHERE a.run_id=n.run_id AND a.node_id=n.node_id AND a.status='PENDING')
                     THEN 'WAITING_APPROVAL' ELSE status END AS status,error_code
                FROM execution_nodes n WHERE run_id=? ORDER BY node_id
-    """, (run["id"],))]
+    """, (run_id,))]
+
+
+def snapshot(conn, run):
+    result = {key: run[key] for key in RUN_SUMMARY.split(", ")}
+    result["snapshot_seq"] = run["seq"]
+    result["control_revision"] = run["control_revision"]
+    result["approvals"] = approvals(conn, run["id"])
+    result["reconciliation_required"] = run["status"] == "INTERRUPTED" and bool(unknown_intents(conn, run["id"]))
+    result["cancel_requested"] = cancel_requested(conn, run["id"])
+    result["nodes"] = node_snapshots(conn, run["id"])
     result["artifacts"] = artifacts(conn, run["id"])
     binding = conn.execute("SELECT binding_json FROM execution_bindings WHERE id=?", (run["binding_id"],)).fetchone()
-    from .controls import MAX_RETRIES, REBIND_REQUIRED_ERRORS
-    from .compiler import PROFILE
-
     bound = json.loads(binding["binding_json"])
     ir = bound["ir"]
     result["accepts_guidance"] = bound["configuration"].get("profile_revision", PROFILE) != PROFILE if "configuration" in bound else False
@@ -230,6 +311,20 @@ def snapshot(conn, run):
 def unknown_intents(conn, run_id):
     return conn.execute("""SELECT activity_id, attempt_id, tool FROM execution_tool_intents
                            WHERE run_id=? AND completion_status IS NULL ORDER BY activity_id""", (run_id,)).fetchall()
+
+
+def repeated_completion(conn, run, attempt, kind, activity_id, payload, agent_id):
+    if activity_id is None or kind not in {"tool.completed", "model.completed"}:
+        return False
+    row = conn.execute("""SELECT body_json FROM run_events
+        WHERE run_id=? AND json_extract(body_json,'$.activity_id')=?
+          AND json_extract(body_json,'$.type')=? LIMIT 1""", (run["id"], activity_id, kind)).fetchone()
+    if row is None:
+        return False
+    event = json.loads(row["body_json"])
+    if (event["attempt_id"], event["agent_id"], event["payload"]) != (attempt["id"], agent_id, payload):
+        raise ExecutionFailure("ACTIVITY_EVENT_CONFLICT")
+    return True
 
 
 def track_intent(conn, run, attempt, event_type, payload, activity_id):
@@ -256,7 +351,23 @@ def track_model_reservation(conn, run, event_type, payload, activity_id):
                      (payload["total_tokens"], run["id"], activity_id))
 
 
-def events(conn, run_id, after, limit=200):
-    rows = conn.execute("SELECT body_json FROM run_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
-                        (run_id, after, limit))
-    return [json.loads(row[0]) for row in rows]
+def events(conn, run_id, after, limit=200, *, through=None):
+    run = conn.execute("SELECT project_id,seq FROM execution_runs WHERE id=?", (run_id,)).fetchone()
+    if run is None:
+        raise ApiError("NOT_FOUND", "找不到工程运行")
+    head = run["seq"] if through is None else through
+    rows = conn.execute("""SELECT seq,event_id,body_json FROM run_events
+                           WHERE run_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?""",
+                        (run_id, after, head, limit)).fetchall()
+    try:
+        result = [json.loads(row["body_json"]) for row in rows]
+        valid = len(result) == min(limit, max(0, head - after)) and all(
+            (event["seq"], event["event_id"], event["run_id"], event["project_id"])
+            == (expected, row["event_id"], run_id, run["project_id"]) and row["seq"] == expected
+            for expected, (row, event) in enumerate(zip(rows, result), after + 1)
+        )
+    except (ValueError, KeyError, TypeError):
+        valid = False
+    if not valid:
+        raise ApiError("EXECUTION_JOURNAL_INVALID", "运行事件序列或事件归属与账本不一致", status=500)
+    return result

@@ -307,11 +307,12 @@ def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
             raise ExecutionFailure("MODEL_OUTPUT_TRUNCATED")
         if result.finish_reason not in {"stop", "tool_calls"}:
             raise ExecutionFailure("MODEL_OUTPUT_INCOMPLETE")
-    except ExecutionFailure as error:
+    except Exception as error:
         if sent and not usage:
-            # 断流时真实计费未知。扣留本次预留，避免将可能已消耗的额度分给其他会话。
-            budget.charge_tokens(context_size + TOKEN_ENVELOPE_RESERVE + max_tokens)
-        emit("model.completed", {**identity, **usage, "status": "FAILED", "code": error.code,
+            # 与已登记的预留一致。未知计费保留额度，不将其交还给其他会话。
+            budget.charge_tokens(identity["reservation_tokens"])
+        code = error.code if isinstance(error, ExecutionFailure) else "EXECUTION_INTERNAL_ERROR"
+        emit("model.completed", {**identity, **usage, "status": "FAILED", "code": code,
                                  "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
         raise
     emit("model.completed", {**identity, **usage, "status": "SUCCEEDED",
@@ -338,6 +339,11 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
                                 "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
         if call.name in DELEGATION_NAMES and error.code not in {"EXECUTION_CANCELED", "NODE_DEADLINE_EXCEEDED", "TOKEN_BUDGET_EXCEEDED"}:
             return {"code": error.code}
+        raise
+    except Exception:
+        # 已调用宿主工具但没有可信回执。留下诊断，仍由账本要求确认副作用。
+        emit("tool.completed", {**payload, "status": "FAILED", "code": "PROCESS_EXIT_UNCONFIRMED",
+                                "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
         raise
 
     if call.name in {"write_candidate", "adopt_agent_output", "write_and_submit"}:
@@ -383,10 +389,22 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
         else:
             child_check = check
             child_ports = [ports[output] for output in job.deliverable_ids]
+        task_context = node.get("task_context")
+        if task_context:
+            inputs = {(row.get("source_task_id") or row.get("node_id"), row.get("deliverable_id"))
+                      for row in permitted_inputs}
+            task_context = {**task_context,
+                            "input_contract": [ref for ref in task_context["input_contract"] if (
+                                ref["requirement_id"] in job.requirement_ids if ref["kind"] == "spec" else
+                                (ref["task_id"], ref["deliverable_id"]) in inputs)],
+                            "upstream_contracts": [row for row in task_context["upstream_contracts"]
+                                                   if (row["task_id"], row["deliverable_id"]) in inputs],
+                            "package_artifacts": [row for row in task_context["package_artifacts"]
+                                                  if row["deliverable_id"] in job.deliverable_ids]}
         child_node = {"node_id": node["node_id"], "objective": job.objective, "output_ports": child_ports,
                       "requirement_refs": job.requirement_ids, "acceptance_criteria": [job.objective],
                       "source_task_id": node.get("source_task_id", node["node_id"]),
-                      "task_context": node.get("task_context")}
+                      "task_context": task_context}
 
         def emit_child(event_type, payload, activity_id=None):
             record(job, event_type, payload, activity_id)
@@ -521,11 +539,19 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
                               id={"type": "string"})
     parameters = {entry["function"]["name"]: set(entry["function"]["parameters"]["required"]) for entry in wire_tools}
     try:
-        return _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messages, emit,
-                          guard, cancelled, secret, child_messages, manager, True, user_messages, post_verify)
-    finally:
+        artifacts = _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messages, emit,
+                               guard, cancelled, secret, child_messages, manager, True, user_messages, post_verify)
+    except BaseException as primary:
         if manager:
-            manager.close()
+            try:
+                manager.close()
+            except ExecutionFailure as cleanup:
+                primary.add_note(f"Delegation cleanup also failed: {cleanup.code}")
+        raise
+    if manager:
+        manager.close()
+    guard()
+    return artifacts
 
 
 def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes, emit):
@@ -551,7 +577,7 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
     repairs_left = budget.max_repairs
     text_turn = False
     truncation_retry = True
-    seen_calls = set()
+    seen_calls, denied_calls = set(), set()
     facts, notes = deque(maxlen=4), []
     while budget.model_calls:
         guard()
@@ -592,7 +618,14 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
         seen_calls.update(call_ids)
         messages.append(_assistant(result, display))
         for call in result.calls:
+            fingerprint = ((call.name, _json_bytes(call.arguments))
+                           if call.name in DELEGATION_NAMES and isinstance(call.arguments, dict) else None)
+            if fingerprint in denied_calls:
+                raise ExecutionFailure("TOOL_CALL_DENIED")
             tool_result = _run_tool(tools, call, emit, guard, handlers, parameters)
+            if fingerprint and isinstance(tool_result, dict) and tool_result.get("code") in {
+                    "TOOL_CALL_DENIED", "DELEGATION_SCOPE_DENIED", "CREDENTIAL_MATERIAL_DETECTED"}:
+                denied_calls.add(fingerprint)
             if call.name in SUBMISSION_TOOLS:
                 artifacts, issues = tool_result
                 if not issues and post_verify is not None:

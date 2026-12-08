@@ -1,9 +1,12 @@
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
 from backend.execution import journal
 from backend.execution.runtime import ExecutionFailure
+from backend.execution.service import ExecutionService
 from backend.platform.storage import SQLiteStore
 
 
@@ -36,6 +39,69 @@ def store(tmp_path):
             conn.execute("INSERT INTO execution_attempts VALUES (?, ?, 'node', ?, 'RUNNING')",
                          ("attempt-" + suffix, suffix, "root-" + suffix))
     return store
+
+
+def test_run_transition_rejects_stale_and_illegal_writes_atomically(store):
+    with store._write() as conn:
+        initial = journal.require_run(conn, 'p', 'one')
+        with pytest.raises(ExecutionFailure, match='RUN_STATE_INVALID'):
+            journal.update_run(conn, initial, 'PAUSED')
+        journal.update_run(conn, initial, 'FAILED', 'TEST_ERROR')
+        terminal = journal.require_run(conn, 'p', 'one')
+        with pytest.raises(ExecutionFailure, match='RUN_STATE_INVALID'):
+            journal.update_run(conn, initial, 'SUCCEEDED')
+        with pytest.raises(ExecutionFailure, match='RUN_STATE_INVALID'):
+            journal.update_run(conn, terminal, 'QUEUED')
+        assert terminal['seq'] == terminal['control_revision'] == 1
+        assert [row['type'] for row in journal.events(conn, 'one', 0)] == ['run.failed']
+        journal.update_run(conn, terminal, 'QUEUED', event_type='run.retry_requested')
+
+
+def test_only_the_current_node_attempt_can_publish(store):
+    with store._write() as conn:
+        run = journal.require_run(conn, 'p', 'one')
+        node = {'node_id': 'node'}
+        attempt = {'id': 'attempt-one'}
+        journal.require_active_attempt(conn, run, node, attempt)
+        with pytest.raises(ExecutionFailure, match='ATTEMPT_NOT_ACTIVE'):
+            journal.require_active_attempt(conn, run, node, {'id': 'attempt-two'})
+        journal.update_run(conn, run, 'PAUSING')
+        journal.require_active_attempt(conn, run, node, attempt)
+        journal.update_run(conn, journal.require_run(conn, 'p', 'one'), 'PAUSED')
+        with pytest.raises(ExecutionFailure, match='ATTEMPT_NOT_ACTIVE'):
+            journal.require_active_attempt(conn, run, node, attempt)
+
+
+def test_worker_dispatch_rejects_a_second_claim_until_first_returns(store, monkeypatch):
+    execution = ExecutionService(store, None, None, enabled=False)
+    entered, release = Event(), Event()
+
+    def dispatch():
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    monkeypatch.setattr(execution, '_dispatch_next', dispatch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(execution._process_next)
+        try:
+            assert entered.wait(5)
+            assert execution._process_next() is False
+        finally:
+            release.set()
+        assert first.result(timeout=5) is True
+
+
+def test_repeated_activity_receipt_is_distinguished_from_conflicting_replay(store):
+    with store._write() as conn:
+        run = journal.require_run(conn, 'p', 'one')
+        attempt = {'id': 'attempt-one', 'agent_id': 'root-one'}
+        payload = {'status': 'FAILED', 'code': 'PROCESS_EXIT_UNCONFIRMED'}
+        assert not journal.repeated_completion(conn, run, attempt, 'tool.completed', 'activity', payload, 'root-one')
+        journal.append(conn, run, 'tool.completed', payload, attempt=attempt, activity_id='activity')
+        assert journal.repeated_completion(conn, run, attempt, 'tool.completed', 'activity', payload, 'root-one')
+        with pytest.raises(ExecutionFailure, match='ACTIVITY_EVENT_CONFLICT'):
+            journal.repeated_completion(conn, run, attempt, 'tool.completed', 'activity', {'status': 'SUCCEEDED'}, 'root-one')
 
 
 def event(conn, event_type, *, agent="root-one", parent=None, run="one", payload=None, activity_id=None):

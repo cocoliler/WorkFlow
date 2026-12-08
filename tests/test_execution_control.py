@@ -1,6 +1,8 @@
 """验收运行控制、安全停点与审批恢复。"""
 from contextlib import asynccontextmanager
 import json
+import subprocess
+import sys
 from threading import Event
 from time import monotonic, sleep
 from uuid import uuid4
@@ -99,6 +101,131 @@ def events(client, path):
 def command(client, path, run, action, **options):
     return client.post(path + "/commands", json={"command_id": str(uuid4()),
                        "expected_revision": run["control_revision"], "action": action, **options})
+
+
+@pytest.mark.parametrize("stop_at", ["model", "tool", "publication", "downstream", "child"])
+def test_process_exit_reuses_only_committed_work(project, tmp_path, monkeypatch, stop_at):
+    app, frozen = project
+
+    async def disabled_worker(self):
+        return
+
+    class ConfiguredProvider:
+        def __init__(self, api_key, model):
+            self.model = model
+
+    if stop_at == "child":
+        monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(service.ExecutionService, "_work", disabled_worker)
+        with TestClient(app(execution_provider_factory=ConfiguredProvider)) as client:
+            base, plan = frozen(client)
+            options = ({"mode": "DEEPSEEK", "allow_delegation": True, "check": {"kind": "python"}}
+                       if stop_at == "child" else {})
+            path = launch(client, base, plan, graph(human=False), **options)
+            queued = client.get(path).json()
+            assert queued["status"] == "QUEUED"
+
+    crash_script = """
+import json, os, sys
+from threading import Event
+from fastapi.testclient import TestClient
+from backend.execution import runtime, service
+from backend.execution.model import ModelReply, ToolCall
+from backend.main import create_app
+
+point = sys.argv[2]
+class TestProvider:
+    def __init__(self, api_key, model):
+        self.model = model
+
+    def complete(self, messages, tools, **kwargs):
+        if json.loads(messages[1]["content"]).get("agent_profile") == "implementation":
+            os._exit(71)
+        results = [json.loads(item["content"]) for item in messages if item["role"] == "tool"]
+        if results:
+            call = ToolCall("wait", "wait_agent", {"child_id": results[0]["child_id"]})
+        else:
+            call = ToolCall("spawn", "spawn_agent", {
+                "profile": "implementation", "objective": "Produce the isolated candidate",
+                "input_ids": [], "requirement_ids": [], "deliverable_ids": ["patch"], "budget_tokens": 6200,
+            })
+        return ModelReply("", (call,), 50, 20, 70, "tool_calls")
+
+if point in ("publication", "downstream"):
+    finish = service.ExecutionService._finish_node
+    def stop_at_publication(self, run, node, *args):
+        if node["kind"] == "agent" and point == "publication":
+            os._exit(71)
+        result = finish(self, run, node, *args)
+        if node["kind"] == "agent" and point == "downstream":
+            os._exit(71)
+        return result
+    service.ExecutionService._finish_node = stop_at_publication
+elif point == "tool":
+    execute = service.execute_node
+    def stop_after_intent(workspace, *, emit, **args):
+        def stop(kind, payload, activity_id=None):
+            emit(kind, payload, activity_id)
+            if kind == "tool.started":
+                os._exit(71)
+        return execute(workspace, emit=stop, **args)
+    service.execute_node = stop_after_intent
+elif point == "model":
+    def stop_inside_fixture_model(*args):
+        os._exit(71)
+    runtime._FixtureModel.respond = staticmethod(stop_inside_fixture_model)
+
+with TestClient(create_app(sys.argv[1], execution_provider_factory=TestProvider)):
+    Event().wait(12)
+"""
+    db = tmp_path / "control.sqlite3"
+    result = subprocess.run([sys.executable, "-B", "-c", crash_script, str(db), stop_at],
+                            capture_output=True, timeout=20)
+    assert result.returncode == 71, result.stderr.decode(errors="replace")
+
+    store = SQLiteStore(db)
+    with TestClient(app(execution_provider_factory=ConfiguredProvider)) as client:
+        if stop_at == "downstream":
+            done = wait_run(client, path)
+            assert done["status"] == "SUCCEEDED", done
+            tracked = events(client, path)
+            assert any(e["type"] == "run.checkpoint_restored" for e in tracked)
+            assert sum(e["type"] == "node.started" and e["node_id"] == "work" for e in tracked) == 1
+            assert sum(e["type"] == "artifact.registered" for e in tracked) == 1
+            return
+
+        recovered = client.get(path).json()
+        assert recovered["status"] == "INTERRUPTED"
+        assert recovered["error_code"] == "PROCESS_RESTARTED"
+        assert recovered["artifacts"] == []
+        if stop_at == "child":
+            [child] = [row for row in recovered["agents"] if row["parent_agent_id"] is not None]
+            assert child["status"] == "INTERRUPTED"
+            assert child["usage"]["model_calls"] == 1 and child["usage"]["total_tokens"] == 0
+            assert any(e["type"] == "model.started" and e["agent_id"] == child["id"] for e in events(client, path))
+            return
+        assert recovered["reconciliation_required"] == (stop_at == "tool")
+        with store.connect() as conn:
+            [attempt] = conn.execute("SELECT id,status FROM execution_attempts WHERE run_id=? AND node_id='work'",
+                                     (queued["id"],)).fetchall()
+            assert attempt["status"] == "INTERRUPTED"
+            old_attempt_id = attempt["id"]
+
+        if stop_at == "tool":
+            denied = command(client, path, recovered, "retry")
+            assert denied.status_code == 409
+            assert denied.json()["error"]["code"] == "EXECUTION_RECONCILIATION_REQUIRED"
+        accepted = command(client, path, recovered, "retry", reconciled=stop_at == "tool")
+        assert accepted.status_code == 200, accepted.text
+        done = wait_run(client, path)
+        assert done["status"] == "SUCCEEDED", done
+        [artifact] = done["artifacts"]
+        assert old_attempt_id not in artifact["path"]
+        tracked = events(client, path)
+        assert sum(e["type"] == "node.started" and e["node_id"] == "entry" for e in tracked) == 1
+        assert sum(e["type"] == "node.started" and e["node_id"] == "work" for e in tracked) == 2
+        assert sum(e["type"] == "artifact.registered" for e in tracked) == 1
 
 
 @pytest.mark.parametrize("approve", [True, False])

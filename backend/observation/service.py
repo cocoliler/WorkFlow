@@ -70,13 +70,13 @@ class ObservationService:
             item["native"] = True
         return item
 
-    def _projection(self, project_id, run_id, at_seq=None):
+    def _projection(self, project_id, run_id, at_seq=None, *, compare_snapshot=False):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
             self.projects.require_in(conn, project_id)
             link = self._link(conn, project_id, run_id)
             run = conn.execute("SELECT * FROM execution_runs WHERE id=? AND project_id=?", (run_id, project_id)).fetchone()
-            return link, native.read_projection(conn, run, at_seq) if run else None
+            return link, native.read_projection(conn, run, at_seq, compare_snapshot=compare_snapshot) if run else None
 
     # 读操作 -------------------------------------------------------------
 
@@ -192,7 +192,7 @@ class ObservationService:
         return {**report, "link": link}
 
     def evidence(self, project_id: str, run_id: str, at_seq: int | None = None) -> dict:
-        link, projected = self._projection(project_id, run_id, at_seq)
+        link, projected = self._projection(project_id, run_id, at_seq, compare_snapshot=True)
         if projected is not None:
             return {**projected.evidence(), "link": link}
         snapshot = self._external_snapshot(link, at_seq)

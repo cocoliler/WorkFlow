@@ -64,6 +64,22 @@ def results(messages):
     return [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
 
 
+def test_unexpected_provider_failure_keeps_a_correlated_failed_model_receipt(tmp_path):
+    events = []
+
+    def transport_failed(_):
+        raise OSError('private transport detail')
+
+    workspace = setup(tmp_path)
+    with pytest.raises(OSError, match='private transport detail'):
+        run(workspace, Provider(transport_failed), events=events)
+    started, stopped = events
+    assert started[0] == 'model.started' and stopped[0] == 'model.completed'
+    assert started[2] == stopped[2]
+    assert stopped[1]['status'] == 'FAILED' and stopped[1]['code'] == 'EXECUTION_INTERNAL_ERROR'
+    assert 'total_tokens' not in stopped[1] and 'private transport detail' not in str(events)
+
+
 @pytest.mark.parametrize("bad", ["def title(:\n    pass\n", "def title():\n    continue\n"])
 def test_real_bytes_repaired_after_independent_syntax_failure(tmp_path, bad):
     workspace = setup(tmp_path)

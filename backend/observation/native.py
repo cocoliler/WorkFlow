@@ -46,20 +46,29 @@ def _artifact_path(run, artifact_id, at_seq):
     return f"{root}/{artifact_id}?download=true&at_seq={at_seq}"
 
 
-def read_projection(conn, run, at_seq=None):
+def read_projection(conn, run, at_seq=None, *, compare_snapshot=False):
     head = run["seq"] if at_seq is None else at_seq
     if not 1 <= head <= run["seq"]:
         raise ApiError("VALIDATION_FAILED", "回放序号超出当前运行范围", status=422)
     binding = json.loads(conn.execute("SELECT binding_json FROM execution_bindings WHERE id=?",
                                       (run["binding_id"],)).fetchone()[0])
-    events = [json.loads(row[0]) for row in conn.execute("""
-        SELECT body_json FROM run_events WHERE run_id=? AND seq<=? ORDER BY seq""", (run["id"], head))]
-    return Projection(run, binding, events, journal.artifacts(conn, run["id"]), at_seq)
+    events = journal.events(conn, run["id"], 0, limit=head, through=head)
+    projection = Projection(run, binding, events, journal.artifacts(conn, run["id"]), at_seq)
+    if compare_snapshot and head == run["seq"]:
+        states = {row["node_id"]: row["status"] for row in journal.node_snapshots(conn, run["id"])}
+        published = [event["payload"].get("artifact_id") for event in events if event["type"] == "artifact.registered"]
+        projection.matches_snapshot = (
+            projection.status == run["status"]
+            and len(published) == len(projection.by_id) and set(published) == projection.by_id.keys()
+            and {task_id: row["status"] for task_id, row in projection.tasks.items()} == states
+        )
+    return projection
 
 
 class Projection:
     def __init__(self, run, binding, events, evidence, at_seq):
         self.run, self.binding, self.events, self.at_seq = run, binding, events, at_seq
+        self.matches_snapshot = None
         self.by_id = {row["id"]: row for row in evidence}
         ir = binding["ir"]
         stage_id = {node_id: stage["stage_id"] for stage in ir["stages"] for node_id in stage["node_ids"]}
@@ -274,8 +283,7 @@ class Projection:
                     "artifacts": {"created": len(self.artifacts), "validated": len(self.artifacts), "validation_failures": 0},
                     "approvals": {"total": len(self.approvals),
                                   "pending": sum(row["status"] == "PENDING" for row in self.approvals.values())},
-                    "replay_matches_snapshot": (self.status == self.run["status"])
-                        if self.at_seq is None or self.at_seq == self.run["seq"] else None,
+                    "replay_matches_snapshot": self.matches_snapshot,
                 }, "bottlenecks": self._bottlenecks(tasks, report["decisions"]), "artifact_lineage": self._lineage(),
                     "failure_tree": [{"task_id": item["task_id"], "name": self.tasks[item["task_id"]]["name"],
                         "status": self.tasks[item["task_id"]]["status"], "code": item["code"],
