@@ -1,5 +1,7 @@
 # S3 到 S4 执行准备契约
 
+新接入方可以读取 Engineering Plan Package 1.0 和包摘要，并使用当前版本门禁登记交接。以下保留执行准备 1.0 适配说明。 [工程规划交付包](ENGINEERING_PLAN_PACKAGE.md)
+
 规划应用服务 `PlanningReview.preparation` 是当前单体内的来源端。HTTP 路由面向工作台和查看 JSON，后续执行应用应调用内部服务。读取冻结的 `project_id`、`spec_revision_id`、`plan_revision_id`、规格与计划摘要、签收凭证及需求来源；任务沿用 SE-lib 的 `Task`。批次表示依赖层面的并行机会，工作区隔离与资源约束在 S4 判定。
 
 | FlowStudio | wf-observability 对接需求 |

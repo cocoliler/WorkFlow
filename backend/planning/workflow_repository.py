@@ -13,7 +13,7 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
 from spec_handoff import content_hash
-from .repository import PLAN_CONTENT_FIELDS, PlanningRepository, plan_content_hash
+from .repository import PlanningRepository
 from .se_contracts.generated import WorkflowDefinition, workflow_hash
 from .runtime_workflow import RUNTIME_DESIGN_VERSION
 from .workflow_checks import inspect
@@ -43,42 +43,13 @@ class WorkflowRepository:
                 "positions": json.loads(row["positions_json"]),
                 "viewport": json.loads(row["viewport_json"])}
 
-    @staticmethod
-    def _plan_source(conn, pid, plan_id, spec_id=None):
-        row = conn.execute("""SELECT p.plan_json, p.revision, p.mode, r.plan_hash, r.spec_revision_id AS registered_spec_id,
-                                     s.content_hash, s.content_json
-                              FROM planning_frozen_revisions p
-                              JOIN plan_revision_refs r ON r.project_id=p.project_id AND r.id=p.id
-                              JOIN project_spec_revisions s ON s.project_id=r.project_id AND s.id=r.spec_revision_id
-                              WHERE p.project_id=? AND p.id=?""", (pid, plan_id)).fetchone()
-        if row is None:
-            raise ApiError("NOT_FOUND", "找不到项目冻结计划")
-        plan = json.loads(row["plan_json"])
-        content = json.loads(row["content_json"])
-        state = PlanningRepository.version_state(conn, {
-            "project_id": pid, "revision": row["revision"], "mode": row["mode"],
-            "spec_revision_id": row["registered_spec_id"],
-        })
-        state["source_matches"] = (
-            plan.get("project_id") == pid and plan.get("id") == plan_id
-            and plan.get("revision") == row["revision"] and plan.get("mode") == row["mode"]
-            and plan.get("spec_revision_id") == row["registered_spec_id"]
-            and (spec_id is None or spec_id == row["registered_spec_id"])
-            and plan.get("spec_hash") == row["content_hash"] == content_hash(content)
-            and all(field in plan for field in PLAN_CONTENT_FIELDS)
-            and plan.get("plan_hash") == row["plan_hash"] == plan_content_hash(plan)
-        )
-        state["mode"] = row["mode"]
-        state["plan_valid"] = (plan.get("derivation") or {}).get("validation_report", {}).get("valid") is True
-        return plan, content, state
-
     def _with_source(self, conn, pid, view, *, frozen=False):
         definition = view["definition"]
         plan_id, spec_id = definition["plan_revision_id"], definition["spec_revision_id"]
         state = {"stale": False, "superseded": False, "source_matches": False, "mode": None, "plan_valid": False}
         plan = None
         if plan_id:
-            plan, _, state = self._plan_source(conn, pid, plan_id, spec_id)
+            plan, _, state = PlanningRepository.plan_source_in(conn, pid, plan_id, spec_id)
             state["source_matches"] = bool(spec_id) and state["source_matches"]
         elif spec_id:
             row = conn.execute("""SELECT content_hash, content_json, revision,
@@ -162,7 +133,7 @@ class WorkflowRepository:
     def plan_source(self, pid, plan_revision_id):
         with self.store.connect() as conn:
             self.projects.require_in(conn, pid)
-            return self._plan_source(conn, pid, plan_revision_id)
+            return PlanningRepository.plan_source_in(conn, pid, plan_revision_id)
 
     def put(self, pid, *, workflow_id, definition, report, expected_revision, name=None, request_id=None):
         """按 CAS 写入草稿；`expected_revision=0` 表示新建。内容未变则不升版本。"""
@@ -230,7 +201,7 @@ class WorkflowRepository:
             if row["plan_revision_id"] and row["workflow_type"] == "software_development":
                 if source["needs_regeneration"]:
                     raise ApiError("REVISION_CONFLICT", "旧版工作流需要按权威任务计划重新生成")
-                plan, content, _ = self._plan_source(conn, pid, row["plan_revision_id"], row["spec_revision_id"])
+                plan, content, _ = PlanningRepository.plan_source_in(conn, pid, row["plan_revision_id"], row["spec_revision_id"])
                 authoritative = compile_frozen_plan(plan, content, workflow_id=wid)
                 if workflow_hash(authoritative) != row["content_hash"]:
                     raise ApiError("REVISION_CONFLICT", "工作流与权威任务计划不一致，请重新生成")

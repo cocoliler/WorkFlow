@@ -5,6 +5,7 @@ from pathlib import Path
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
+from spec_handoff import content_hash
 from .se_contracts import sha256_hex
 
 ACTIVE = ("QUEUED", "RUNNING")
@@ -284,6 +285,42 @@ class PlanningRepository:
             if row is None:
                 raise ApiError("NOT_FOUND", "找不到项目冻结计划")
             return json.loads(row["plan_json"])
+
+    @staticmethod
+    def plan_source_in(conn, pid, plan_id, spec_id=None):
+        row = conn.execute("""SELECT p.plan_json, p.revision, p.mode, r.plan_hash, r.spec_revision_id AS registered_spec_id,
+                                     s.content_hash, s.content_json
+                              FROM planning_frozen_revisions p
+                              JOIN plan_revision_refs r ON r.project_id=p.project_id AND r.id=p.id
+                              JOIN project_spec_revisions s ON s.project_id=r.project_id AND s.id=r.spec_revision_id
+                              WHERE p.project_id=? AND p.id=?""", (pid, plan_id)).fetchone()
+        if row is None:
+            raise ApiError("NOT_FOUND", "找不到项目冻结计划")
+        plan = json.loads(row["plan_json"])
+        content = json.loads(row["content_json"])
+        state = PlanningRepository.version_state(conn, {
+            "project_id": pid, "revision": row["revision"], "mode": row["mode"],
+            "spec_revision_id": row["registered_spec_id"],
+        })
+        state["source_matches"] = (
+            plan.get("project_id") == pid and plan.get("id") == plan_id
+            and plan.get("revision") == row["revision"] and plan.get("mode") == row["mode"]
+            and plan.get("spec_revision_id") == row["registered_spec_id"]
+            and (spec_id is None or spec_id == row["registered_spec_id"])
+            and plan.get("spec_hash") == row["content_hash"] == content_hash(content)
+            and all(field in plan for field in PLAN_CONTENT_FIELDS)
+            and plan.get("plan_hash") == row["plan_hash"] == plan_content_hash(plan)
+        )
+        state["mode"] = row["mode"]
+        state["plan_valid"] = (plan.get("derivation") or {}).get("validation_report", {}).get("valid") is True
+        return plan, content, state
+
+    def require_verified_plan(self, conn, pid, plan_id):
+        self.projects.require_in(conn, pid)
+        plan, _, state = self.plan_source_in(conn, pid, plan_id)
+        if not state["source_matches"]:
+            raise ApiError("REVISION_CONFLICT", "冻结计划与签收规格的来源或摘要不一致")
+        return plan, state
 
     @staticmethod
     def version_state(conn, plan):

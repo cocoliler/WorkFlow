@@ -1,12 +1,13 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Request, Response
 from pydantic import Field, FiniteFloat, model_validator
 
 from backend.platform.contracts import Contract
 from .api import ApplyRequest, require_key
 from .changes import ChangeRequest, PlanningChanges
+from .package_contracts import EngineeringPlanPackage, RegisterPackage
 from .se_contracts import TaskProposal
 from .se_contracts.base import Identifier
 
@@ -63,7 +64,7 @@ class LayoutRequest(Contract):
     viewport: Viewport | None = None
 
 
-def create_router(review):
+def create_router(review, engineering_packages):
     router = APIRouter(prefix="/api/v1/projects/{project_id}", tags=["planning-review"])
     changes = PlanningChanges(review)
 
@@ -154,5 +155,20 @@ def create_router(review):
     @router.post("/planning-plans/{plan_id}/execution-preparation")
     def prepare(project_id: UUID, plan_id: UUID, request: Request):
         return review.preparation(scope(request, project_id), str(plan_id), request.state.request_id, record=True)
+
+    @router.get("/planning-plans/{plan_id}/engineering-plan-package", response_model=EngineeringPlanPackage)
+    def get_package(project_id: UUID, plan_id: UUID, request: Request, response: Response, download: bool = False):
+        response.headers["Cache-Control"] = "no-store"
+        package = engineering_packages.get(scope(request, project_id), str(plan_id), request.state.request_id)
+        if download:
+            revision = package.content.frozen_plan.revision
+            response.headers["Content-Disposition"] = f'attachment; filename="engineering-plan-v{revision}.json"'
+        return package
+
+    @router.post("/planning-plans/{plan_id}/engineering-plan-package", response_model=EngineeringPlanPackage)
+    def register_package(project_id: UUID, plan_id: UUID, body: RegisterPackage, request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return engineering_packages.get(scope(request, project_id), str(plan_id), request.state.request_id,
+                                        expected_hash=body.expected_package_hash)
 
     return router

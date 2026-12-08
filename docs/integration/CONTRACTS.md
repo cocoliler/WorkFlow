@@ -44,3 +44,5 @@ S2 签收版本继续保存原始正文。S3.1 复用 SE-lib DesignSpecContent �
 - `GET/POST /planning-plans/{plan_id}/execution-preparation` 预览或登记准备事件。校验规格签收与冻结摘要；同计划、同准备状态重复登记返回同一结果并去重。历史、过期、TEST 计划仅返回 `PREVIEW_ONLY`。当前 REAL 版本返回 `AWAITING_EXECUTION_MODULE`。契约含签收凭证、需求来源、任务角色、目标、依赖、输入、验收、产物和编排结果。
 
 [S4 字段映射与执行边界](EXECUTION_PREPARATION.md) · [JSON Schema](../../tech/artifacts/schema/execution-preparation.schema.json) · [TEST 样例](../../tech/artifacts/examples/execution-preparation.test.json)。
+
+- `GET /planning-plans/{plan_id}/engineering-plan-package` 读取 Engineering Plan Package 1.0。交付包聚合签收规格、冻结计划、权威任务 DAG、分层工作流、验收与产物契约及抽象能力要求。`POST` 提交 `expected_package_hash`，仅对通过版本门禁及校验的当前真实计划登记 `planning.package_prepared`。完整契约随 OpenAPI 发布。[Engineering Plan Package](ENGINEERING_PLAN_PACKAGE.md)

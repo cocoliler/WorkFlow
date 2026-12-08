@@ -31,6 +31,10 @@
   .plan-impact p { margin-block: 4px; overflow-wrap: anywhere; }
   .plan-checks { display: grid; gap: 8px; padding-inline-start: 22px; }
   .plan-checks button { margin-inline-start: 6px; }
+  .engineering-package > summary { cursor: pointer; }
+  .engineering-package dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
+  .engineering-package dt { color: var(--muted); }
+  .engineering-package dd { margin: 0; overflow-wrap: anywhere; }
   .change-panel textarea, .change-preview pre { inline-size: 100%; }
   .change-field { display: grid; gap: 4px; margin-block: 9px; }
   .change-field pre { margin: 0; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; border-inline-start: 3px solid var(--border); }

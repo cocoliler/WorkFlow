@@ -18,6 +18,7 @@ from .discussions.routes import install as install_discussions
 from .observation.api import create_router as create_observation_router
 from .observation.service import ObservationService
 from .planning.api import create_router as create_planning_router
+from .planning.engineering_package import EngineeringPlanPackages
 from .planning.lock import InstanceLock
 from .planning.provider import open_provider
 from .planning.repository import PlanningRepository
@@ -70,6 +71,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
         spec_handoff, settings.models, planning_provider_factory,
     )
     review = PlanningReview(planning)
+    engineering_packages = EngineeringPlanPackages(review)
     workflows = WorkflowService(WorkflowRepository(store, services.projects), spec_handoff)
     observation = ObservationService(store, services.projects, services.execution)
     owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
@@ -96,6 +98,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
     app.state.services = services
     app.state.spec_handoff = spec_handoff
     app.state.planning = planning
+    app.state.engineering_plan_packages = engineering_packages
     app.state.workflows = workflows
     app.state.discussion = discussion
     app.state.observation = observation
@@ -137,7 +140,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider):
 
     app.include_router(create_project_router(services, spec_handoff, discussion))
     app.include_router(create_planning_router(planning))
-    app.include_router(create_review_router(review))
+    app.include_router(create_review_router(review, engineering_packages))
     app.include_router(create_workflow_router(workflows))
     app.include_router(create_spec_router())
     app.include_router(create_observation_router(observation))

@@ -12,6 +12,7 @@ import { linkError, listSpecs, removeTask, workPackages, type Draft, type Frozen
 import { BatchPanel, TaskNavigator } from './workspace-panels';
 import { ChangePanel } from './ChangePanel';
 import { LayeredChecks, ReplanImpact, VersionChanges } from './PlanReviewTools';
+import { EngineeringPackagePanel } from './EngineeringPackagePanel';
 
 const WorkflowCanvas = lazy(() => import('./canvas').then(module => ({ default: module.WorkflowCanvas })));
 const WorkflowDraftView = lazy(() => import('./WorkflowDraftView').then(module => ({ default: module.WorkflowDraftView })));
@@ -19,7 +20,6 @@ const DraftNodeGraph = lazy(() => import('./DraftNodeGraph').then(module => ({ d
 
 export type Origin = { run_id: string } | { parent_plan_id: string };
 export type OpenSpec = (sessionId: string, draftId: string, requirementId?: string) => void;
-type Preparation = { status: string };
 const emptyLayout: Layout = { revision: 0, positions: {}, notes: [], viewport: null };
 const errorText = (cause: unknown) => cause instanceof Error ? cause.message : '操作失败';
 
@@ -71,7 +71,6 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
   const [diffError, setDiffError] = useState('');
   const [reviewedHash, setReviewedHash] = useState<string | null>(null);
   const replanKeys = useRef(new Map<string, string>());
-  const [prepared, setPrepared] = useState<Preparation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -139,7 +138,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     const changed = observed.current !== current;
     observed.current = current;
     if (changed) {
-      setImpact(null); setPrepared(null); setLayout(emptyLayout); setLayoutReady(false); setLayoutDirty(false);
+      setImpact(null); setLayout(emptyLayout); setLayoutReady(false); setLayoutDirty(false);
       setSelected(null); setScopePackage(null); setEditing(null); setQuestions(null); setLocate(null); setAssumptions([]);
     }
     if (current && (changed || !layoutDirty)) {
@@ -294,17 +293,14 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     {item && report && <>
       {stale && <p role="status">输入规格已有新签收版本。<button onClick={openActivity}>重新规划</button></p>}
       {frozen && head !== frozen.revision && <p>该版本已被 v{head} 替代。</p>}
-      {frozen && <div className="actions"><button onClick={() => void perform(async () =>
+      {frozen && <><button onClick={() => void perform(async () =>
         setImpact(await api<Impact>(root + '/planning-plans/' + current + '/impact')))}>查看变更影响</button>
-        <button onClick={() => void perform(async () => setPrepared(await api<Preparation>(
-          root + '/planning-plans/' + current + '/execution-preparation', {})))}>生成执行准备信息</button></div>}
+        <EngineeringPackagePanel key={frozen.id} route={reviewRoute} /></>}
       {impact && <ReplanImpact impact={impact} busy={busy} start={queueReplan} />}
       {incremental && (visibleDiff
         ? <VersionChanges key={visibleDiff.diff_hash} diff={visibleDiff} acknowledged={reviewedDiff}
           confirm={draft ? checked => setReviewedHash(checked ? visibleDiff.diff_hash : null) : undefined} />
         : <p role={diffError ? 'alert' : 'status'}>{diffError || '正在读取增量差异…'}</p>)}
-      {prepared && <p role="status">{prepared.status === 'AWAITING_EXECUTION_MODULE' ? '规划已冻结，等待执行模块接入。' : '执行准备仅供预览。'}
-        {' '}<a href={'/api/v1' + root + '/planning-plans/' + current + '/execution-preparation'}>查看契约 JSON</a></p>}
       <div className="plan-bar">
         {canInspectPlan && <button type="button" aria-expanded={inspecting} onClick={() => setInspecting(!inspecting)}>
           {inspecting ? '收起任务详情' : '展开任务详情'}

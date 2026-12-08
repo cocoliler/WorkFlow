@@ -238,6 +238,15 @@ class PlanningReview:
             raise ApiError("NOT_FOUND", "此版本没有增量差异")
         return self._version_diff(pid, subject, incremental)
 
+    def frozen_approval_matches(self, plan, run):
+        approval = plan.get("incremental_review")
+        if not approval:
+            return True
+        if not (incremental := run.get("incremental")):
+            return False
+        diff = self._version_diff(plan["project_id"], plan, incremental)
+        return all(approval.get(key) == diff[key] for key in ("parent_plan_id", "parent_plan_hash", "diff_hash"))
+
     def validation(self, pid, subject_id, *, frozen=False):
         subject = self.repo.get_plan(pid, subject_id) if frozen else self.get(pid, subject_id)
         run = self.planning.get(pid, subject["run_id"])
@@ -247,8 +256,7 @@ class PlanningReview:
         derivation = derive(proposal, self.planning._revision_model(source.revision), config.policy)
         matches = not frozen or plan_content_hash(subject) == subject["plan_hash"]
         incremental = (run.get("incremental") if subject.get("incremental_review") else None) if frozen else subject.get("incremental")
-        reviewed = bool(frozen and (not incremental or (subject.get("incremental_review") or {}).get("diff_hash")
-                                   == self._version_diff(pid, subject, incremental)["diff_hash"]))
+        reviewed = bool(frozen and self.frozen_approval_matches(subject, run))
         with self.repo.store.connect() as conn:
             project = self.repo.projects.require_in(conn, pid)
             if frozen:
@@ -305,7 +313,8 @@ class PlanningReview:
             return {"revision": revision + 1, **content}
 
     def preparation(self, pid, plan_id, request_id, *, record=False):
-        plan = self.repo.get_plan(pid, plan_id)
+        with self.repo.store.connect() as conn:
+            plan, _ = self.repo.require_verified_plan(conn, pid, plan_id)
         if "planning_context" in plan:
             source = self.planning._source(plan).handoff
         else:
@@ -313,7 +322,10 @@ class PlanningReview:
         if plan["spec_hash"] != source["revision"]["content_hash"] or plan_content_hash(plan) != plan["plan_hash"]:
             raise ApiError("REVISION_CONFLICT", "规格或冻结计划摘要不一致")
         with self.repo.store._write() as conn:
-            current = self.repo.version_state(conn, plan)
+            saved, scope = self.repo.require_verified_plan(conn, pid, plan_id)
+            if saved["plan_hash"] != plan["plan_hash"]:
+                raise ApiError("REVISION_CONFLICT", "冻结计划摘要已变化")
+            current = {key: scope[key] for key in ("stale", "superseded")}
             archived = self.repo.projects.require_in(conn, pid)["archived_at"]
             ready = plan["mode"] == "REAL" and not (archived or current["stale"] or current["superseded"])
             package = {"schema_version": "1.0", "project_id": pid, "spec_revision_id": plan["spec_revision_id"],
