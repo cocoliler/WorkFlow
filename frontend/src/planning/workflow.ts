@@ -3,7 +3,15 @@ export type Port = { port: string; fields?: string[] };
 export type WorkflowKind = 'software_development' | 'application_runtime';
 export type RuntimeFlow = { id: string; name: string; step_count: number; configured: boolean };
 
-type BoundaryEdge = {
+export type DataBinding = {
+  binding_id: string;
+  source: { kind: 'node_output'; node_id: string; field: string } |
+    { kind: 'spec_field'; pointer: string } | { kind: 'workflow_input'; input_id: string } |
+    { kind: 'constant'; value: string };
+  target: { node_id: string; field: string };
+};
+
+export type BoundaryEdge = {
   source_module_id: string;
   source_task_id: string;
   target_module_id: string;
@@ -34,6 +42,7 @@ export type WorkflowModule = {
   summary?: string;
   nodes: WorkflowNode[];
   edges: ControlEdge[];
+  data_bindings?: DataBinding[];
   task_refs?: string[];
 };
 
@@ -43,6 +52,7 @@ export type Definition = {
   workflow_type: string;
   nodes: WorkflowNode[];
   edges: ControlEdge[];
+  data_bindings?: DataBinding[];
   modules: WorkflowModule[];
   execution_policy?: {
     module_edges?: 'overview_only';
@@ -135,9 +145,9 @@ export function layoutKey(scope: string, nodeId: string): string {
 }
 
 export function scopeGraph(definition: Definition, scope: string) {
-  if (scope === MAIN) return { nodes: definition.nodes, edges: definition.edges, module: undefined as WorkflowModule | undefined };
+  if (scope === MAIN) return { nodes: definition.nodes, edges: definition.edges, bindings: definition.data_bindings ?? [], module: undefined as WorkflowModule | undefined };
   const module = definition.modules.find((row) => row.module_id === scope);
-  return { nodes: module?.nodes ?? [], edges: module?.edges ?? [], module };
+  return { nodes: module?.nodes ?? [], edges: module?.edges ?? [], bindings: module?.data_bindings ?? [], module };
 }
 
 /** 只取当前作用域内的边，避免模块边被画到主图上。 */
@@ -153,32 +163,69 @@ export function graphEdges(edges: ControlEdge[], scope: string) {
  * 没有保存过布局时的兜底坐标：按最长路径分层，同层按节点顺序排列。
  * 有环时退化为同层平铺，不抛错——画布要能显示带环的草稿。
  */
+export function workflowNodeSize(node: WorkflowNode) {
+  return node.type === 'start' || node.type === 'end' ? { width: 138, height: 52 } : { width: 242, height: 104 };
+}
+
 export function layeredPositions(nodes: WorkflowNode[], edges: ControlEdge[]): Record<string, Point> {
   const pending = new Map<string, number>(nodes.map((node) => [node.node_id, 0]));
   const depth = new Map<string, number>(nodes.map((node) => [node.node_id, 0]));
+  const incoming = new Map<string, string[]>();
+  const outgoing = new Map<string, string[]>();
   for (const edge of edges) {
     if (pending.has(edge.source_node_id) && pending.has(edge.target_node_id)) {
       pending.set(edge.target_node_id, (pending.get(edge.target_node_id) ?? 0) + 1);
+      const targets = outgoing.get(edge.source_node_id) ?? [];
+      targets.push(edge.target_node_id);
+      outgoing.set(edge.source_node_id, targets);
+      const sources = incoming.get(edge.target_node_id) ?? [];
+      sources.push(edge.source_node_id);
+      incoming.set(edge.target_node_id, sources);
     }
   }
   const queue = nodes.filter((node) => pending.get(node.node_id) === 0).map((node) => node.node_id);
   for (let index = 0; index < queue.length; index += 1) {
     const id = queue[index];
-    for (const edge of edges) {
-      if (edge.source_node_id !== id || !pending.has(edge.target_node_id)) continue;
-      depth.set(edge.target_node_id, Math.max(depth.get(edge.target_node_id) ?? 0, (depth.get(id) ?? 0) + 1));
-      const left = (pending.get(edge.target_node_id) ?? 0) - 1;
-      pending.set(edge.target_node_id, left);
-      if (left === 0) queue.push(edge.target_node_id);
+    for (const target of outgoing.get(id) ?? []) {
+      depth.set(target, Math.max(depth.get(target) ?? 0, (depth.get(id) ?? 0) + 1));
+      const left = (pending.get(target) ?? 0) - 1;
+      pending.set(target, left);
+      if (left === 0) queue.push(target);
     }
   }
-  const nextRow = new Map<number, number>();
-  const positions: Record<string, Point> = {};
+  const groups = new Map<number, WorkflowNode[]>();
   for (const node of nodes) {
     const column = depth.get(node.node_id) ?? 0;
-    const row = nextRow.get(column) ?? 0;
-    positions[node.node_id] = { x: column * 300, y: row * 136 };
-    nextRow.set(column, row + 1);
+    const group = groups.get(column) ?? [];
+    group.push(node);
+    groups.set(column, group);
+  }
+  const columns = [...groups.keys()].sort((a, b) => a - b);
+  const rows = new Map<string, number>();
+  function order(direction: number[], links: Map<string, string[]>) {
+    for (const column of direction) {
+      const group = groups.get(column)!;
+      const scores = new Map(group.map((node, index) => {
+        const near = (links.get(node.node_id) ?? []).map(id => rows.get(id)).filter((row): row is number => row !== undefined);
+        return [node.node_id, near.length ? near.reduce((sum, row) => sum + row, 0) / near.length : index];
+      }));
+      group.sort((a, b) => scores.get(a.node_id)! - scores.get(b.node_id)!);
+      group.forEach((node, index) => rows.set(node.node_id, index));
+    }
+  }
+  order(columns, incoming);
+  order([...columns].reverse(), outgoing);
+  order(columns, incoming);
+  const positions: Record<string, Point> = {};
+  for (const column of columns) {
+    const group = groups.get(column)!;
+    const total = group.reduce((sum, node) => sum + workflowNodeSize(node).height + 42, -42);
+    let row = -total / 2;
+    for (const node of group) {
+      const size = workflowNodeSize(node);
+      positions[node.node_id] = { x: column * 334 + (242 - size.width) / 2, y: row };
+      row += size.height + 42;
+    }
   }
   return positions;
 }

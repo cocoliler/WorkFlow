@@ -1,11 +1,12 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Background, Controls, Handle, MarkerType, MiniMap, Position, ReactFlow,
+  Background, Handle, MarkerType, Position, ReactFlow,
   ReactFlowProvider, useReactFlow, type Edge, type NodeChange, type NodeProps, type Viewport,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { linkError, type Plan } from './plan';
+import { CanvasMap, CanvasNavigation, useMiniMap } from './canvas-navigation';
 import { arrangeNodes, exportCanvas, noteSize, taskSize, type CanvasNode, type TaskNode, type NoteNode } from './canvas-tools';
 import type { Layout, Point } from './plan';
 
@@ -51,12 +52,16 @@ type Props = {
   select(id: string | null): void; setLayout(apply: (current: Layout) => Layout): void; addTask(): void;
   connect(source: string, target: string): void; notice(message: string): void;
   toolbarSlot: HTMLDivElement | null;
+  startAnnotation: boolean;
+  consumeAnnotation(): void;
 };
 
 function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest, select, setLayout,
-                 addTask, connect, notice, toolbarSlot }: Props) {
+                 addTask, connect, notice, toolbarSlot, startAnnotation, consumeAnnotation }: Props) {
   const [hand, setHand] = useState(false);
-  const [placing, setPlacing] = useState(false);
+  const minimap = useMiniMap();
+  const [placing, setPlacing] = useState(startAnnotation);
+  useEffect(() => { if (startAnnotation) consumeAnnotation(); }, [startAnnotation, consumeAnnotation]);
   const [busy, setBusy] = useState(false);
   const [dragPositions, setDragPositions] = useState<Map<string, Point>>(() => new Map());
   const [measurements, setMeasurements] = useState<Map<string, { width: number; height: number }>>(() => new Map());
@@ -197,14 +202,17 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
 
   return <section className="graph" aria-label="工作流画布">
     {toolbarSlot && createPortal(<div className="canvas-toolbar" role="group" aria-label="画布工具">
-      {!readonly && <button aria-label="添加任务" title="添加任务" onClick={addTask}>+</button>}
-      <>
-        <button ref={noteTool} aria-label="添加注释" title="添加注释" aria-pressed={placing} onClick={() => { setPlacing(!placing); setHand(false); }}>▤</button>
-        <button aria-label="选择" title="选择" aria-pressed={!hand && !placing} onClick={() => { setHand(false); setPlacing(false); }}>↖</button>
-        <button aria-label="平移" title="平移" aria-pressed={hand} onClick={() => { setHand(true); setPlacing(false); }}>✋︎</button>
+      <CanvasNavigation hand={hand} placing={placing} select={() => { setHand(false); setPlacing(false); }}
+        pan={() => { setHand(true); setPlacing(false); }} remember={viewport => storeViewport(true, viewport)}
+        before={<>
+          {!readonly && plan.tasks.length < 100 && <button aria-label="添加任务" title="添加任务" onClick={addTask}>+</button>}
+          <button ref={noteTool} aria-label="添加注释" title="添加注释" aria-pressed={placing}
+            onClick={() => { setPlacing(!placing); setHand(false); }}>▤</button>
+        </>}>
         <button aria-label="自动布局" title="自动布局" onClick={arrange} disabled={!plan.tasks.length}>▦</button>
-      </>
-      <button aria-label="导出 PNG" title="导出 PNG" onClick={() => void png()} disabled={!nodes.length || busy}>⇩</button>
+        {minimap.toggle}
+        <button aria-label="导出 PNG" title="导出 PNG" onClick={() => void png()} disabled={!nodes.length || busy}>⇩</button>
+      </CanvasNavigation>
     </div>, toolbarSlot)}
     {placing && <p className="placement-tip" role="status">点击画布放置注释</p>}
     <div className={'flow' + (placing ? ' placing' : hand ? ' hand' : '')}>
@@ -235,8 +243,7 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
             }
           }}>
           <Background gap={20} size={1} color={theme === 'dark' ? '#33435b' : '#b7c4d4'} />
-          <Controls showInteractive={false} />
-          {nodes.length > 0 && <MiniMap pannable zoomable style={{ width: 124, height: 78 }} nodeColor={theme === 'dark' ? '#7992ba' : '#8ba8ca'} maskColor={theme === 'dark' ? 'rgba(9,17,31,.58)' : 'rgba(221,228,239,.62)'} />}
+          {minimap.visible && nodes.length > 0 && <CanvasMap theme={theme} />}
         </ReactFlow>
       </NoteEditor.Provider>
       {!nodes.length && !placing && <div className="canvas-empty">{readonly ? '暂无工作流' : <button onClick={addTask}>＋ 创建首个任务</button>}</div>}

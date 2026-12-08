@@ -58,6 +58,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     try { return sessionStorage.getItem(storageKey) ?? ''; } catch { return ''; }
   });
   const [selected, setSelected] = useWorkspaceState<string | null>('plan.selected', () => null);
+  const [overviewPackage, setOverviewPackage] = useState<string | null>(null);
   const [scopePackage, setScopePackage] = useWorkspaceState<string | null>('plan.package', () => null);
   const [locate, setLocate] = useState<{ id: string } | null>(null);
   const [editing, setEditing] = useWorkspaceState<Task | null>('plan.editing', () => null);
@@ -68,6 +69,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
   const [view, setView] = useWorkspaceState<'canvas' | 'workflow' | 'table'>('plan.view', () => 'canvas');
   const [workflowDirty, setWorkflowDirty] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [placingNote, setPlacingNote] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [pendingVersion, setPendingVersion] = useState<string | null>(null);
   const [canvasTools, setCanvasTools] = useState<HTMLDivElement | null>(null);
@@ -92,7 +94,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
   const visibleDiff = diff && diff.route === reviewRoute && diff.revision === itemRevision ? diff.value : null;
   const reviewedDiff = Boolean(visibleDiff && reviewedHash === visibleDiff.diff_hash);
   const packages = workPackages(draft, frozen);
-  const activePackage = packages.find(row => row.id === scopePackage);
+  const activePackage = packages.find(row => row.id === (view === 'workflow' ? overviewPackage ?? scopePackage : scopePackage));
   const spec = specs.find(row => row.id === item?.spec_revision_id);
   const latest = specs.at(-1);
   const task = editing ?? item?.proposal.tasks.find(row => row.task_id === selected);
@@ -145,7 +147,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     observed.current = current;
     if (changed) {
       setImpact(null); setLayout(emptyLayout); setLayoutReady(false); setLayoutDirty(false);
-      setSelected(null); setScopePackage(null); setEditing(null); setQuestions(null); setLocate(null); setAssumptions([]);
+      setSelected(null); setScopePackage(null); setOverviewPackage(null); setEditing(null); setQuestions(null); setLocate(null); setAssumptions([]);
     }
     if (current && (changed || !layoutDirty)) {
       try { sessionStorage.setItem(storageKey, current); } catch { /* Selection stays in this tab. */ }
@@ -196,6 +198,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     if (editing && id !== editing.task_id && !window.confirm('放弃任务详情中的未保存修改？')) return false;
     if (editing && id !== editing.task_id) setEditing(null);
     setSelected(id);
+    setOverviewPackage(null);
     if (id) {
       setScopePackage(packages.find(item => item.task_ids.includes(id))?.id ?? null);
       setInspecting(true);
@@ -210,7 +213,14 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
 
   function switchView(next: typeof view) {
     if (view === 'workflow' && workflowDirty && !window.confirm('切换并放弃未保存的工作流布局？')) return;
+    setPlacingNote(false);
     setView(next);
+  }
+
+  function annotate() {
+    if (workflowDirty && !window.confirm('切换并放弃未保存的工作流布局？')) return;
+    setPlacingNote(true);
+    setView('canvas');
   }
 
   function locateTask(id: string) {
@@ -306,7 +316,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
       </div>
     </header>
     {outlineSlot && item && createPortal(<TaskNavigator tasks={item.proposal.tasks} packages={packages} selected={selected}
-      activePackage={scopePackage} locate={locateTask} selectPackage={choosePackage} />, outlineSlot)}
+      activePackage={overviewPackage ?? scopePackage} locate={locateTask} selectPackage={choosePackage} />, outlineSlot)}
     {error && <p role="alert" className="spec-error">{error} <button onClick={() => void perform(async () => {
       if (dirty && !window.confirm('重新读取并放弃未保存的修改？')) return;
       await load(); if (current) await readLayout(current);
@@ -326,9 +336,15 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
       <div className={'plan-grid' + (showInspector ? ' inspecting' : '')} style={paneCss('--task-inspector-px', inspectorSize.width)}>
         {view === 'workflow' ? <Suspense fallback={<p>正在加载工作流…</p>}>
           {draft ? <DraftNodeGraph key={draft.id} root={root} draft={draft} layout={layout} selected={selected}
-            toolbarSlot={canvasTools}
+            toolbarSlot={canvasTools} locateTask={locateTask} notice={setNotice} annotate={annotate}
+            addTask={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}
+            showPackage={id => { if (!select(null)) return false; setOverviewPackage(id); setInspecting(true); return true; }}
             packageId={scopePackage} locate={locate} select={select} selectPackage={choosePackage}
             move={(id, point) => { setLayout(value => ({ ...value, positions: { ...value.positions, [id]: point } })); setLayoutDirty(true); }}
+            restorePositions={positions => {
+              setLayout(value => ({ ...value, positions: { ...value.positions, ...positions } }));
+              setLayoutDirty(true);
+            }}
             resetPositions={ids => {
               const reset = new Set(ids);
               if (!ids.some(id => id in layout.positions)) return;
@@ -341,11 +357,13 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
               onError={setError} onNotice={setNotice} onDirty={setWorkflowDirty} locate={locate}
               toolbarSlot={canvasTools}
               packageId={scopePackage} setPackageId={setScopePackage} selectTask={select}
+              selectedTask={selected} locateTask={locateTask} markOverviewPackage={setOverviewPackage}
+              tasks={frozen.proposal.tasks} annotate={annotate}
               inspectorOpen={inspecting} setInspectorOpen={setInspecting} inspectorWidth={inspectorSize.width}
               inspectorResize={inspectorSize.handle('调整节点检查器宽度')} />}
         </Suspense> : view === 'canvas' ? <Suspense fallback={<p>正在加载画布…</p>}>
           {layoutReady && <WorkflowCanvas key={current} plan={item.proposal} layout={layout} selected={selected}
-            toolbarSlot={canvasTools}
+            toolbarSlot={canvasTools} startAnnotation={placingNote} consumeAnnotation={() => setPlacingNote(false)}
             readonly={!draft || busy} theme={theme} batches={derivation?.batches} locateRequest={locate}
             select={select} setLayout={update => { setLayout(update); setLayoutDirty(true); }}
             addTask={() => { if (select(null)) { setEditing(blankTask()); setInspecting(true); } }}
