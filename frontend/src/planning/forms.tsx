@@ -324,17 +324,14 @@ export function TaskEditor({ task, tasks, readonly, issues, patch, connect, disc
   const dependencyError = fieldError('/dependencies');
   const advancedError = fieldError(...advancedFields.map((field) => '/' + field));
 
-  return <aside ref={inspector} className="panel inspector" aria-labelledby={heading}>
-    <div className="panel-title">
-      <h2 id={heading}>任务详情</h2>
-      <div className="actions">
-        {!readonly && <button className="primary" onClick={confirmTask}>确认任务</button>}
-        <button aria-label="关闭任务详情" onClick={close}>×</button>
-      </div>
+  return <section ref={inspector} className="task-editor" aria-labelledby={heading}>
+    <div className="task-edit-actions" id={heading}>
+      <button type="button" onClick={close}>取消编辑</button>
+      <button type="button" className="primary" disabled={readonly} onClick={confirmTask}>保存任务</button>
     </div>
-    <code className="muted">{task.task_id}</code>
     {overviewError && <p className="spec-error task-section-error" tabIndex={-1}>{overviewError}</p>}
     <fieldset disabled={readonly}>
+      <details open><summary>任务属性</summary>
       <Field label="任务名称" error={fieldError('/name')}><input value={task.name}
         onChange={(event) => patch({ name: event.target.value })} /></Field>
       {optionFields.map(([key, label]) => {
@@ -348,11 +345,12 @@ export function TaskEditor({ task, tasks, readonly, issues, patch, connect, disc
         return <TaskOptionField key={key} label={label} value={task[key]} options={options}
           error={fieldError('/' + key)} onChange={(value) => patch({ [key]: value })} />;
       })}
-      <Field label="任务描述" error={fieldError('/description')}><textarea rows={3} value={task.description} onChange={(event) => patch({ description: event.target.value })} /></Field>
+      <Field label="任务目标与实施约束" error={fieldError('/description')}><textarea rows={3} value={task.description} onChange={(event) => patch({ description: event.target.value })} /></Field>
       <Field label="优先级" error={fieldError('/priority')}><select value={task.priority} onChange={(event) => patch({ priority: event.target.value as Task['priority'] })}>
         <option value="high">高</option><option value="medium">中</option><option value="low">低</option>
       </select></Field>
-      <h3>上游依赖</h3>
+      </details>
+      <details><summary>上游依赖 · {task.dependencies.length}</summary>
       {dependencyError && <p className="spec-error task-section-error" tabIndex={-1}>{dependencyError}</p>}
       <ul className="dependency-list">{task.dependencies.map((id) => <li key={id}>
         <span>{tasks.find((item) => item.task_id === id)?.name || id}</span>
@@ -366,7 +364,8 @@ export function TaskEditor({ task, tasks, readonly, issues, patch, connect, disc
         </select>
         <button disabled={!upstream} onClick={() => { connect(upstream); setUpstream(''); }}>添加依赖</button>
       </div>}
-      <h3>交付物</h3>
+      </details>
+      <details><summary>输出产物 · {task.deliverables.length}</summary>
       {deliverablesError && <p className="spec-error task-section-error" tabIndex={-1}>{deliverablesError}</p>}
       {task.deliverables.map((item, index) => <div key={index} className="deliverable">
         <Field label="交付 ID" error={fieldError('/deliverables/' + index + '/id')}><input value={item.id} onChange={(event) =>
@@ -376,11 +375,14 @@ export function TaskEditor({ task, tasks, readonly, issues, patch, connect, disc
         {!readonly && <button onClick={() => patch({ deliverables: task.deliverables.filter((_, i) => i !== index) })}>移除交付物</button>}
       </div>)}
       {!readonly && <button onClick={() => patch({ deliverables: [...task.deliverables, { id: 'OUT_' + crypto.randomUUID().slice(0, 8), text: '' }] })}>添加交付物</button>}
+      </details>
+      <details><summary>验收与来源需求</summary>
       <Lines label="任务验收标准" error={fieldError('/acceptance_criteria')} value={task.acceptance_criteria} onChange={(value) => patch({ acceptance_criteria: value })} />
       <Lines label="关联需求 ID" error={fieldError('/source_requirement_ids')} value={task.source_requirement_ids} onChange={(value) => patch({ source_requirement_ids: value })} />
       <Field label="规划依据" error={fieldError('/rationale')}><textarea value={task.rationale} onChange={(event) => patch({ rationale: event.target.value })} /></Field>
+      </details>
     </fieldset>
     <AdvancedTask task={task} tasks={tasks} patch={patch} readonly={readonly} issue={advancedError} />
     {!readonly && <button className="danger" onClick={remove}>删除任务</button>}
-  </aside>;
+  </section>;
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../apiClient';
-import { TaskDiff } from './ChangePanel';
+import { TaskDiff } from './TaskDiff';
 import type { Impact, LayeredValidation, VersionDiff } from './plan';
 
 const layers = { structure: '结构', engineering_semantics: '工程语义',

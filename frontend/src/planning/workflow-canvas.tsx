@@ -9,6 +9,7 @@ import '@xyflow/react/dist/style.css';
 import { SidebarIcon } from '../SidebarIcon';
 import { CanvasMap, CanvasNavigation, useMiniMap } from './canvas-navigation';
 import type { Task } from './plan';
+import type { RelationInspection } from './PlanningInspector';
 import { exportCanvas, type ExportNode } from './canvas-tools';
 import { nodeCategory, nodeLabel, workflowNodeSize, type BoundaryEdge, type Point, type WorkflowNode, type NodeSpec } from './workflow';
 import { dependencyFocus, engineeringTaskKind, relationLabel, zoomDetail, type Relation } from './workflow-relations';
@@ -105,7 +106,8 @@ type Props = {
   drill(moduleId: string): void;
   arrange(): (() => void) | undefined;
   boundary?: BoundaryEdge[];
-  locateTask?(id: string): void;
+  inspectRelation(value: RelationInspection | null): boolean;
+  relationClosed?: number;
   notice?(message: string): void;
   addTask?(): void;
   annotate?(): void;
@@ -114,12 +116,13 @@ type Props = {
 };
 
 function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, selected, focused, specs, theme, readonly = true,
-                 toolbarSlot, select, move, viewportChange, drill, arrange, notice, addTask, annotate, canMove, connect, boundary, locateTask, tasks, packages }: Props) {
+                 toolbarSlot, select, move, viewportChange, drill, arrange, notice, addTask, annotate, canMove, connect, boundary, tasks, packages, inspectRelation, relationClosed }: Props) {
   const [drag, setDrag] = useState<Map<string, Point>>(() => new Map());
   const [initial] = useState(() => viewport ?? null);
   const [hand, setHand] = useState(false);
   const [focusMode, setFocusMode] = useState<'direct' | 'transitive' | 'off'>('direct');
   const [hovered, setHovered] = useState<string | null>(null);
+  const closed = useRef(relationClosed);
   const [activeEdge, setActiveEdge] = useState<{ anchor: string | null; id: string } | null>(null);
   const [exporting, setExporting] = useState(false);
   const [undo, setUndo] = useState<{ restore(): void; viewport: Viewport } | null>(null);
@@ -131,6 +134,10 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
   const flow = useReactFlow<FlowNode, FlowEdge>();
   const byId = useMemo(() => new Map(nodes.map(node => [node.node_id, node])), [nodes]);
   const relation = activeEdge?.anchor === selected ? relations.find(edge => edge.id === activeEdge.id) : undefined;
+  useEffect(() => {
+    if (closed.current !== relationClosed) { closed.current = relationClosed; setActiveEdge(null); }
+  }, [relationClosed]);
+
   const emphasized = relation ?? relations.find(edge => edge.id === hovered);
   const focus = useMemo(() => focusMode !== 'off' && selected && byId.has(selected)
     ? dependencyFocus(relations, selected, focusMode === 'transitive') : null, [relations, selected, focusMode, byId]);
@@ -193,7 +200,8 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
       // The inspector can resize the canvas on the same selection. Fit after React Flow measures it.
       settled = requestAnimationFrame(() => {
         appliedLocation.current = focused;
-        if (edge) setActiveEdge({ anchor: selected, id: edge.id });
+        if (edge) inspectEdge(edge);
+        else setActiveEdge(null);
         void flow.fitView({ ...fitOptions, nodes: ids.map(id => ({ id })), maxZoom: 1.2 });
       });
     });
@@ -231,14 +239,36 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
   }
 
   function pick(id: string | null) {
+    if (!inspectRelation(null)) return;
     setActiveEdge(null);
     setFocusMode(mode => mode === 'off' && id !== selected ? 'direct' : mode);
     select(id);
   }
 
-  const crossPackage = relation?.kind === 'overview' ? boundary?.filter(edge =>
-    byId.get(relation.source)?.config.module_id === edge.source_module_id &&
-    byId.get(relation.target)?.config.module_id === edge.target_module_id) : undefined;
+  function inspectEdge(edge: Relation) {
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    if (!source || !target) return;
+    function endpoint(node: WorkflowNode, port: string) {
+      return { id: node.node_id, name: node.name, port,
+        taskId: node.type === 'task' ? node.task_refs?.[0] : undefined };
+    }
+    const boundaryLinks = edge.kind === 'overview' ? boundary?.filter(link =>
+      source.config.module_id === link.source_module_id && target.config.module_id === link.target_module_id)
+      .map(link => ({ source: link.source_task_id, target: link.target_task_id })) : undefined;
+    const artifacts = relations.filter(link => link.kind === 'data' && link.source === edge.source && link.target === edge.target)
+      .map(link => ({ output: link.from, input: link.to }));
+    if (!inspectRelation({
+      id: edge.id, kind: relationLabel[edge.kind], source: endpoint(source, edge.from), target: endpoint(target, edge.to),
+      boundary: boundaryLinks, artifacts, issues: edge.issues, locateNode: id => {
+        inspectRelation(null);
+        setActiveEdge(null);
+        select(id);
+        void flow.fitView({ ...fitOptions, nodes: [{ id }], maxZoom: 1.1 });
+      },
+    })) return;
+    setActiveEdge({ anchor: selected, id: edge.id });
+  }
 
   return <div className={'workflow-flow' + (hand ? ' hand' : '')} data-density={density}>
     {toolbarSlot && createPortal(<div className="canvas-toolbar" role="group" aria-label="画布工具">
@@ -275,18 +305,21 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
         panOnDrag={hand ? true : [1, 2]} selectionOnDrag={false} selectNodesOnDrag={false}
         onNodesChange={changed} onNodeClick={(_, node) => { if (!hand) pick(node.id); }}
         onNodeDoubleClick={(_, node) => { if (!hand && node.data.moduleId) drill(node.data.moduleId); }}
-        onEdgeClick={(_, edge) => { if (!hand) setActiveEdge({ anchor: selected, id: edge.id }); }}
+        onEdgeClick={(_, edge) => { if (!hand && edge.data) inspectEdge(edge.data.relation); }}
         onEdgeMouseEnter={(_, edge) => setHovered(edge.id)} onEdgeMouseLeave={() => setHovered(null)}
         onPaneClick={() => { if (!hand) pick(null); }}
         onMoveEnd={(event, next) => { if (event) viewportChange(next); }}
         onKeyDown={event => {
-          if (event.key === 'Escape') { setActiveEdge(null); setHovered(null); setFocusMode('off'); }
+          if (event.key === 'Escape') { inspectRelation(null); setActiveEdge(null); setHovered(null); setFocusMode('off'); }
           if (event.key !== 'Enter' || event.target instanceof HTMLButtonElement) return;
           const element = event.target instanceof Element ? event.target : null;
           const node = element?.closest('.react-flow__node')?.getAttribute('data-id');
           const edge = element?.closest('.react-flow__edge')?.getAttribute('data-testid');
           if (node) pick(node);
-          else if (edge?.startsWith('rf__edge-')) setActiveEdge({ anchor: selected, id: edge.slice('rf__edge-'.length) });
+          else if (edge?.startsWith('rf__edge-')) {
+            const found = relations.find(row => 'rf__edge-' + row.id === edge);
+            if (found) inspectEdge(found);
+          }
         }}>
         <Background gap={24} size={1} className="workflow-grid" />
         {minimap.visible && nodes.length > 0 && <CanvasMap theme={theme} />}
@@ -295,19 +328,6 @@ function Graph({ scope, nodes, relations, invalidNodes, positions, viewport, sel
             onChange={event => { setActiveEdge(null); setFocusMode(event.target.value as typeof focusMode); }}>
             <option value="direct">直接上下游</option><option value="transitive">传递上下游</option><option value="off">关闭</option>
           </select></label>
-        </Panel>}
-        {relation && <Panel position="top-right" className="workflow-edge-panel">
-          <header><strong>{relationLabel[relation.kind]}</strong>
-            <button type="button" aria-label="关闭连线详情" onClick={() => setActiveEdge(null)}>×</button></header>
-          <dl><dt>来源</dt><dd>{byId.get(relation.source)?.name} <code>{relation.from}</code></dd>
-            <dt>目标</dt><dd>{byId.get(relation.target)?.name} <code>{relation.to}</code></dd></dl>
-          {relation.kind === 'overview' && <p>工作包汇总关系</p>}
-          {crossPackage?.map(edge => <div className="workflow-edge-jump" key={edge.source_task_id + ':' + edge.target_task_id}>
-            <button type="button" onClick={() => locateTask?.(edge.source_task_id)}>{edge.source_task_id}</button>
-            <span aria-hidden="true"> → </span>
-            <button type="button" onClick={() => locateTask?.(edge.target_task_id)}>{edge.target_task_id}</button>
-          </div>)}
-          {relation.issues.map(issue => <p key={issue.code + issue.path} role="status">{issue.message}</p>)}
         </Panel>}
       </ReactFlow>
     </Drill.Provider>

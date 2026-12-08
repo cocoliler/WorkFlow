@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { InspectorRegion } from '../InspectorPanel';
+import { InspectIssues, PackageDetails, PlanningInspector, RelationDetails, TaskDetails, type RelationInspection } from './PlanningInspector';
 import { paneCss } from '../PaneResize';
 import { useTheme } from '../ThemeProvider';
 import { readCanvasViewport, writeCanvasViewport } from './canvas-navigation';
 import { WorkflowScopeDetails } from './WorkflowScopeDetails';
 import { findTask, issuesAt, scopedRelations } from './workflow-relations';
-import type { Task } from './plan';
+import type { Spec, Task, WorkPackage } from './plan';
 import { WorkflowFlow } from './workflow-canvas';
 import './workflow.css';
 import { createFromPlan, freezeDraft, listDrafts, listRuntimeFlows, listSpecs, readLayout, saveLayout } from './workflow-api';
@@ -20,7 +20,7 @@ const text = (cause: unknown) => cause instanceof Error ? cause.message : '操�
 
 export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, locate, inspectorOpen,
                                     setInspectorOpen, inspectorWidth, inspectorResize, toolbarSlot,
-                                    packageId, setPackageId, selectTask, selectedTask, locateTask, markOverviewPackage, tasks, annotate }: {
+                                    packageId, setPackageId, selectTask, selectedTask, locateTask, markOverviewPackage, tasks, annotate, packages, spec, trace }: {
   root: string;
   planId: string;
   onError(message: string): void;
@@ -38,7 +38,7 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
   selectedTask: string | null;
   locateTask(id: string): void;
   markOverviewPackage(id: string | null): void;
-  tasks: Task[];
+  tasks: Task[]; packages: WorkPackage[]; spec?: Spec; trace(id: string): void;
   annotate(): void;
 }) {
   const { theme } = useTheme();
@@ -56,6 +56,9 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
   const [focused, setFocused] = useState<{ scope: string; id: string } | null>(null);
   const viewportKey = root + '/' + selectedId;
   const [busy, setBusy] = useState(false);
+  const [relation, setRelation] = useState<RelationInspection | null>(null);
+  const [relationClosed, setRelationClosed] = useState(0);
+  const [inspectOverview, setInspectOverview] = useState(false);
 
   useEffect(() => { onDirty(layoutDirty); }, [layoutDirty, onDirty]);
   useEffect(() => () => onDirty(false), [onDirty]);
@@ -99,6 +102,8 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
   useEffect(() => {
     setScope(MAIN);
     setSelections({});
+    setRelation(null);
+    setInspectOverview(false);
     setFocused(null);
     setLayoutDirty(false);
     setLayoutReady(false);
@@ -139,12 +144,22 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
     if (!packageOwners) return;
     setScope(Object.keys(packageOwners).find(id => packageOwners[id] === packageId) ?? MAIN);
   }, [packageOwners, packageId]);
-  const trace = node && details?.runtime_design?.step_sources?.[node.node_id];
+  const runtimeTrace = node && details?.runtime_design?.step_sources?.[node.node_id];
+  const currentTask = node?.type === 'task' ? tasks.find(task => node.task_refs?.includes(task.task_id)) : undefined;
+  const currentPackage = kind === 'software_development' ? packages.find(pack => pack.id === (node?.type === 'subflow'
+    ? packageOwners?.[String(node.config.module_id)] : packageId)) : undefined;
+  const inspecting = inspectorOpen && Boolean(relation || node || currentPackage || inspectOverview);
+  const selectedIssues = node ? issuesAt(issues, (scope === MAIN ? '' : '/modules/' + scope) + '/nodes/' + graph.nodes.indexOf(node)) : [];
+  function closeInspector() {
+    if (relation) { setRelation(null); setRelationClosed(count => count + 1); }
+    setInspectorOpen(false);
+  }
   const nodeSpec = node && specs.find((item) => item.type === node.type);
   useEffect(() => {
     if (!draft || !locate || kind !== 'software_development') return;
     const target = findTask(draft.definition, locate.id);
     if (target) {
+      setRelation(null);
       setScope(target.scope);
       setFocused({ scope: target.scope, id: target.nodeId });
       setInspectorOpen(true);
@@ -152,6 +167,7 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
   }, [draft, locate, kind, setInspectorOpen]);
 
   function goToScope(id: string) {
+    setRelation(null);
     setScope(id);
     setPackageId(packageOwners?.[id] ?? null);
     markOverviewPackage(null);
@@ -241,9 +257,10 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
         </select>}
         <button disabled={!layoutDirty || busy} onClick={persistLayout}>保存布局</button>
         <button disabled={busy || !draft.validation.valid || Boolean(sourceBlock)} onClick={freeze}>冻结工作流</button>
-        {node && <button aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(!inspectorOpen)}>
-          {inspectorOpen ? '收起检查器' : '展开检查器'}
-        </button>}
+        <button aria-expanded={inspecting} onClick={() => {
+          if (inspecting) closeInspector();
+          else { if (!node && !currentPackage) setInspectOverview(true); setInspectorOpen(true); }
+        }}>{inspecting ? '收起检查器' : '展开检查器'}</button>
       </>}
     </div>, toolbarSlot)}
     {!visibleDrafts.length && <section className="empty"><h2>还没有工作流</h2>
@@ -262,19 +279,21 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
         <WorkflowScopeDetails definition={draft.definition} scope={scope} issues={issues} locate={locateTask}
           focus={(id, target) => {
             goToScope(id);
-            setSelections(value => ({ ...value, [id]: target }));
+            const selected = scopeGraph(draft.definition, id).nodes.some(row => row.node_id === target);
+            if (selected) { selectTask(null); setSelections(value => ({ ...value, [id]: target })); }
             setInspectorOpen(true);
             setFocused({ scope: id, id: target });
           }} />
       </div>
-      <div className={'workflow-body' + (node && inspectorOpen ? ' inspecting' : '')}
+      <div className={'workflow-body' + (inspecting ? ' inspecting' : '')}
         style={paneCss('--task-inspector-px', inspectorWidth)}>
         {layoutReady ? <WorkflowFlow key={draft.id} scope={scope} nodes={graph.nodes} relations={relations}
           invalidNodes={invalidNodes} positions={positions} packages={packageOwners} tasks={kind === 'software_development' ? tasks : undefined} annotate={annotate}
           viewport={readCanvasViewport(viewportKey, scope) ?? (scope === MAIN ? savedViewport(layout.viewport) : null)}
           selected={selectedNode} focused={focused?.scope === scope ? focused : null} specs={specs} theme={theme}
           toolbarSlot={toolbarSlot} arrange={arrange} notice={onNotice}
-          boundary={details?.boundary_edges} locateTask={locateTask}
+          boundary={details?.boundary_edges} relationClosed={relationClosed}
+          inspectRelation={value => { setRelation(value); if (value) setInspectorOpen(true); return true; }}
           select={id => {
             const chosen = graph.nodes.find(row => row.node_id === id);
             const task = kind === 'software_development' && chosen?.type === 'task' ? chosen.task_refs?.[0] : undefined;
@@ -288,30 +307,38 @@ export function WorkflowDraftView({ root, planId, onError, onNotice, onDirty, lo
             if (scope === MAIN && viewport.zoom >= .25) setLayout(current => ({ ...current, viewport }));
           }} drill={goToScope} />
           : <p className="muted">正在加载画布布局…</p>}
-        {node && inspectorOpen && <InspectorRegion label="节点检查器" resize={inspectorResize}><div className="workflow-inspector">
-          <header>
-            <span className="workflow-node-kind">{nodeLabel(specs, node.type)}</span>
-            <button type="button" onClick={() => setInspectorOpen(false)}>关闭</button>
-          </header>
-          <h3>{node.name}</h3>
-          <dl>
-            <dt>节点 id</dt><dd><code>{node.node_id}</code></dd>
-            <dt>类型</dt><dd>{node.type}</dd>
-            <dt>输入端口</dt><dd>{(node.inputs ?? []).map((port) => port.port).join('、') || '—'}</dd>
-            <dt>输出端口</dt><dd>{(node.outputs ?? []).map((port) => port.port).join('、') || '—'}</dd>
-            <dt>任务</dt><dd>{(node.task_refs ?? []).join('、') || '—'}</dd>
-            <dt>需求</dt><dd>{(node.requirement_refs ?? []).join('、') || '—'}</dd>
-            {nodeSpec && <><dt>执行支持</dt><dd>{nodeSpec.execution_support === 'builtin' ? '内置声明' :
-              nodeSpec.execution_support === 'declared' ? '需要绑定能力' : '尚未支持'}</dd></>}
-            {!!nodeSpec?.config_schema?.required?.length && <>
-              <dt>必填配置</dt><dd>{nodeSpec.config_schema.required.join('、')}</dd>
+        {inspecting && <PlanningInspector
+          kind={relation ? relation.kind : currentTask ? '工程任务' : currentPackage ? '工作包' : node ? '工作流节点' : '规划概览'}
+          title={relation ? relation.source.name + ' → ' + relation.target.name
+            : currentTask?.name ?? currentPackage?.name ?? node?.name ?? graph.module?.name ?? '实施骨架'}
+          subtitle={node && !relation && <code>{node.node_id}</code>} resize={inspectorResize} close={closeInspector}>
+          {relation ? <RelationDetails relation={relation} tasks={tasks} locate={locateTask} />
+            : currentTask ? <TaskDetails key={currentTask.task_id} task={currentTask} tasks={tasks}
+              owner={packages.find(pack => pack.task_ids.includes(currentTask.task_id))}
+              spec={spec} trace={trace} locate={locateTask} issues={selectedIssues} />
+            : currentPackage ? <PackageDetails pack={currentPackage} packages={packages} tasks={tasks}
+              spec={spec} trace={trace} locate={locateTask}
+              drill={scope === MAIN && node?.type === 'subflow' ? () => goToScope(String(node.config.module_id)) : undefined} />
+            : node ? <>
+              <dl className="inspection-properties">
+                <dt>节点类型</dt><dd>{nodeLabel(specs, node.type)}</dd>
+                <dt>输入端口</dt><dd>{(node.inputs ?? []).map(port => port.port).join('、') || '—'}</dd>
+                <dt>输出端口</dt><dd>{(node.outputs ?? []).map(port => port.port).join('、') || '—'}</dd>
+                {!!node.requirement_refs?.length && <><dt>来源需求</dt><dd>{node.requirement_refs.map(id =>
+                  <button key={id} className="inspection-link" onClick={() => trace(id)}>{id} </button>)}</dd></>}
+                {nodeSpec && <><dt>执行支持</dt><dd>{nodeSpec.execution_support === 'builtin' ? '内置声明' :
+                  nodeSpec.execution_support === 'declared' ? '需要绑定能力' : '尚未支持'}</dd></>}
+                {runtimeTrace && <><dt>签收步骤</dt><dd><code>{runtimeTrace.id}</code> · {runtimeTrace.outcome}</dd></>}
+              </dl>
+              <details className="inspection-advanced"><summary>原始节点配置</summary><pre>{JSON.stringify(node.config, null, 2)}</pre></details>
+              <InspectIssues issues={selectedIssues} />
+            </> : <>
+              <dl className="inspection-properties"><dt>节点</dt><dd>{graph.nodes.length}</dd>
+                <dt>关系</dt><dd>{relations.length}</dd><dt>状态</dt><dd>{readinessLabel(draft.validation)}</dd></dl>
+              {graph.module?.summary && <p>{graph.module.summary}</p>}
+              <InspectIssues issues={issues} />
             </>}
-            {trace && <><dt>签收步骤</dt><dd><code>{trace.id}</code> · {trace.outcome}</dd></>}
-          </dl>
-          {node.type === 'subflow' && <><p>{String(node.config.summary ?? '')}</p>
-            <button type="button" onClick={() => goToScope(String(node.config.module_id))}>进入子工作流</button></>}
-          <details><summary>配置</summary><pre>{JSON.stringify(node.config, null, 2)}</pre></details>
-        </div></InspectorRegion>}
+        </PlanningInspector>}
       </div>
     </>}
   </section>;

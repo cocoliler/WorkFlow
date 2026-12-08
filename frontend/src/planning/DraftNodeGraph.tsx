@@ -7,6 +7,7 @@ import { listSpecs } from './workflow-api';
 import { WorkflowFlow } from './workflow-canvas';
 import { findTask, scopedRelations } from './workflow-relations';
 import { MAIN, layoutKey, resolvePositions, scopeGraph, type Definition, type NodeSpec, type WorkflowNode } from './workflow';
+import type { RelationInspection } from './PlanningInspector';
 import type { Draft, Layout, Point } from './plan';
 import './workflow.css';
 
@@ -14,13 +15,14 @@ const canMove = (node: WorkflowNode) => node.type === 'task';
 
 export function DraftNodeGraph({ root, draft, layout, selected, packageId, locate, select, selectPackage, move,
                                  resetPositions, restorePositions, connect, switchToTasks, toolbarSlot, locateTask, addTask, notice,
-                                 showPackage, annotate }: {
+                                 showPackage, annotate, inspectRelation, relationClosed }: {
   root: string; draft: Draft; layout: Layout; selected: string | null; packageId: string | null;
   locate: { id: string } | null; select(id: string | null): boolean; selectPackage(id: string | null): void;
   move(id: string, point: Point): void; resetPositions(ids: string[]): void;
   restorePositions(positions: Record<string, Point>): void;
   connect?: (source: string, target: string) => void; switchToTasks(): void;
   toolbarSlot: HTMLDivElement | null; locateTask(id: string): void;
+  inspectRelation(value: RelationInspection | null): boolean; relationClosed: number;
   addTask(): void; annotate(): void; notice(message: string): void; showPackage(id: string): boolean;
 }) {
   const { theme } = useTheme();
@@ -96,7 +98,7 @@ export function DraftNodeGraph({ root, draft, layout, selected, packageId, locat
     <WorkflowFlow scope={scope} nodes={visible.nodes} relations={relations} positions={positions} invalidNodes={invalid}
       viewport={readCanvasViewport(path, scope)} focused={fit} selected={selected ?? card} specs={specs} theme={theme}
       readonly={!connect} toolbarSlot={toolbarSlot} notice={notice} tasks={draft.proposal.tasks} packages={owners} annotate={annotate}
-      boundary={graph.execution_policy?.boundary_edges} locateTask={locateTask} addTask={connect && draft.proposal.tasks.length < 100 ? addTask : undefined}
+      boundary={graph.execution_policy?.boundary_edges} inspectRelation={inspectRelation} relationClosed={relationClosed} addTask={connect && draft.proposal.tasks.length < 100 ? addTask : undefined}
       select={id => {
         const node = visible.nodes.find(row => row.node_id === id);
         if (node?.type === 'task') { if (select(node.task_refs?.[0] ?? node.node_id)) setCard(null); return; }

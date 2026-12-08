@@ -8,6 +8,7 @@ import '@xyflow/react/dist/style.css';
 import { linkError, type Plan } from './plan';
 import { CanvasMap, CanvasNavigation, useMiniMap } from './canvas-navigation';
 import { arrangeNodes, exportCanvas, noteSize, taskSize, type CanvasNode, type TaskNode, type NoteNode } from './canvas-tools';
+import type { RelationInspection } from './PlanningInspector';
 import type { Layout, Point } from './plan';
 
 function TaskCard({ data }: NodeProps<TaskNode>) {
@@ -53,11 +54,12 @@ type Props = {
   connect(source: string, target: string): void; notice(message: string): void;
   toolbarSlot: HTMLDivElement | null;
   startAnnotation: boolean;
+  inspectRelation(value: RelationInspection | null): boolean;
   consumeAnnotation(): void;
 };
 
 function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest, select, setLayout,
-                 addTask, connect, notice, toolbarSlot, startAnnotation, consumeAnnotation }: Props) {
+                 addTask, connect, notice, toolbarSlot, startAnnotation, consumeAnnotation, inspectRelation }: Props) {
   const [hand, setHand] = useState(false);
   const minimap = useMiniMap();
   const [placing, setPlacing] = useState(startAnnotation);
@@ -235,6 +237,17 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
           }}
           isValidConnection={({ source, target }) => !linkError(plan, source, target)}
           onConnect={({ source, target }) => { if (!readonly) connect(source, target); }}
+          onEdgeClick={(_, edge) => {
+            if (hand || placing) return;
+            const source = plan.tasks.find(row => row.task_id === edge.source);
+            const target = plan.tasks.find(row => row.task_id === edge.target);
+            if (!source || !target) return;
+            inspectRelation({ id: edge.id, kind: '任务依赖',
+              source: { id: source.task_id, taskId: source.task_id, name: source.name },
+              target: { id: target.task_id, taskId: target.task_id, name: target.name },
+              artifacts: target.inputs.flatMap((input, index) => input.kind === 'task' && input.task_id === source.task_id
+                ? [{ output: input.deliverable_id, input: '输入项 ' + (index + 1) }] : []) });
+          }}
           onConnectEnd={(_, state) => {
             if (!state.isValid && state.fromHandle && state.toHandle) {
               const [source, target] = state.fromHandle.type === 'source'

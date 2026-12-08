@@ -1,0 +1,83 @@
+@scope (.planning-workspace-root) {
+  .planning-inspector { min-width: 0; min-height: 0; display: flex; flex-direction: column; color: var(--ink); }
+  .inspection-header {
+    position: sticky; z-index: 2; top: 0; padding: 14px 15px 13px; background: var(--surface);
+    display: flex; justify-content: space-between; align-items: start; gap: 8px; border-bottom: 1px solid var(--border);
+  }
+  .inspection-heading { min-width: 0; display: grid; gap: 5px; }
+  .inspection-heading h2 { margin: 0; font-size: 17px; line-height: 1.35; overflow-wrap: anywhere; }
+  .inspection-kind, .inspection-subtitle { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+  .inspection-kind { display: flex; align-items: center; gap: 6px; }
+  .planning-inspector svg, .planning-activity svg { width: 16px; height: 16px; flex: none; }
+  .inspection-actions, .assistant-actions, .task-edit-actions { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+  .inspection-actions { flex-wrap: nowrap; }
+  .inspection-actions button { display: grid; place-items: center; white-space: nowrap; padding: 4px 7px; }
+  .inspection-body { display: grid; align-content: start; gap: 15px; padding: 13px 15px 19px; font-size: 13px; }
+  .inspection-body :is(p, h3, h4, dl, ul, ol), .planning-activity :is(h3, p, ul) { margin: 0; }
+  .inspection-body :is(ul, ol), .planning-activity ul { padding-inline-start: 18px; }
+  .inspection-body li + li, .planning-activity li + li { margin-block-start: 4px; }
+  .inspection-body h3, .planning-activity h3 { font-size: 13px; }
+  .inspection-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+  .inspection-section { min-width: 0; display: grid; gap: 7px; }
+  .inspection-properties { min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 12px; }
+  .inspection-properties dt { color: var(--muted); }
+  .inspection-properties dd { margin: 0; overflow-wrap: anywhere; }
+  .inspection-link { background: none; border: 0; padding: 0; color: var(--accent); text-align: start; }
+  .inspection-link:hover { text-decoration: underline; }
+  .inspection-tabs { display: flex; align-items: center; border-bottom: 1px solid var(--border); gap: 4px; }
+  .inspection-tabs button { flex: 1; border: 0; background: transparent; color: var(--muted); border-radius: 4px 4px 0 0; padding: 5px; }
+  .inspection-tabs button[aria-pressed='true'] { color: var(--ink); box-shadow: inset 0 -2px var(--accent); background: var(--hover); }
+  .inspection-advanced { color: var(--muted); }
+  .inspection-advanced summary, .semantic-task-diff summary, .assistant-context summary { cursor: pointer; }
+  .inspection-advanced[open] summary { margin-block-end: 8px; }
+  .inspection-body pre { max-height: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .inspection-issues { color: var(--danger); overflow-wrap: anywhere; }
+  .inspection-issues code { color: var(--muted); }
+  .planning-inspector .task-editor { display: grid; gap: 8px; min-width: 0; }
+  .task-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+  .task-editor fieldset > details { border-block-end: 1px solid var(--border); padding-block: 8px; }
+  .task-editor summary { cursor: pointer; font-weight: 600; }
+  .task-editor :is(label, .inline-form, .deliverable, .dependency-list) { margin-block: 6px; }
+  .task-editor :is(input, textarea, select) { min-width: 0; max-width: 100%; }
+  .task-editor .task-edit-actions { position: sticky; top: 68px; z-index: 1; padding-block: 5px; background: var(--surface); }
+
+  .planning-assistant { border-top: 1px solid var(--border); display: grid; gap: 9px; padding-top: 12px; }
+  .planning-assistant > header, .planning-activity > header { display: flex; align-items: center; gap: 7px; }
+  .planning-assistant > header svg, .planning-activity > header svg { color: var(--accent); }
+  .assistant-context { color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+  .assistant-context[open] dl { margin-top: 8px; }
+  .assistant-composer { display: grid; gap: 8px; background: var(--raised); padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
+  .assistant-composer:focus-within { border-color: var(--accent); }
+  .assistant-composer textarea { min-width: 0; width: 100%; border: 0; padding: 5px; background: transparent; resize: vertical; }
+  .assistant-suggestions { display: flex; flex-wrap: wrap; gap: 4px; }
+  .assistant-suggestions button { font-size: 11px; padding: 3px 5px; border-color: var(--border); }
+  .assistant-actions button { font-size: 12px; }
+  .assistant-stale { display: grid; gap: 5px; justify-items: start; color: var(--danger); }
+  .planning-assistant .change-preview { display: grid; gap: 8px; min-width: 0; }
+  .semantic-task-diff { border-block: 1px solid var(--border); padding: 7px 0; }
+  .semantic-task-diff summary span { color: var(--accent); margin-inline-end: 5px; }
+  .semantic-task-diff summary [data-change='removed'] { color: var(--danger); }
+  .diff-content { display: grid; gap: 6px; margin-top: 7px; }
+  .diff-values { padding: 5px 8px; border-inline-start: 2px solid var(--border); overflow-wrap: anywhere; }
+  .diff-values.before { border-inline-start-color: var(--danger); background: color-mix(in srgb, var(--danger) 6%, transparent); }
+  .diff-values.after { border-inline-start-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .diff-values span { color: var(--muted); font-size: 11px; }
+  .diff-values li { white-space: pre-wrap; }
+  .diff-values ul { margin-block: 4px 0; }
+
+  .planning-activity { display: grid; gap: 10px; margin-block: 12px; padding-block: 10px; border-block: 1px solid var(--border); }
+  .planning-activity header span { margin-inline-start: auto; color: var(--accent); font-size: 12px; }
+  .activity-artifact { color: var(--muted); font-size: 12px; }
+  .activity-artifact ul { list-style: none; margin: 6px 0 0; padding: 0; }
+  .activity-artifact li { display: flex; justify-content: space-between; gap: 5px; }
+  .activity-timeline { list-style: none; padding: 0 0 0 9px; margin: 0; }
+  .activity-timeline > li { position: relative; padding: 3px 0 6px 13px; border-inline-start: 1px solid var(--border); }
+  .activity-timeline > li::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); position: absolute; inset-inline-start: -4px; top: 10px; }
+  .activity-timeline > li[data-tone='done']::before { background: var(--accent); }
+  .activity-timeline > li[data-tone='error']::before { background: var(--danger); }
+  .activity-timeline summary { cursor: pointer; }
+  .activity-timeline summary span, .activity-timeline time { color: var(--muted); font-size: 11px; margin-inline-start: 8px; }
+  .activity-timeline ul { margin-block-start: 6px; font-size: 12px; }
+  .activity-error, .planning-activity [data-tone='error'] { color: var(--danger); }
+  .planning-activity [data-tone='done'], .planning-activity [data-tone='active'] { color: var(--accent); }
+}

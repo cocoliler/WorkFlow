@@ -190,10 +190,14 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   useEffect(() => {
     if (!hasActive) return;
     const controller = new AbortController();
-    const timer = window.setInterval(() => {
-      void refresh(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
-    }, 1000);
-    return () => { window.clearInterval(timer); controller.abort(); };
+    let timer: number;
+    async function poll() {
+      try { await refresh(controller.signal); }
+      catch (cause) { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法读取规划运行'); }
+      finally { if (!controller.signal.aborted) timer = window.setTimeout(poll, 1000); }
+    }
+    timer = window.setTimeout(poll, 1000);
+    return () => { window.clearTimeout(timer); controller.abort(); };
   }, [hasActive, refresh]);
 
   async function command<T>(suffix: string, body: object, action: (result: T) => void, reload = false) {
@@ -263,26 +267,21 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
         ? `设计包规划 · ${selectedRun.planning_context.module_count} 个模块` : '普通规格规划'}</p>
       {selectedRun.incremental && <p>{selectedRun.incremental.impact.affected_task_ids.length} 项受影响 ·
         保留 {selectedRun.incremental.impact.preserved_task_ids.length} 项任务</p>}
-      <PlanningActivity root={root} runId={selectedRun.id} active={active(selectedRun)}
-        units={Object.fromEntries((progress?.blueprint?.packages ?? []).map(item => [item.id, item.name]))} />
-      {progress?.blueprint && <p>{progress.completed_packages.length}/{progress.blueprint.packages.length} 个工作包已校验</p>}
+      <PlanningActivity key={root + '/' + selectedRun.id} root={root} runId={selectedRun.id} status={selectedRun.status}
+        progress={progress} error={selectedRun.result?.error} questions={proposal?.blocking_questions}
+        taskCount={proposal?.tasks.length} issues={selectedRun.result?.validation_report?.errors} />
       {!!progress?.attempts && <p>{progress.attempts} 次调用 · 已核算 {progress.accounted_tokens} Token</p>}
-      {selectedRun.result?.error && <p>{selectedRun.result.error.code} · {selectedRun.result.error.message}</p>}
       {!!selectedRun.result?.uncovered_requirement_ids?.length && <p>未覆盖需求 {selectedRun.result.uncovered_requirement_ids.join('、')}</p>}
       {!!selectedRun.result?.attempts?.length && <details><summary>模型尝试 · {selectedRun.result.elapsed_ms} ms</summary>
         <ul>{selectedRun.result.attempts.map(attempt => <li key={attempt.index}>
           第 {attempt.index} 次 · {attempt.elapsed_ms} ms · {attempt.error_code ?? '完成'}
         </li>)}</ul>
       </details>}
-      {!!selectedRun.result?.validation_report?.errors.length && <ul>{selectedRun.result.validation_report.errors.map((issue, index) =>
-        <li key={index}>{issue.path} · {issue.message}</li>)}</ul>}
       {active(selectedRun) && <button disabled={busy} onClick={() => void command('/planning-runs/' + selectedRun.id + '/cancel', {}, () => {})}>取消规划</button>}
       {['FAILED', 'CANCELED'].includes(selectedRun.status) && <button disabled={busy}
         onClick={() => void command<Run>('/planning-runs/' + selectedRun.id + '/retry', {}, run => openRun(run.id))}>
         {selectedRun.strategy === 'STAGED' ? '从检查点恢复' : '重试规划'}</button>}
-      {!!proposal?.blocking_questions.length && <ul>{proposal.blocking_questions.map(question => <li key={question}>{question}</li>)}</ul>}
       {proposal && <>
-        <p>{proposal.tasks.length} 个候选任务</p>
         <details><summary>候选 JSON、校验诊断与用量</summary>
           <pre>{JSON.stringify(selectedRun.result, null, 2)}</pre>
         </details>
