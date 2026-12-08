@@ -80,7 +80,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
     workflows = WorkflowService(WorkflowRepository(store, services.projects), spec_handoff)
     execution_key = settings.models.api_key if os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK") == "1" else ""
     model = execution_provider_factory(execution_key, "deepseek-flash") if execution_key else None
-    execution = ExecutionService(store, services, review,
+    execution = ExecutionService(store, services, engineering_packages,
                                  enabled=os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE") == "1",
                                  model=model, model_secret=execution_key,
                                  delivery_enabled=os.getenv("FLOWSTUDIO_ENABLE_PYTHON_DELIVERY") == "1",

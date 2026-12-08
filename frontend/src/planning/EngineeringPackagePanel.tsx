@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../apiClient';
+import { useProject } from '../ProjectContext';
+import { projectPath } from '../WorkspaceHeader';
 
 type HandoffStatus = 'AWAITING_EXECUTION_BINDING' | 'PREVIEW_ONLY' | 'BLOCKED';
 type EngineeringPackage = {
@@ -7,7 +9,7 @@ type EngineeringPackage = {
   content: {
     schema_version: string;
     source_spec: { revision: number };
-    frozen_plan: { revision: number };
+    frozen_plan: { revision: number; revision_id: string };
     modules: unknown[];
     tasks: unknown[];
     runtime_workflows: { flow_id: string; status: 'PROJECTED' | 'UNDECLARED' | 'INVALID' }[];
@@ -30,6 +32,7 @@ const reasonLabels: Record<string, string> = {
 };
 
 export function EngineeringPackagePanel({ route }: { route: string }) {
+  const { projectId } = useProject();
   const [open, setOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<EngineeringPackage | null>(null);
   const [busy, setBusy] = useState(false);
@@ -80,6 +83,10 @@ export function EngineeringPackagePanel({ route }: { route: string }) {
         {snapshot.handoff.status === 'AWAITING_EXECUTION_BINDING' && !snapshot.handoff.registered &&
           <button className="primary" disabled={busy || !!error} onClick={() => void register()}>登记执行交接</button>}
         <a href={'/api/v1' + path + '?download=true'} download>下载交付包 JSON</a>
+        {snapshot.handoff.status === 'AWAITING_EXECUTION_BINDING' &&
+          <a href={projectPath(projectId, 'execution') + '?plan=' + encodeURIComponent(snapshot.content.frozen_plan.revision_id)}>
+            进入开发执行
+          </a>}
         <a href={snapshot.handoff.execution_preparation_path}>查看执行准备 1.0</a>
       </div>
     </>}

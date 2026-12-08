@@ -62,7 +62,7 @@ def execute_graph(ir, run_node, skip_node, *, cancelled, abort, checkpoint=None,
     verified_replacements = defaultdict(set)
     if not pending:
         raise ExecutionFailure("WORKFLOW_STALLED")
-    workers = 2 if ir["source"]["workflow_revision_id"] else 1
+    workers = 2 if ir["source"]["workflow_revision_id"] or ir.get("max_parallel") == 2 else 1
 
     def matched_edges(node_id):
         return [edge for edge in incoming[node_id] if edge_matches(edge, outcomes[edge["from"]], review_ids, routers)]

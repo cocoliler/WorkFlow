@@ -13,12 +13,12 @@ from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import controls, delivery_build, delivery_manifest, delivery_profile, git_base, journal, model_nodes
 from .migrations import initialize
-from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, compile_ir, deepseek_resource,
+from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, validate_executor)
 from .graph_runner import execute_graph
 from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
 from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
-from .workflow import compile_workflow, workflow_resources
+from .workflow import workflow_resources
 from .workflow_operations import execute_builtin
 
 
@@ -29,11 +29,11 @@ CANCELED = "EXECUTION_CANCELED"
 
 
 class ExecutionService:
-    def __init__(self, store, services, review, *, enabled, model=None, model_secret='',
+    def __init__(self, store, services, packages, *, enabled, model=None, model_secret='',
                  delivery_enabled=False, git_repositories=None):
         self.store = store
         self.services = services
-        self.review = review
+        self.packages = packages
         self.enabled = enabled
         self.model = model
         self.model_secret = model_secret
@@ -87,6 +87,13 @@ class ExecutionService:
         pid = source["project_id"]
         if self.services.projects.require_in(conn, pid)["archived_at"]:
             raise ApiError("EXECUTION_PROJECT_ARCHIVED", "归档项目不能启动工程执行", status=409)
+        if "package_hash" in source:
+            plan, state = self.packages.repo.require_verified_plan(conn, pid, source["plan_revision_id"])
+            if (plan["mode"] != "REAL" or state["stale"] or state["superseded"] or not state["plan_valid"]
+                    or plan["spec_revision_id"] != source["spec_revision_id"]
+                    or plan["spec_hash"] != source["spec_hash"] or plan["plan_hash"] != source["plan_hash"]):
+                raise ApiError("EXECUTION_SOURCE_NOT_CURRENT", "工程规划交付包的冻结来源已失效", status=409)
+            return
         spec = conn.execute("""SELECT id,content_hash FROM project_spec_revisions WHERE project_id=?
                                ORDER BY revision DESC LIMIT 1""", (pid,)).fetchone()
         plan = conn.execute("""SELECT id,plan_json FROM planning_frozen_revisions
@@ -104,8 +111,27 @@ class ExecutionService:
             raise ApiError("NOT_FOUND", "找不到当前项目的执行绑定")
         return json.loads(row["binding_json"])
 
+    def package_status(self, pid, plan_id, request_id):
+        package = self.packages.get(pid, plan_id, request_id)
+        content = package.content
+        if package.handoff.status == "AWAITING_EXECUTION_BINDING":
+            compile_package(package, RESOURCE)
+        issues = capability_issues(content)
+        if len(content.tasks) > MAX_DEEPSEEK_NODES:
+            issues.append({"message": f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个模型节点"})
+        with self.store.connect() as conn:
+            bound = conn.execute("""SELECT 1 FROM execution_bindings WHERE project_id=? AND plan_revision_id=?
+                AND json_extract(binding_json,'$.ir.source.package_hash')=? LIMIT 1""",
+                                 (pid, plan_id, package.package_hash)).fetchone()
+        return {"plan_revision_id": plan_id, "package_hash": package.package_hash,
+                "status": package.handoff.status, "reasons": package.handoff.reasons,
+                "registered": package.handoff.registered, "bound": bound is not None,
+                "task_count": len(content.tasks),
+                "work_package_count": sum(row.kind == "WORK_PACKAGE" for row in content.modules),
+                "real_issues": issues}
+
     def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None, allow_delegation=False,
-             workflow=None, git_source=None):
+             workflow=None, git_source=None, expected_package_hash=None):
         validate_executor(executor)
         if git_source is not None:
             if workflow is None or mode != "DEEPSEEK" or check is None:
@@ -113,18 +139,22 @@ class ExecutionService:
             if workflow.delivery is not None:
                 raise ApiError("GIT_BASE_BUILD_UNSUPPORTED", "Git 源码修改支持静态验收，当前构建配置无法执行该源码", status=422)
         configuration, resource = self._profile(mode, check, allow_delegation)
-        package = self.review.preparation(pid, plan_id, request_id)
-        if mode == "DEEPSEEK" and len(package["tasks"]) > MAX_DEEPSEEK_NODES:
+        package = self.packages.get(pid, plan_id, request_id)
+        if expected_package_hash is not None and package.package_hash != expected_package_hash:
+            raise ApiError("REVISION_CONFLICT", "工程规划交付包摘要已变化，请重新读取", status=409)
+        if "ARCHIVED_PROJECT" in package.handoff.reasons:
+            raise ApiError("EXECUTION_PROJECT_ARCHIVED", "归档项目不能启动工程执行", status=409)
+        if mode == "DEEPSEEK" and len(package.content.tasks) > MAX_DEEPSEEK_NODES:
             raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个节点", status=422)
-        ir = compile_workflow(package, workflow, resource) if workflow is not None else compile_ir(package, resource)
+        ir = compile_package(package, resource, workflow=workflow)
         model_count = sum(node["kind"] in {"llm", "agent"} or node.get("review_mode") == "semantic" for node in ir["nodes"])
         if any(node["kind"] == "llm" or node.get("review_mode") == "semantic" for node in ir["nodes"]) and mode != "DEEPSEEK":
             raise ApiError("EXECUTION_MODEL_REQUIRED", "直接模型与语义评审节点需要启用真实模型模式", status=422)
         if mode == "DEEPSEEK" and model_count > MAX_DEEPSEEK_NODES:
             raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个模型节点", status=422)
         if workflow is not None and workflow.delivery is not None:
-            spec = self.services.specs.get(pid, ir["source"]["spec_revision_id"])
-            ir["delivery"] = delivery_profile.configure(ir, workflow.delivery, spec["content"], enabled=self.delivery_enabled,
+            spec = package.content.source_spec.content.model_dump(mode="json")
+            ir["delivery"] = delivery_profile.configure(ir, workflow.delivery, spec, enabled=self.delivery_enabled,
                                                         mode=mode, check=check)
             if _private(dump(ir["delivery"]), self.model_secret):
                 raise ApiError("VALIDATION_FAILED", "构建验收数据不能包含密钥", status=422)
@@ -142,7 +172,7 @@ class ExecutionService:
                 return json.loads(prior["binding_json"])
             result = {"id": new_id(), "ir_hash": ir_hash, "ir": ir, "configuration": configuration,
                       "configuration_hash": configuration_hash, "created_at": timestamp(),
-                      "signoff": {key: package["signoff"][key]
+                      "signoff": {key: package.content.source_spec.signoff[key]
                                   for key in ("draft_id", "review_id", "content_hash", "confirmed_at")}}
             conn.execute("""INSERT INTO execution_bindings
                             (id,project_id,plan_revision_id,ir_hash,configuration_hash,binding_json) VALUES (?,?,?,?,?,?)""",
@@ -190,7 +220,15 @@ class ExecutionService:
             if prior := self._enqueued(conn, pid, binding_id, key):
                 return prior
             binding = self._binding(conn, pid, binding_id)
+        source = binding["ir"]["source"]
+        if "package_hash" not in source:
+            raise ApiError("EXECUTION_BINDING_CHANGED", "历史绑定只支持已有运行，请从交付包重新绑定", status=409)
         self._require_binding_config(binding)
+        package = self.packages.get(pid, source["plan_revision_id"], request_id)
+        if package.handoff.status != "AWAITING_EXECUTION_BINDING":
+            raise ApiError("EXECUTION_SOURCE_NOT_CURRENT", "工程规划交付包的冻结来源已失效", status=409)
+        if package.package_hash != source["package_hash"]:
+            raise ApiError("EXECUTION_BINDING_CHANGED", "工程规划交付包摘要变化，请重新绑定", status=409)
         # Git 寄存库读取在 SQLite 写事务外完成，调度前还会重新核对。
         self._git_baseline(binding["configuration"])
         with self.store._write() as conn:
@@ -624,7 +662,7 @@ class ExecutionService:
         run_workspace, checkpoint = self._checkpoint(run)
         nodes = {node["node_id"]: node for node in ir["nodes"]}
         resources = {item["binding_id"]: item for item in ir["resource_bindings"]}
-        isolated = bool(source["workflow_revision_id"])
+        isolated = bool(source["workflow_revision_id"]) or ir.get("max_parallel") == 2
         abort = Event()
 
         def cancelled():

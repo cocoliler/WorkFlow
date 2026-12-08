@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
@@ -8,12 +9,18 @@ from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 import pytest
 
+from backend.discussions.errors import ApiError
+from backend.execution.compiler import RESOURCE, compile_package, deepseek_resource, digest
 from backend.main import create_app
+from backend.planning.package_contracts import EngineeringPlanPackage
 from backend.planning import provider as fixtures
+from backend.planning.pm.providers.fixture import TestFixtureProvider as FixtureProvider
+from backend.planning.pm.types import ProviderResponse
+from backend.planning.se_contracts import PlanningMode
 from backend.planning.se_contracts import sha256_hex
 from backend.planning.se_contracts.generated import WorkflowDefinition, workflow_hash
 from test_incremental_planning import IncrementalProvider, freeze_run, latest_spec, start_replan
-from test_native_execution import bind, wait_run
+from test_native_execution import wait_run
 from test_planning_changes import open_draft
 from test_planning_service import await_status, key, load_fixture, run_job, seed
 from test_runtime_workflow import rag_fixture
@@ -304,9 +311,45 @@ def test_staged_package_and_native_execution_share_frozen_source(tmp_path, monke
         package = read_package(client, route)
         assert register_package(client, route, package).status_code == 200
 
-        response = bind(client, base, plan)
+        binding_path = base + "/execution-bindings"
+        args = {"plan_revision_id": plan["id"], "expected_package_hash": package["package_hash"]}
+        compatibility_path = base + f"/planning-plans/{plan['id']}/execution-compatibility"
+        status = client.get(compatibility_path).json()
+        assert status["registered"] and not status["bound"] and status["work_package_count"] == 3
+        wrong = client.post(binding_path, json={**args, "expected_package_hash": "0" * 64})
+        assert wrong.status_code == 409
+        response = client.post(binding_path, json=args)
         assert response.status_code == 200, response.text
         binding = response.json()
+        assert client.post(binding_path, json=args).json()["id"] == binding["id"]
+        assert client.get(compatibility_path).json()["bound"]
+        saved = EngineeringPlanPackage.model_validate(package)
+        ir = compile_package(saved, RESOURCE)
+        assert binding["ir"] == ir and binding["ir_hash"] == digest(ir)
+        assert ir["source"]["package_hash"] == package["package_hash"]
+        assert ir["max_parallel"] == 2
+        assert len(ir["nodes"]) == len(package["content"]["tasks"])
+        assert any(ref["type"] == "artifact_ref" for ref in ir["data_bindings"])
+        assert {(edge["from"], edge["to"]) for edge in ir["control_edges"]} == {
+            (edge["source"], edge["target"]) for edge in package["content"]["derivation"]["edges"]
+        }
+        assert all(len(node["task_context"]["modules"]) == 1 for node in ir["nodes"])
+
+        corrupted = deepcopy(package)
+        graph = corrupted["content"]["engineering_workflow"]
+        graph["definition"]["execution_policy"]["boundary_edges"].pop()
+        graph["content_hash"] = workflow_hash(WorkflowDefinition.model_validate(graph["definition"]))
+        corrupted["package_hash"] = sha256_hex(corrupted["content"])
+        with pytest.raises(ApiError) as mismatch:
+            compile_package(EngineeringPlanPackage.model_validate(corrupted), RESOURCE)
+        assert mismatch.value.code == "INVALID_EXECUTION_GRAPH"
+
+        incompatible = deepcopy(package)
+        incompatible["content"]["capability_requirements"]["engineering"][0]["capability"] = "engineering.release"
+        incompatible["package_hash"] = sha256_hex(incompatible["content"])
+        with pytest.raises(ApiError) as unsupported:
+            compile_package(EngineeringPlanPackage.model_validate(incompatible), deepseek_resource("deepseek-flash"))
+        assert unsupported.value.code == "EXECUTION_CAPABILITY_UNSUPPORTED"
         assert binding["ir"]["source"]["plan_hash"] == package["content"]["frozen_plan"]["content_hash"]
         assert binding["ir"]["source"]["spec_hash"] == package["content"]["source_spec"]["content_hash"]
         assert {node["source_task_id"] for node in binding["ir"]["nodes"]} == {
@@ -328,3 +371,47 @@ def test_staged_package_and_native_execution_share_frozen_source(tmp_path, monke
         assert client.get(other + "/execution-runs/" + run_id).status_code == 404
         reread = read_package(client, route)
         assert reread["package_hash"] == package["package_hash"] and reread["handoff"]["registered"]
+
+
+def test_signed_runtime_flow_never_becomes_host_work(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "off")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-package-provider-key")
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE", "1")
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    spec, design = rag_fixture()
+    proposal = load_fixture("course-selection")
+    proposal["tasks"][0].update(category="release")
+    fixture = ProviderResponse(content=json.dumps(proposal, ensure_ascii=False), finish_reason="stop")
+
+    class PlanningFixture(FixtureProvider):
+        mode = PlanningMode.REAL
+        fixture_id = None
+
+    @asynccontextmanager
+    async def provider(*args):
+        yield PlanningFixture(fixture_id="rag", fixtures={"rag": fixture})
+
+    app = create_app(tmp_path / "rag.sqlite3", planning_provider_factory=provider)
+    with TestClient(app) as client:
+        base, signed = seed(client, app, spec, design_package=design)
+        job = await_status(client, base, run_job(client, base, signed))
+        assert job["status"] == "SUCCEEDED", job
+        plan = freeze_run(client, base, job)
+        data = read_package(client, package_route(base, plan))
+        assert {"runtime.model", "runtime.knowledge"} <= {
+            row["capability"] for row in data["content"]["capability_requirements"]["runtime"]
+        }
+        intent = {"plan_revision_id": plan["id"], "expected_package_hash": data["package_hash"]}
+        route = base + "/execution-bindings"
+        blocked = client.post(route, json={**intent, "mode": "DEEPSEEK", "check": {"kind": "python"}})
+        assert blocked.status_code == 422, blocked.text
+        error = blocked.json()["error"]
+        assert error["code"] == "EXECUTION_CAPABILITY_UNSUPPORTED"
+        assert any(row["capability"] == "engineering.release" for row in error["issues"])
+        fixture_binding = client.post(route, json=intent)
+        assert fixture_binding.status_code == 200, fixture_binding.text
+        ir = fixture_binding.json()["ir"]
+        assert {node["source_task_id"] for node in ir["nodes"]} == {task["task_id"] for task in proposal["tasks"]}
+        assert all(node["kind"] == "agent" for node in ir["nodes"])
+        assert ir["resource_bindings"] == [RESOURCE]
+        assert "knowledge-docs" not in json.dumps(ir) and "answer-model" not in json.dumps(ir)

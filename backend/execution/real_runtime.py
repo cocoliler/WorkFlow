@@ -384,7 +384,9 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
             child_check = check
             child_ports = [ports[output] for output in job.deliverable_ids]
         child_node = {"node_id": node["node_id"], "objective": job.objective, "output_ports": child_ports,
-                      "requirement_refs": job.requirement_ids, "acceptance_criteria": [job.objective]}
+                      "requirement_refs": job.requirement_ids, "acceptance_criteria": [job.objective],
+                      "source_task_id": node.get("source_task_id", node["node_id"]),
+                      "task_context": node.get("task_context")}
 
         def emit_child(event_type, payload, activity_id=None):
             record(job, event_type, payload, activity_id)
@@ -446,6 +448,10 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
             "deliverables": [{"id": port["id"], "description": port.get("description", "")}
                              for port in node["output_ports"]],
             "verification": check, "workspace": tools.list_workspace()}
+    if node.get("task_context"):
+        task["source_task_id"] = node["source_task_id"]
+        task["engineering_context"] = node["task_context"]
+        task["budget"] = budget.limits
     wire_tools = list(TOOLS)
     handlers = {entry["function"]["name"]: getattr(tools, entry["function"]["name"]) for entry in TOOLS}
     if record_child:
@@ -463,7 +469,8 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
         wire_tools.append(SKILL_TOOL)
         handlers["read_skill"] = read_skill
     if skill_profile and skill_profile != "lead":
-        task["versions"] = {key: source[key] for key in ("spec_revision_id", "plan_revision_id") if key in source}
+        task["versions"] = {key: source[key] for key in ("spec_revision_id", "plan_revision_id", "package_hash")
+                            if key in source}
 
     if (skill_profile and skill_profile != "lead") or (profile_guidance and len(deliverables) == 1):
 

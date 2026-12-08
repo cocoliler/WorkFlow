@@ -33,6 +33,7 @@ class StaticCheck(Contract):
 
 class BindRequest(Contract):
     plan_revision_id: UUID
+    expected_package_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     executor: str = Field(default=EXECUTOR, min_length=1, max_length=64)
     mode: Literal["FIXTURE", "DEEPSEEK"] = "FIXTURE"
     check: StaticCheck | None = None
@@ -96,13 +97,17 @@ def create_router(execution):
         request.state.project_id = str(project_id)
         return request.state.project_id
 
+    @router.get("/planning-plans/{plan_id}/execution-compatibility")
+    def compatibility(project_id: UUID, plan_id: UUID, request: Request):
+        return execution.package_status(scope(request, project_id), str(plan_id), request.state.request_id)
+
     @router.post("/execution-bindings")
     def bind(project_id: UUID, body: BindRequest, request: Request):
         return execution.bind(scope(request, project_id), str(body.plan_revision_id), body.executor,
                               request.state.request_id, mode=body.mode,
                               check=body.check.model_dump() if body.check else None,
                               allow_delegation=body.allow_delegation, workflow=body.workflow,
-                              git_source=body.git_base)
+                              git_source=body.git_base, expected_package_hash=body.expected_package_hash)
 
     @router.post("/execution-runs", status_code=202)
     def start(project_id: UUID, body: StartRequest, request: Request,

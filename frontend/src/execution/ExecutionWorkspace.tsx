@@ -10,6 +10,24 @@ import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
 
 type Plan = { id: string; revision: number; plan_hash: string };
+type PackageCompatibility = {
+  plan_revision_id: string;
+  package_hash: string;
+  status: 'AWAITING_EXECUTION_BINDING' | 'PREVIEW_ONLY' | 'BLOCKED';
+  reasons: string[];
+  bound: boolean;
+  registered: boolean;
+  task_count: number;
+  work_package_count: number;
+  real_issues: { message: string }[];
+};
+const handoffReasons: Record<string, string> = {
+  TEST_PLAN: '模拟规划仅供预览',
+  STALE_SPEC: '签收规格已有新版本',
+  SUPERSEDED_PLAN: '冻结计划已有新版本',
+  ARCHIVED_PROJECT: '项目已归档',
+  VALIDATION_BLOCKED: '交付包有阻断项，请回到规划查看诊断',
+};
 type RunList = {
   enabled: boolean;
   real_enabled: boolean;
@@ -43,7 +61,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
 
   const [runs, setRuns] = useState<RunList | null>(null);
   const [plans, setPlans] = useState<Plan[]>([]);
-  const [planId, setPlanId] = useState('');
+  const [requestedPlan] = useState(() => new URLSearchParams(location.search).get('plan') ?? '');
+  const [planId, setPlanId] = useState(requestedPlan);
+  const [compatibility, setCompatibility] = useState<PackageCompatibility | null>(null);
+  const [compatibilityError, setCompatibilityError] = useState('');
   const [mode, setMode] = useState<RunMode>('FIXTURE');
   const [checkKind, setCheckKind] = useState<CheckKind>('python');
   const [names, setNames] = useState('');
@@ -64,6 +85,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const runKeys = useRef(new Map<string, string>());
   const fileReadVersion = useRef(0);
 
+  useEffect(() => {
+    if (requestedPlan) setView('launch');
+  }, [requestedPlan, setView]);
+
   useEffect(() => () => {
     launch.current?.abort();
     fileReadVersion.current += 1;
@@ -79,7 +104,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       if (controller.signal.aborted) return;
       setRuns(list);
       setPlans(versions);
-      setPlanId(selected => versions.some(plan => plan.id === selected) ? selected : versions[0]?.id ?? '');
+      setPlanId(selected => selected || versions[0]?.id || '');
       setAllowOnline(false);
       setWorkflowConfirmed(false);
       setLoading(false);
@@ -92,6 +117,20 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   }, [refresh, root]);
 
   const plan = plans.find(item => item.id === planId);
+  const compatible = compatibility?.plan_revision_id === plan?.id ? compatibility : null;
+  useEffect(() => {
+    setCompatibility(null);
+    setCompatibilityError('');
+    if (!plan) return;
+    const controller = new AbortController();
+    void api<PackageCompatibility>(root + '/planning-plans/' + plan.id + '/execution-compatibility',
+      undefined, undefined, controller.signal).then(result => {
+        if (!controller.signal.aborted) setCompatibility(result);
+      }).catch(cause => {
+        if (!controller.signal.aborted) setCompatibilityError(cause instanceof Error ? cause.message : '读取执行兼容性失败。');
+      });
+    return () => controller.abort();
+  }, [plan, refresh, root]);
   const online = mode === 'DEEPSEEK';
   const enabled = online ? runs?.real_enabled : runs?.enabled;
   const requiredNames = parseRequiredNames(names, checkKind);
@@ -107,7 +146,8 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   else if (gitRepository && (!online || workflow.status !== 'ready' || buildProfile)) {
     gitError = 'Git 源码修改需要 DeepSeek、显式工作流和静态校验。';
   } else if (gitRepository && !gitFiles) gitError = '请填写 1 至 16 条有效的 Agent 输出路径绑定。';
-  const canStart = enabled && !project.archived_at && !!plan && (!online || (allowOnline && requiredNames !== null))
+  const canStart = enabled && !project.archived_at && compatible?.status === 'AWAITING_EXECUTION_BINDING'
+    && (!online || (allowOnline && requiredNames !== null && !compatible.real_issues.length))
     && !workflowLoading && !workflowError && !gitError && (workflow.status === 'empty' || workflowConfirmed);
 
   function resetWorkflowConfirmation() {
@@ -147,13 +187,14 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   }
 
   async function start() {
-    if (!plan || !canStart || launch.current) return;
+    if (!plan || !compatible || !canStart || launch.current) return;
     const controller = new AbortController();
     launch.current = controller;
     setBusy(true); setStartError('');
     try {
       const binding = await api<{ id: string }>(root + '/execution-bindings', {
         plan_revision_id: plan.id,
+        expected_package_hash: compatible.package_hash,
         executor: 'engineering.native',
         ...(workflow.status === 'ready' && { workflow: workflow.workflow }),
         ...(gitRepository && gitFiles && { git_base: { repository_id: gitRepository, files: gitFiles } }),
@@ -206,16 +247,28 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
         {project.archived_at && <p>项目已归档，仍可查看运行历史。</p>}
         {plans.length ? <section className="execution-section">
           <label className="execution-field">冻结计划
-            <select disabled={busy} value={planId} onChange={event => {
+            <select disabled={busy} value={plan?.id ?? ''} onChange={event => {
               setPlanId(event.target.value); resetWorkflowConfirmation();
             }}>
+              {!plan && <option value="" disabled>请选择项目内冻结计划</option>}
               {plans.map(item => <option key={item.id} value={item.id}>版本 {item.revision} · {item.id.slice(0, 8)}</option>)}
             </select>
           </label>
           {plan && <p>计划摘要 <code>{plan.plan_hash}</code></p>}
+          {plan && !compatible && !compatibilityError && <p role="status">正在检查工程规划交付包…</p>}
+          {compatibilityError && <p role="alert">{compatibilityError}</p>}
+          {compatible && <>
+            <p>工作包 {compatible.work_package_count} · 任务 {compatible.task_count} ·
+              {compatible.bound ? '已有执行绑定' : compatible.registered ? '已登记交接，等待绑定' : '尚未绑定'}</p>
+            {compatible.reasons.map(reason => <p role="alert" key={reason}>{handoffReasons[reason] ?? reason}</p>)}
+            {compatible.real_issues.length ? <ul aria-label="真实执行能力阻断">
+              {compatible.real_issues.map(issue => <li key={issue.message}>{issue.message}</li>)}
+            </ul> : compatible.status === 'AWAITING_EXECUTION_BINDING' &&
+              <p>冻结任务可映射到原生执行能力，启动时校验本机配置。</p>}
+          </>}
           <details className="execution-workflow-input">
-            <summary>多阶段工作流（可选）</summary>
-            <p id="execution-workflow-help">可导入或粘贴工作流 JSON。留空时使用冻结计划的默认编排。</p>
+            <summary>多阶段工作流兼容配置（可选）</summary>
+            <p id="execution-workflow-help">留空即使用交付包的冻结编排。兼容 JSON 只配置阶段、关卡与资源连接，必须覆盖交付包的全部任务并保留冻结依赖。</p>
             <label className="execution-field">导入工作流 JSON
               <input type="file" accept=".json,application/json" disabled={busy} onChange={event => {
                 const file = event.target.files?.[0];

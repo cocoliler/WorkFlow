@@ -10,7 +10,8 @@ import pytest
 
 from backend.discussions.errors import ApiError
 from backend.execution import service as execution_service
-from backend.execution.compiler import compile_ir, digest
+from backend.execution.compiler import RESOURCE, compile_ir, compile_package, digest
+from backend.planning.package_contracts import EngineeringPlanPackage
 from backend.execution.runtime import ExecutionFailure
 from backend.main import create_app
 from backend.planning import provider
@@ -172,7 +173,10 @@ def test_native_run_uses_signed_frozen_source_and_recovers_events(tmp_path, monk
 
         prepared_url = base + "/planning-plans/" + frozen["id"] + "/execution-preparation"
         prepared = client.get(prepared_url).json()
-        assert digest(compile_ir(prepared)) == saved["ir_hash"]
+        package = EngineeringPlanPackage.model_validate(
+            client.get(prepared_url.replace("execution-preparation", "engineering-plan-package")).json())
+        assert digest(compile_package(package, RESOURCE)) == saved["ir_hash"]
+        assert saved["ir"]["source"]["package_hash"] == package.package_hash
         invalid = deepcopy(prepared)
         invalid["tasks"][0]["dependencies"] = ["T2"]
         with pytest.raises(ApiError, match="控制依赖存在环"):
