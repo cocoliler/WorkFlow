@@ -28,6 +28,9 @@
   .draft-node-graph .workflow-crumbs { padding: 8px 10px; }
   .planning-activity ol { max-height: 240px; overflow: auto; padding-inline-start: 1.5rem; }
   .planning-activity li { padding-block: 3px; }
+  .plan-impact p { margin-block: 4px; overflow-wrap: anywhere; }
+  .plan-checks { display: grid; gap: 8px; padding-inline-start: 22px; }
+  .plan-checks button { margin-inline-start: 6px; }
   .change-panel textarea, .change-preview pre { inline-size: 100%; }
   .change-field { display: grid; gap: 4px; margin-block: 9px; }
   .change-field pre { margin: 0; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; border-inline-start: 3px solid var(--border); }

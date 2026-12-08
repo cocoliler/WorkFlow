@@ -23,6 +23,7 @@ type Run = {
   id: string; spec_revision_id: string; spec_hash: string; mode: Mode; fixture_id?: string; status: string;
   planning_context?: { mode: 'DESIGN_PACKAGE' | 'SPEC_ONLY'; module_count: number } | null;
   strategy?: 'DIRECT' | 'STAGED';
+  incremental?: { impact: { affected_task_ids: string[]; preserved_task_ids: string[] } };
   stage_progress?: {
     phase: string; completed_packages: string[]; active_units: string[]; attempts: number; accounted_tokens: number;
     blueprint: { packages: { id: string; name: string }[] } | null;
@@ -54,6 +55,7 @@ export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraf
   const [origin, setOrigin] = useWorkspaceState<Origin | null>('planning.origin', () => null);
   const [collapsed, setCollapsed] = useWorkspaceState('planning.collapsed', () => false);
   const [outlineSlot, attachOutline] = useState<HTMLDivElement | null>(null);
+  const [queuedReplan, setQueuedReplan] = useState('');
   const [spec, setSpec] = useState<Spec | undefined>();
   const [trace, setTrace] = useState<{ spec: Spec; requirementId: string } | null>(null);
   const [wantedSpec, setWantedSpec] = useWorkspaceState<string | null>('planning.preferredSpec', () => null);
@@ -74,7 +76,7 @@ export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraf
               onClick={() => { setTrace(null); setTab('spec'); }}>设计规格</button>
           </nav>
           <div ref={attachOutline} hidden={tab === 'spec'} />
-          <ProjectPlanning projectId={projectId} preferredDraft={wantedSpec} showSpec={setSpec}
+          <ProjectPlanning projectId={projectId} preferredDraft={wantedSpec} showSpec={setSpec} queuedReplan={queuedReplan}
             onSelectSpec={() => { setTrace(null); setWantedSpec(null); }} onReview={runId => {
             if (document.querySelector('[data-unsaved-plan="true"]') && !window.confirm('打开候选并放弃未保存的修改？')) return;
             setOrigin({ run_id: runId }); setTab('canvas');
@@ -95,7 +97,7 @@ export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraf
           <div hidden={tab === 'spec'}>
             <WorkflowReview root={'/projects/' + projectId} origin={origin} onOpenOrigin={() => setOrigin(null)}
               traceRequirement={(source, requirementId) => { setTrace({ spec: source, requirementId }); setTab('spec'); }}
-              outlineSlot={outlineSlot} openActivity={() => {
+              outlineSlot={outlineSlot} onReplanQueued={id => { setQueuedReplan(id); setCollapsed(false); }} openActivity={() => {
                 setTrace(null); setWantedSpec('latest'); setCollapsed(false); setTab('spec');
               }} />
           </div>
@@ -105,8 +107,9 @@ export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraf
   </div>;
 }
 
-function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSelectSpec }: {
+function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSelectSpec, queuedReplan }: {
   projectId: string; preferredDraft: string | null; onReview: (runId: string) => void; showSpec: (spec: Spec | undefined) => void; onSelectSpec: () => void;
+  queuedReplan: string;
 }) {
   const root = `/projects/${encodeURIComponent(projectId)}`;
   const [specs, setSpecs] = useState<Spec[]>([]);
@@ -160,6 +163,14 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
       (revisions.some(row => row.id === current) ? current : '') || revisions.at(-1)?.id || '');
     setPlans({ REAL: real, TEST: test });
   }, [root, refresh, preferredDraft]);
+
+  useEffect(() => {
+    if (!queuedReplan) return;
+    selectRun(queuedReplan);
+    const controller = new AbortController();
+    void load(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
+    return () => controller.abort();
+  }, [queuedReplan, load]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -231,14 +242,16 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     </form> : <p>暂无计划。请在讨论中签收并交接规格。</p>}
     {!!runs.length && <section aria-label="规划历史"><h2>规划历史</h2><ul className="planning-history">
       {runs.map(run => <li key={run.id}><button type="button" aria-pressed={selected === run.id} onClick={() => openRun(run.id)}>
-        {specs.find(spec => spec.id === run.spec_revision_id)?.content.product_name ?? run.spec_revision_id} · {modeLabels[run.mode]} · {plans[run.mode].some(plan => plan.run_id === run.id) ? '已应用' : labels[run.status]}
+        {specs.find(spec => spec.id === run.spec_revision_id)?.content.product_name ?? run.spec_revision_id} · {run.incremental ? '增量规划' : modeLabels[run.mode]} · {plans[run.mode].some(plan => plan.run_id === run.id) ? '已应用' : labels[run.status]}
       </button></li>)}
     </ul></section>}
     {selectedRun && <section aria-label="规划结果">
-      <h2>{applied ? '已应用' : labels[selectedRun.status]} · {modeLabels[selectedRun.mode]}</h2>
+      <h2>{applied ? '已应用' : labels[selectedRun.status]} · {selectedRun.incremental ? '增量规划' : modeLabels[selectedRun.mode]}</h2>
       <p>输入规格 {selectedSpec ? `v${selectedSpec.revision} · ${selectedSpec.content.product_name}` : selectedRun.spec_revision_id}</p>
       <p>{selectedRun.planning_context?.mode === 'DESIGN_PACKAGE'
         ? `设计包规划 · ${selectedRun.planning_context.module_count} 个模块` : '普通规格规划'}</p>
+      {selectedRun.incremental && <p>{selectedRun.incremental.impact.affected_task_ids.length} 项受影响 ·
+        保留 {selectedRun.incremental.impact.preserved_task_ids.length} 项任务</p>}
       <PlanningActivity root={root} runId={selectedRun.id} active={active(selectedRun)}
         units={Object.fromEntries((progress?.blueprint?.packages ?? []).map(item => [item.id, item.name]))} />
       {progress?.blueprint && <p>{progress.completed_packages.length}/{progress.blueprint.packages.length} 个工作包已校验</p>}

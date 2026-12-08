@@ -7,9 +7,11 @@ import { paneCss, usePaneSize } from '../PaneResize';
 import { useProject } from '../ProjectContext';
 import { useWorkspaceMemory, useWorkspaceState } from '../workspaceMemory';
 import { Issues, Lines, TaskEditor } from './forms';
-import { linkError, listSpecs, removeTask, workPackages, type Draft, type Frozen, type Layout, type Plan, type Spec, type Task } from './plan';
+import { linkError, listSpecs, removeTask, workPackages, type Draft, type Frozen, type Impact, type Layout, type Plan,
+  type Spec, type Task, type VersionDiff } from './plan';
 import { BatchPanel, TaskNavigator } from './workspace-panels';
 import { ChangePanel } from './ChangePanel';
+import { LayeredChecks, ReplanImpact, VersionChanges } from './PlanReviewTools';
 
 const WorkflowCanvas = lazy(() => import('./canvas').then(module => ({ default: module.WorkflowCanvas })));
 const WorkflowDraftView = lazy(() => import('./WorkflowDraftView').then(module => ({ default: module.WorkflowDraftView })));
@@ -18,7 +20,6 @@ const DraftNodeGraph = lazy(() => import('./DraftNodeGraph').then(module => ({ d
 export type Origin = { run_id: string } | { parent_plan_id: string };
 export type OpenSpec = (sessionId: string, draftId: string, requirementId?: string) => void;
 type Preparation = { status: string };
-type Impact = { global_change: boolean; current_spec_revision: number; changed_requirement_ids: string[]; affected_task_ids: string[] };
 const emptyLayout: Layout = { revision: 0, positions: {}, notes: [], viewport: null };
 const errorText = (cause: unknown) => cause instanceof Error ? cause.message : '操作失败';
 
@@ -37,9 +38,9 @@ function downloadPlan(plan: Plan) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, openActivity, outlineSlot }: {
+export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, openActivity, outlineSlot, onReplanQueued }: {
   root: string; origin: Origin | null; traceRequirement(spec: Spec, requirementId: string): void; openActivity: () => void;
-  outlineSlot: HTMLDivElement | null; onOpenOrigin: () => void;
+  outlineSlot: HTMLDivElement | null; onOpenOrigin: () => void; onReplanQueued(id: string): void;
 }) {
   const { theme } = useTheme();
   const storageKey = 'workflow.review.' + root;
@@ -66,6 +67,10 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
   const [expanded, setExpanded] = useState(false);
   const [assumptions, setAssumptions] = useWorkspaceState<string[]>('plan.assumptions', () => []);
   const [impact, setImpact] = useState<Impact | null>(null);
+  const [diff, setDiff] = useState<{ route: string; revision: number; value: VersionDiff } | null>(null);
+  const [diffError, setDiffError] = useState('');
+  const [reviewedHash, setReviewedHash] = useState<string | null>(null);
+  const replanKeys = useRef(new Map<string, string>());
   const [prepared, setPrepared] = useState<Preparation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -76,6 +81,11 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
   const draft = drafts.find(row => row.id === current && !row.frozen_plan_id);
   const frozen = plans.find(row => row.id === current);
   const item = draft ?? frozen;
+  const reviewRoute = item ? root + (draft ? '/planning-drafts/' : '/planning-plans/') + item.id : '';
+  const itemRevision = item?.revision ?? 0;
+  const incremental = Boolean(draft?.incremental || frozen?.incremental_review);
+  const visibleDiff = diff && diff.route === reviewRoute && diff.revision === itemRevision ? diff.value : null;
+  const reviewedDiff = Boolean(visibleDiff && reviewedHash === visibleDiff.diff_hash);
   const packages = workPackages(draft, frozen);
   const activePackage = packages.find(row => row.id === scopePackage);
   const spec = specs.find(row => row.id === item?.spec_revision_id);
@@ -140,6 +150,16 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     }
     return () => controller.abort();
   }, [current, readLayout, storageKey]);
+
+  useEffect(() => {
+    setReviewedHash(null); setDiffError('');
+    if (!incremental) return;
+    const abort = new AbortController();
+    void api<VersionDiff>(reviewRoute + '/version-diff', undefined, undefined, abort.signal)
+      .then(value => { if (!abort.signal.aborted) setDiff({ route: reviewRoute, revision: itemRevision, value }); })
+      .catch(cause => { if (!abort.signal.aborted) setDiffError(errorText(cause)); });
+    return () => abort.abort();
+  }, [reviewRoute, itemRevision, incremental]);
 
   async function perform(operation: () => Promise<void>) {
     if (busy) return;
@@ -211,6 +231,19 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     });
   }
 
+  function queueReplan() {
+    if (!frozen || !impact?.replan_available) return;
+    const intent = frozen.id + ':' + impact.current_spec_revision_id;
+    const key = replanKeys.current.get(intent) ?? crypto.randomUUID();
+    replanKeys.current.set(intent, key);
+    void perform(async () => {
+      const run = await api<{ id: string }>(reviewRoute + '/incremental-replans',
+        { spec_revision_id: impact.current_spec_revision_id }, key);
+      replanKeys.current.delete(intent);
+      onReplanQueued(run.id); setNotice('增量规划已排队，可在规划历史查看。');
+    });
+  }
+
   const derivation = item ? { batches: item.derivation.parallel_batches, edges: item.derivation.edges ?? [] } : undefined;
   const taskIndex = item?.proposal.tasks.findIndex(row => row.task_id === task?.task_id) ?? -1;
   const taskPath = '/tasks/' + taskIndex;
@@ -240,7 +273,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
         if (!dirty || window.confirm('切换版本并放弃未保存的修改？')) setCurrent(event.target.value);
       }}>
         <option value="">选择计划</option>
-        {drafts.filter(row => !row.frozen_plan_id).map(row => <option key={row.id} value={row.id}>审核草稿 r{row.revision} · {row.mode}</option>)}
+        {drafts.filter(row => !row.frozen_plan_id).map(row => <option key={row.id} value={row.id}>{row.incremental ? '增量草稿' : '审核草稿'} r{row.revision} · {row.mode}</option>)}
         {plans.map(row => <option key={row.id} value={row.id}>冻结 v{row.revision} · {row.mode}</option>)}
       </select></label>
       {(!frozen || view !== 'workflow') && <button disabled={!layoutDirty || busy || !layoutReady} onClick={saveLayout}>保存布局</button>}
@@ -265,8 +298,11 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
         setImpact(await api<Impact>(root + '/planning-plans/' + current + '/impact')))}>查看变更影响</button>
         <button onClick={() => void perform(async () => setPrepared(await api<Preparation>(
           root + '/planning-plans/' + current + '/execution-preparation', {})))}>生成执行准备信息</button></div>}
-      {impact && <p>最新规格 v{impact.current_spec_revision} · 变化需求 {impact.changed_requirement_ids.join('、') || '无'} ·
-        可能影响 {impact.affected_task_ids.join('、') || '无'}{impact.global_change && '（全局规格有变化）'}</p>}
+      {impact && <ReplanImpact impact={impact} busy={busy} start={queueReplan} />}
+      {incremental && (visibleDiff
+        ? <VersionChanges key={visibleDiff.diff_hash} diff={visibleDiff} acknowledged={reviewedDiff}
+          confirm={draft ? checked => setReviewedHash(checked ? visibleDiff.diff_hash : null) : undefined} />
+        : <p role={diffError ? 'alert' : 'status'}>{diffError || '正在读取增量差异…'}</p>)}
       {prepared && <p role="status">{prepared.status === 'AWAITING_EXECUTION_MODULE' ? '规划已冻结，等待执行模块接入。' : '执行准备仅供预览。'}
         {' '}<a href={'/api/v1' + root + '/planning-plans/' + current + '/execution-preparation'}>查看契约 JSON</a></p>}
       <div className="plan-bar">
@@ -282,6 +318,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
         <span className="muted">{item.proposal.tasks.length} 项任务 · 覆盖 {report.coverage.covered_ids.length}/{spec?.content.requirements.length ?? report.coverage.covered_ids.length + report.coverage.uncovered_ids.length} 项需求</span>
         {draft && <button className="reorchestrate" disabled={busy} onClick={() => saveProposal(item.proposal)}>重新编排</button>}
       </div>
+      <LayeredChecks key={reviewRoute} route={reviewRoute} revision={itemRevision} focus={focusIssue} />
       {!!(report.errors.length || report.warnings.length) && <details className="plan-diagnostics" open={!report.valid}>
         <summary>校验诊断 · {report.errors.length + report.warnings.length} 项</summary>
         <Issues issues={report.errors} focus={focusIssue} />
@@ -372,11 +409,13 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
         {Array.from(low.values()).map(row => <label key={row.id}><input type="checkbox" checked={assumptions.includes(row.id)}
           onChange={event => setAssumptions(event.target.checked ? [...assumptions, row.id] : assumptions.filter(id => id !== row.id))} /> 确认假设 · {row.text}</label>)}
         <button className="primary" disabled={busy || stale || dirty || !report.valid || !!draft.proposal.blocking_questions.length ||
+          (incremental && !reviewedDiff) ||
           assumptions.length !== low.size || draft.proposal.tasks.some(row => row.assumptions.some(assumption => assumption.impact === 'critical'))}
           onClick={() => { if (window.confirm('冻结审核草稿 r' + draft.revision + ' 为计划 v' + (head + 1) + '？')) {
             void perform(async () => {
               const saved = await api<Frozen>(root + '/planning-drafts/' + draft.id + '/freeze', {
                 expected_draft_revision: draft.revision, expected_revision: head, confirmed_assumption_ids: assumptions,
+                expected_diff_hash: draft.incremental ? visibleDiff?.diff_hash : undefined,
               });
               await load(); setCurrent(saved.id); setNotice('已冻结计划 v' + saved.revision + '。');
             });

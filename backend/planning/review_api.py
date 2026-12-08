@@ -1,11 +1,11 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Header, Request
 from pydantic import Field, FiniteFloat, model_validator
 
 from backend.platform.contracts import Contract
-from .api import ApplyRequest
+from .api import ApplyRequest, require_key
 from .changes import ChangeRequest, PlanningChanges
 from .se_contracts import TaskProposal
 from .se_contracts.base import Identifier
@@ -30,6 +30,11 @@ class DraftUpdate(Contract):
 
 class FreezeRequest(ApplyRequest):
     expected_draft_revision: int = Field(ge=1)
+    expected_diff_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class ReplanRequest(Contract):
+    spec_revision_id: UUID
 
 
 class ConfirmChange(Contract):
@@ -88,6 +93,14 @@ def create_router(review):
     def workflow_preview(project_id: UUID, draft_id: UUID, request: Request):
         return review.workflow_preview(scope(request, project_id), str(draft_id))
 
+    @router.get("/planning-drafts/{draft_id}/validation")
+    def draft_validation(project_id: UUID, draft_id: UUID, request: Request):
+        return review.validation(scope(request, project_id), str(draft_id))
+
+    @router.get("/planning-drafts/{draft_id}/version-diff")
+    def draft_diff(project_id: UUID, draft_id: UUID, request: Request):
+        return review.diff(scope(request, project_id), str(draft_id))
+
     @router.post("/planning-drafts/{draft_id}/change-previews")
     async def preview_change(project_id: UUID, draft_id: UUID, body: ChangeRequest, request: Request):
         return await changes.preview(scope(request, project_id), str(draft_id), body, request.state.request_id)
@@ -100,7 +113,8 @@ def create_router(review):
     @router.post("/planning-drafts/{draft_id}/freeze")
     def freeze(project_id: UUID, draft_id: UUID, body: FreezeRequest, request: Request):
         return review.freeze(scope(request, project_id), str(draft_id), body.expected_draft_revision,
-                             body.expected_revision, body.confirmed_assumption_ids, request.state.request_id)
+                             body.expected_revision, body.confirmed_assumption_ids, request.state.request_id,
+                             expected_diff_hash=body.expected_diff_hash)
 
     @router.get("/planning-plans/{plan_id}")
     def get_plan(project_id: UUID, plan_id: UUID, request: Request):
@@ -109,6 +123,20 @@ def create_router(review):
     @router.get("/planning-plans/{plan_id}/impact")
     def impact(project_id: UUID, plan_id: UUID, request: Request):
         return review.impact(scope(request, project_id), str(plan_id))
+
+    @router.post("/planning-plans/{plan_id}/incremental-replans", status_code=202)
+    def replan(project_id: UUID, plan_id: UUID, body: ReplanRequest, request: Request,
+               key: UUID | None = Header(alias="Idempotency-Key", default=None)):
+        return review.planning.start_incremental(scope(request, project_id), str(plan_id), str(body.spec_revision_id),
+                                                 require_key(key), request.state.request_id)
+
+    @router.get("/planning-plans/{plan_id}/validation")
+    def plan_validation(project_id: UUID, plan_id: UUID, request: Request):
+        return review.validation(scope(request, project_id), str(plan_id), frozen=True)
+
+    @router.get("/planning-plans/{plan_id}/version-diff")
+    def plan_diff(project_id: UUID, plan_id: UUID, request: Request):
+        return review.diff(scope(request, project_id), str(plan_id), frozen=True)
 
     @router.get("/planning-layouts/{subject_id}")
     def layout(project_id: UUID, subject_id: UUID, request: Request):

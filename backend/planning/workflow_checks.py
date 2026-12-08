@@ -1,16 +1,9 @@
-"""工作流结构校验（P1）：判断图是否自洽，不判断能否被真实执行。
-
-节点级的完整校验（端口类型相容、数据绑定可达、执行准备）在 SE-lib 的
-`workflow_validation` 里，尚未移植过来。这里先保证三点：存进库的草稿内部自洽、
-错误定位到节点或边、以及把"能否执行"如实标成未就绪，而不是给一个好看的 True。
-
-`WorkflowReadiness` 是单调的：执行就绪必须同时满足配置完整，配置完整必须同时满足
-结构有效。本模块据此给出三态，`execution_ready` 在 P5 之前恒为 False。
-"""
+"""检查工作流图、数据契约与声明的能力。执行能力由下游绑定。"""
 
 from urllib.parse import urlsplit
 
 from .se_contracts.generated import NODE_SPECS, NodeType, WorkflowDefinition, WorkflowReadiness, WorkflowType
+from .se_contracts.generated.constants import FIELD_TYPES
 from .workflow_compiler import ENGINEERING_PROJECTIONS
 from .workflow_node_policy import WORKFLOW_NODES
 
@@ -157,6 +150,11 @@ def _node_types(definition):
                 yield _issue("NODE_WORKFLOW_TYPE", f"{path}/type", "此节点类型不适用于当前工作流")
             if definition.workflow_type == WorkflowType.APPLICATION_RUNTIME and node.task_refs:
                 yield _issue("RUNTIME_TASK_REFERENCE", f"{path}/task_refs", "运行期节点应引用设计步骤或需求")
+            for direction in ("inputs", "outputs"):
+                for port_index, port in enumerate(getattr(node, direction)):
+                    if port.field_types.keys() - set(port.fields) or set(port.field_types.values()) - set(FIELD_TYPES):
+                        yield _issue("BINDING_PORT_TYPES", f"{path}/{direction}/{port_index}/field_types",
+                                     "字段类型需使用已登记的类型并绑定到已声明的端口字段")
             if node.type == NodeType.HTTP:
                 sensitive = {"authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "x-auth-token"}
                 try:
@@ -168,6 +166,80 @@ def _node_types(definition):
                     yield _issue("HTTP_AUTH_MATERIAL", f"{path}/config", "HTTP 节点配置应通过运行器绑定鉴权")
 
 
+def _node_resources(node):
+    config = node.config
+    for kind, fields in (("model", ("model_ref",)), ("agent", ("agent_ref", "agent_refs", "coordinator_ref")),
+                         ("tool", ("tool_ref", "tool_refs")), ("knowledge", ("knowledge_ref",))):
+        for field in fields:
+            value = getattr(config, field, None)
+            for ref in (value if isinstance(value, list) else [value] if value else []):
+                yield kind, ref
+
+
+def _ports_by_field(ports):
+    return {field: port.field_types.get(field) for port in ports for field in port.fields}
+
+
+def _contract_checks(definition, *, projected):
+    scopes = [("", definition), *((f"/modules/{module.module_id}", module) for module in definition.modules)]
+    inputs = {item.id for item in definition.inputs}
+    if len(inputs) != len(definition.inputs):
+        yield _issue("BINDING_INPUT_ID", "/inputs", "工作流输入 ID 重复")
+    main_nodes = {node.node_id: node for node in definition.nodes}
+    outputs = set()
+    for i, output in enumerate(definition.outputs):
+        producer = main_nodes.get(output.source_node_id)
+        if (output.id in outputs or not producer or output.source_field not in
+                (_ports_by_field(producer.outputs).keys() | {port.port for port in producer.outputs})):
+            yield _issue("OUTPUT_CONTRACT", f"/outputs/{i}", "交付输出重复或未引用有效的节点输出")
+        outputs.add(output.id)
+
+    for prefix, scope in scopes:
+        nodes = {node.node_id: node for node in scope.nodes}
+        parents = {node_id: set() for node_id in nodes}
+        for edge in scope.edges:
+            if edge.target_node_id in parents and edge.source_node_id in nodes:
+                parents[edge.target_node_id].add(edge.source_node_id)
+        targets = set()
+        for i, binding in enumerate(scope.data_bindings):
+            path = f"{prefix}/data_bindings/{i}"
+            source, target = binding.source, binding.target
+            consumer = nodes.get(target.node_id)
+            key = (target.node_id, target.field)
+            target_fields = _ports_by_field(consumer.inputs) if consumer else {}
+            if not projected and (target.field not in target_fields or key in targets):
+                yield _issue("BINDING_TARGET", path, "数据绑定的目标输入不存在或已有绑定")
+            targets.add(key)
+            if source.kind == "workflow_input" and source.input_id not in inputs:
+                yield _issue("BINDING_INPUT", path, "数据绑定引用了未声明的工作流输入")
+            if source.kind != "node_output" or projected:
+                continue
+            producer = nodes.get(source.node_id)
+            source_fields = _ports_by_field(producer.outputs) if producer else {}
+            if source.field not in source_fields:
+                yield _issue("BINDING_OUTPUT", path, "数据绑定引用了未声明的上游字段")
+                continue
+            seen, queue = set(), list(parents.get(target.node_id, ()))
+            while queue:
+                parent = queue.pop()
+                if parent not in seen:
+                    seen.add(parent)
+                    queue.extend(parents[parent] - seen)
+            if source.node_id == target.node_id or source.node_id not in seen:
+                yield _issue("BINDING_ORDER", path, "数据来源必须先于消费节点可达")
+            left, right = source_fields[source.field], target_fields.get(target.field)
+            if left and right and left != right and "any" not in (left, right):
+                yield _issue("BINDING_TYPE", path, f"数据字段类型不兼容：{left} → {right}")
+
+        resources = set()
+        for i, binding in enumerate(scope.resource_bindings):
+            node = nodes.get(binding.node_id)
+            key = binding.node_id, binding.kind, binding.ref
+            if node is None or key in resources or (binding.kind, binding.ref) not in set(_node_resources(node)):
+                yield _issue("RESOURCE_DECLARATION", f"{prefix}/resource_bindings/{i}", "节点资源重复或与节点配置声明不一致")
+            resources.add(key)
+
+
 def inspect(definition: WorkflowDefinition) -> dict:
     """结构错误与就绪状态；`valid` 只表示没有硬错误。"""
 
@@ -177,8 +249,10 @@ def inspect(definition: WorkflowDefinition) -> dict:
         errors.extend(scope_errors)
         warnings.extend(scope_warnings)
     errors.extend(_node_types(definition))
-    if definition.execution_policy.get("plan_projection") in ENGINEERING_PROJECTIONS:
+    projected = definition.execution_policy.get("plan_projection") in ENGINEERING_PROJECTIONS
+    if projected:
         errors.extend(_projected_bindings(definition))
+    errors.extend(_contract_checks(definition, projected=projected))
 
     referenced = {node.config.module_id for node in definition.nodes if node.type is NodeType.SUBFLOW}
     for module in definition.modules:
@@ -192,6 +266,8 @@ def inspect(definition: WorkflowDefinition) -> dict:
         (spec := NODE_SPECS.get(node.type)) is not None and spec.execution_support == "builtin"
         for node in nodes
     )
+    capabilities = sorted({(node.node_id, kind, ref)
+                           for node in nodes for kind, ref in _node_resources(node)})
     readiness = WorkflowReadiness(
         structure_valid=structure_valid,
         config_complete=structure_valid and builtin_only,
@@ -203,6 +279,7 @@ def inspect(definition: WorkflowDefinition) -> dict:
         "errors": errors,
         "warnings": warnings,
         "readiness": readiness.model_dump(mode="json"),
+        "required_resources": [{"node_id": node_id, "kind": kind, "ref": ref} for node_id, kind, ref in capabilities],
         "rules_version": RULES_VERSION,
     }
 

@@ -5,27 +5,11 @@ from uuid import NAMESPACE_URL, uuid5
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
-from .orchestration import OrchestrationLimitError, build_plan
+from .incremental import read_impact, version_diff
 from .repository import plan_content_hash
 from .se_contracts import PlanningConfig, TaskProposal
+from .validation import derive, layered_report
 from .workflow_compiler import compile_frozen_plan
-
-
-def derive(proposal, spec, policy):
-    try:
-        result = build_plan(proposal.tasks, spec.content, policy).model_dump(mode="json", by_alias=True)
-    except OrchestrationLimitError as error:
-        raise ApiError("VALIDATION_FAILED", "依赖图超出编排上限", issues=[
-            {"path": "/tasks", "message": f"上限 {error.limit}，实际 {error.actual}"},
-        ]) from None
-    report = result["validation_report"]
-    if report["coverage"]["uncovered_ids"]:
-        report["valid"] = False
-        report["errors"].append({
-            "code": "REQUIREMENT_COVERAGE", "path": "/tasks", "severity": "error",
-            "message": "未覆盖需求：" + "、".join(report["coverage"]["uncovered_ids"]),
-        })
-    return result
 
 
 class PlanningReview:
@@ -39,7 +23,7 @@ class PlanningReview:
     @staticmethod
     def _draft_row(conn, pid, draft_id):
         row = conn.execute("""SELECT d.*, j.spec_revision_id, j.spec_hash, j.mode, f.id AS frozen_plan_id,
-            json_extract(j.result_json,'$.staged_plan') AS staged_plan_json
+            json_extract(j.result_json,'$.staged_plan') AS staged_plan_json, j.incremental_json
             FROM planning_drafts d JOIN planning_jobs j ON j.id=d.run_id
             LEFT JOIN planning_frozen_revisions f ON f.draft_id=d.id WHERE d.project_id=? AND d.id=?""",
                            (pid, draft_id)).fetchone()
@@ -54,6 +38,9 @@ class PlanningReview:
         result["derivation"] = json.loads(result.pop("derivation_json"))
         assignments = json.loads(result.pop("package_assignments_json"))
         staged = json.loads(result.pop("staged_plan_json") or "null")
+        incremental = json.loads(result.pop("incremental_json") or "null")
+        if incremental and result["origin"].startswith("run:"):
+            result["incremental"] = incremental
         result["work_packages"] = []
         if staged:
             owners = {**staged["task_packages"], **assignments}
@@ -79,12 +66,15 @@ class PlanningReview:
         if parent:
             rid = parent["run_id"]
         run = self.planning.get(pid, rid)
-        raw = parent["proposal"] if parent else (run["result"] or {}).get("proposal")
+        incremental = run.get("incremental")
+        if incremental and not parent:
+            parent = self.repo.get_plan(pid, incremental["parent_plan_id"])
+        raw = parent["proposal"] if parent_plan_id else (run["result"] or {}).get("proposal")
         if raw is None:
             raise ApiError("RESULT_NOT_READY", "规划运行尚无可编辑候选", status=409)
         proposal = TaskProposal.model_validate(raw)
         result = self._derive(run, proposal)
-        origin = f"plan:{parent_plan_id}" if parent else f"run:{rid}"
+        origin = f"plan:{parent_plan_id}" if parent_plan_id else f"run:{rid}"
         with self.repo.store._write() as conn:
             row = conn.execute("SELECT id FROM planning_drafts WHERE project_id=? AND origin=?", (pid, origin)).fetchone()
             if row:
@@ -93,15 +83,18 @@ class PlanningReview:
             conn.execute("""INSERT INTO planning_drafts
                             (id,project_id,run_id,parent_plan_id,origin,revision,proposal_json,derivation_json,updated_at)
                             VALUES (?,?,?,?,?,1,?,?,?)""",
-                         (draft_id, pid, rid, parent_plan_id, origin, proposal.to_json(), json.dumps(result), timestamp()))
+                         (draft_id, pid, rid, parent["id"] if parent else None, origin, proposal.to_json(), json.dumps(result), timestamp()))
             if parent:
                 layout = conn.execute("SELECT layout_json FROM planning_layouts WHERE project_id=? AND subject_id=?",
-                                      (pid, parent_plan_id)).fetchone()
+                                      (pid, parent["id"])).fetchone()
                 if layout:
-                    conn.execute("INSERT INTO planning_layouts VALUES (?,?,1,?)", (pid, draft_id, layout["layout_json"]))
+                    content = json.loads(layout["layout_json"])
+                    active_ids = {task.task_id for task in proposal.tasks}
+                    content["positions"] = {key: value for key, value in content["positions"].items() if key in active_ids}
+                    conn.execute("INSERT INTO planning_layouts VALUES (?,?,1,?)", (pid, draft_id, json.dumps(content)))
             append_event(conn, pid, "planning", "planning.candidate_opened",
                          {"draft_id": draft_id, "run_id": rid, "spec_revision_id": run["spec_revision_id"],
-                          "parent_plan_id": parent_plan_id}, request_id)
+                          "parent_plan_id": parent["id"] if parent else None}, request_id)
             return self._view(self._draft_row(conn, pid, draft_id))
 
     def save(self, pid, draft_id, expected, proposal, request_id, *, change_id=None, package_id=None):
@@ -174,13 +167,7 @@ class PlanningReview:
             raise ApiError("RESULT_NOT_READY", "请在任务画布或任务表处理校验问题，再打开节点图", status=409)
         run = self.planning.get(pid, draft["run_id"])
         spec = self.planning._spec(run)
-        staged = (run["result"] or {}).get("staged_plan")
-        packages = [item for item in draft["work_packages"] if item["task_ids"]]
-        owners = {task: item["id"] for item in packages for task in item["task_ids"]}
-        base = {**draft, "staged_plan": None}
-        if staged and set(owners) == {task["task_id"] for task in draft["proposal"]["tasks"]}:
-            base["staged_plan"] = {**staged, "task_packages": owners,
-                                   "blueprint": {**staged["blueprint"], "packages": packages}}
+        base = self._workflow_subject(draft, run)
         wid = uuid5(NAMESPACE_URL, f"flowstudio:planning-preview:{draft_id}")
         def compile_preview():
             definition = compile_frozen_plan(base, spec.content.model_dump(mode="json"),
@@ -195,7 +182,17 @@ class PlanningReview:
             except ValueError:
                 raise ApiError("RESULT_NOT_READY", "任务图超出节点视图可展示规模，请使用任务画布", status=409) from None
 
-    def freeze(self, pid, draft_id, expected_draft, expected, assumptions, request_id):
+    @staticmethod
+    def _workflow_subject(draft, run):
+        staged = (run["result"] or {}).get("staged_plan")
+        packages = [item for item in draft["work_packages"] if item["task_ids"]]
+        owners = {task: item["id"] for item in packages for task in item["task_ids"]}
+        if not staged or set(owners) != {task["task_id"] for task in draft["proposal"]["tasks"]}:
+            return draft
+        return {**draft, "staged_plan": {**staged, "task_packages": owners,
+                                         "blueprint": {**staged["blueprint"], "packages": packages}}}
+
+    def freeze(self, pid, draft_id, expected_draft, expected, assumptions, request_id, *, expected_diff_hash=None):
         draft = self.get(pid, draft_id)
         run = self.planning.get(pid, draft["run_id"])
         proposal = TaskProposal.model_validate(draft["proposal"])
@@ -207,8 +204,69 @@ class PlanningReview:
         result = self._derive(run, proposal)
         if not result["validation_report"]["valid"] or proposal.is_blocked or proposal.critical_assumption_ids:
             raise ApiError("RESULT_NOT_READY", "存在阻断诊断或待补充问题", status=409)
+        acknowledgement = None
+        if incremental := draft.get("incremental"):
+            diff = self._version_diff(pid, draft, incremental)
+            if expected_diff_hash != diff["diff_hash"]:
+                raise ApiError("REVISION_CONFLICT", "请审核当前草稿的最新增量差异后再冻结")
+            acknowledgement = {key: diff[key] for key in ("parent_plan_id", "parent_plan_hash", "diff_hash")}
+        if not draft["frozen_plan_id"]:
+            validation = self.validation(pid, draft_id)
+            if not validation["can_freeze"]:
+                issues = [item for layer in validation["layers"] for item in layer["issues"] if item["severity"] == "error"]
+                code = "REVISION_CONFLICT" if any(item["code"] == "SOURCE_VERSION" for item in issues) else "RESULT_NOT_READY"
+                raise ApiError(code, "草稿未通过交付校验", status=409, issues=issues)
         return self.repo.freeze(pid, draft["run_id"], expected, sorted(assumptions), result, request_id,
-                                draft=draft, expected_draft=expected_draft)
+                                draft=draft, expected_draft=expected_draft, incremental_review=acknowledgement)
+
+    def _version_diff(self, pid, draft, incremental):
+        parent = self.repo.get_plan(pid, incremental["parent_plan_id"])
+        if parent["plan_hash"] != incremental["parent_plan_hash"] or plan_content_hash(parent) != parent["plan_hash"]:
+            raise ApiError("REVISION_CONFLICT", "冻结基准计划摘要不一致")
+        return version_diff(parent, draft["proposal"], incremental["impact"])
+
+    def diff(self, pid, subject_id, *, frozen=False):
+        if frozen:
+            plan = self.repo.get_plan(pid, subject_id)
+            run = self.planning.get(pid, plan["run_id"])
+            subject = plan
+            incremental = run.get("incremental") if plan.get("incremental_review") else None
+        else:
+            subject = self.get(pid, subject_id)
+            incremental = subject.get("incremental")
+        if not incremental:
+            raise ApiError("NOT_FOUND", "此版本没有增量差异")
+        return self._version_diff(pid, subject, incremental)
+
+    def validation(self, pid, subject_id, *, frozen=False):
+        subject = self.repo.get_plan(pid, subject_id) if frozen else self.get(pid, subject_id)
+        run = self.planning.get(pid, subject["run_id"])
+        source = self.planning._source(subject if frozen else run)
+        config = PlanningConfig.model_validate(run["config"])
+        proposal = TaskProposal.model_validate(subject["proposal"])
+        derivation = derive(proposal, self.planning._revision_model(source.revision), config.policy)
+        matches = not frozen or plan_content_hash(subject) == subject["plan_hash"]
+        incremental = (run.get("incremental") if subject.get("incremental_review") else None) if frozen else subject.get("incremental")
+        reviewed = bool(frozen and (not incremental or (subject.get("incremental_review") or {}).get("diff_hash")
+                                   == self._version_diff(pid, subject, incremental)["diff_hash"]))
+        with self.repo.store.connect() as conn:
+            project = self.repo.projects.require_in(conn, pid)
+            if frozen:
+                registered = conn.execute("SELECT spec_revision_id,plan_hash FROM plan_revision_refs WHERE project_id=? AND id=?",
+                                          (pid, subject_id)).fetchone()
+                matches = matches and bool(registered and tuple(registered) == (subject["spec_revision_id"], subject["plan_hash"]))
+            head = conn.execute("""SELECT id,content_hash FROM project_spec_revisions
+                                   WHERE project_id=? ORDER BY revision DESC LIMIT 1""", (pid,)).fetchone()
+            current = bool(head and (head["id"], head["content_hash"]) == (subject["spec_revision_id"], subject["spec_hash"]))
+            superseded = frozen and self.repo.version_state(conn, subject)["superseded"]
+            if incremental and not frozen:
+                plan_head = conn.execute("""SELECT id FROM planning_frozen_revisions WHERE project_id=? AND mode=?
+                                            ORDER BY revision DESC LIMIT 1""", (pid, subject["mode"])).fetchone()
+                superseded = bool(not plan_head or plan_head["id"] != incremental["parent_plan_id"])
+        review_subject = subject if frozen else self._workflow_subject(subject, run)
+        return layered_report(review_subject, proposal, derivation, source, config, frozen=frozen or bool(subject.get("frozen_plan_id")),
+                              current=current, reviewed=reviewed, source_matches=matches,
+                              superseded=superseded, archived=bool(project["archived_at"]))
 
     def _subject(self, conn, pid, subject_id):
         plan = conn.execute("SELECT plan_json FROM planning_frozen_revisions WHERE project_id=? AND id=?",
@@ -256,7 +314,8 @@ class PlanningReview:
             raise ApiError("REVISION_CONFLICT", "规格或冻结计划摘要不一致")
         with self.repo.store._write() as conn:
             current = self.repo.version_state(conn, plan)
-            ready = plan["mode"] == "REAL" and not current["stale"] and not current["superseded"]
+            archived = self.repo.projects.require_in(conn, pid)["archived_at"]
+            ready = plan["mode"] == "REAL" and not (archived or current["stale"] or current["superseded"])
             package = {"schema_version": "1.0", "project_id": pid, "spec_revision_id": plan["spec_revision_id"],
                        "spec_revision": source["revision"]["revision"], "spec_hash": plan["spec_hash"],
                        "plan_revision_id": plan_id, "plan_revision": plan["revision"], "plan_hash": plan["plan_hash"],
@@ -277,19 +336,8 @@ class PlanningReview:
 
     def impact(self, pid, plan_id):
         plan = self.repo.get_plan(pid, plan_id)
-        previous = self.planning.spec_handoff.specs.get(pid, plan["spec_revision_id"])
-        latest = self.planning.spec_handoff.specs.latest(pid)
-        old = {item["id"]: item for item in previous["content"]["requirements"]}
-        new = {item["id"]: item for item in latest["content"]["requirements"]}
-        changed = sorted(rid for rid in old.keys() | new.keys() if old.get(rid) != new.get(rid))
-        global_change = any(previous["content"].get(key) != value for key, value in latest["content"].items() if key != "requirements")
-        tasks = plan["proposal"]["tasks"]
-        affected = {task["task_id"] for task in tasks
-                    if global_change or set(task["source_requirement_ids"]).intersection(changed)}
-        for task_id in plan["derivation"]["ordered_task_ids"]:
-            task = next(task for task in tasks if task["task_id"] == task_id)
-            if affected.intersection(task["dependencies"]):
-                affected.add(task_id)
-        return {"current_spec_revision_id": latest["id"], "current_spec_revision": latest["revision"],
-                "stale": latest["id"] != previous["id"], "changed_requirement_ids": changed,
-                "affected_task_ids": sorted(affected), "global_change": global_change}
+        impact, _ = read_impact(self.planning, pid, plan)
+        with self.repo.store.connect() as conn:
+            if self.repo.version_state(conn, plan)["superseded"]:
+                impact.update(replan_available=False, replan_unavailable_reason="SUPERSEDED_BASE")
+        return impact

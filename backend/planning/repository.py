@@ -11,7 +11,7 @@ ACTIVE = ("QUEUED", "RUNNING")
 QUEUE_CAPACITY = 10
 # 版本号必须递增且只追加：已发布的迁移文件不得修改
 MIGRATIONS = ((2, "schema_v2.sql"), (3, "schema_v3.sql"), (4, "schema_v4.sql"),
-              (5, "schema_v5.sql"), (6, "schema_v6.sql"))
+              (5, "schema_v5.sql"), (6, "schema_v6.sql"), (7, "schema_v7.sql"))
 PLAN_CONTENT_FIELDS = ("spec_revision_id", "spec_hash", "proposal", "derivation",
                        "confirmed_assumption_ids", "mode")
 
@@ -22,6 +22,8 @@ def plan_content_hash(plan):
         content["planning_context"] = plan["planning_context"]
     if "staged_plan" in plan:
         content["staged_plan"] = plan["staged_plan"]
+    if "incremental_review" in plan:
+        content["incremental_review"] = plan["incremental_review"]
     return sha256_hex(content)
 
 
@@ -70,6 +72,8 @@ class PlanningRepository:
         result["config"] = json.loads(result.pop("config_json"))
         result["planning_context"] = json.loads(result.pop("context_json") or "null")
         result["result"] = json.loads(result.pop("result_json") or "null")
+        if incremental := json.loads(result.pop("incremental_json") or "null"):
+            result["incremental"] = incremental
         if state := json.loads(result.pop("stage_state_json") or "null"):
             result["stage_progress"] = {
                 "revision": state["revision"], "phase": state["phase"],
@@ -105,7 +109,7 @@ class PlanningRepository:
                 "next_cursor": page[-1]["seq"] if page else after, "has_more": len(rows) > limit}
 
     def enqueue(self, project_id, spec, mode, fixture_id, config, key, request_id, *, context=None,
-                retry_of=None, strategy="DIRECT", requested_strategy="auto"):
+                retry_of=None, strategy="DIRECT", requested_strategy="auto", incremental=None):
 
         payload = {"project_id": project_id, "spec_revision_id": spec["id"], "spec_hash": spec["content_hash"],
                    "mode": mode, "fixture_id": fixture_id, "config_json": config.to_json(), "retry_of": retry_of}
@@ -115,6 +119,8 @@ class PlanningRepository:
             intent["constraints"] = config.planning_constraints
         if requested_strategy != "auto":
             intent["strategy"] = requested_strategy
+        if incremental:
+            intent["incremental"] = incremental
         digest = sha256_hex(intent)
         with self.store._write() as conn:
             previous = conn.execute(
@@ -125,6 +131,8 @@ class PlanningRepository:
                 return self._view(previous)
             if self.projects.require_in(conn, project_id)["archived_at"]:
                 raise ApiError("REVISION_CONFLICT", "请先恢复归档项目")
+            if incremental:
+                self._guard_increment_in(conn, project_id, mode, spec["id"], spec["content_hash"], incremental)
             prior = self._row(conn, project_id, retry_of) if retry_of else None
             if prior and prior["status"] not in ("FAILED", "CANCELED"):
                 raise ApiError("REVISION_CONFLICT", "仅失败或已取消运行可重试")
@@ -137,17 +145,40 @@ class PlanningRepository:
             job = {**payload, "id": new_id(), "status": "QUEUED", "command_key": key, "request_hash": digest,
                    "request_id": request_id, "created_at": timestamp(),
                    "context_json": json.dumps(context, ensure_ascii=False) if context else None,
+                   "incremental_json": json.dumps(incremental, ensure_ascii=False) if incremental else None,
                    "strategy": prior["strategy"] if prior else strategy,
                    "stage_state_json": prior["stage_state_json"] if prior else None}
             conn.execute("""INSERT INTO planning_jobs(id,project_id,spec_revision_id,spec_hash,mode,fixture_id,
                             config_json,status,command_key,request_hash,request_id,retry_of,created_at,context_json,
-                            strategy,stage_state_json)
+                            strategy,stage_state_json,incremental_json)
                             VALUES (:id,:project_id,:spec_revision_id,:spec_hash,:mode,:fixture_id,
                             :config_json,:status,:command_key,:request_hash,:request_id,:retry_of,:created_at,:context_json,
-                            :strategy,:stage_state_json)""", job)
+                            :strategy,:stage_state_json,:incremental_json)""", job)
             append_event(conn, project_id, "planning", "planning.queued",
                          {"run_id": job["id"], "spec_revision_id": spec["id"], "mode": mode, "retry_of": retry_of}, request_id)
             return self._view(self._row(conn, project_id, job["id"]))
+
+    def _guard_increment_in(self, conn, pid, mode, spec_id, spec_hash, incremental):
+        latest = conn.execute("""SELECT id,content_hash FROM project_spec_revisions
+                                 WHERE project_id=? ORDER BY revision DESC LIMIT 1""", (pid,)).fetchone()
+        parent = conn.execute("""SELECT f.id,f.plan_json,r.plan_hash,r.spec_revision_id FROM planning_frozen_revisions f
+                                 JOIN plan_revision_refs r ON r.project_id=f.project_id AND r.id=f.id
+                                 WHERE f.project_id=? AND f.mode=? ORDER BY f.revision DESC LIMIT 1""", (pid, mode)).fetchone()
+        if (not latest or (latest["id"], latest["content_hash"]) != (spec_id, spec_hash)
+                or not parent or parent["id"] != incremental["parent_plan_id"]
+                or self.projects.require_in(conn, pid)["archived_at"]):
+            raise ApiError("REVISION_CONFLICT", "签收规格或基准计划已更新，请重新分析影响")
+        plan = json.loads(parent["plan_json"])
+        if (plan["id"] != parent["id"] or plan["project_id"] != pid or plan["mode"] != mode
+                or plan["spec_revision_id"] != parent["spec_revision_id"] or plan["plan_hash"] != parent["plan_hash"]
+                or plan["plan_hash"] != incremental["parent_plan_hash"] or plan_content_hash(plan) != plan["plan_hash"]):
+            raise ApiError("REVISION_CONFLICT", "冻结基准计划摘要不一致")
+        return plan
+
+    def incremental_parent(self, run):
+        with self.store.connect() as conn:
+            return self._guard_increment_in(conn, run["project_id"], run["mode"], run["spec_revision_id"],
+                                            run["spec_hash"], run["incremental"])
 
     def stages(self, pid, rid):
         with self.store.connect() as conn:
@@ -215,6 +246,13 @@ class PlanningRepository:
         with self.store._write() as conn:
             row = self._row(conn, pid, rid)
             if row["status"] == "RUNNING":
+                if status in ("SUCCEEDED", "NEEDS_INPUT") and row["incremental_json"]:
+                    try:
+                        self._guard_increment_in(conn, pid, row["mode"], row["spec_revision_id"], row["spec_hash"],
+                                                 json.loads(row["incremental_json"]))
+                    except ApiError as error:
+                        status, result = "FAILED", {"error": {"code": error.code, "message": error.message},
+                                                    "usage": result.get("usage")}
                 self._finish(conn, row, status, result, row["request_id"])
 
     def cancel(self, pid, rid, request_id):
@@ -257,10 +295,13 @@ class PlanningRepository:
         return {"stale": latest is None or latest["id"] != plan["spec_revision_id"],
                 "superseded": head != plan["revision"]}
 
-    def freeze(self, pid, rid, expected, assumptions, derivation, request_id, *, draft=None, expected_draft=None):
+    def freeze(self, pid, rid, expected, assumptions, derivation, request_id, *, draft=None, expected_draft=None,
+               incremental_review=None):
         payload = {"expected_revision": expected, "confirmed_assumption_ids": assumptions}
         if draft:
             payload["expected_draft_revision"] = expected_draft
+        if incremental_review:
+            payload["diff_hash"] = incremental_review["diff_hash"]
         command_hash = sha256_hex(payload)
         with self.store._write() as conn:
             row = self._row(conn, pid, rid)
@@ -274,10 +315,16 @@ class PlanningRepository:
                 if existing["apply_hash"] != command_hash:
                     raise ApiError("IDEMPOTENCY_CONFLICT", "此候选已使用不同的审核参数应用")
                 return json.loads(existing["plan_json"])
-            latest = conn.execute("SELECT id FROM project_spec_revisions WHERE project_id=? ORDER BY revision DESC LIMIT 1",
+            latest = conn.execute("SELECT id,content_hash FROM project_spec_revisions WHERE project_id=? ORDER BY revision DESC LIMIT 1",
                                   (pid,)).fetchone()
-            if latest is None or latest["id"] != row["spec_revision_id"]:
+            if (latest is None or tuple(latest) != (row["spec_revision_id"], row["spec_hash"])
+                    or self.projects.require_in(conn, pid)["archived_at"]):
                 raise ApiError("REVISION_CONFLICT", "输入规格已过期，请使用最新签收版本重新规划")
+            if row["incremental_json"] and (not draft or draft["origin"].startswith("run:")):
+                incremental = json.loads(row["incremental_json"])
+                if not draft or not incremental_review or draft["parent_plan_id"] != incremental["parent_plan_id"]:
+                    raise ApiError("RESULT_NOT_READY", "增量候选必须在审核草稿中确认版本差异", status=409)
+                self._guard_increment_in(conn, pid, row["mode"], row["spec_revision_id"], row["spec_hash"], incremental)
             if draft:
                 saved = conn.execute("SELECT revision FROM planning_drafts WHERE project_id=? AND id=?",
                                      (pid, draft["id"])).fetchone()
@@ -299,6 +346,8 @@ class PlanningRepository:
                 plan["planning_context"] = json.loads(row["context_json"])
             if outcome.get("staged_plan") and plan["proposal"] == outcome.get("proposal"):
                 plan["staged_plan"] = outcome["staged_plan"]
+            if incremental_review:
+                plan["incremental_review"] = incremental_review
             plan["plan_hash"] = plan_content_hash(plan)
             self.plan_refs.register_in(conn, {name: plan[name] for name in (
                 "id", "project_id", "spec_revision_id", "plan_hash")}, request_id)

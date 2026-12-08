@@ -31,9 +31,9 @@ def load_fixture(name):
     return json.loads((FIXTURES / (name + ".json")).read_text(encoding="utf-8"))
 
 
-def seed(client, app, content, *, handed=True, design_package=None):
+def seed(client, app, content, *, handed=True, design_package=None, project_id=None):
     """Install a signed and frozen test input; the discussion gate has its own end-to-end suite."""
-    pid = client.post("/api/v1/projects", json={"name": content["product_name"]}, headers=key()).json()["id"]
+    pid = project_id or client.post("/api/v1/projects", json={"name": content["product_name"]}, headers=key()).json()["id"]
     session = client.post(f"/api/v1/projects/{pid}/discussions", json={"idea": content["background"]},
                           headers=key()).json()
     sid, draft, review = session["id"], "sample-v1", "sample-review"
@@ -67,7 +67,7 @@ def seed(client, app, content, *, handed=True, design_package=None):
                              (sid, draft, json.dumps(package), manifest["design_package_hash"]))
             bundle = export_handoff_bundle(source, manifest=manifest, engineering_context=context)
             conn.execute("INSERT INTO engineering_handoff_bundles VALUES (?,?,?)", (sid, draft, bundle))
-            receipt = {"status": "SUCCEEDED", "project_id": pid, "spec_revision_id": spec["id"], "spec_revision": 1,
+            receipt = {"status": "SUCCEEDED", "project_id": pid, "spec_revision_id": spec["id"], "spec_revision": spec["revision"],
                        "spec_hash": digest, "bundle_id": bundle_id, "submission_id": submission_id, "planning": {}}
             conn.execute("""INSERT INTO engineering_handoff_submissions
                             (submission_id,session_id,draft_id,destination,project_id,expected_revision,record)

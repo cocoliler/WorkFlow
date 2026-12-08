@@ -23,14 +23,26 @@ export type Plan = { schema_version: '1.0'; tasks: Task[]; blocking_questions: s
 export type Point = { x: number; y: number };
 export type Layout = { revision: number; positions: Record<string, Point>;
   notes: { id: string; text: string; position: Point }[]; viewport?: (Point & { zoom: number }) | null };
-export type Issue = { path: string; message: string; code?: string; task_ids?: string[] };
+export type Issue = { path: string; message: string; code?: string; task_ids?: string[]; severity?: string };
 export type Derivation = { input_hash: string; parallel_batches: string[][]; edges: Orchestration['edges']; validation_report: {
   valid: boolean; errors: Issue[]; warnings: Issue[]; coverage: { covered_ids: string[]; uncovered_ids: string[] };
 } };
+export type Impact = { current_spec_revision_id: string; current_spec_revision: number; global_change: boolean;
+  changed_requirement_ids: string[]; added_requirement_ids: string[]; removed_requirement_ids: string[];
+  direct_task_ids: string[]; affected_task_ids: string[]; preserved_task_ids: string[];
+  affected_module_ids: string[]; replan_available: boolean; replan_unavailable_reason: string | null };
+export type VersionDiff = { parent_plan_id: string; parent_revision: number; diff_hash: string; impact: Impact;
+  unchanged_task_ids: string[]; blocking_questions: string[];
+  changes: { task_id: string; kind: 'added' | 'removed' | 'updated'; fields: (keyof Task)[]; before: Task | null; after: Task | null }[] };
+export type LayeredValidation = { can_freeze: boolean; handoff_ready: boolean; execution_ready: boolean;
+  layers: { id: 'structure' | 'engineering_semantics' | 'engineering_contract' | 'delivery';
+    status: 'blocked' | 'pending' | 'warnings' | 'passed'; issues: Issue[] }[] };
 export type WorkPackage = { id: string; name: string; objective: string; task_ids: string[] };
 export type Draft = { id: string; run_id: string; spec_revision_id: string; revision: number; work_packages?: WorkPackage[];
+  incremental?: { parent_plan_id: string; impact: Impact };
   proposal: Plan; derivation: Derivation; frozen_plan_id: string | null; mode: 'REAL' | 'TEST' };
 export type Frozen = { id: string; run_id: string; spec_revision_id: string; revision: number;
+  incremental_review?: { parent_plan_id: string; diff_hash: string };
   staged_plan?: { task_packages: Record<string, string>; blueprint: { packages: Omit<WorkPackage, 'task_ids'>[] } };
   proposal: Plan; derivation: Derivation; confirmed_assumption_ids: string[]; mode: 'REAL' | 'TEST' };
 export type Requirement = { id: string; text: string; kind: 'functional' | 'nonfunctional'; priority: 'must' | 'should' | 'could'; acceptance_criteria: string[] };

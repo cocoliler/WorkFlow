@@ -163,43 +163,9 @@ class PlanningChanges:
         secret = settings.api_key
         if not secret:
             raise ApiError("MODEL_AUTH", "后端尚未配置规划模型密钥", status=409)
-        messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": canonical_json(material)}]
-        if _contains_credential(messages[1]["content"], secret):
-            raise ApiError("MODEL_INPUT_CREDENTIAL", "提案输入包含模型凭据", status=422)
-        budget = RunBudget(monotonic, max_attempts=1, dynamic_output=True)
-        try:
-            async with self.planning.provider_factory(settings, "REAL", None) as provider:
-                if not _mode_matches(provider, PlanningMode.REAL, None):
-                    raise ApiError("INTERNAL_ERROR", "提案 Provider 与请求模式不一致")
-                limits = provider.model_limits(settings.planning_model)
-                estimated = estimate_input_tokens(messages)
-                cap = min(4096, limits.max_output_tokens, limits.context_tokens - estimated)
-                if cap < 640:
-                    raise ApiError("MODEL_BUDGET", "所选范围超出模型上下文，请缩小范围", status=422)
-                reserved, timeout = budget.reserve(estimated, cap, limits)
-                async with asyncio.timeout(timeout):
-                    response = await provider.complete_json(messages=messages, model=settings.planning_model,
-                                                           max_tokens=cap, timeout_seconds=timeout)
-                budget.settle(reserved, response.usage)
-                budget.check_accounted_tokens()
-                budget.check_deadline()
-                if response.content and _contains_credential(response.content, secret):
-                    raise ApiError("MODEL_SCHEMA", "提案回复包含模型凭据", status=422)
-                raw = parse_response_object(response)
-                reply = ChangeReply.model_validate_json(response.content, strict=True)
-                parse_proposal(ProviderResponse(content=canonical_json({
-                    "schema_version": "1.0", "tasks": raw.get("upserts", []),
-                    "blocking_questions": [] if reply.upserts else ["仅解释或删除"],
-                }), finish_reason="stop"))
-                return reply, response.usage
-        except TimeoutError:
-            raise ApiError("MODEL_TIMEOUT", "生成修改提案超时", status=504) from None
-        except ProviderFailure as error:
-            raise ApiError(_PROVIDER_CODES[error.kind].value, str(error), status=502) from None
-        except (BudgetError, ProposalError) as error:
-            raise ApiError(error.code.value, str(error), status=422) from None
-        except ValidationError:
-            raise ApiError("MODEL_SCHEMA", "修改提案未通过任务结构校验", status=422) from None
+        async with self.planning.provider_factory(settings, "REAL", None) as provider:
+            reply, usage = await request_scoped(provider, settings.planning_model, secret, material, _SYSTEM, ChangeReply)
+        return reply, usage
 
     def apply(self, pid, draft_id, change_id, expected, request_id):
         self.review.get(pid, draft_id)
@@ -212,3 +178,42 @@ class PlanningChanges:
             raise ApiError("RESULT_NOT_READY", "此提案没有可应用的已校验变更", status=409)
         proposal = TaskProposal.model_validate_json(row["proposal_json"])
         return self.review.save(pid, draft_id, expected, proposal, request_id, change_id=change_id)
+
+
+async def request_scoped(provider, model, secret, material, system, contract, *, output_limit=4096):
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": canonical_json(material)}]
+    if _contains_credential(messages[1]["content"], secret):
+        raise ApiError("MODEL_INPUT_CREDENTIAL", "提案输入包含模型凭据", status=422)
+    budget = RunBudget(monotonic, max_attempts=1, dynamic_output=True)
+    try:
+        if not _mode_matches(provider, PlanningMode.REAL, None):
+            raise ApiError("INTERNAL_ERROR", "提案 Provider 与请求模式不一致")
+        limits = provider.model_limits(model)
+        estimated = estimate_input_tokens(messages)
+        cap = min(output_limit, limits.max_output_tokens, limits.context_tokens - estimated)
+        if cap < 640:
+            raise ApiError("MODEL_BUDGET", "所选范围超出模型上下文，请缩小范围", status=422)
+        reserved, timeout = budget.reserve(estimated, cap, limits)
+        async with asyncio.timeout(timeout):
+            response = await provider.complete_json(messages=messages, model=model,
+                                                   max_tokens=cap, timeout_seconds=timeout)
+        budget.settle(reserved, response.usage)
+        budget.check_accounted_tokens()
+        budget.check_deadline()
+        if response.content and _contains_credential(response.content, secret):
+            raise ApiError("MODEL_SCHEMA", "提案回复包含模型凭据", status=422)
+        raw = parse_response_object(response)
+        reply = contract.model_validate_json(response.content, strict=True)
+        parse_proposal(ProviderResponse(content=canonical_json({
+            "schema_version": "1.0", "tasks": raw.get("upserts", []),
+            "blocking_questions": [] if reply.upserts else ["无任务更新"],
+        }), finish_reason="stop"))
+        return reply, response.usage
+    except TimeoutError:
+        raise ApiError("MODEL_TIMEOUT", "生成修改提案超时", status=504) from None
+    except ProviderFailure as error:
+        raise ApiError(_PROVIDER_CODES[error.kind].value, str(error), status=502) from None
+    except (BudgetError, ProposalError) as error:
+        raise ApiError(error.code.value, str(error), status=422) from None
+    except ValidationError:
+        raise ApiError("MODEL_SCHEMA", "修改提案未通过任务结构校验", status=422) from None

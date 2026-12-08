@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../apiClient';
 import type { Draft, Derivation, Task } from './plan';
 
-type Delta = { task_id: string; kind: 'added' | 'removed' | 'updated'; before: Task | null; after: Task | null };
-type Preview = { id: string; base_revision: number; explanation: string; can_apply: boolean; changes: Delta[];
+export type TaskDelta = { task_id: string; kind: 'added' | 'removed' | 'updated'; before: Task | null; after: Task | null };
+type Preview = { id: string; base_revision: number; explanation: string; can_apply: boolean; changes: TaskDelta[];
   validation_report: Derivation['validation_report'] };
 type Target = { kind: 'task' | 'package'; id: string; label: string };
 const labels = { added: '添加', removed: '删除', updated: '修改' };
@@ -14,10 +14,10 @@ const fields: Partial<Record<keyof Task, string>> = {
   assumptions: '假设', estimated_effort: '估算',
 };
 
-function Diff({ delta }: { delta: Delta }) {
+export function TaskDiff({ delta, expanded = false }: { delta: TaskDelta; expanded?: boolean }) {
   const keys = (Object.keys(fields) as (keyof Task)[])
     .filter((key) => JSON.stringify(delta.before?.[key]) !== JSON.stringify(delta.after?.[key]));
-  return <details open><summary>{labels[delta.kind]} · {delta.after?.name ?? delta.before?.name ?? delta.task_id}</summary>
+  return <details open={expanded}><summary>{labels[delta.kind]} · {delta.after?.name ?? delta.before?.name ?? delta.task_id}</summary>
     {keys.map(key => <div key={key} className="change-field">
       <strong>{fields[key]}</strong>
       {delta.before && <pre className="change-before">{JSON.stringify(delta.before[key], null, 2)}</pre>}
@@ -75,7 +75,7 @@ export function ChangePanel({ root, draft, target, disabled, onApplied }: {
       <p>{preview.explanation}</p>
       {preview.changes.length > 0 && <>
         <p>草稿 r{preview.base_revision} · {preview.changes.length} 项任务变更</p>
-        {preview.changes.map(delta => <Diff key={delta.task_id} delta={delta} />)}
+        {preview.changes.map(delta => <TaskDiff key={delta.task_id} delta={delta} expanded />)}
         {preview.validation_report.errors.length > 0 && <details open><summary>校验诊断</summary><ul>
           {preview.validation_report.errors.map((issue, index) => <li key={index}>{issue.message}</li>)}
         </ul></details>}

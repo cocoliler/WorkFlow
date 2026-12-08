@@ -4,6 +4,7 @@ import logging
 from threading import Lock
 
 from backend.discussions.errors import ApiError
+from .incremental import read_impact, replan
 from .orchestration import build_plan
 from .pm.planner import GraphFailure, ProposalKind, generate_validated_proposal
 from .pm.providers.deepseek import _contains_credential
@@ -86,6 +87,24 @@ class PlanningService:
     def get(self, pid, rid):
         return self.repo.get(pid, rid)
 
+    def start_incremental(self, pid, plan_id, spec_id, key, request_id):
+        parent = self.repo.get_plan(pid, plan_id)
+        impact, source = read_impact(self, pid, parent, require_handoff=True)
+        if spec_id != impact["current_spec_revision_id"]:
+            raise ApiError("REVISION_CONFLICT", "签收规格已变化，请重新分析影响")
+        if not impact["replan_available"]:
+            messages = {"SAME_SPEC": "当前计划已使用该签收规格",
+                        "TEST_BASE_REQUIRES_REAL_PLAN": "固定样例不能生成带新业务变化的候选，请使用真实规划基准",
+                        "MODEL_NOT_CONFIGURED": "后端尚未配置真实规划模型"}
+            raise ApiError("RESULT_NOT_READY", messages[impact["replan_unavailable_reason"]], status=409)
+        prior = self.get(pid, parent["run_id"])
+        config = PlanningConfig.model_validate(prior["config"])
+        if parent["mode"] == "REAL":
+            config = config.model_copy(update={"model": self.settings.planning_model})
+        incremental = {"parent_plan_id": parent["id"], "parent_plan_hash": parent["plan_hash"], "impact": impact}
+        return self.repo.enqueue(pid, source.revision, parent["mode"], prior["fixture_id"], config, key, request_id,
+                                 context=source.provenance, incremental=incremental)
+
     def list(self, pid, limit):
         return self.repo.list(pid, limit)
 
@@ -107,7 +126,7 @@ class PlanningService:
         if prior["mode"] == "REAL" and config.model != self.settings.planning_model:
             raise ApiError("REVISION_CONFLICT", "已配置模型发生变化，请发起一次新规划")
         return self.repo.enqueue(pid, source.revision, prior["mode"], prior["fixture_id"], config, key, request_id,
-                                 retry_of=rid, context=prior["planning_context"])
+                                 retry_of=rid, context=prior["planning_context"], incremental=prior.get("incremental"))
 
     def _source(self, run):
         source = self.spec_handoff.planning_source(run["project_id"], run["spec_revision_id"])
@@ -162,12 +181,22 @@ class PlanningService:
         try:
             if self.repo.get(*key)["status"] != "RUNNING":
                 raise asyncio.CancelledError()
-            if run["mode"] == "REAL" and not self.settings.api_key:
+            incremental = run.get("incremental")
+            needs_model = not incremental or incremental["impact"]["needs_model"]
+            if run["mode"] == "REAL" and needs_model and not self.settings.api_key:
                 return "FAILED", _failure("MODEL_AUTH", "后端未配置 DEEPSEEK_API_KEY")
             source = self._source(run)
             spec = self._revision_model(source.revision)
             design_context = source.prompt_context() if run.get("planning_context") is not None else None
             config = PlanningConfig.model_validate(run["config"])
+            if incremental:
+                parent = self.repo.incremental_parent(run)
+                if not needs_model:
+                    return await replan(parent, incremental["impact"], source, spec, config, None, secret=None)
+                async with asyncio.timeout(PLANNING_DEADLINE_SECONDS):
+                    async with self.provider_factory(self.settings, "REAL", None) as provider:
+                        return await replan(parent, incremental["impact"], source, spec, config, provider,
+                                            secret=self.settings.api_key)
             if run["mode"] == "REAL" and any(_contains_credential(value, self.settings.api_key)
                                                 for value in (spec.content.to_json(), config.to_json(),
                                                               canonical_json(design_context))):
@@ -220,6 +249,8 @@ class PlanningService:
 
     def apply(self, pid, rid, expected_revision, assumptions, request_id):
         run = self.repo.get(pid, rid)
+        if run.get("incremental"):
+            raise ApiError("RESULT_NOT_READY", "增量候选需要打开审核草稿并确认差异", status=409)
         if run["status"] != "SUCCEEDED":
             raise ApiError("RESULT_NOT_READY", "仅已通过校验的候选可应用", status=409)
         result = run["result"]

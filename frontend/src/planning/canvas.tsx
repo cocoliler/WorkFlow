@@ -126,7 +126,9 @@ function Graph({ plan, layout, selected, readonly, theme, batches, locateRequest
     }
   }
 
-  function storeViewport(_: unknown, viewport: Viewport) {
+  function storeViewport(event: unknown, viewport: Viewport) {
+    // Initial fitting and diagnostic navigation should not create an unsaved layout.
+    if (!event) return;
     if ((layout.viewport?.x === viewport.x && layout.viewport.y === viewport.y && layout.viewport.zoom === viewport.zoom)) return;
     setLayout((current) => ({ ...current, viewport }));
   }
