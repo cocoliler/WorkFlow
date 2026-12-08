@@ -8,6 +8,7 @@ import { ApiError } from '../apiClient';
 import { paneCss, usePaneSize } from '../PaneResize';
 import { useProject } from '../ProjectContext';
 import { useTheme } from '../ThemeProvider';
+import { readRunEvent } from '../execution/runEvents';
 import {
   completion, formatDuration, formatTime, loadEvents, loadEvidence, loadReport, loadRuns, loadSnapshot,
   runBindingLabel, runLabel, runSourceLabel,
@@ -87,6 +88,8 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   const eventAppendController = useRef<AbortController | null>(null);
   const inspectorSize = usePaneSize('workflow.width.observationInspector', 380, 270, 545, 'left');
   const atSeq = view === 'replay' ? replaySeq : null;
+  const nativeRun = page?.project_id === projectId && page.items.some(item => item.run_id === runId && item.native);
+  const nativeLive = nativeRun && view !== 'replay';
 
   // 切换项目：清空所有 Run 相关状态，避免旧请求晚到后显示上一个项目的运行。
   useEffect(() => {
@@ -118,6 +121,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
 
   useEffect(() => {
     if (!runId) { setSnapshot(null); return; }
+    if (nativeLive) return;
     const id = runId;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -142,10 +146,11 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     }
     void readSnapshot();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [projectId, runId, atSeq, refresh]);
+  }, [projectId, runId, atSeq, refresh, nativeLive]);
 
   useEffect(() => {
-    if (!runId || view !== 'events') { setEventsBusy(false); return; }
+    if (!runId) { setEvents(null); setEventsBusy(false); return; }
+    if (view !== 'events' || nativeLive) { setEventsBusy(false); return; }
     const controller = new AbortController();
     setEvents(null); setEventsBusy(true); setEventsError('');
     loadEvents(projectId, runId, 0, controller.signal).then(result => {
@@ -156,10 +161,80 @@ export function RunView({ view, title, openEvents, openView }: Props) {
       setEventsError(message(cause, '读取运行事件失败。')); setEventsBusy(false);
     });
     return () => { controller.abort(); eventAppendController.current?.abort(); };
-  }, [projectId, runId, refresh, view]);
+  }, [projectId, runId, refresh, nativeLive, view]);
 
   useEffect(() => {
-    if (!runId || (view !== 'postmortem' && view !== 'analysis')) return;
+    if (!runId || !nativeLive) return;
+    const controller = new AbortController();
+    const selectedRun = runId;
+    let pageCursor = 0;
+    let sseCursor = 0;
+    let busy = false;
+    let needsSync = true;
+    setSnapshotBusy(true); setSnapshotError('');
+    setReportError(''); setEvidenceError('');
+    setEvents(null);
+    setEventsBusy(false);
+    setEventsError('');
+
+    async function sync() {
+      if (busy || controller.signal.aborted || !needsSync) return;
+      busy = true;
+      needsSync = false;
+      try {
+        const value = await loadSnapshot(projectId, selectedRun, null, controller.signal);
+        if (controller.signal.aborted) return;
+        setSnapshot(value); setSnapshotBusy(false); setSnapshotError('');
+        setLivePosition({ projectId, runId: selectedRun, seq: value.run.snapshot_seq });
+        let more;
+        do {
+          const page = await loadEvents(projectId, selectedRun, pageCursor, controller.signal);
+          if (controller.signal.aborted) return;
+          const before = pageCursor;
+          pageCursor = page.next_cursor;
+          setEvents(previous => {
+            const items = previous?.run_id === selectedRun ? previous.items.filter(event => event.seq <= before) : [];
+            return { ...page, items: [...items, ...page.items] };
+          });
+          more = page.has_more;
+        } while (more);
+        if (view === 'analysis' || view === 'postmortem') {
+          const [report, evidence] = await Promise.all([
+            loadReport(projectId, selectedRun, controller.signal), loadEvidence(projectId, selectedRun, controller.signal),
+          ]);
+          if (!controller.signal.aborted) { setReport(report); setEvidence(evidence); }
+        }
+        setEventsError('');
+      } catch (cause) {
+        if (!controller.signal.aborted) {
+          const error = message(cause, '读取实时运行失败。');
+          setSnapshotBusy(false); setSnapshotError(error); setEventsError(error);
+          needsSync = true;
+        }
+      } finally {
+        busy = false;
+      }
+    }
+
+    const base = '/api/v1/projects/' + encodeURIComponent(projectId) + '/execution-runs/' + encodeURIComponent(selectedRun);
+    const source = new EventSource(base + '/events');
+    source.onmessage = message => {
+      const received = readRunEvent(message.data, projectId, selectedRun, sseCursor);
+      if (received?.event) { sseCursor = received.event.seq; needsSync = true; }
+      if (received?.gap) { sseCursor = 0; needsSync = true; }
+    };
+    // 定期增量读取也是断线补读路径，切换项目时一起终止。
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      if (++ticks % 5 === 0) needsSync = true;
+      void sync();
+    }, 750);
+    void sync();
+    return () => { controller.abort(); source.close(); window.clearInterval(timer); };
+  }, [projectId, runId, nativeLive, view, refresh]);
+
+  useEffect(() => {
+    if (!runId || nativeLive || (view !== 'postmortem' && view !== 'analysis')) return;
     const controller = new AbortController();
     setReportError('');
     loadReport(projectId, runId, controller.signal).then(result => {
@@ -178,7 +253,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
       setEvidenceError(message(cause, '读取运行证据失败。'));
     });
     return () => controller.abort();
-  }, [projectId, runId, view, refresh]);
+  }, [projectId, runId, view, refresh, nativeLive]);
 
   const activeSnapshot = snapshot && snapshot.link?.run_id === runId && snapshot.link?.project_id === projectId
     && snapshot.at_seq === atSeq ? snapshot : null;
@@ -197,7 +272,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   const position = atSeq ?? latestSeq;
 
   useEffect(() => {
-    if (view !== 'overview' || !runId || !liveSeq) return;
+    if (nativeLive || view !== 'overview' || !runId || !liveSeq) return;
     const controller = new AbortController();
     setRecentError('');
     void loadEvents(projectId, runId, Math.max(0, liveSeq - 5), controller.signal).then(result => {
@@ -206,9 +281,9 @@ export function RunView({ view, title, openEvents, openView }: Props) {
       if (!controller.signal.aborted) setRecentError(message(cause, '读取最近活动失败。'));
     });
     return () => controller.abort();
-  }, [view, projectId, runId, liveSeq, refresh]);
+  }, [view, projectId, runId, liveSeq, refresh, nativeLive]);
 
-  const tailCursor = view === 'events' && activeEvents && !activeEvents.has_more ? activeEvents.next_cursor : null;
+  const tailCursor = !nativeLive && view === 'events' && activeEvents && !activeEvents.has_more ? activeEvents.next_cursor : null;
   useEffect(() => {
     if (!runId || tailCursor === null || tailCursor >= liveSeq || eventAppendController.current) return;
     const controller = new AbortController();
@@ -240,7 +315,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
   }
 
   async function loadMoreEvents() {
-    if (!runId || !activeEvents?.has_more) return;
+    if (nativeLive || !runId || !activeEvents?.has_more) return;
     setEventsBusy(true); setEventsError('');
     const controller = new AbortController();
     eventAppendController.current?.abort(); eventAppendController.current = controller;
@@ -327,8 +402,10 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     if (!activeSnapshot) return <RunPlaceholder />;
     const attention = tasks.filter(task => ATTENTION.has(task.status));
     const waiting = approvals.filter(approval => PENDING_APPROVAL.has(approval.status));
-    const recent = recentEvents?.project_id === projectId && recentEvents.run_id === runId
-      ? recentEvents.items.filter(event => event.seq <= activeSnapshot.run.snapshot_seq).slice(-5).reverse() : [];
+    const recentPage = nativeLive ? activeEvents : recentEvents;
+    const recent = recentPage?.project_id === projectId && recentPage.run_id === runId
+      ? recentPage.items.filter(event => event.seq <= activeSnapshot.run.snapshot_seq).slice(-5).reverse() : [];
+    const activityError = nativeLive ? eventsError : recentError;
     const spec = activeSnapshot.link?.spec_revision;
     return <>
       <section className="observation-run-summary" aria-label="运行摘要">
@@ -372,8 +449,8 @@ export function RunView({ view, title, openEvents, openView }: Props) {
         </li>)}</ul>}
       </Section>
       <Section title="近期关键活动" actions={<button type="button" onClick={() => openView('events')}>查看运行事件</button>}>
-        {recentError && <p role="alert">{recentError}</p>}
-        {!recent.length && !recentError && <Note>{activeSnapshot.run.snapshot_seq ? '正在读取近期活动…' : '还没有记录运行事件。'}</Note>}
+        {activityError && <p role="alert">{activityError}</p>}
+        {!recent.length && !activityError && <Note>{activeSnapshot.run.snapshot_seq ? '正在读取近期活动…' : '还没有记录运行事件。'}</Note>}
         {!!recent.length && <ol className="observation-mini-events">{recent.map(event => <li key={event.event_id}>
           <button type="button" onClick={() => setSelection({ kind: 'event', id: event.event_id })}>
             <time dateTime={event.occurred_at}>{formatTime(event.occurred_at)}</time>
@@ -448,6 +525,20 @@ export function RunView({ view, title, openEvents, openView }: Props) {
             <div><dt>工具</dt><dd>{taskTools.length}</dd></div>
           </dl>
           {task.error && <p role="alert">{task.error.message ?? task.error.code}</p>}
+          {!!activeSnapshot.agents?.some(agent => agent.node_id === task.task_id) && <ul className="observation-list">
+            {activeSnapshot.agents.filter(agent => agent.node_id === task.task_id && !agent.parent_agent_id).map(parent =>
+              <li key={parent.id}>
+                主 Agent <code>{parent.id.slice(0, 8)}</code> <Status status={parent.status} />
+                <ul>{activeSnapshot.agents?.filter(agent => agent.parent_agent_id === parent.id).map(child =>
+                  <li key={child.id}>
+                    子 Agent · {child.profile} <Status status={child.status} />
+                    {!!child.artifacts.length && <details><summary>子会话成果</summary>
+                      {child.artifacts.map(item => <p key={item.id}>{item.deliverable_id} <code>{item.sha256}</code></p>)}
+                    </details>}
+                  </li>)}
+                </ul>
+              </li>)}
+          </ul>}
           {!!taskAttempts.length && <ul className="observation-attempts">{taskAttempts.map(attempt => <li key={attempt.attempt_id}>
             <button type="button" onClick={() => setSelection({ kind: 'attempt', id: attempt.attempt_id })}>
               <span>第 {attempt.attempt_no} 次</span><Status status={attempt.status} />
@@ -511,7 +602,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
       </li>)}</ol>}
       <footer className="observation-run-links">
         {activeEvents?.has_more && <small>筛选范围为已加载事件。</small>}
-        {activeEvents?.has_more && <button type="button" disabled={eventsBusy} onClick={() => void loadMoreEvents()}>加载更多事件</button>}
+        {!nativeLive && activeEvents?.has_more && <button type="button" disabled={eventsBusy} onClick={() => void loadMoreEvents()}>加载更多事件</button>}
         <button type="button" onClick={openEvents}>查看项目事件</button>
       </footer>
     </Section>;
@@ -811,6 +902,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
         <dt>校验</dt><dd><Status status={artifact.validation_status} /></dd>
         <dt>摘要</dt><dd><code>{artifact.content_hash}</code></dd>
       </dl>
+      {activeSnapshot?.native && <a href={artifact.uri}>下载此版本的产物</a>}
     </InspectorPanel>;
   }
 

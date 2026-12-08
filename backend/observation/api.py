@@ -40,7 +40,7 @@ def create_router(observation: ObservationService) -> APIRouter:
 
     @router.get("/{project_id}/runs")
     def list_runs(project_id: UUID, request: Request,
-                  after: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=100)):
+                  after: int = Query(default=0, ge=0, le=2**63 - 1), limit: int = Query(default=50, ge=1, le=100)):
         request.state.project_id = str(project_id)
         return observation.list_runs(str(project_id), limit, after)
 
@@ -55,13 +55,13 @@ def create_router(observation: ObservationService) -> APIRouter:
 
     @router.get("/{project_id}/runs/{run_id}")
     def run_snapshot(project_id: UUID, run_id: str, request: Request,
-                     at_seq: int | None = Query(default=None, ge=1)):
+                     at_seq: int | None = Query(default=None, ge=1, le=2**63 - 1)):
         request.state.project_id = str(project_id)
         return observation.snapshot(str(project_id), require_run_id(run_id), at_seq)
 
     @router.get("/{project_id}/runs/{run_id}/events")
     def run_events(project_id: UUID, run_id: str, request: Request,
-                   after_seq: int = Query(default=0, ge=0),
+                   after_seq: int = Query(default=0, ge=0, le=2**63 - 1),
                    limit: int = Query(default=200, ge=1, le=500)):
         request.state.project_id = str(project_id)
         return observation.events(str(project_id), require_run_id(run_id), after_seq, limit)
@@ -73,7 +73,7 @@ def create_router(observation: ObservationService) -> APIRouter:
 
     @router.get("/{project_id}/runs/{run_id}/evidence")
     def run_evidence(project_id: UUID, run_id: str, request: Request,
-                     at_seq: int | None = Query(default=None, ge=1)):
+                     at_seq: int | None = Query(default=None, ge=1, le=2**63 - 1)):
         request.state.project_id = str(project_id)
         return observation.evidence(str(project_id), require_run_id(run_id), at_seq)
 

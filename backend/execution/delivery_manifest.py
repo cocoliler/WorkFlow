@@ -1,0 +1,103 @@
+"""交付清单、独立验证和用户验收状态。"""
+from hashlib import sha256
+from io import BytesIO
+import json
+from zipfile import BadZipFile, ZipFile
+
+from backend.discussions.errors import ApiError
+from backend.platform.contracts import timestamp
+from . import journal
+from .compiler import digest, dump
+from .delivery_profile import REPRODUCE
+from .runtime import ExecutionFailure
+
+
+def create(conn, run, binding, spec, read):
+    profile = binding["ir"]["delivery"]
+    artifacts = journal.artifacts(conn, run["id"])
+    packages = [row for row in artifacts if row["node_id"] == profile["build_node_id"]
+                and row["deliverable_id"] == "package"]
+    if len(packages) != 1:
+        raise ExecutionFailure("DELIVERY_PACKAGE_REQUIRED")
+    package = packages[0]
+    verification_row = next((row for row in artifacts if row["node_id"] == profile["check_node_id"]
+                             and row["deliverable_id"] == "report"), None)
+    if verification_row is None:
+        raise ExecutionFailure("DELIVERY_VERIFICATION_MISSING")
+    try:
+        with ZipFile(BytesIO(read(package))) as archive:
+            app = archive.read("app.pyz")
+            evidence = json.loads(archive.read("verification.json"))
+            if archive.testzip() is not None or evidence["app_sha256"] != sha256(app).hexdigest():
+                raise ValueError
+    except (BadZipFile, KeyError, ValueError, TypeError):
+        raise ExecutionFailure("DELIVERY_PACKAGE_INVALID") from None
+    required_artifacts = [package, verification_row]
+    source_refs = {source["id"] for source in evidence["sources"]}
+    sources = [row for row in artifacts if row["id"] in source_refs]
+    if len(sources) != len(source_refs):
+        raise ExecutionFailure("DELIVERY_VERIFICATION_INVALID")
+    required_artifacts.extend(sources)
+    for artifact in required_artifacts[1:]:
+        read(artifact)
+
+    producer = {row["node_id"]: row["id"] for row in conn.execute("""
+        SELECT n.node_id,a.id FROM execution_nodes n JOIN execution_attempts a
+          ON a.run_id=n.run_id AND a.node_id=n.node_id AND a.status='SUCCEEDED'
+        WHERE n.run_id=?""", (run["id"],))}
+    check_nodes = []
+    for case in profile["cases"]:
+        check_nodes.append({"case_id": case["id"], "requirement_ids": case["requirement_ids"],
+                           "node_id": profile["check_node_id"], "attempt_id": producer[profile["check_node_id"]],
+                           "status": "PASS", "evidence_id": verification_row["id"]})
+    coverage = []
+    for req in spec["requirements"]:
+        checks = [row["case_id"] for row in check_nodes if req["id"] in row["requirement_ids"]]
+        coverage.append({"requirement_id": req["id"], "status": "PASS" if checks else "NOT_VERIFIED",
+                         "checks": checks, "artifact_ids": [package["id"], verification_row["id"]] if checks else []})
+    source = binding["ir"]["source"]
+    now = timestamp()
+    manifest = {"schema_version": "delivery-manifest/v1", "run_id": run["id"], "project_id": run["project_id"],
+                "binding_id": binding["id"], "source": source, "ir_hash": binding["ir_hash"],
+                "target_revision": "sha256:" + digest(evidence["sources"]), "source_snapshot": evidence["sources"],
+                "build_profile": profile["profile"], "build_environment": profile["runtime"],
+                "build_attempt_id": producer[profile["build_node_id"]],
+                "artifacts": [{**row, "attempt_id": producer[row["node_id"]]} for row in required_artifacts],
+                "package_contents": {"app.pyz": {"sha256": evidence["app_sha256"], "size_bytes": len(app)}},
+                "checks": check_nodes, "smoke": evidence["smoke"], "coverage": coverage,
+                "delivery_requirements": spec["delivery_requirements"], "technical_constraints": spec["technical_constraints"],
+                "development_constraints": spec["development_constraints"], "reproduction_commands": REPRODUCE,
+                "known_limitations": ["本机 Web 运行，需要 CPython 3.11 或以上。"],
+                "generated_at": now}
+    manifest_hash = "sha256:" + digest(manifest)
+    conn.execute("""INSERT INTO execution_deliveries (run_id,manifest_hash,manifest_json) VALUES (?,?,?)""",
+                 (run["id"], manifest_hash, dump(manifest)))
+    journal.append(conn, run, "delivery.manifest.created", {"manifest_hash": manifest_hash,
+                   "artifact_ids": [row["id"] for row in required_artifacts], "status": "AWAITING_ACCEPTANCE"})
+
+
+def status(conn, run):
+    row = conn.execute("SELECT * FROM execution_deliveries WHERE run_id=?", (run["id"],)).fetchone()
+    if row is None:
+        return {"status": "NOT_DELIVERED", "manifest": None, "manifest_hash": None, "accepted_at": None,
+                "reason": run["error_code"]}
+    return {"status": "ACCEPTED" if row["accepted_at"] else "AWAITING_ACCEPTANCE",
+            "manifest": json.loads(row["manifest_json"]), "manifest_hash": row["manifest_hash"],
+            "accepted_at": row["accepted_at"]}
+
+
+def accept(conn, run, manifest_hash, read):
+    delivery = status(conn, run)
+    if delivery["manifest_hash"] != manifest_hash or run["status"] != "SUCCEEDED":
+        raise ApiError("REVISION_CONFLICT", "当前运行暂无可验收的对应版本产物", status=409)
+    for item in delivery["manifest"]["artifacts"]:
+        try:
+            read(item)
+        except ExecutionFailure:
+            raise ApiError("ARTIFACT_INTEGRITY_FAILED", "交付产物摘要已变化", status=409) from None
+    if not delivery["accepted_at"]:
+        now = timestamp()
+        conn.execute("UPDATE execution_deliveries SET accepted_at=? WHERE run_id=?", (now, run["id"]))
+        journal.append(conn, run, "delivery.accepted", {"manifest_hash": manifest_hash, "status": "ACCEPTED"})
+        delivery.update(status="ACCEPTED", accepted_at=now)
+    return delivery

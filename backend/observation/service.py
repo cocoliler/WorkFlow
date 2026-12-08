@@ -10,6 +10,8 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import RunRegistration, timestamp
 
 from .client import ObservatoryClient
+from . import native
+from backend.execution import journal
 
 RUN_PAGE = "observation.run-list/v1"
 EVENT_PAGE = "observation.run-events/v1"
@@ -57,24 +59,30 @@ class ObservationService:
                 "plan_revision_id": row["plan_revision_id"], "plan_hash": row["plan_hash"],
                 "spec_revision_id": row["spec_revision_id"], "spec_revision": row["spec_revision"]}
 
-    def _require_run(self, project_id: str, run_id: str) -> dict:
-        with self.store.connect() as conn:
-            self.projects.require_in(conn, project_id)
-            return self._link(conn, project_id, run_id)
-
-    def _item(self, link: dict, summary: dict | None) -> dict:
+    def _item(self, link: dict, summary: dict | None, *, is_native: bool = False) -> dict:
         binding = binding_state(link, summary)
         item = {**link, "observed": binding == "verified", "binding_status": binding,
                 "source": summary.get("source") if summary else None,
                 "mode": summary.get("mode") if summary else None}
         for field in _SUMMARY_FIELDS:
             item[field] = summary.get(field) if binding == "verified" else None
+        if binding == "verified" and is_native:
+            item["native"] = True
         return item
+
+    def _projection(self, project_id, run_id, at_seq=None):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.projects.require_in(conn, project_id)
+            link = self._link(conn, project_id, run_id)
+            run = conn.execute("SELECT * FROM execution_runs WHERE id=? AND project_id=?", (run_id, project_id)).fetchone()
+            return link, native.read_projection(conn, run, at_seq) if run else None
 
     # 读操作 -------------------------------------------------------------
 
     def list_runs(self, project_id: str, limit: int = 50, after: int = 0) -> dict:
         with self.store.connect() as conn:
+            conn.execute("BEGIN")
             self.projects.require_in(conn, project_id)
             rows = conn.execute(
                 """SELECT r.rowid AS cursor_id, r.id AS run_id, r.plan_revision_id, p.spec_revision_id, p.plan_hash,
@@ -87,6 +95,14 @@ class ObservationService:
                     ORDER BY r.rowid DESC LIMIT ?""",
                 (project_id, after, after, limit + 1),
             ).fetchall()
+            native_summaries = {}
+            for row in rows[:limit]:
+                run = conn.execute("SELECT * FROM execution_runs WHERE id=? AND project_id=?",
+                                   (row["run_id"], project_id)).fetchone()
+                if run:
+                    projected = native.read_projection(conn, run)
+                    snapshot = projected.snapshot()
+                    native_summaries[run["id"]] = {**snapshot["run"], "counters": snapshot["counters"]}
         has_more = len(rows) > limit
         rows = rows[:limit]
         links = [{"project_id": project_id, "run_id": row["run_id"], "plan_revision_id": row["plan_revision_id"],
@@ -95,24 +111,30 @@ class ObservationService:
         if not links:
             return {"schema_version": RUN_PAGE, "project_id": project_id, "observatory": "unchecked", "items": [],
                     "next_cursor": after, "has_more": False}
-        status, summaries = "ok", {}
-        try:
-            summaries = {item["id"]: item for item in self.client.list_runs() if isinstance(item.get("id"), str)}
-        except ApiError as error:
-            if error.code != "OBSERVATORY_UNAVAILABLE":
-                raise
-            status = "unavailable"
-        items = [{key: value for key, value in self._item(link, summaries.get(link["run_id"])).items()
-                  if key != "cursor_id"} for link in links]
+        status, summaries = "ok", dict(native_summaries)
+        if any(link["run_id"] not in native_summaries for link in links):
+            try:
+                for item in self.client.list_runs():
+                    if isinstance(item.get("id"), str):
+                        summaries.setdefault(item["id"], item)
+            except ApiError as error:
+                if error.code != "OBSERVATORY_UNAVAILABLE":
+                    raise
+                status = "unavailable"
+        items = [self._item({key: value for key, value in link.items() if key != "cursor_id"},
+                            summaries.get(link["run_id"]), is_native=link["run_id"] in native_summaries)
+                 for link in links]
         cursor = int(rows[-1]["cursor_id"]) if rows else after
         return {"schema_version": RUN_PAGE, "project_id": project_id, "observatory": status, "items": items,
                 "next_cursor": cursor, "has_more": has_more}
 
     def snapshot(self, project_id: str, run_id: str, at_seq: int | None = None) -> dict:
-        link = self._require_run(project_id, run_id)
-        return self._snapshot(link, at_seq)
+        link, projected = self._projection(project_id, run_id, at_seq)
+        if projected is not None:
+            return {**projected.snapshot(), "link": link}
+        return self._external_snapshot(link, at_seq)
 
-    def _snapshot(self, link: dict, at_seq: int | None = None) -> dict:
+    def _external_snapshot(self, link: dict, at_seq: int | None = None) -> dict:
         run_id = link["run_id"]
         snapshot = self.client.snapshot(quote(run_id, safe=""), at_seq)
         run = snapshot.get("run") if isinstance(snapshot, dict) else None
@@ -129,8 +151,19 @@ class ObservationService:
         return snapshot
 
     def events(self, project_id: str, run_id: str, after_seq: int = 0, limit: int = 200) -> dict:
-        self.snapshot(project_id, run_id)
-        raw = self.client.events(quote(run_id, safe=""), after_seq, limit + 1)
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.projects.require_in(conn, project_id)
+            link = self._link(conn, project_id, run_id)
+            run = conn.execute("SELECT seq FROM execution_runs WHERE id=? AND project_id=?", (run_id, project_id)).fetchone()
+            if run and after_seq > run["seq"]:
+                raise ApiError("INVALID_EVENT_CURSOR", "事件游标超出该运行的范围", status=422)
+            events = journal.events(conn, run_id, after_seq, limit + 1) if run else None
+        if events is None:
+            self._external_snapshot(link)
+            raw = self.client.events(quote(run_id, safe=""), after_seq, limit + 1)
+        else:
+            raw = [native.format_event(event) for event in events]
         previous_seq = after_seq
         seen_ids: set[str] = set()
         for event in raw:
@@ -149,16 +182,20 @@ class ObservationService:
                 "has_more": len(raw) > limit}
 
     def report(self, project_id: str, run_id: str) -> dict:
-        link = self._require_run(project_id, run_id)
-        self._snapshot(link)
+        link, projected = self._projection(project_id, run_id)
+        if projected is not None:
+            return {**projected.report(), "link": link}
+        self._external_snapshot(link)
         report = self.client.report(quote(run_id, safe=""))
         if not isinstance(report, dict) or report.get("run_id") != run_id:
             raise ApiError("INTERNAL_ERROR", "观测服务返回的复盘不符合契约", status=502)
         return {**report, "link": link}
 
     def evidence(self, project_id: str, run_id: str, at_seq: int | None = None) -> dict:
-        link = self._require_run(project_id, run_id)
-        snapshot = self._snapshot(link, at_seq)
+        link, projected = self._projection(project_id, run_id, at_seq)
+        if projected is not None:
+            return {**projected.evidence(), "link": link}
+        snapshot = self._external_snapshot(link, at_seq)
         bundle = self.client.evidence(quote(run_id, safe=""), at_seq)
         evidence = bundle.get("evidence") if isinstance(bundle, dict) else None
         if (not isinstance(bundle, dict) or bundle.get("run_id") != run_id

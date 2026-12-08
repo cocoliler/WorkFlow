@@ -1,0 +1,326 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../apiClient';
+import { ContextSidebar } from '../ContextSidebar';
+import { paneCss, usePaneSize } from '../PaneResize';
+import { useProject } from '../ProjectContext';
+import { useWorkspaceState } from '../workspaceMemory';
+import { RunActivity, runStatus, type RunSnapshot, type RunSummary } from './RunActivity';
+import { parseRequiredNames, type CheckKind } from './runOptions';
+import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
+import './execution.css';
+
+type Plan = { id: string; revision: number; plan_hash: string };
+type RunList = {
+  enabled: boolean;
+  real_enabled: boolean;
+  delivery_enabled?: boolean;
+  git_repositories?: string[];
+  items: RunSummary[];
+};
+type GitFile = { node_id: string; output_port: string; path: string };
+type RunMode = 'FIXTURE' | 'DEEPSEEK';
+const views = [['launch', '新建运行'], ['history', '运行历史']] as const;
+
+function parseGitFiles(text: string): GitFile[] | null {
+  try {
+    const files: unknown = JSON.parse(text);
+    if (!Array.isArray(files) || files.length < 1 || files.length > 16) return null;
+    return files.every(item => item && Object.keys(item).length === 3
+      && [item.node_id, item.output_port, item.path].every(value => typeof value === 'string' && value.trim()))
+      ? files : null;
+  } catch {
+    return null;
+  }
+}
+
+export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void }) {
+  const { project, projectId } = useProject();
+  const root = '/projects/' + encodeURIComponent(projectId);
+  const [view, setView] = useWorkspaceState<'launch' | 'history'>('execution.view', () => 'launch');
+  const [runId, setRunId] = useWorkspaceState('execution.selectedRun', () => '');
+  const [collapsed, setCollapsed] = useWorkspaceState('execution.context.collapsed', () => false);
+  const size = usePaneSize('workflow.width.execution', 258, 210, 390, 'right');
+
+  const [runs, setRuns] = useState<RunList | null>(null);
+  const [plans, setPlans] = useState<Plan[]>([]);
+  const [planId, setPlanId] = useState('');
+  const [mode, setMode] = useState<RunMode>('FIXTURE');
+  const [checkKind, setCheckKind] = useState<CheckKind>('python');
+  const [names, setNames] = useState('');
+  const [allowOnline, setAllowOnline] = useState(false);
+  const [allowDelegation, setAllowDelegation] = useState(true);
+  const [workflowText, setWorkflowText] = useState('');
+  const [workflowConfirmed, setWorkflowConfirmed] = useState(false);
+  const [workflowLoading, setWorkflowLoading] = useState(false);
+  const [workflowFileError, setWorkflowFileError] = useState('');
+  const [gitRepository, setGitRepository] = useState('');
+  const [gitFilesText, setGitFilesText] = useState('');
+  const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [startError, setStartError] = useState('');
+  const launch = useRef<AbortController | null>(null);
+  const runKeys = useRef(new Map<string, string>());
+  const fileReadVersion = useRef(0);
+
+  useEffect(() => () => {
+    launch.current?.abort();
+    fileReadVersion.current += 1;
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    setError('');
+    setLoading(true);
+    void Promise.all([
+      api<RunList>(root + '/execution-runs', undefined, undefined, controller.signal),
+      api<Plan[]>(root + '/planning-plans?mode=REAL', undefined, undefined, controller.signal),
+    ]).then(([list, versions]) => {
+      if (controller.signal.aborted) return;
+      setRuns(list);
+      setPlans(versions);
+      setPlanId(selected => versions.some(plan => plan.id === selected) ? selected : versions[0]?.id ?? '');
+      setAllowOnline(false);
+      setWorkflowConfirmed(false);
+      setLoading(false);
+    }).catch(cause => {
+      if (controller.signal.aborted) return;
+      setError(cause instanceof Error ? cause.message : '读取执行工作区失败。');
+      setLoading(false);
+    });
+    return () => controller.abort();
+  }, [refresh, root]);
+
+  const plan = plans.find(item => item.id === planId);
+  const online = mode === 'DEEPSEEK';
+  const enabled = online ? runs?.real_enabled : runs?.enabled;
+  const requiredNames = parseRequiredNames(names, checkKind);
+  const workflow = useMemo(() => parseWorkflow(workflowText), [workflowText]);
+  const buildProfile = workflow.status === 'ready' ? workflow.workflow.delivery?.profile : undefined;
+  const workflowError = workflowFileError || (workflow.status === 'invalid' ? workflow.message : '')
+    || (buildProfile && !runs?.delivery_enabled ? '本机尚未启用受控构建。' : '')
+    || (buildProfile && (!online || checkKind !== 'python') ? '此构建配置需要 DeepSeek 和 Python 源码校验。' : '');
+  const gitFiles = useMemo(() => parseGitFiles(gitFilesText), [gitFilesText]);
+  const gitRepositories = runs?.git_repositories ?? [];
+  let gitError = '';
+  if (gitRepository && !gitRepositories.includes(gitRepository)) gitError = '本机已撤销这个 Git 仓库的登记。';
+  else if (gitRepository && (!online || workflow.status !== 'ready' || buildProfile)) {
+    gitError = 'Git 源码修改需要 DeepSeek、显式工作流和静态校验。';
+  } else if (gitRepository && !gitFiles) gitError = '请填写 1 至 16 条有效的 Agent 输出路径绑定。';
+  const canStart = enabled && !project.archived_at && !!plan && (!online || (allowOnline && requiredNames !== null))
+    && !workflowLoading && !workflowError && !gitError && (workflow.status === 'empty' || workflowConfirmed);
+
+  function resetWorkflowConfirmation() {
+    setWorkflowConfirmed(false);
+    setAllowOnline(false);
+    setStartError('');
+  }
+
+  function editWorkflow(text: string) {
+    fileReadVersion.current += 1;
+    resetWorkflowConfirmation();
+    setWorkflowLoading(false);
+    setWorkflowFileError('');
+    setWorkflowText(text);
+  }
+
+  async function loadWorkflow(file: File) {
+    const version = ++fileReadVersion.current;
+    resetWorkflowConfirmation();
+    setWorkflowFileError('');
+    if (file.size > MAX_WORKFLOW_BYTES) {
+      setWorkflowLoading(false);
+      setWorkflowFileError('工作流 JSON 不能超过 128 KiB。');
+      return;
+    }
+    setWorkflowLoading(true);
+    try {
+      const text = await file.text();
+      if (version !== fileReadVersion.current) return;
+      if (text.trim()) setWorkflowText(text);
+      else setWorkflowFileError('所选文件没有工作流 JSON。');
+    } catch {
+      if (version === fileReadVersion.current) setWorkflowFileError('无法读取所选的工作流文件。');
+    } finally {
+      if (version === fileReadVersion.current) setWorkflowLoading(false);
+    }
+  }
+
+  async function start() {
+    if (!plan || !canStart || launch.current) return;
+    const controller = new AbortController();
+    launch.current = controller;
+    setBusy(true); setStartError('');
+    try {
+      const binding = await api<{ id: string }>(root + '/execution-bindings', {
+        plan_revision_id: plan.id,
+        executor: 'engineering.native',
+        ...(workflow.status === 'ready' && { workflow: workflow.workflow }),
+        ...(gitRepository && gitFiles && { git_base: { repository_id: gitRepository, files: gitFiles } }),
+        ...(online && {
+          mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames },
+          ...(allowDelegation && { allow_delegation: true }),
+        }),
+      }, undefined, controller.signal);
+      const key = runKeys.current.get(binding.id) ?? crypto.randomUUID();
+      runKeys.current.set(binding.id, key);
+      const run = await api<RunSnapshot>(root + '/execution-runs', { binding_id: binding.id }, key, controller.signal);
+      if (controller.signal.aborted) return;
+      runKeys.current.delete(binding.id);
+      setRuns(current => current && {
+        ...current,
+        items: [run, ...current.items.filter(item => item.id !== run.id)],
+      });
+      setRunId(run.id);
+      setAllowOnline(false);
+      setWorkflowConfirmed(false);
+      setView('history');
+    } catch (cause) {
+      if (!controller.signal.aborted) setStartError(cause instanceof Error ? cause.message : '启动验证运行失败。');
+    } finally {
+      launch.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  const selected = runs?.items.find(run => run.id === runId) ?? runs?.items[0];
+  return <div className="execution-workspace-root deferred-workspace" data-collapsed={collapsed}
+    style={paneCss('--context-width', size.width)}>
+    <ContextSidebar label="开发执行导航" collapsed={collapsed} toggle={() => setCollapsed(!collapsed)}
+      resize={size.handle('调整执行侧栏宽度')}>
+      <nav aria-label="执行视图">{views.map(([key, label]) =>
+        <button type="button" key={key} aria-current={key === view ? 'page' : undefined}
+          onClick={() => {
+            setView(key);
+            if (key === 'history' && view !== key) setRefresh(value => value + 1);
+          }}>{label}</button>)}</nav>
+    </ContextSidebar>
+    <main className="execution-workspace">
+      <header className="execution-row">
+        <h1>{view === 'launch' ? '新建验证运行' : '运行历史'}</h1>
+        <button type="button" disabled={loading || busy} onClick={() => setRefresh(value => value + 1)}>刷新列表</button>
+      </header>
+      {loading && <p role="status">正在读取冻结计划和运行历史…</p>}
+      {error && <p role="alert">{error}</p>}
+      {view === 'launch' && runs && <>
+        {project.archived_at && <p>项目已归档，仍可查看运行历史。</p>}
+        {plans.length ? <section className="execution-section">
+          <label className="execution-field">冻结计划
+            <select disabled={busy} value={planId} onChange={event => {
+              setPlanId(event.target.value); resetWorkflowConfirmation();
+            }}>
+              {plans.map(item => <option key={item.id} value={item.id}>版本 {item.revision} · {item.id.slice(0, 8)}</option>)}
+            </select>
+          </label>
+          {plan && <p>计划摘要 <code>{plan.plan_hash}</code></p>}
+          <details className="execution-workflow-input">
+            <summary>多阶段工作流（可选）</summary>
+            <p id="execution-workflow-help">可导入或粘贴工作流 JSON。留空时使用冻结计划的默认编排。</p>
+            <label className="execution-field">导入工作流 JSON
+              <input type="file" accept=".json,application/json" disabled={busy} onChange={event => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void loadWorkflow(file);
+              }} />
+            </label>
+            <label className="execution-field">工作流定义
+              <textarea rows={6} value={workflowText} disabled={busy} spellCheck={false}
+                placeholder="粘贴 workflow-definition/v1 JSON" aria-invalid={!!workflowError}
+                aria-describedby="execution-workflow-help"
+                onChange={event => editWorkflow(event.target.value)} />
+            </label>
+            {workflowLoading && <p role="status">正在读取工作流文件…</p>}
+            {workflowError && <p role="alert">{workflowError}</p>}
+            {workflow.status === 'ready' && !workflowError && !workflowLoading &&
+              <label className="execution-check">
+                <input type="checkbox" checked={workflowConfirmed} disabled={busy}
+                  onChange={event => setWorkflowConfirmed(event.target.checked)} />
+                使用此工作流运行当前冻结计划（{workflow.workflow.stages.length} 个阶段，{workflow.workflow.nodes.length} 个节点）
+              </label>}
+            {(workflowText || workflowFileError || workflowLoading) &&
+              <button type="button" disabled={busy} onClick={() => editWorkflow('')}>清除工作流定义</button>}
+          </details>
+          {(gitRepositories.length > 0 || gitRepository) && <details className="execution-workflow-input">
+            <summary>现有 Git 源项目（可选）</summary>
+            <label className="execution-field">Git 源项目
+              <select value={gitRepository} disabled={busy} onChange={event => {
+                setGitRepository(event.target.value); setAllowOnline(false); setStartError('');
+              }}>
+                <option value="">空工作区</option>
+                {gitRepository && !gitRepositories.includes(gitRepository) &&
+                  <option value={gitRepository} disabled>{gitRepository}（已撤销）</option>}
+                {gitRepositories.map(repository => <option key={repository} value={repository}>{repository}</option>)}
+              </select>
+            </label>
+            {gitRepository && <>
+              <label className="execution-field">Agent 输出路径绑定
+                <textarea value={gitFilesText} rows={5} disabled={busy} maxLength={8192} spellCheck={false}
+                  placeholder={'[{"node_id":"dev","output_port":"patch","path":"src/app.py"}]'}
+                  aria-describedby="execution-git-help" aria-invalid={!!gitError}
+                  onChange={event => { setGitFilesText(event.target.value); setAllowOnline(false); setStartError(''); }} />
+              </label>
+              <p id="execution-git-help">
+                填写 JSON 数组，将工作流的 Agent 节点和输出端口对应到已提交的仓库相对路径。系统会从干净的 HEAD 读取源码。
+              </p>
+              {gitError && <p role="alert">{gitError}</p>}
+            </>}
+          </details>}
+          <label className="execution-field">执行模式
+            <select disabled={busy} value={mode} onChange={event => {
+              setMode(event.target.value as RunMode); setAllowOnline(false); setStartError('');
+            }}>
+              <option value="FIXTURE">本地测试模型{!runs.enabled && '（未开启）'}</option>
+              <option value="DEEPSEEK" disabled={!runs.real_enabled}>DeepSeek{!runs.real_enabled && '（未开启）'}</option>
+            </select>
+          </label>
+          {online ? <>
+            <label className="execution-field">静态校验
+              <select disabled={busy} value={checkKind} onChange={event => {
+                setCheckKind(event.target.value as CheckKind); setAllowOnline(false);
+              }}>
+                <option value="python">Python 源码</option>
+                <option value="json">JSON 对象</option>
+              </select>
+            </label>
+            <label className="execution-field">{checkKind === 'python' ? '必需的函数或类名' : '必需的顶层字段'}
+              <input type="text" maxLength={1040} disabled={busy} value={names}
+                placeholder="可选，多个名称用逗号分隔" aria-invalid={requiredNames === null}
+                onChange={event => { setNames(event.target.value); setAllowOnline(false); }} />
+            </label>
+            {requiredNames === null && <p role="alert">请填写至多 16 个不同名称，每个名称以字母或下划线开头，最长 64 字符。</p>}
+            <p>每次最多使用 4 个模型节点。{buildProfile
+              ? '启动后会在受控工作区运行冻结用例。正式构建还需审批实际源码与测试证据。'
+              : '系统按所选规则进行静态校验。'}</p>
+            <label className="execution-check">
+              <input type="checkbox" checked={allowDelegation} disabled={busy} aria-describedby="execution-delegation-help"
+                onChange={event => {
+                  setAllowDelegation(event.target.checked); setAllowOnline(false); setStartError('');
+                }} />
+              允许按需委派给子 Agent
+            </label>
+            <p id="execution-delegation-help">
+              主 Agent 可把适合独立处理的工作交给子 Agent。子 Agent 只接收分配给它的任务上下文，并使用单独预留的预算。
+            </p>
+            <label className="execution-check">
+              <input type="checkbox" checked={allowOnline} disabled={busy} onChange={event => setAllowOnline(event.target.checked)} />
+              同意将冻结任务、相关证据{gitRepository ? '及所选 Git 源码' : ''}发送给 DeepSeek。本次调用会消耗 API 额度。
+            </label>
+          </> : <p>{runs.enabled ? '验证模式通过本地测试模型读写文件和检查产物。' : '当前服务未开启本地文件验证。'}</p>}
+          <button type="button" className="primary" disabled={!canStart || loading || busy || !!error}
+            onClick={() => void start()}>{busy ? '正在绑定并启动…' : online ? '使用 DeepSeek 验证' : '开始验证运行'}</button>
+        </section> : <p>暂无正式冻结计划。<button type="button" onClick={openPlanning}>前往任务规划</button></p>}
+      </>}
+      {startError && <p role="alert">{startError}</p>}
+      {view === 'history' && runs && (selected ? <>
+        <label className="execution-field">运行
+          <select value={selected.id} onChange={event => setRunId(event.target.value)}>
+            {runs.items.map(run => <option key={run.id} value={run.id}>
+              {new Date(run.created_at).toLocaleString('zh-CN', { hour12: false })} · {run.id.slice(0, 8)}
+            </option>)}
+          </select>
+        </label>
+        <RunActivity key={selected.id} root={root} projectId={projectId} runId={selected.id} />
+      </> : <p>暂无验证运行。</p>)}
+    </main>
+  </div>;
+}

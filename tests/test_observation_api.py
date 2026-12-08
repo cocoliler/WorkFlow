@@ -114,8 +114,10 @@ def snapshot(run_id, plan_id):
 def test_registered_run_is_scoped_to_project(tmp_path):
     seeded = seed(tmp_path / "db.sqlite3")
     app, project_id, plan_id, run_id = (seeded[key] for key in ("app", "project_id", "plan_id", "run_id"))
-    app.state.observation.client = FakeObservation(runs=[summary(run_id, plan_id)], snapshot=snapshot(run_id, plan_id),
-                                                   report={"run_id": run_id, "facts": []})
+    app.state.observation.client = FakeObservation(
+        runs=[{**summary(run_id, plan_id), "native": True}], snapshot=snapshot(run_id, plan_id),
+        report={"run_id": run_id, "facts": []},
+    )
     with TestClient(app) as client:
         created = client.post(f"/api/v1/projects/{project_id}/runs",
                               json={"run_id": run_id, "plan_revision_id": plan_id}, headers=headers())
@@ -128,6 +130,7 @@ def test_registered_run_is_scoped_to_project(tmp_path):
         assert listed["observatory"] == "ok"
         assert [item["run_id"] for item in listed["items"]] == [run_id]
         assert listed["items"][0]["counters"]["total"] == 4
+        assert "native" not in created.json() and "native" not in listed["items"][0]
 
         other = client.post("/api/v1/projects", json={"name": "另一个项目"}, headers=headers()).json()
         assert client.get(f"/api/v1/projects/{other['id']}/runs").json()["items"] == []

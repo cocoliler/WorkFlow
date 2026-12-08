@@ -13,6 +13,7 @@ from backend.planning import provider as fixtures
 from backend.planning.se_contracts import sha256_hex
 from backend.planning.se_contracts.generated import WorkflowDefinition, workflow_hash
 from test_incremental_planning import IncrementalProvider, freeze_run, latest_spec, start_replan
+from test_native_execution import bind, wait_run
 from test_planning_changes import open_draft
 from test_planning_service import await_status, key, load_fixture, run_job, seed
 from test_runtime_workflow import rag_fixture
@@ -286,3 +287,44 @@ def test_incomplete_engineering_graph_cannot_register_for_handoff(scenario):
         assert len(preview["content"]["tasks"]) == 99
         assert preview["handoff"]["status"] == "BLOCKED"
         assert register_package(client, package, preview).status_code == 409
+
+
+def test_staged_package_and_native_execution_share_frozen_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "off")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-package-provider-key")
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE", "1")
+    provider = IncrementalProvider()
+    app = create_app(tmp_path / "integration.sqlite3", planning_provider_factory=provider.factory)
+    with TestClient(app) as client:
+        base, signed = seed(client, app, campus_spec())
+        job = await_status(client, base, start(client, base, signed))
+        assert job["status"] == "SUCCEEDED", job
+        plan = freeze_run(client, base, job)
+        route = package_route(base, plan)
+        package = read_package(client, route)
+        assert register_package(client, route, package).status_code == 200
+
+        response = bind(client, base, plan)
+        assert response.status_code == 200, response.text
+        binding = response.json()
+        assert binding["ir"]["source"]["plan_hash"] == package["content"]["frozen_plan"]["content_hash"]
+        assert binding["ir"]["source"]["spec_hash"] == package["content"]["source_spec"]["content_hash"]
+        assert {node["source_task_id"] for node in binding["ir"]["nodes"]} == {
+            task["task_id"] for task in package["content"]["tasks"]
+        }
+
+        started = client.post(base + "/execution-runs", json={"binding_id": binding["id"]}, headers=key())
+        assert started.status_code == 202, started.text
+        run_id = started.json()["id"]
+        finished = wait_run(client, base + "/execution-runs/" + run_id)
+        assert finished["status"] == "SUCCEEDED", finished
+        observed = client.get(base + "/runs/" + run_id)
+        assert observed.status_code == 200, observed.text
+        assert observed.json()["run"]["plan_hash"] == plan["plan_hash"]
+
+        other, _ = seed(client, app, campus_spec())
+        assert client.post(other + "/execution-bindings", json={"plan_revision_id": plan["id"]}).status_code == 404
+        assert client.get(other + "/runs/" + run_id).status_code == 404
+        assert client.get(other + "/execution-runs/" + run_id).status_code == 404
+        reread = read_package(client, route)
+        assert reread["package_hash"] == package["package_hash"] and reread["handoff"]["registered"]

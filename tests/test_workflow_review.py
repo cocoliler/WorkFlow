@@ -20,12 +20,12 @@ CASES = [
 ]
 
 
-def handed(client, monkeypatch, case):
+def handed(client, monkeypatch, case, *, delivery="目标平台：Windows；交付形式：EXE；运行环境：离线。"):
     name, user, goal, criteria = case
     response = client.post("/api/v1/projects", json={"name": name}, headers=key())
     assert response.status_code == 201
     pid = response.json()["id"]
-    idea = f"名称：{name}。用户：{user}。目标：{goal}。目标平台：Windows；交付形式：EXE；运行环境：离线。"
+    idea = f"名称：{name}。用户：{user}。目标：{goal}。{delivery}"
     path, candidate = room(client, monkeypatch, idea=idea, project_id=pid, criteria=criteria)
     report = check(client, path, candidate)
     assert sign(client, path, candidate)["decision"]["ok"]

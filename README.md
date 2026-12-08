@@ -1,6 +1,6 @@
 # FlowStudio · 多 Agent 软件工程工作台
 
-FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个项目中。它以 muti-agent-discussion 的工作台为基础，复用 SE-lib 的 PM Agent 和确定性编排。当前版本完成了从需求讨论到计划冻结与执行准备的流程。
+FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个项目中。它以 muti-agent-discussion 的工作台为基础，复用 SE-lib 的 PM Agent 和确定性编排。当前版本可从需求讨论和计划冻结推进到工程执行、实时观测与软件交付。
 
 ![WorkFlow 项目首页](docs/integration/r3-screenshots/02-home.png)
 
@@ -11,7 +11,7 @@ FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个
 | 讨论 | 生成初稿，组织专业角色讨论、质疑与回应，支持定向修订、独立评审和用户签收。规格保留需求 ID、验收条件和来源 |
 | 规划 | 根据已交接的签收规格生成候选任务。规划活动、任务列表和工作流画布共享同一份计划。可审核、增删任务、调整依赖、保存布局、导出 PNG 和冻结版本 |
 | 观测 | 从项目左栏进入。总览、工作流、Agent、分析和回放提供页面框架。事件时间线读取当前项目记录，支持筛选、搜索和查看事件详情 |
-| 执行与交付 | 已冻结计划可以生成执行准备信息。D 提供补丁集成、集成测试、审批后 EXE 构建和交付清单；固定“桌面待办”案例可一键跑通 |
+| 执行与交付 | 当前已签收规格的最新 REAL 冻结计划可通过执行准备契约启动本机验证或 DeepSeek 原生工程运行，查看审批、回放和证据。原生交付支持登记的 Python Web 配置。历史 D 流程保留补丁集成、集成测试、审批后 EXE 构建、交付清单及桌面待办案例。 |
 
 编排器校验依赖、循环和需求覆盖，并计算拓扑顺序与并行批次。批次表示依赖允许的并行机会。新规格签收会将旧计划标为过期，可查看可能受影响的任务，并基于新规格重新规划。
 
@@ -55,9 +55,25 @@ Copy-Item .env.example .env
 2. 签收后可从成果卡直接进入规划。系统核对工程交接门禁；如有阻断项，可在规格面板的「开发就绪与工程交接」处理后重试。
 3. 从签收成果卡点「进入规划」，也可通过顶部「规划」进入。选择已交接的规格版本，补充规划要求并发起规划。有密钥时可选择「真实模型」。内置「固定样例」用于匹配规格的回归测试，任务来自预置数据。
 4. 点击「打开候选并审核」，在任务列表或画布上编辑任务，查看编排诊断。解决阻断项、确认假设后，显式冻结计划。
-5. 在冻结版本上选择「生成执行准备信息」。当前 REAL 计划显示等待执行模块接入。TEST、过期及被替代计划仅可预览。
+5. 在冻结版本上选择「生成执行准备信息」。当前 REAL 计划可用于本地执行绑定。TEST、过期及被替代计划仅可预览。
 
 规格继续使用 `DesignSpecContent` v1.0。需要跨工具交换时，可在规格面板下载「导出签收 JSON」。同项目规划直接读取已交接的规格版本。 [规格导出](spec_handoff/README.md) · [规划与执行准备契约](docs/integration/CONTRACTS.md)
+
+### 本机执行验证
+
+在启动服务的 PowerShell 中设置 `$env:FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE = '1'`，再按上面的命令启动。选取当前签收规格的最新 REAL 冻结计划，在「执行」页点击「开始验证运行」。这条链路由本地测试模型驱动，验证真实文件读写、证据和活动流。验证运行本身不调用在线模型。
+
+停服务后备份 SQLite 时，同时保存数据库相邻的 `<数据库文件名>.execution/` 目录，以便还原验证产物。 [执行接口与验收记录](docs/integration/S4_1_REPORT.md)
+
+### DeepSeek 工程执行
+
+在本机 `.env` 中设置 `FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK=1`，填入 `DEEPSEEK_API_KEY`，按上面的 `--env-file .env` 命令启动。「执行」页选择 DeepSeek 模式、最新 REAL 冻结计划及 Python 或 JSON 静态检查，确认发送当前任务所需的冻结内容后启动。结果保留在本地 Run 专用目录。常规 Python 产物进行静态校验。登记交付配置会单独运行冻结功能用例。 [S4.2 验收与限制](docs/integration/S4_2_REPORT.md)
+
+启用 DeepSeek 运行后可选择「允许按需委派」。主 Agent 仅在有独立子任务时选择委派，运行详情显示父子关系、预留和用量。 [S4.3 委派行为与验收](docs/integration/S4_3_REPORT.md)
+
+在「执行」页可上传显式工作流 JSON，绑定到已冻结计划。工作台按定义呈现门禁、分支和阶段，并提供运行暂停、指导、审批和重试。 [工作流定义](docs/integration/S4_4_REPORT.md) · [运行控制](docs/integration/S4_5_REPORT.md)
+
+采用 `python-web/v1` 交付类型时，在同一环境设置 `FLOWSTUDIO_ENABLE_PYTHON_DELIVERY=1`，绑定签收的 Web 目标和冻结验收用例。正式构建需审批本次源码和测试证据，产物在「软件交付」中下载或验收。 [Python Web 交付](docs/integration/S4_7_REPORT.md)
 
 ## 数据与升级
 
@@ -107,7 +123,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-desktop-todo-dem
 
 观测工作区经 `GET /api/v1/projects/{project_id}/runs`、`.../runs/{run_id}`、`.../events`、`.../report` 读取运行快照、增量事件与复盘，读取前强制校验 `run_refs` 归属；观测服务掉线时列表降级为「已登记但无观测数据」，不整页失败。登记入口是 `POST /api/v1/projects/{project_id}/runs`（需 `Idempotency-Key`）。
 
-**FlowStudio 仍不创建 Run**，REAL 计划依旧停在等待执行模块的状态；冻结计划到观测侧 Run 的自动转换尚未实现。[接入说明](docs/integration/WF_OBSERVE.md)
+原生工程 Run 由 FlowStudio 创建和观测，无需启动历史 E/F 服务。历史 Run 的查询继续使用只读连接。 [原生观测](docs/integration/S4_6_REPORT.md) · [历史接入](docs/integration/WF_OBSERVE.md)
 
 ## 开发文档
 
@@ -117,6 +133,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-desktop-todo-dem
 - [S3-R2 项目工作区与截图](docs/integration/PROJECT_WORKSPACE_REDESIGN.md)
 - [融合文档索引](docs/integration/README.md) · [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [路线图](docs/integration/ROADMAP.md)
 - [讨论编排](discussion_orchestration/README.md) · [初稿恢复](backend/initial_drafts/README.md) · [讨论 API](backend/discussions/README.md) · [前端开发](frontend/README.md)
+- [S4 实施状态](docs/integration/S4_IMPLEMENTATION_STATUS.md) · [S4.1 原生工程执行验证](docs/integration/S4_1_REPORT.md) · [S4.2 真实模型验收](docs/integration/S4_2_REPORT.md)
 - [S4 执行准备契约](docs/integration/EXECUTION_PREPARATION.md) · [JSON Schema](tech/artifacts/schema/execution-preparation.schema.json) · [固定样例](tech/artifacts/examples/execution-preparation.test.json)
 - [作业三 E/F 观测工作台接入](docs/integration/WF_OBSERVE.md)
 - [D 执行、集成、测试、构建与交付](observatory/docs/delivery/README.md)

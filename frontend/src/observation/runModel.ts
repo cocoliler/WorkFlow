@@ -7,7 +7,7 @@ export type RunCounters = {
 
 export type RunItem = {
   run_id: string; plan_revision_id: string; spec_revision_id: string; spec_revision: number | null;
-  plan_hash: string; observed: boolean; status: string | null; profile_id: string | null;
+  plan_hash: string; observed: boolean; native?: boolean; status: string | null; profile_id: string | null;
   created_at: string | null; started_at: string | null; ended_at: string | null;
   correlation_id: string | null; snapshot_seq: number | null; progress: number | null;
   counters: RunCounters | null;
@@ -66,6 +66,10 @@ export type RunSnapshot = {
   };
   tasks: RunTask[]; attempts: RunAttempt[]; tools: RunTool[]; approvals: RunApproval[];
   artifacts: RunArtifact[]; counters: RunCounters; link: RunLink; at_seq: number | null;
+  as_of_time?: string;
+  native?: boolean;
+  agents?: { id: string; parent_agent_id: string | null; node_id: string; profile?: string; status: string;
+    artifacts: { id: string; deliverable_id: string; sha256: string }[] }[];
 };
 
 export type RunEvent = {
@@ -172,7 +176,7 @@ export function formatDuration(ms?: number | null) {
 
 export function wallClock(snapshot: RunSnapshot | null) {
   const start = snapshot?.run.started_at;
-  const end = snapshot?.run.ended_at;
+  const end = snapshot?.run.ended_at ?? (snapshot?.at_seq != null ? snapshot.as_of_time : undefined);
   if (!start) return null;
   const from = new Date(start).getTime();
   const to = end ? new Date(end).getTime() : Date.now();
@@ -183,7 +187,7 @@ export function wallClock(snapshot: RunSnapshot | null) {
 const STATUS_LABELS: Record<string, string> = {
   CREATED: '已创建', QUEUED: '排队中', RUNNING: '执行中', PAUSED: '已暂停', PAUSING: '暂停中',
   CANCELING: '取消中', CANCELED: '已取消', INTERRUPTED: '已中断',
-  PENDING: '待执行', READY: '就绪', WAITING_APPROVAL: '待审批', SUCCEEDED: '成功',
+  PENDING: '待执行', READY: '就绪', WAITING_APPROVAL: '待审批', WAITING_USER: '待人工处理', DENIED: '已拒绝', SUCCEEDED: '成功',
   FAILED: '失败', BLOCKED: '阻塞', SKIPPED: '已跳过',
   STARTED: '进行中', REQUESTED: '已请求', PROPOSED: '待裁决', APPROVED: '已批准',
   REJECTED: '已驳回', EXPIRED: '已超时', PENDING_APPROVAL: '待审批',
@@ -219,6 +223,7 @@ export function runLabel(item: RunItem) {
 }
 
 export function runSourceLabel(item: RunItem) {
+  if (item.native) return item.profile_id === 'engineering.native.fixture/v1' ? '原生本机验证' : '原生执行';
   if (item.source === 'simulation') return '仿真演示';
   if (item.source === 'execution' && item.mode === 'MOCK') return '模拟执行';
   if (item.source === 'execution' && item.mode === 'REAL') return '真实执行';

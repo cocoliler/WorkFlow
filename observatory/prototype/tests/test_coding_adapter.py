@@ -107,7 +107,8 @@ class CodingAdapterTests(unittest.TestCase):
         self.output.mkdir()
 
     def git(self, *arguments):
-        return subprocess.check_output(['git', *arguments], cwd=self.repo, text=True)
+        # Windows may drop empty Git config values when earlier tests restore os.environ.
+        return subprocess.check_output(['git', *arguments], cwd=self.repo, env=os.environ.copy(), text=True)
 
     def execute(self, mode, *, timeout=10.0, cancel_event=None, paths=None, base_commit=None):
         return execute_coding(
