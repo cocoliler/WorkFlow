@@ -10,6 +10,7 @@ import './planning/se-workspace.css';
 import './planning/review.css';
 import { WorkflowReview, type OpenSpec, type Origin } from './planning/WorkflowReview';
 import { PlanningActivity } from './planning/PlanningActivity';
+import { WorkspaceDialog } from './planning/WorkspaceDialog';
 
 type Mode = 'REAL' | 'TEST';
 import { listSpecs, type Spec } from './planning/plan';
@@ -56,6 +57,7 @@ export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraf
   const [collapsed, setCollapsed] = useWorkspaceState('planning.collapsed', () => false);
   const [outlineSlot, attachOutline] = useState<HTMLDivElement | null>(null);
   const [queuedReplan, setQueuedReplan] = useState('');
+  const [planningPanel, setPlanningPanel] = useState<'launch' | 'history' | null>(null);
   const [spec, setSpec] = useState<Spec | undefined>();
   const [trace, setTrace] = useState<{ spec: Spec; requirementId: string } | null>(null);
   const [wantedSpec, setWantedSpec] = useWorkspaceState<string | null>('planning.preferredSpec', () => null);
@@ -76,11 +78,6 @@ export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraf
               onClick={() => { setTrace(null); setTab('spec'); }}>设计规格</button>
           </nav>
           <div ref={attachOutline} hidden={tab === 'spec'} />
-          <ProjectPlanning projectId={projectId} preferredDraft={wantedSpec} showSpec={setSpec} queuedReplan={queuedReplan}
-            onSelectSpec={() => { setTrace(null); setWantedSpec(null); }} onReview={runId => {
-            if (document.querySelector('[data-unsaved-plan="true"]') && !window.confirm('打开候选并放弃未保存的修改？')) return;
-            setOrigin({ run_id: runId }); setTab('canvas');
-          }} />
         </ContextSidebar>
         <div className="project-content">
           {tab === 'spec' && <>
@@ -94,22 +91,30 @@ export function PlanningWorkspace({ openSpec, preferredDraft, clearPreferredDraf
             </fieldset>
               : <section className="empty"><p>请先在需求讨论工作区评审并签收规格。</p></section>}
           </>}
-          <div hidden={tab === 'spec'}>
+          <div className="planning-review-host" hidden={tab === 'spec'}>
             <WorkflowReview root={'/projects/' + projectId} origin={origin} onOpenOrigin={() => setOrigin(null)}
+              openLaunch={() => setPlanningPanel('launch')} openHistory={() => setPlanningPanel('history')}
               traceRequirement={(source, requirementId) => { setTrace({ spec: source, requirementId }); setTab('spec'); }}
-              outlineSlot={outlineSlot} onReplanQueued={id => { setQueuedReplan(id); setCollapsed(false); }} openActivity={() => {
-                setTrace(null); setWantedSpec('latest'); setCollapsed(false); setTab('spec');
+              outlineSlot={outlineSlot} onReplanQueued={id => { setQueuedReplan(id); setPlanningPanel('history'); }} openActivity={() => {
+                setWantedSpec('latest'); setPlanningPanel('launch');
               }} />
           </div>
         </div>
       </div>
     </div>
+    <ProjectPlanning projectId={projectId} preferredDraft={wantedSpec} showSpec={setSpec} queuedReplan={queuedReplan}
+      panel={planningPanel} setPanel={setPlanningPanel}
+      onSelectSpec={() => { setTrace(null); setWantedSpec(null); }} onReview={runId => {
+        if (document.querySelector('[data-unsaved-plan="true"]') && !window.confirm('打开候选并放弃未保存的修改？')) return;
+        setPlanningPanel(null); setOrigin({ run_id: runId }); setTab('canvas');
+      }} />
   </div>;
 }
 
-function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSelectSpec, queuedReplan }: {
+function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSelectSpec, queuedReplan, panel, setPanel }: {
   projectId: string; preferredDraft: string | null; onReview: (runId: string) => void; showSpec: (spec: Spec | undefined) => void; onSelectSpec: () => void;
   queuedReplan: string;
+  panel: 'launch' | 'history' | null; setPanel(panel: 'launch' | 'history' | null): void;
 }) {
   const root = `/projects/${encodeURIComponent(projectId)}`;
   const [specs, setSpecs] = useState<Spec[]>([]);
@@ -136,6 +141,9 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   const [notice, setNotice] = useState('');
   const writes = useRef(new Map<string, string>());
   const selectedRun = runs.find(run => run.id === selected);
+  useEffect(() => {
+    if (panel === 'history' && !selected && runs[0]) selectRun(runs[0].id);
+  }, [panel, runs, selected, selectRun]);
   const selectedSpec = specs.find(spec => spec.id === selectedRun?.spec_revision_id);
   useEffect(() => { showSpec(specs.find(row => row.id === specId)); }, [specs, specId, showSpec]);
   const proposal = selectedRun?.result?.proposal;
@@ -182,10 +190,14 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   useEffect(() => {
     if (!hasActive) return;
     const controller = new AbortController();
-    const timer = window.setInterval(() => {
-      void refresh(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
-    }, 1000);
-    return () => { window.clearInterval(timer); controller.abort(); };
+    let timer: number;
+    async function poll() {
+      try { await refresh(controller.signal); }
+      catch (cause) { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法读取规划运行'); }
+      finally { if (!controller.signal.aborted) timer = window.setTimeout(poll, 1000); }
+    }
+    timer = window.setTimeout(poll, 1000);
+    return () => { window.clearTimeout(timer); controller.abort(); };
   }, [hasActive, refresh]);
 
   async function command<T>(suffix: string, body: object, action: (result: T) => void, reload = false) {
@@ -212,14 +224,15 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     setNotice('');
   }
 
-  return <details className="panel backend-panel" open aria-label="项目规划服务"><summary>发起规划与运行记录</summary>
+  return <WorkspaceDialog title={panel === 'launch' ? '发起规划' : '规划历史'} open={panel !== null} close={() => setPanel(null)}>
+    <div className="planning-run-panel">
     {error && <p role="alert">{error} <button onClick={() => { setError(''); void load().catch(cause => setError(cause.message)); }}>刷新</button></p>}
     {notice && <p role="status">{notice}</p>}
-    {!!specs.length ? <form className="backend-section" onSubmit={event => {
+    {panel === 'launch' && (!!specs.length ? <form className="backend-section" onSubmit={event => {
       event.preventDefault();
       if (!specId || busy || handoff?.id !== specId || !handoff.ready) return;
       void command<Run>('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : { strategy }) },
-        run => openRun(run.id));
+        run => { openRun(run.id); setPanel('history'); });
     }}>
       <label>签收规格<select value={specId} onChange={event => { selectSpec(event.target.value); onSelectSpec(); }}>
         {specs.map(spec => <option key={spec.id} value={spec.id}>v{spec.revision} · {spec.content.product_name}</option>)}
@@ -228,23 +241,25 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
         <option value="REAL">真实模型</option><option value="TEST">固定样例</option>
       </select></label>
       {mode === 'REAL' && options && <p>{options.real_configured ? options.model : '后端未配置模型密钥。'}</p>}
+      <details className="planning-advanced"><summary>高级选项{mode === 'REAL' && ' · ' + ({ auto: '自动选择', direct: '直接规划', staged: '渐进式规划' })[strategy]}</summary>
       {mode === 'REAL' && <label>规划路径<select value={strategy} onChange={event => setStrategy(event.target.value as typeof strategy)}>
         <option value="auto">自动选择</option><option value="direct">直接规划</option>
         <option value="staged">渐进式规划</option>
       </select></label>}
+      <label>补充规划要求<textarea rows={3} maxLength={2000} value={constraints}
+        onChange={event => setConstraints(event.target.value)} /></label></details>
       {mode === 'TEST' && <label>固定样例<select value={fixture} onChange={event => setFixture(event.target.value)} required>
         <option value="">选择样例</option>{options?.fixtures.map(item => <option key={item}>{item}</option>)}
       </select></label>}
-      <label>补充规划要求<textarea rows={2} maxLength={2000} value={constraints}
-        onChange={event => setConstraints(event.target.value)} /></label>
       <p>{handoff?.id !== specId ? '正在核对规格交接' : handoff.ready ? '规格已完成正式交接' : handoff.message}</p>
       <button type="submit" className="primary" disabled={busy || !options || handoff?.id !== specId || !handoff.ready || (mode === 'REAL' ? !options.real_configured : !fixture)}>发起规划</button>
-    </form> : <p>暂无计划。请在讨论中签收并交接规格。</p>}
-    {!!runs.length && <section aria-label="规划历史"><h2>规划历史</h2><ul className="planning-history">
+    </form> : <p>请先在需求讨论中签收并交接规格。</p>)}
+    {panel === 'history' && <div className="planning-history-grid">
+    {runs.length ? <section aria-label="运行列表"><ul className="planning-history">
       {runs.map(run => <li key={run.id}><button type="button" aria-pressed={selected === run.id} onClick={() => openRun(run.id)}>
         {specs.find(spec => spec.id === run.spec_revision_id)?.content.product_name ?? run.spec_revision_id} · {run.incremental ? '增量规划' : modeLabels[run.mode]} · {plans[run.mode].some(plan => plan.run_id === run.id) ? '已应用' : labels[run.status]}
       </button></li>)}
-    </ul></section>}
+    </ul></section> : <p>暂无规划运行。</p>}
     {selectedRun && <section aria-label="规划结果">
       <h2>{applied ? '已应用' : labels[selectedRun.status]} · {selectedRun.incremental ? '增量规划' : modeLabels[selectedRun.mode]}</h2>
       <p>输入规格 {selectedSpec ? `v${selectedSpec.revision} · ${selectedSpec.content.product_name}` : selectedRun.spec_revision_id}</p>
@@ -252,26 +267,21 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
         ? `设计包规划 · ${selectedRun.planning_context.module_count} 个模块` : '普通规格规划'}</p>
       {selectedRun.incremental && <p>{selectedRun.incremental.impact.affected_task_ids.length} 项受影响 ·
         保留 {selectedRun.incremental.impact.preserved_task_ids.length} 项任务</p>}
-      <PlanningActivity root={root} runId={selectedRun.id} active={active(selectedRun)}
-        units={Object.fromEntries((progress?.blueprint?.packages ?? []).map(item => [item.id, item.name]))} />
-      {progress?.blueprint && <p>{progress.completed_packages.length}/{progress.blueprint.packages.length} 个工作包已校验</p>}
+      <PlanningActivity key={root + '/' + selectedRun.id} root={root} runId={selectedRun.id} status={selectedRun.status}
+        progress={progress} error={selectedRun.result?.error} questions={proposal?.blocking_questions}
+        taskCount={proposal?.tasks.length} issues={selectedRun.result?.validation_report?.errors} />
       {!!progress?.attempts && <p>{progress.attempts} 次调用 · 已核算 {progress.accounted_tokens} Token</p>}
-      {selectedRun.result?.error && <p>{selectedRun.result.error.code} · {selectedRun.result.error.message}</p>}
       {!!selectedRun.result?.uncovered_requirement_ids?.length && <p>未覆盖需求 {selectedRun.result.uncovered_requirement_ids.join('、')}</p>}
       {!!selectedRun.result?.attempts?.length && <details><summary>模型尝试 · {selectedRun.result.elapsed_ms} ms</summary>
         <ul>{selectedRun.result.attempts.map(attempt => <li key={attempt.index}>
           第 {attempt.index} 次 · {attempt.elapsed_ms} ms · {attempt.error_code ?? '完成'}
         </li>)}</ul>
       </details>}
-      {!!selectedRun.result?.validation_report?.errors.length && <ul>{selectedRun.result.validation_report.errors.map((issue, index) =>
-        <li key={index}>{issue.path} · {issue.message}</li>)}</ul>}
       {active(selectedRun) && <button disabled={busy} onClick={() => void command('/planning-runs/' + selectedRun.id + '/cancel', {}, () => {})}>取消规划</button>}
       {['FAILED', 'CANCELED'].includes(selectedRun.status) && <button disabled={busy}
         onClick={() => void command<Run>('/planning-runs/' + selectedRun.id + '/retry', {}, run => openRun(run.id))}>
         {selectedRun.strategy === 'STAGED' ? '从检查点恢复' : '重试规划'}</button>}
-      {!!proposal?.blocking_questions.length && <ul>{proposal.blocking_questions.map(question => <li key={question}>{question}</li>)}</ul>}
       {proposal && <>
-        <p>{proposal.tasks.length} 个候选任务</p>
         <details><summary>候选 JSON、校验诊断与用量</summary>
           <pre>{JSON.stringify(selectedRun.result, null, 2)}</pre>
         </details>
@@ -279,5 +289,7 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
       </>}
       {applied && <p>已冻结计划 v{applied.revision}</p>}
     </section>}
-  </details>;
+    </div>}
+    </div>
+  </WorkspaceDialog>;
 }

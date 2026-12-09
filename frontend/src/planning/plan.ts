@@ -23,7 +23,7 @@ export type Plan = { schema_version: '1.0'; tasks: Task[]; blocking_questions: s
 export type Point = { x: number; y: number };
 export type Layout = { revision: number; positions: Record<string, Point>;
   notes: { id: string; text: string; position: Point }[]; viewport?: (Point & { zoom: number }) | null };
-export type Issue = { path: string; message: string; code?: string; task_ids?: string[]; severity?: string };
+export type Issue = { path: string; message: string; code?: string; task_ids?: string[]; severity?: string; edges?: { source: string; target: string }[] };
 export type Derivation = { input_hash: string; parallel_batches: string[][]; edges: Orchestration['edges']; validation_report: {
   valid: boolean; errors: Issue[]; warnings: Issue[]; coverage: { covered_ids: string[]; uncovered_ids: string[] };
 } };
@@ -37,11 +37,12 @@ export type VersionDiff = { parent_plan_id: string; parent_revision: number; dif
 export type LayeredValidation = { can_freeze: boolean; handoff_ready: boolean; execution_ready: boolean;
   layers: { id: 'structure' | 'engineering_semantics' | 'engineering_contract' | 'delivery';
     status: 'blocked' | 'pending' | 'warnings' | 'passed'; issues: Issue[] }[] };
-export type WorkPackage = { id: string; name: string; objective: string; task_ids: string[] };
-export type Draft = { id: string; run_id: string; spec_revision_id: string; revision: number; work_packages?: WorkPackage[];
+export type WorkPackage = { id: string; name: string; objective: string; task_ids: string[];
+  requirement_ids?: string[]; interfaces?: string[]; design_module_ids?: string[] };
+export type Draft = { id: string; created_at?: string; updated_at?: string; parent_plan_id?: string | null; run_id: string; spec_revision_id: string; revision: number; work_packages?: WorkPackage[];
   incremental?: { parent_plan_id: string; impact: Impact };
   proposal: Plan; derivation: Derivation; frozen_plan_id: string | null; mode: 'REAL' | 'TEST' };
-export type Frozen = { id: string; run_id: string; spec_revision_id: string; revision: number;
+export type Frozen = { id: string; created_at?: string; updated_at?: string; parent_plan_id?: string | null; run_id: string; spec_revision_id: string; revision: number;
   incremental_review?: { parent_plan_id: string; diff_hash: string };
   staged_plan?: { task_packages: Record<string, string>; blueprint: { packages: Omit<WorkPackage, 'task_ids'>[] } };
   proposal: Plan; derivation: Derivation; confirmed_assumption_ids: string[]; mode: 'REAL' | 'TEST' };

@@ -39,8 +39,8 @@ test('scopeGraph switches between the main graph and a module', () => {
 test('layeredPositions puts a chain in increasing columns and siblings on separate rows', () => {
   const chain = layeredPositions([node('a'), node('b'), node('c')], [edge('a', 'b'), edge('b', 'c')]);
   assert.equal(chain.a.x, 0);
-  assert.equal(chain.b.x, 300);
-  assert.equal(chain.c.x, 600);
+  assert.equal(chain.b.x, 334);
+  assert.equal(chain.c.x, 668);
 
   const fan = layeredPositions([node('a'), node('b'), node('c')], [edge('a', 'b'), edge('a', 'c')]);
   assert.equal(fan.b.x, fan.c.x);

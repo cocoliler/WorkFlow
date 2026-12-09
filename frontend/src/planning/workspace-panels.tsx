@@ -23,6 +23,7 @@ export function TaskNavigator({ tasks, packages, selected, activePackage, locate
   locate(id: string): void; selectPackage(id: string | null): void;
 }) {
   const [query, setQuery] = useState('');
+  const [collapsed, setCollapsed] = useState<string[]>([]);
   const term = query.trim().toLocaleLowerCase();
   const visible = tasks.filter(({ task_id, name, assigned_role }) => [task_id, name, assigned_role]
     .some((value) => value.toLocaleLowerCase().includes(term)));
@@ -34,21 +35,28 @@ export function TaskNavigator({ tasks, packages, selected, activePackage, locate
   })).filter(item => item.tasks.length || !term);
   if (outside.length) groups.push({ key: 'unassigned', label: packages.length ? '未分配工作包' : '全部任务',
                                    scopeId: null, tasks: outside });
-  return <details className="panel task-navigator" aria-label="实施骨架和任务索引" open>
-    <summary>实施骨架 <span className="muted">{tasks.length} 项任务</span></summary>
+  return <nav className="task-navigator planning-outline" aria-label="实施骨架和任务索引">
+    <button className="planning-outline-root" aria-pressed={!activePackage && !selected}
+      onClick={() => selectPackage(null)}>实施骨架 <span>{tasks.length}</span></button>
     <input type="search" aria-label="搜索画布任务" placeholder="搜索名称或 ID" value={query}
       onChange={(event) => setQuery(event.target.value)} />
     {!visible.length && <p className="muted">没有匹配的任务</p>}
-    {activePackage && <button type="button" className="link" onClick={() => selectPackage(null)}>返回全部任务</button>}
-    {groups.map(({ key, label, scopeId, tasks: group }) => <details key={key} open>
-      <summary>{label} <small>{group.length} 项</small></summary>
-      {scopeId && <button type="button" aria-pressed={activePackage === scopeId}
-        onClick={() => selectPackage(scopeId)}>查看工作包</button>}
-      <ul>{group.map((task) => <li key={task.task_id}>
+    {groups.map(({ key, label, scopeId, tasks: group }) => {
+      const open = Boolean(term) || !collapsed.includes(key);
+      const toggle = () => setCollapsed(rows => rows.includes(key) ? rows.filter(id => id !== key) : [...rows, key]);
+      return <section key={key} className="planning-outline-group">
+      <div className="planning-outline-row">
+        <button className="planning-quiet outline-chevron" aria-label={(open ? '收起 ' : '展开 ') + label}
+          aria-expanded={open} disabled={Boolean(term)} onClick={toggle}>{open ? '⌄' : '›'}</button>
+        {scopeId ? <button type="button" className="outline-scope" aria-pressed={activePackage === scopeId}
+          onClick={() => selectPackage(scopeId)}>{label}<span>{group.length}</span></button>
+          : <span className="outline-scope">{label}<span>{group.length}</span></span>}
+      </div>
+      {open && <ul>{group.map((task) => <li key={task.task_id}>
         <button onClick={() => locate(task.task_id)} aria-pressed={task.task_id === selected}>
-          <span>{task.name || '未命名任务'}</span><code title={task.task_id}>{task.task_id}</code>
+          <span title={task.task_id}>{task.name || '未命名任务'}</span>
         </button>
-      </li>)}</ul>
-    </details>)}
-  </details>;
+      </li>)}</ul>}
+    </section>; })}
+  </nav>;
 }

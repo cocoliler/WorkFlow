@@ -33,12 +33,14 @@ export function arrangeNodes(plan: Plan, nodes: CanvasNode[]): CanvasNode[] {
   });
 }
 
-export async function exportCanvas(nodes: CanvasNode[], edges: Edge[]) {
+export type ExportNode = Pick<CanvasNode, 'id' | 'position' | 'measured' | 'width' | 'height'> & { title: string };
+
+export async function exportCanvas(nodes: (CanvasNode | ExportNode)[], edges: Edge[]) {
   if (!nodes.length) throw new Error('画布为空。');
   await document.fonts.ready;
   const boxes = nodes.map((node) => ({ ...node.position, node,
-    width: node.width ?? node.measured?.width ?? (node.type === 'note' ? noteSize.width : taskSize.width),
-    height: node.height ?? node.measured?.height ?? (node.type === 'note' ? noteSize.height : taskSize.height),
+    width: node.width ?? node.measured?.width ?? ('type' in node && node.type === 'note' ? noteSize.width : taskSize.width),
+    height: node.height ?? node.measured?.height ?? ('type' in node && node.type === 'note' ? noteSize.height : taskSize.height),
   }));
   const left = Math.min(...boxes.map(({ x }) => x)) - 32;
   const top = Math.min(...boxes.map(({ y }) => y)) - 32;
@@ -75,7 +77,7 @@ export async function exportCanvas(nodes: CanvasNode[], edges: Edge[]) {
     ctx.fill();
   }
   for (const { node, x, y, width, height } of boxes) {
-    const note = node.type === 'note';
+    const note = 'type' in node && node.type === 'note';
     ctx.beginPath();
     ctx.roundRect(x, y, width, height, 10);
     ctx.fillStyle = note ? '#fff8df' : '#ffffff';
@@ -88,7 +90,7 @@ export async function exportCanvas(nodes: CanvasNode[], edges: Edge[]) {
     ctx.fillStyle = note ? '#715416' : '#17243b';
     ctx.font = `${note ? 400 : 600} 14px "Segoe UI", "Microsoft YaHei", sans-serif`;
     ctx.textBaseline = 'top';
-    const text = note ? node.data.text || '注释' : node.data.title;
+    const text = 'title' in node ? node.title : node.type === 'note' ? node.data.text || '注释' : node.data.title;
     let line = '', row = y + 12;
     for (const char of text) {
       if (char === '\n' || ctx.measureText(line + char).width > width - 24) {
