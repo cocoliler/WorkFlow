@@ -31,6 +31,7 @@ const scopes: Record<string, string> = {
 };
 const states: Record<string, string> = {
   failed: '分析失败', confirmed: '计划已确认', canceled: '已取消', stale: '基线已过期',
+  superseded: '已被替代',
 };
 const risks = { low: '低风险', medium: '中等风险', high: '高风险' };
 const relations: Record<string, string> = {
@@ -51,6 +52,13 @@ export function ChangeImpactCard({ proposal, report, busy, analyzing, canRebase,
   const [supplement, setSupplement] = useState(report?.supplement ?? '');
   const status = report?.analysis_status;
   const closed = status === 'confirmed' || status === 'canceled' || proposal.status !== 'proposed';
+  const historical = !analyzing && (proposal.status !== 'proposed' || status === 'canceled'
+    || status === 'stale' || status === 'superseded' || (status === 'ready' && report?.effective_scope === 'NO_OP'));
+  const needsDecision = !historical && !analyzing &&
+    (status === 'ready' || status === 'needs_clarification' || status === 'failed');
+  const outcome = proposal.status === 'submitted' ? '已提交'
+    : proposal.status === 'withdrawn' ? '已撤回'
+    : (status && states[status]) || (report && scopes[report.effective_scope]) || '待分析';
   const upgrade = report?.requested_scope === 'local' && ['GLOBAL', 'CROSS_MODULE'].includes(report.effective_scope);
   const constraintIds = report?.directly_affected.flatMap(item =>
     item.object_id && item.permission === 'protected' ? [item.object_id] : []) ?? [];
@@ -74,28 +82,20 @@ export function ChangeImpactCard({ proposal, report, busy, analyzing, canRebase,
         `${link.source_id} → ${link.target_id}（${relations[link.relation] ?? link.relation}）`).join(' / ')}</small>}
     </li>)}</ul></section>;
   }
-  return <article className="change-impact room-surface" aria-label="需求变更影响报告">
-    <header className="room-surface-header"><div><h3 className="room-heading">需求变更</h3><p>{proposal.description}</p></div>
-      {report && status !== 'failed' && <span className="room-badge"
-        data-tone={report.risk_level === 'low' ? undefined : 'attention'}>{risks[report.risk_level]}</span>}
-    </header>
-    <p className="impact-meta">{report && `基线 v${report.base_revision} · `}
-      {(report?.requested_scope ?? proposal.scope) === 'local' ? '请求局部修改' : '请求全局变更'}
-      {report && ` · ${scopes[report.effective_scope]}`}
-      {status && states[status] && ` · ${states[status]}`}
-    </p>
-    {upgrade && <p className="impact-notice">分析范围已扩大，请核对跨模块或全局影响后确认。</p>}
-    {analyzing && <p role="status">正在分析影响…</p>}
-    {status === 'stale' && <p>当前草稿已变更。可基于当前草稿重新创建提案。</p>}
-    {status === 'failed' && <p role="status">分析失败，可重试。{report?.error_code && `（${report.error_code}）`}</p>}
-    {!!report?.directly_affected.length && <section><h4>直接影响</h4><ul>{report.directly_affected.map((item, index) =>
-      <li key={item.object_id ?? index}>{objectTitle(item)}</li>)}</ul></section>}
-    {!!report?.required_roles.length && <section><h4>建议参与角色</h4>
-      <ul className="impact-roles">{report.required_roles.map(role => <li key={role}>{roleLabels[role] ?? role}</li>)}</ul>
-    </section>}
-    {!!report?.clarification_questions.length && <section className="room-subsection"><h4>待确认问题</h4>
+  const body = <>
+    {needsDecision && upgrade && <p className="impact-notice">分析范围已扩大，请核对跨模块或全局影响后确认。</p>}
+    {status === 'stale' && <p>当前草稿已变更。{!closed && canRebase && '可基于当前草稿重新创建提案。'}</p>}
+    {status === 'failed' && report?.error_code && <p className="impact-meta">{report.error_code}</p>}
+    {needsDecision && !!report?.directly_affected.length && <p className="impact-targets">直接影响 {report.directly_affected.map((item, index) =>
+      <span key={item.object_id ?? index}>{index > 0 && '、'}{objectTitle(item)}</span>)}</p>}
+    {needsDecision && !!report?.clarification_questions.length && <section><h4>待确认问题</h4>
       <ul>{report.clarification_questions.map(question => <li key={question}>{question}</li>)}</ul></section>}
     {report && status !== 'failed' && <details><summary>查看影响依据</summary>
+      <p className="impact-meta">基线 v{report.base_revision} · {report.requested_scope === 'local' ? '请求局部修改' : '请求全局变更'}
+        {' · '}{scopes[report.effective_scope] ?? report.effective_scope} · {risks[report.risk_level]}</p>
+      {!!report.required_roles.length && <p>建议参与角色 {report.required_roles.map(role => roleLabels[role] ?? role).join('、')}</p>}
+      {!needsDecision && !!report.clarification_questions.length && <ul>{report.clarification_questions.map(question =>
+        <li key={question}>{question}</li>)}</ul>}
       {impacts('直接影响的依据', report.directly_affected)}
       {impacts('间接影响', report.indirectly_affected)}
       {impacts('可能受影响', report.potentially_affected)}
@@ -128,5 +128,20 @@ export function ChangeImpactCard({ proposal, report, busy, analyzing, canRebase,
       <button type="button" disabled={busy && !analyzing} onClick={() => command('cancel')}>取消变更</button>
     </div>}
     {footer}
+  </>;
+  if (historical) return <details className="change-impact impact-history" aria-label="需求变更影响报告">
+    <summary>
+      <span>{outcome}</span><span className="impact-snippet">{proposal.description}</span>
+    </summary>
+    <p className="impact-description">{proposal.description}</p>
+    {body}
+  </details>;
+  return <article className={`change-impact${needsDecision ? ' room-surface' : ''}`} aria-label="需求变更影响报告">
+    <header className="impact-heading">
+      <h3 className="room-heading">需求变更</h3>
+      <span className="impact-meta" role="status">{analyzing ? '正在分析影响…' : outcome}</span>
+    </header>
+    <p className="impact-description">{proposal.description}</p>
+    {body}
   </article>;
 }

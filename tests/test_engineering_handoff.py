@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from jsonschema import Draft202012Validator
 
 from backend.roles.provider import Completion
 from backend.roles.simulation import SimulationProvider
+from backend.discussions.gap_service import _recommended_answers
 from backend.discussions.spec_gaps import engineering_acceptance
 from spec_handoff.export import content_hash
 from spec_handoff.handoff import HttpResponse
@@ -26,6 +28,29 @@ def test_engineering_criteria_require_an_observable_result():
     assert not engineering_acceptance("验证 FR-01")
     assert not engineering_acceptance("完成目标：输入后显示金额")
     assert engineering_acceptance("提交两个冲突预约时，系统拒绝第二个预约。")
+
+
+def test_acceptance_recommendations_preserve_existing_behavior_and_skip_missing_results():
+    requirements = [
+        "系统应提供单页网页，页面中包含一个数字显示和一个「+1」按钮。",
+        "验收按一份统一清单一次判定：初始 0、单次点击为 1、连续点击两次为 2、可见界面仅数字与按钮、无脚本首屏为 0。",
+        "快速连续点击「+1」按钮时逐次累加计数，不做节流或点击合并。",
+        "用户点击按钮。",
+    ]
+    draft = SimpleNamespace(content={"requirements": [
+        {"id": f"FR-{i}", "kind": "functional", "priority": "must", "text": text}
+        for i, text in enumerate(requirements, 1)
+    ]})
+    report = SimpleNamespace(gaps=[
+        SimpleNamespace(gap_id=str(i), rule_id="engineering.acceptance", target_object_refs=(f"FR-{i}",))
+        for i in range(1, 5)
+    ])
+    options = _recommended_answers(draft, report)
+    assert set(options) == {"1", "2", "3"}
+    assert "页面显示一个数字" in options["1"]
+    assert "连续点击两次显示 2" in options["2"]
+    assert "每次点击后显示累加后的计数" in options["3"]
+    assert all(engineering_acceptance(text) for text in options.values())
 
 
 def check(client, path, state):
@@ -76,7 +101,8 @@ def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=Fal
     return path, state
 
 
-def test_engineering_gate_is_separate_and_can_remediate_signed_spec(delivery_room, monkeypatch):
+@pytest.mark.parametrize("inline", [False, True])
+def test_engineering_gate_is_separate_and_can_remediate_signed_spec(delivery_room, monkeypatch, inline):
     client, service = delivery_room
     path, state = room(client, monkeypatch, acceptance=False)
     report = check(client, path, state)
@@ -92,12 +118,23 @@ def test_engineering_gate_is_separate_and_can_remediate_signed_spec(delivery_roo
     gap = next(gap for gap in report["gaps"] if gap["rule_id"] == "engineering.acceptance")
     suggestion = next(item for item in report["suggestions"] if gap["gap_id"] in item["related_gap_ids"])
     body = {"suggestion_ids": [suggestion["suggestion_id"]], "expected_state_version": state["state_version"]}
-    answered = client.post(path + f"/spec-gaps/{report['report_id']}/actions", headers=key(), json={
-        **body, "action": "answer", "answer": "输入 20 元并保存后，显示包含该笔金额的余额。",
-    })
-    assert answered.status_code == 200, answered.text
-    selected = client.post(path + f"/spec-gaps/{answered.json()['report_id']}/actions", headers=key(),
-                           json={**body, "action": "select"})
+    answer = "输入 20 元并保存后，显示包含该笔金额的余额。"
+    action_url = path + f"/spec-gaps/{report['report_id']}/actions"
+    if inline:
+        history = client.get(path + "/spec-gaps", params={"kind": "candidate"}).json()
+        assert engineering_acceptance(history["recommended_answers"][gap["gap_id"]])
+        invalid = client.post(action_url, headers=key(), json={
+            **body, "action": "select", "answers": {suggestion["suggestion_id"]: "点击"},
+        })
+        assert invalid.status_code == 422
+        selected = client.post(action_url, headers=key(), json={
+            **body, "action": "select", "answers": {suggestion["suggestion_id"]: answer},
+        })
+    else:
+        answered = client.post(action_url, headers=key(), json={**body, "action": "answer", "answer": answer})
+        assert answered.status_code == 200, answered.text
+        selected = client.post(path + f"/spec-gaps/{answered.json()['report_id']}/actions", headers=key(),
+                               json={**body, "action": "select"})
     assert selected.status_code == 201, selected.text
     change = f"{path}/changes/{selected.json()['change_id']}"
     impact = client.post(change + "/impact", headers=key(), json={"expected_state_version": state["state_version"]})

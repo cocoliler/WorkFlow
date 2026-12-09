@@ -5,7 +5,7 @@ import json
 import re
 
 
-PROMPT_VERSION = "role-prompt/v11"
+PROMPT_VERSION = "role-prompt/v13"
 SCHEMA_VERSION = "role-output/v2"
 
 
@@ -107,6 +107,10 @@ def encode_task(request):
         nested["initial_task"] = _ordered_object(initial, ("template", "policy", "evidence"), {
             "evidence": _ordered_object(initial["evidence"], ("required_constraints",)),
         })
+    elif request.kind in {"statement", "challenge", "response", "integration", "scoring", "stance"}:
+        user_messages = [message.text for message in request.messages if message.role == "user"]
+        if len(request.user_input) > 320 and request.user_input == "\n".join(user_messages):
+            data["user_input"] = request.user_input[:320] + "\n[完整用户输入见 messages]"
     if request.working_review:
         constraints["draft_target_ids"] = sorted(request.working_review.target_ids)
         nested["working_review"] = _ordered_object(data["working_review"],
@@ -156,6 +160,16 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "重新返回完整 JSON 对象并修正诊断所指异议的 severity。"
             "只用 minor（轻微）、major（实质）、blocking（必须先解决才能成稿）。"
             "routine 和 tradeoff 不用 blocking。保留异议原意、来源和关闭条件。"
+        )
+    elif diagnostic.startswith("a value objection needs ") or re.fullmatch(
+        r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification)",
+        diagnostic,
+    ):
+        feedback["format_instruction"] = (
+            "修复 objections 内部的条件字段。每条都填 verification，写可观察的关闭条件。"
+            "只有必须由用户裁决的 value 异议才同时填写 user_question 和 user_decision_scope；"
+            "其他类型省略这两个字段，将验证方法填入该条的 verification。"
+            "保留有依据的风险；质疑任务确实无实质异议时，填写 no_new_issues=true 和 objections=[]。"
         )
     elif diagnostic.startswith("invalid_json at "):
         feedback["format_instruction"] = (

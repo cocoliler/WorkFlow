@@ -118,6 +118,50 @@ def test_direct_change_reuses_verified_result_until_role_contract_changes(live, 
     assert client.get(first + "/execution").json()["plan"]["status"] == "stale"
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_rule_task_with_large_evidence_can_generate_preview(live, monkeypatch, retry):
+    client, service, _, path, state, _ = live
+    session, meta = service.repo.load_state(state["id"])
+    source = session.messages[0]
+    session.messages[0] = replace(source, text=source.text + "讨论背景。" * 1500)
+    service.repo.save_after_decision(session, meta["state_version"])
+    state = client.get(path).json()
+    url = app_plan(client, path, state, "将产品名称改为会议预约工作台")
+    change_id = url.rsplit("/", 1)[-1]
+    service.agent_mode = "real"
+    monkeypatch.setattr(service.repo, "pending_executions", lambda *_: [])
+
+    async def unexpected_model_call(*args, **kwargs):
+        pytest.fail("规则校验不应调用模型")
+
+    monkeypatch.setattr(execution, "_model_call", unexpected_model_call)
+    if retry:
+        session, _, change, report, draft = execution.patch_context(
+            service, state["id"], change_id, state["state_version"], None)
+        plan = execution.build_plan(session, change, report, draft, service.agent_mode,
+                                    model_settings=service.model_settings)
+        task, = plan.tasks
+        failed = task.model_copy(update={"status": "failed", "error": "context_budget"})
+        service.repo.insert_execution(plan.model_copy(update={
+            "status": "failed", "reason": "task_failed", "tasks": (failed,),
+        }), state["state_version"])
+        command = ExecutionCommand(action="retry", task_id=task.task_id, expected_state_version=state["state_version"])
+        status, _ = asyncio.run(execution.control(service, state["id"], change_id, command))
+        assert status == 200
+    else:
+        status, _ = call(service, state, url)
+        assert status == 201
+
+    plan = service.repo.read_execution(state["id"], change_id)
+    assert plan.status == "ready", plan.reason
+    task, = plan.tasks
+    assert task.task_type == "rules" and task.status == "succeeded" and task.error is None
+    assert task.prompt_bytes > 20000
+    assert plan.calls == plan.charged_tokens == 0
+    patch, = service.repo.read_patches(state["id"], change_id)
+    assert patch.preview.can_merge and patch.operations[0].value == "会议预约工作台"
+
+
 def test_budget_gate_stalls_and_no_extra_agent_turns(live, monkeypatch):
     client, service, _, _, state, _ = live
     url, module_id = stage_url(live)

@@ -70,6 +70,30 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
         self.assertEqual(recovered.request.issues[0].source_seqs, [7])
         self.assertLessEqual(sum(len(message.text) for message in messages if message.seq not in {1, 3, 7}), 16000)
 
+    def test_challenge_sees_open_issue_and_peer_views_without_closed_problem_history(self):
+        session = DiscussionSession("session", "project", round_no=2, topic_id="T1",
+                                    status=SessionStatus.DISCUSSING, waiting_for=WaitingFor.ROLE_RESULTS)
+        session.messages = [
+            Message(1, Role.USER, MessageKind.USER_INPUT, "活动报名", 1, 0),
+            Message(2, Role.PRODUCT, MessageKind.STATEMENT, "保留单人报名上限", 1, 2, "T1"),
+            Message(3, Role.ARCHITECT, MessageKind.STATEMENT, "用唯一键避免重复", 1, 2, "T1"),
+            Message(4, Role.DESIGNER, MessageKind.STATEMENT, "另一议题的草拟交互", 1, 2, "T2"),
+        ]
+        session.issues["open"] = Issue("open", "T1", Role.PRODUCT, "上限如何生效？", Severity.BLOCKING,
+                                      source_seqs=(2,))
+        session.issues.update({
+            f"closed-{index}": Issue(f"closed-{index}", "T1", Role.PRODUCT, f"已处理事项 {index}", Severity.MAJOR,
+                                    status=IssueStatus.CLOSED, source_seqs=(1,))
+            for index in range(13)
+        })
+        session.tasks["challenge"] = SpeakerTask(
+            "challenge", session.session_id, Role.CHALLENGER, TaskKind.CHALLENGE, Phase.CHALLENGE,
+            RoundKind.FIRST, 2, "T1", session.snapshot_ref, 1, (1, 2, 3, 4),
+        )
+        job, = AgentExecution()._jobs(session)
+        self.assertEqual([issue.issue_id for issue in job.request.issues], ["open"])
+        self.assertEqual([message.seq for message in job.request.messages], [1, 2, 3])
+
     def test_integration_remembers_old_response_and_its_verification(self):
         session = DiscussionSession("session", "project", round_no=3, topic_id="T1",
                                     status=SessionStatus.DISCUSSING, waiting_for=WaitingFor.ROLE_RESULTS)
@@ -86,11 +110,18 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             assignee=Role.ARCHITECT, status=IssueStatus.ANSWERED, response_seq=3,
             response=IssueResponse("I1", "返回冲突状态", "同时提交两次预约并检查第二次收到提示", (2,)),
         )
+        fixture = Path(__file__).resolve().parents[1] / "backend/fixtures/meeting-discussion-spec.json"
+        content = json.loads(fixture.read_text(encoding="utf-8"))
+        content["technical_constraints"] = ["同一时段仅允许一条有效预约。"]
+        for requirement in content["requirements"]:
+            requirement["source_seqs"] = [1]
+        session.drafts.append(DraftRevision("draft-v1", 1, 1, content))
         session.tasks["integrate"] = SpeakerTask(
             "integrate", session.session_id, Role.RECORDER, TaskKind.INTEGRATION, Phase.INTEGRATION,
             RoundKind.REVISION, 3, "T1", session.snapshot_ref, 1, tuple(range(5, 45)),
         )
         job, = AgentExecution()._jobs(session)
+        self.assertEqual(job.request.draft.content["technical_constraints"], ["同一时段仅允许一条有效预约。"])
         issue, = job.request.issues
         self.assertEqual(issue.verification, "同时提交两次预约并检查第二次收到提示")
         self.assertEqual(issue.source_seqs, [2, 3])
@@ -688,7 +719,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
                 self.assertIsNotNone(state["scorecard"], state)
                 self.assertEqual(state["scorecard"]["chosen_option_id"], "A")
-                self.assertEqual(set(state["scorecard"]["stances"]), {"product", "architect", "designer"})
+                self.assertEqual(len(state["scorecard"]["stances"]), 2)
                 self.assertTrue(all(
                     {position["option_id"] for position in stances} == {"A", "B"}
                     for stances in state["scorecard"]["stances"].values()

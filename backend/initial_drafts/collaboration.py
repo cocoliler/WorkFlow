@@ -177,7 +177,7 @@ def revise_working_draft(session, output, task, seq):
     superseded = {message.replaces_answer_seq for message in session.messages if message.replaces_answer_seq is not None}
     visible = [message for message in session.messages if message.seq <= cutoff and message.seq not in superseded]
     pending = pending_suggestions(draft, visible, output.topic_id)
-    if not pending:
+    if not pending or not output.draft_decisions:
         return
     decisions = {entry.suggestion_id: entry for entry in map(DraftDecision.model_validate, output.draft_decisions)}
     index = target_index(draft.content, strict=False)
@@ -185,8 +185,7 @@ def revise_working_draft(session, output, task, seq):
     content = draft.content.model_dump(mode="json")
     evidence = set(draft.source_seqs)
     visible_seqs = {message.seq for message in visible}
-    linked_issues = [issue for issue in session.issues.values() if issue.input_version == draft.input_version
-                     and issue.topic_id == task.topic_id]
+    linked_issues = [issue for issue in session.issues.values() if issue.input_version == draft.input_version]
     edits = []
     applied = set()
     for suggestion, message_seq in pending:

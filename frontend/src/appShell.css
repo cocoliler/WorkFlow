@@ -88,7 +88,7 @@
 .workspace-header-project { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--home-muted); }
 .project-shell > .workspace-header { font-size: 13px; }
 .project-shell > .workspace-header button { margin-inline-start: auto; background: transparent; }
-.context-sidebar, .inspector-region, .discussion-workspace-root .sidebar-slot,
+.context-sidebar, .inspector-region,
 .discussion-workspace-root #live-spec-panel { position: relative; }
 .context-project-picker {
   min-width: 0; width: 100%; color: inherit; background: transparent; border: 1px solid var(--border, var(--home-border));

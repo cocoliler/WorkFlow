@@ -91,10 +91,14 @@ _REQUIREMENT_ITEM = re.compile(
 )
 
 
-def initial_strategy(user_texts, base_draft=None) -> OutlineStrategy:
+def initial_strategy(user_texts, base_draft=None, *, prefer_single=False) -> OutlineStrategy:
     if base_draft is not None:
         return "incremental"
     explicit_items = {match[0].strip() for text in user_texts for match in _REQUIREMENT_ITEM.finditer(text)}
+    if len(explicit_items) >= 16:
+        return "staged"
+    if prefer_single:
+        return "single"
     specifications = {
         label: {match[1].strip() for text in user_texts for match in re.finditer(pattern, text)}
         for label, pattern in {
@@ -104,7 +108,7 @@ def initial_strategy(user_texts, base_draft=None) -> OutlineStrategy:
         }.items()
     }
     complex_design = len(specifications["module"]) >= 4 and bool(specifications["flow"]) and bool(specifications["boundary"])
-    return "staged" if len(explicit_items) >= 16 or complex_design else "single"
+    return "staged" if complex_design else "single"
 
 
 def merge_initial_changes(task: InitialDraftTask, output: InitialDraftOutput) -> WorkingDraftContent:

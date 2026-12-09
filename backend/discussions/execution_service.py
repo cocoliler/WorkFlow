@@ -399,6 +399,7 @@ async def run_plan(service, session_id, change_id, replay=None):
             reserves = {}
             budget_block = False
             for task in runnable[:PARALLEL_LIMIT]:
+                uses_model = plan.mode == "real" and task.task_type != "rules"
                 try:
                     messages, evidence = _projection(session, change, report, draft, task)
                 except (ProviderError, ValueError, KeyError) as exc:
@@ -407,7 +408,7 @@ async def run_plan(service, session_id, change_id, replay=None):
                     continue
                 messages = _dependencies_messages(plan, task, messages)
                 size = sum(len(item["content"].encode()) for item in messages)
-                if size > 20000:
+                if uses_model and size > 20000:
                     plan = _with_event(_set_task(plan, task.model_copy(update={"status": "failed", "error": "context_budget"})),
                                        "context_budget")
                     continue
@@ -429,7 +430,7 @@ async def run_plan(service, session_id, change_id, replay=None):
                                                      "reuse_reason": "matching_fingerprint_and_validated_result"})
                     plan = _with_event(_set_task(plan, reused), "verified_reuse", progress=True)
                     continue
-                real = int(plan.mode == "real" and task.task_type != "rules")
+                real = int(uses_model)
                 reserve = (size + 64 + task.output_budget) * real
                 if plan.calls + real > plan.budget.max_model_calls or plan.charged_tokens + reserve > plan.budget.max_total_tokens:
                     budget_block = True

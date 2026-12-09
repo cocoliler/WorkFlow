@@ -89,7 +89,7 @@ class AgentExecution:
                 for item in self.initial_constraints)
                 or len({item.id for item in self.initial_constraints}) != len(self.initial_constraints)):
             raise ValueError("configured initial constraints require unique enterprise rules without message references")
-        self.routing_mode = os.environ.get("DISCUSSION_ROUTING_MODE", "shadow").strip().lower()
+        self.routing_mode = os.environ.get("DISCUSSION_ROUTING_MODE", "active").strip().lower()
         if self.routing_mode not in ("shadow", "active"):
             raise ValueError("DISCUSSION_ROUTING_MODE must be shadow or active")
         self.active: set[str] = set()
@@ -288,9 +288,6 @@ class AgentExecution:
             stalled_advisories = [issue.issue_id for issue in stalled if issue.severity != Severity.BLOCKING]
             if routine:
                 proposal = {"action": "decide_routine", "issue_ids": routine}
-            elif stalled_advisories:
-                proposal = {"action": "defer_issues", "issue_ids": stalled_advisories,
-                            "reason": "两次核对得出相同结论，暂无新的独立依据。这些非阻断问题保留为待验证项。"}
             elif stalled_blockers or any(issue.needs_user for issue in issues):
                 questions_by_id = {
                     issue.issue_id: f"「{issue.summary}」经过两次核对仍缺少依据。请提供能验证「{issue.closure_condition or issue.summary}」的业务事实或限制。"
@@ -307,9 +304,15 @@ class AgentExecution:
                             "issue_ids": [issue.issue_id for issue in issues]}
                 if stalled_blockers:
                     proposal["stall_issue_ids"] = list(questions_by_id)
+            elif stalled_advisories:
+                proposal = {"action": "defer_issues", "issue_ids": stalled_advisories,
+                            "reason": "两次核对得出相同结论，暂无新的独立依据。这些非阻断问题保留为待验证项。"}
             elif issues:
                 # 权衡分歧不能点名争论，交给引擎的收敛打分；只有事实分歧才点名回应。
-                assignable = [issue for issue in issues if issue.kind != DivergenceKind.TRADEOFF]
+                assignable = sorted(
+                    (issue for issue in issues if issue.kind == DivergenceKind.FACT),
+                    key=lambda issue: (Severity.BLOCKING, Severity.MAJOR, Severity.MINOR).index(issue.severity),
+                )
                 if not assignable:
                     items = session.agenda.items
                     proposal = {"action": "submit_draft" if item == items[-1] else "next_topic"}
@@ -432,7 +435,10 @@ class AgentExecution:
                     base = None
                     scoped_messages = user_messages
                     visible_seqs = seqs
-                strategy = initial_strategy([message.text for message in user_messages], base)
+                strategy = initial_strategy(
+                    [message.text for message in user_messages], base,
+                    prefer_single=os.getenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT") != "0",
+                )
                 canonical = {item.id: item for item in (base.content.constraints if base else ())}
                 canonical.update((item.id, item) for item in (*self.initial_constraints, *explicit_user_constraints(user_messages)))
                 task = InitialDraftTask(
@@ -511,14 +517,25 @@ class AgentExecution:
                               if issue.status == IssueStatus.DEFERRED and issue.input_version == task.input_version
                               and issue.closed_by_seq in visible and issue.issue_id not in known
                               and (task.kind == TaskKind.DRAFT or issue.topic_id == task.topic_id))
-            parent = draft if all_messages else None
+            include_parent = task.kind == TaskKind.DRAFT or (
+                task.kind == TaskKind.INTEGRATION and not task.working_draft_id
+            )
+            parent = draft if include_parent else None
             # 回答被替换后只能使用新的可见消息重建正文；旧评审项仍要逐项复核。
-            if previous and issues and (not replaced or previous.input_version == session.input_version):
+            if (include_parent and previous and issues
+                    and (not replaced or previous.input_version == session.input_version)):
                 parent = previous
             if task.kind == TaskKind.CHALLENGE:
+                # Keep unresolved issues ahead of recently answered ones. Older resolved
+                # issues are covered by the topic checkpoints, not reintroduced as work.
+                current_issues = [issue for issue in session.open_issues(task.topic_id)
+                                  if set(issue.source_seqs) <= visible.keys()]
+                recent_answers = [issue for issue in session.issues.values()
+                                  if issue.topic_id == task.topic_id and issue.status == IssueStatus.ANSWERED
+                                  and issue.input_version == task.input_version and issue.response_seq in visible
+                                  and visible[issue.response_seq].round_no == task.round_no]
                 issues = [self._prior_issue(visible, issue, issue.assignee.value if issue.assignee in NAMABLE_ROLES else "recorder")
-                          for issue in list(session.issues.values())[-12:]
-                          if issue.topic_id == task.topic_id and issue.input_version == task.input_version]
+                          for issue in (*current_issues, *recent_answers[-4:])]
             if task.kind in (TaskKind.SCORING, TaskKind.STANCE):
                 # Older snapshots did not store the tradeoff IDs on scoring tasks.
                 issue_ids = task.issue_ids or tuple(
@@ -734,11 +751,22 @@ class AgentExecution:
                   and m.item_refs), None),
             next((m for m in topic_history if m.kind == MessageKind.INTEGRATION), None),
         ]
-        recent = current
+        if kind == "draft" and session.agenda:
+            checkpoints.extend(next((m for m in reversed(current) if m.topic_id == item.topic_id
+                                     and m.kind == MessageKind.INTEGRATION), None)
+                               for item in session.agenda.items if item.topic_id != topic_id)
+        recent = current if kind in {"draft", "review"} else list(reversed(topic_history))
         if task and kind not in {"integration", "draft", "scoring"}:
             dispatched = set(task.message_seqs)
-            recent = [m for m in current if m.seq in dispatched]
+            recent = [m for m in recent if m.seq in dispatched]
             checkpoints.append(next((m for m in topic_history if m.role == task.role and m.round_no < task.round_no), None))
+            if kind == "challenge":
+                peer_views = {}
+                for message in topic_history:
+                    if (message.seq in dispatched and message.round_no == task.round_no
+                            and message.kind in {MessageKind.STATEMENT, MessageKind.RESPONSE}):
+                        peer_views.setdefault(message.role, message)
+                checkpoints.extend(peer_views.values())
             if scoped:
                 recent = [m for m in recent if m.topic_id == topic_id][-8:]
 
@@ -816,9 +844,12 @@ class AgentExecution:
                 working, report = prepare_working_draft(request, result)
                 if not report.can_publish:
                     raise ApiError("VALIDATION_FAILED", "初始草稿未通过结构校验", status=422)
-                payload["summary"] = f"已发布「{working.content.product_name}」工作草稿。"
-                payload["plain_summary"] = None
-                payload["defer_specialists"] = os.getenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT") != "1"
+                payload["defer_specialists"] = os.getenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT") == "0"
+                if payload["defer_specialists"]:
+                    payload["summary"] = f"已发布「{working.content.product_name}」工作草稿。"
+                    payload["plain_summary"] = None
+                else:
+                    payload["summary"] = f"「{working.content.product_name}」开题：{payload['items'][0]['question']}"
                 payload["items"][0]["required_roles"] = [ENGINE_ROLES.get(role, role) for role in result.target_roles]
                 payload["items"][0]["draft_refs"] = list(agenda_refs(working.content, result.discussion_targets))
                 payload["working_draft"] = encode(replace(working.as_working_revision(),

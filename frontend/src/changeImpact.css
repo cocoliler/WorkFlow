@@ -1,18 +1,26 @@
-.change-impact { margin-block: var(--room-space-between); }
+.change-impact { margin-block: var(--room-space-sm); min-width: 0; }
 .change-impact h4 { margin: 0; font-size: .93rem; font-weight: var(--room-weight-heading); }
 .change-impact p { margin: 5px 0; white-space: pre-wrap; }
-.change-impact section, .change-impact details, .change-impact .action-row { margin-block-start: var(--room-space-between); }
+.change-impact section, .change-impact details, .change-impact .action-row { margin-block-start: var(--room-space-sm); }
 .change-impact ul { margin: 5px 0; padding-inline-start: 20px; }
 .change-impact small { display: block; color: var(--muted); }
 .change-impact .impact-meta { color: var(--muted); font-size: var(--room-meta-size); }
 .change-impact .impact-notice { color: var(--room-attention); }
-.change-impact .impact-roles li {
-  border-radius: var(--room-radius-control);
-  background: var(--raised);
-  padding: 2px var(--room-space-sm);
+.change-impact .impact-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.change-impact .impact-description { overflow-wrap: anywhere; }
+.change-impact .impact-targets { font-size: var(--room-meta-size); }
+.change-impact summary { color: var(--muted); }
+.change-impact.impact-history {
+  padding: 5px 0;
   font-size: var(--room-meta-size);
 }
-.change-impact .impact-roles { display: flex; gap: 6px; flex-wrap: wrap; padding: 0; list-style: none; }
-.change-impact details { border-top: 1px solid var(--room-divider); padding-block-start: var(--room-space-sm); }
+.change-impact.impact-history > summary { display: flex; align-items: baseline; gap: 8px; }
+.change-impact.impact-history > summary::before { content: '▸'; }
+.change-impact.impact-history[open] > summary::before { content: '▾'; }
+.change-impact.impact-history > summary > :first-child { flex: none; }
+.change-impact .impact-snippet { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.change-impact.impact-history[open] .impact-snippet { display: none; }
+.change-impact .change-execution { color: var(--muted); font-size: var(--room-meta-size); }
+.change-impact .change-execution .action-row:not(:has(button)) { display: none; }
 .impact-edit { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--room-space-sm); margin-block-start: var(--room-space-between); }
 .impact-edit textarea { display: block; width: 100%; }

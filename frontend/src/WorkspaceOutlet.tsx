@@ -18,7 +18,7 @@ export function WorkspaceOutlet({ stage, navigate, openDemo }: {
   const { project } = useProject();
   const [reference, setReference] = useState<Reference | null>(null);
   const [preferredDraft, setPreferredDraft] = useState<string | null>(null);
-  if (stage === 'discussion') return <div className="shell workbench-shell discussion-workspace-root" data-workbench-theme={theme}>
+  if (stage === 'discussion') return <div className="workbench-shell discussion-workspace-root" data-workbench-theme={theme}>
     <DiscussionWorkspace reference={reference} clearReference={() => setReference(null)}
       openDemo={openDemo} openPlanning={draft => { setPreferredDraft(draft); navigate(projectPath(project.id, 'planning')); }} />
   </div>;

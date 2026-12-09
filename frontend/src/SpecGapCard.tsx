@@ -22,7 +22,7 @@ type Report = { report_id: string; draft_id: string; base_revision: number; dept
   suggestions: Suggestion[]; gaps: Gap[]; questions: { question_id: string; question: string }[];
   quality: Record<string, { passed: number; failed: number; pending: number; not_applicable: number; basis: string[] }>;
   evaluated: number; reused: number };
-type History = { items: Report[]; answers: Record<string, { text: string }>;
+type History = { items: Report[]; answers: Record<string, { text: string }>; recommended_answers?: Record<string, string>;
   linked_changes: { gap_ids: string[]; change_id: string; status: string; report_id: string; base_draft_id: string }[] };
 
 export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelected, onStatus, locate, externalRefresh }: {
@@ -82,7 +82,6 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     const activeReport = data?.items[0];
     return canRemediate(item) && !activeReport?.paused && item.target_object_refs.length > 0 && item.priority !== 'OUT_OF_SCOPE'
       && activeReport?.gaps.find(gap => gap.gap_id === gapId)?.status !== 'deferred'
-      && (item.priority !== 'NEEDS_USER' || !!data?.answers[gapId])
       && !isLinked(gapId, data);
   }
 
@@ -115,14 +114,24 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     }
   }
 
-  function action(value: 'select' | 'defer' | 'resume' | 'answer' | 'pause', ids: string[] = [], text?: string) {
+  function action(value: 'select' | 'defer' | 'resume' | 'pause', ids: string[] = [], answers?: Record<string, string>) {
     if (!current) return;
     void submit(`${path}/${current.report_id}/actions`, { action: value, suggestion_ids: ids,
-      ...(text ? { answer: text } : {}), ...(value === 'select' && guidance.trim() ? { guidance: guidance.trim() } : {}) },
+      ...(answers ? { answers } : {}), ...(value === 'select' && guidance.trim() ? { guidance: guidance.trim() } : {}) },
     value === 'select');
   }
 
+  function currentAnswer(item: Suggestion) {
+    return (answer[item.suggestion_id] ?? history?.answers[item.related_gap_ids[0]]?.text ?? '').trim();
+  }
+
   const selected = selection.filter(id => current?.suggestions.some(item => item.suggestion_id === id && canSelect(item)));
+  const needsAnswer = current?.suggestions.filter(item => selected.includes(item.suggestion_id) && item.priority === 'NEEDS_USER') ?? [];
+  const missingAnswer = needsAnswer.some(item => !currentAnswer(item));
+  const recommendations = (current?.suggestions ?? []).flatMap(item => {
+    const text = history?.recommended_answers?.[item.related_gap_ids[0]];
+    return text && item.priority === 'NEEDS_USER' && canSelect(item) ? [[item.suggestion_id, text] as const] : [];
+  }).slice(0, 12);
   function chooseAll(essentialOnly: boolean) {
     if (!current) return;
     setSelection(current.suggestions.filter(item => canSelect(item) && (!essentialOnly || item.priority === 'REQUIRED'))
@@ -135,8 +144,8 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     const deferred = gap?.status === 'deferred';
     const id = item.suggestion_id;
     const question = current?.questions.find(entry => entry.question_id === `gap-${gapId}`);
-    const recorded = history?.answers[gapId]?.text;
-    const text = answer[id] ?? recorded ?? '';
+    const recommended = history?.recommended_answers?.[gapId];
+    const text = currentAnswer(item);
     return <li key={id}>
       <div className="gap-title">
         {canSelect(item) && <input type="checkbox" aria-label={item.objective} checked={selected.includes(id)}
@@ -153,19 +162,34 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
         {gap?.severity !== 'blocking' && !readOnly && <button type="button" disabled={disabled}
           onClick={() => action(deferred ? 'resume' : 'defer', [id])}>{deferred ? '恢复' : '暂缓'}</button>}
       </div>
-      {(question || recorded) && canRemediate(item) && !isLinked(gapId) && <div className="gap-answer">
-        <label>{question?.question ?? '更新此前的回答'}
-          <input value={text} maxLength={650} onChange={event => setAnswer(old => ({ ...old, [id]: event.target.value }))} />
-        </label>
-        <button type="button" disabled={disabled || !text.trim() || text.trim() === recorded}
-          onClick={() => action('answer', [id], text.trim())}>保存回答</button>
-      </div>}
+      {item.priority === 'NEEDS_USER' && canSelect(item) && <>
+        {recommended && <div className="gap-answer">
+          <p><strong>推荐验收</strong> · {recommended}</p>
+          <button type="button" disabled={disabled || (!selected.includes(id) && selected.length >= 12)}
+            aria-pressed={text === recommended && selected.includes(id)} onClick={() => {
+              setAnswer(old => ({ ...old, [id]: recommended }));
+              setSelection(old => old.includes(id) ? old : [...old, id]);
+            }}>采用推荐</button>
+        </div>}
+        <details open={!recommended}>
+          <summary>{recommended ? '自定义回答' : question?.question ?? '补充回答'}</summary>
+          <input aria-label={question?.question ?? item.objective} disabled={disabled}
+            value={answer[id] ?? history?.answers[gapId]?.text ?? ''} maxLength={650}
+            onChange={event => setAnswer(old => ({ ...old, [id]: event.target.value }))} />
+        </details>
+      </>}
     </li>;
   }
 
-  return <section className="spec-gap-card room-surface" aria-label="设计完善建议">
-    <header className="room-surface-header"><div><h2 className="room-heading">设计完善建议</h2><p className="room-meta">{kind === 'candidate' ? '候选规格' : '工作草稿'}
-      {current ? ` v${current.base_revision} · ${progress[current.progress]}` : ''}</p></div>
+  const needsAttention = !!error || (!readOnly && (current?.progress === 'blocked' || current?.progress === 'waiting_user'));
+  return <details className="spec-gap-card" aria-label="设计完善建议" open={needsAttention || undefined}>
+    <summary><span>设计完善建议</span>
+      {current && <span>{current.suggestions.length > 0 && !needsAttention
+        ? `${current.suggestions.length} 项` : progress[current.progress]}</span>}
+    </summary>
+    <div className="spec-gap-body room-surface">
+    <header className="room-surface-header"><p className="room-meta">{kind === 'candidate' ? '候选规格' : '工作草稿'}
+      {current ? ` v${current.base_revision} · ${progress[current.progress]}` : ''}</p>
       <label>目标深度<select value={depth} disabled={disabled} onChange={event => setDepth(event.target.value as Depth)}>
         {Object.entries(depths).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label>
@@ -175,6 +199,15 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     {error && <p role="alert">{error}</p>}
     {!current && report && <p>规格已更新，请检查当前版本。</p>}
     {current && <>
+      {!!recommendations.length && <div className="gap-actions">
+        <button type="button" className="primary" disabled={disabled} onClick={() => {
+          const proposed = Object.fromEntries(recommendations);
+          const ids = recommendations.map(([id]) => id);
+          setAnswer(old => ({ ...old, ...proposed }));
+          setSelection(ids);
+          action('select', ids, proposed);
+        }}>采用推荐并完善 {recommendations.length} 项</button>
+      </div>}
       {current.suggestions.length > 0 && <ul>{current.suggestions.slice(0, 4).map(renderSuggestion)}</ul>}
       {current.suggestions.length > 4 && <details><summary>其余 {current.suggestions.length - 4} 项建议</summary>
         <ul>{current.suggestions.slice(4).map(renderSuggestion)}</ul></details>}
@@ -182,11 +215,13 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
         <label>完善范围指导（可选）<input value={guidance} maxLength={650} onChange={event => setGuidance(event.target.value)}
           placeholder="例如：只完善异常处理" /></label>
         <div className="gap-actions"><button type="button" disabled={disabled}
-          onClick={() => chooseAll(false)}>全选可完善项</button>
+          onClick={() => chooseAll(false)}>选择全部建议</button>
           {current.suggestions.some(item => item.priority === 'REQUIRED' && canSelect(item)) &&
             <button type="button" disabled={disabled} onClick={() => chooseAll(true)}>选择必要项</button>}
-          <button type="button" className="primary" disabled={disabled || !selected.length}
-            onClick={() => action('select', selected)}>完善所选{selected.length ? ` ${selected.length} 项` : ''}</button></div>
+          <button type="button" className={recommendations.length ? undefined : 'primary'} disabled={disabled || !selected.length || missingAnswer}
+            onClick={() => action('select', selected, Object.fromEntries(needsAnswer.map(item =>
+              [item.suggestion_id, currentAnswer(item)])))}>完善所选{selected.length ? ` ${selected.length} 项` : ''}</button></div>
+        {missingAnswer && <p className="room-meta">所选项需要先采用推荐或填写回答。</p>}
       </>}
       <details><summary>检查依据与历史</summary>
         <p>{status} · 本次检查 {current.evaluated} 项 · 复用 {current.reused} 项</p>
@@ -209,5 +244,6 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
         </div>
       </details>
     </>}
-  </section>;
+    </div>
+  </details>;
 }

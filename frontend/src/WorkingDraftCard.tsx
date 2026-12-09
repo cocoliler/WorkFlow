@@ -92,31 +92,17 @@ export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, sta
   const draftLabel = draft?.generation_strategy === 'staged' && !draft.professional_reviewed ? '骨架已通过校验 · 等待专业补充'
     : draft?.generation_strategy === 'incremental' && (draft.revision ?? 1) === 1 ? '变更已合并并通过校验'
       : draft && (draft.revision ?? 1) > 1 ? '专业完善草稿' : '初始工作草稿';
-  if (open) return <section ref={card} id="working-draft-card" tabIndex={-1}
-    className="workbench-artifact initial-outline room-surface" aria-label="工作草稿成果">
-    <header className="room-surface-header">
-      <div>
-        <p className="room-meta">工作草稿{draft ? ` · v${draft.revision ?? 1}` : ` · ${status}`}</p>
-        {draft && <h2 className="room-heading">{draft.content.product_name}</h2>}
-        {!draft && checkpoint && <p>可查看上一版已校验草稿 · 输入 v{checkpoint.input_version}</p>}
-      </div>
-      <SidebarIcon kind="file" />
-    </header>
-    {draft && <>
-      <p>{draft.content.positioning}</p>
-      <dl className="working-draft-brief">
-        <DraftBrief label="核心模块" items={content?.modules.map(item => item.name) ?? draft.content.core_modules} />
-        <DraftBrief label="主要流程" items={content?.business_flows.flatMap(flow => flow.steps.map(step => step.text)) ?? draft.content.business_flow} />
-        <DraftBrief label="约束" items={draft.content.constraints} />
-        <DraftBrief label="待确认" items={draft.content.open_questions} />
-      </dl>
-    </>}
-    {(draft || hasHistory) && <div className="action-row">
-      {modify && <button type="button" onClick={modify}>修改初稿</button>}
+  if (open && (draft || hasHistory)) return <section ref={card} id="working-draft-card" tabIndex={-1}
+    className="discussion-artifact-line" aria-label="工作草稿成果">
+    <SidebarIcon kind="file" />
+    <span>工作草稿{draft ? ` · v${draft.revision ?? 1}` : ' · 可查看历史'}</span>
+    <div className="action-row">
       {enrich && <button type="button" className="primary" onClick={enrich}>开始完善</button>}
       <button type="button" onClick={open}>查看完整结构</button>
-    </div>}
+      {modify && <button type="button" onClick={modify}>修改初稿</button>}
+    </div>
   </section>;
+  if (open) return null;
   return <div ref={card} id={inPanel ? "working-draft-preview" : "working-draft-card"} tabIndex={-1} className="workbench-artifact initial-outline" aria-label="工作草稿成果">
     {inPanel && draft && <div className="review-heading">
       <h3>{draft.content.product_name}</h3><p className="spec-meta">v{draft.revision ?? 1} · {status}</p>
@@ -144,11 +130,6 @@ export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, sta
     {hasHistory && <DraftHistory key={`${sessionId}:${inputVersion}`} sessionId={sessionId} inputVersion={inputVersion}
       currentId={draftId} locate={locate} />}
   </div>;
-}
-
-function DraftBrief({ label, items }: { label: string; items?: string[] }) {
-  if (!items?.length) return null;
-  return <div><dt>{label}</dt><dd>{items.slice(0, 3).join('、')}{items.length > 3 && `等 ${items.length} 项`}</dd></div>;
 }
 
 function DraftDetails({ draft, locate, discussModule, editModule, busy }: {

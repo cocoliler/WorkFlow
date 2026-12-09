@@ -72,6 +72,39 @@ class PromptTelemetryTest(unittest.TestCase):
             self.assertIn("role-output/v2-test", system["content"])
         self.assertEqual(build_messages(request)[0], original)
 
+    def test_long_user_input_is_sent_once_with_full_citable_messages(self):
+        text = "\n".join(["首版仅向内部用户开放。"] * 80)
+        request = self.make_request(
+            user_input=text, messages=[{"seq": 1, "role": "user", "text": text,
+                                        "session_id": "s", "input_version": 1}],
+        )
+        encoded = build_messages(request)[1]["content"]
+        payload = json.loads(encoded)
+        self.assertLess(len(payload["user_input"]), len(text) // 2)
+        self.assertEqual(payload["messages"][0]["text"], text)
+        self.assertEqual(payload["messages"][0]["seq"], 1)
+        self.assertEqual(RoleRequest.model_validate_json(encoded).messages, request.messages)
+
+    def test_challenge_prompt_and_retry_align_objection_fields(self):
+        requests = build_messages(self.make_request(role="critic", kind="challenge"))
+        system = requests[0]["content"].splitlines()
+        schema = json.loads(system[-1])
+        allowed = next(line for line in system if line.startswith("输出顶层键只允许使用"))
+        self.assertNotIn("verification", allowed)
+        self.assertIn("verification", schema["$defs"]["ObjectionInput"]["required"])
+        self.assertIn("no_new_issues", schema["properties"])
+        for diagnostic in (
+            "a value objection needs a user_question",
+            "objections/0/user_question is reserved for value objections",
+            "missing at objections/0/verification",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                retried = retry_messages(requests, diagnostic)
+                self.assertEqual(retried[:2], requests)
+                instruction = json.loads(retried[-1]["content"])["format_instruction"]
+                self.assertIn("user_decision_scope", instruction)
+                self.assertIn("verification", instruction)
+
     def test_working_draft_projection_is_rebuilt_for_each_session_and_revision(self):
         def request(session, revision, target):
             review = {

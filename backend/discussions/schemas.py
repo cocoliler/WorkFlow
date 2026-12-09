@@ -52,7 +52,7 @@ class PostMessageRequest(_Strict):
     reply_to_seq: int | None = Field(default=None, ge=1)
     clarification_answers: list[ClarificationAnswerModel] = Field(default_factory=list, max_length=50)
     replaces_answer_seq: int | None = Field(default=None, ge=1)
-    substantive: bool = True
+    substantive: bool | None = None
     #: 客户端看到的上下文版本（§6「接收上下文版本」）；缺省视为不校验
     input_version: int | None = Field(default=None, ge=1)
     expected_state_version: int = Field(ge=1)

@@ -274,7 +274,6 @@
 .next-step > button, .next-step > a { display: inline-block; margin: 12px 0 0 36px; font-size: 13px; }
 .step-symbol { flex: 0 0 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; background: var(--field); color: var(--accent); }
 .agenda-form { margin: 14px 0 0 36px; }
-.agenda-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .workbench-shell .workbench-controls {
   padding: 8px clamp(10px, 2vw, 20px) 12px;
   border-top: 0;

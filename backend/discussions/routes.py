@@ -406,7 +406,9 @@ def create_router(
             scope=f"POST /api/v1/discussions/{sid}/messages",
             request_id=_request_id(request),
         )
-        if agents is not None and body.substantive and payload["decision"]["ok"]:
+        if agents is not None and payload["decision"]["ok"] and any(
+            message["kind"] == "user_input" and message["substantive"] for message in payload["new_messages"]
+        ):
             background_tasks.add_task(agents.run, service, sid)
         return JSONResponse(payload, status_code=status)
 

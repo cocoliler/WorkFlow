@@ -104,6 +104,143 @@ def open_design(client, project_id, name, names, criterion):
     return path, state
 
 
+@pytest.mark.parametrize(("name", "modules", "criterion"), [
+    ("计数器", ["计数"], "点击加一后显示当前计数加一，点击重置后显示 0。"),
+    ("活动报名 Web", ["活动列表", "报名表"], "提交有效报名信息后显示报名编号。"),
+    ("RAG 知识库", ["文档摄取", "权限过滤", "混合检索", "答案生成", "引用展示"],
+     "提交问题后显示答案及原文出处。"),
+])
+def test_default_discussion_first_reaches_review_and_signoff(database, monkeypatch, name, modules, criterion):
+    monkeypatch.delenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT")
+    monkeypatch.delenv("DISCUSSION_INITIAL_DRAFT_MODE")
+    use_fixture_provider(monkeypatch, modules, criterion)
+    simulate = SimulationProvider.complete
+    simple, rag = len(modules) == 1, len(modules) == 5
+    observed = []
+
+    async def discuss(self, request, messages):
+        completion = await simulate(self, request, messages)
+        output = json.loads(completion.content)
+        observed.append(request)
+        if request.kind == "initial_outline":
+            output["target_roles"] = ["product"] if simple else ["product", "architect", "designer"]
+        elif request.kind == "statement" and len(modules) == 2 and request.role == "product":
+            output["disposition"] = "no_new_input"
+        elif request.kind == "challenge":
+            roles = {"product", "architect"} if rag else {"designer"}
+            cited = [message.seq for message in request.messages if message.role in roles]
+            output = {"text": "核对本轮专业方案。", "source_seqs": cited or [1], "no_new_issues": simple}
+            if not simple:
+                issue = {
+                    "description": ("比较先做权限过滤与先检索再过滤的召回率和泄露风险。"
+                                    if rag else "设计师提出提交失败后保留输入，核对重复提交是否会生成两个报名编号。"),
+                    "verification": ("比较两个方案在权限撤销和结果稀疏时的表现。"
+                                     if rag else "并发提交同一报名，检查两次响应与数据库中报名记录。"),
+                    "severity": "major", "owner_role": "architect",
+                    "source_seqs": cited, "divergence": "tradeoff" if rag else "fact",
+                }
+                output["objections"] = [issue] if rag else [
+                    issue, {**issue, "description": issue["description"].removesuffix("。") + "？"},
+                ]
+        return Completion(json.dumps(output, ensure_ascii=False), completion.usage)
+
+    monkeypatch.setattr(SimulationProvider, "complete", discuss)
+    with TestClient(create_app(database)) as client:
+        project = create_project(client, name)
+        delivery = "目标平台：Windows；交付形式：EXE。" if simple else "目标平台：Web；交付形式：可部署 Web 应用。"
+        idea = f"名称：{name}。用户：个人用户。目标：{criterion}{delivery}"
+        if rag:
+            idea += "\n" + "\n".join(f"模块：{module}" for module in modules)
+            idea += "\n业务流程：导入文档、权限过滤、检索、生成并引用。\n技术风险：权限变更后仍返回失效引用。"
+        created = client.post(f"/api/v1/projects/{project}/discussions", json={"idea": idea}, headers=key())
+        assert created.status_code == 201, created.text
+        path = f"/api/v1/discussions/{created.json()['id']}"
+        state = client.get(path).json()
+        assert not state["awaiting_draft_direction"]
+        assert state["status"] == "awaiting_confirmation", state
+        assert state["initial_draft"]["generation_strategy"] == "single"
+        assert state["initial_draft"]["revision"] == 1
+        messages = client.get(path + "/messages").json()["items"]
+        assert {"statement", "challenge", "review"} <= {message["kind"] for message in messages}
+        attempts = client.get(path + "/draft-metrics").json()["attempts"]
+        assert sum(entry["task_kind"] == "initial_outline" for entry in attempts) == 1
+        if simple:
+            assert [entry["task_kind"] for entry in attempts] == [
+                "initial_outline", "statement", "challenge", "integration", "draft", "review",
+            ]
+        elif rag:
+            assert {request.role for request in observed if request.kind == "stance"} == {"product", "architect"}
+            assert state["scorecard"]["chosen_option_id"]
+        else:
+            response, = [request for request in observed if request.kind == "response"]
+            issue, = response.issues
+            assert response.role == "architect"
+            assert {message.role for message in response.messages if message.seq in issue.source_seqs} >= {"designer", "critic"}
+            assert {message["role"] for message in messages if message["kind"] == "statement"} == {"architect", "designer"}
+            assert any(message["kind"] == "integration" for message in messages)
+        candidate = state["active_draft"]
+        design = client.get(f"{path}/drafts/{candidate['draft_id']}/design-package").json()
+        if rag:
+            assert [module["name"] for module in design["modules"]] == modules
+            assert len(design["review"]["module_reviews"]) == len(modules)
+        note = client.post(path + "/messages", headers=key(), json={
+            "text": "我倾向于先验证首版主流程。", "input_version": state["input_version"],
+            "expected_state_version": state["state_version"],
+        })
+        assert note.status_code == 200 and note.json()["decision"]["ok"], note.text
+        assert note.json()["new_messages"][0]["substantive"] is False, note.json()["new_messages"]
+        assert client.get(path + "/draft-metrics").json()["attempts"] == attempts
+        state = note.json()["session"]
+        question = client.post(path + "/interactions", headers=key(), json={
+            "interaction_type": "question", "content": "为什么采用当前方案？",
+            "expected_input_version": state["input_version"], "expected_state_version": state["state_version"],
+        })
+        assert question.status_code == 200 and question.json()["decision"]["ok"], question.text
+        state = client.get(path).json()
+        assert state["input_version"] == 1 and state["active_draft"] == candidate
+        assert not client.get(path + "/changes").json()["items"]
+        assert not client.get(path + "/impact-reports").json()["items"]
+        report = check(client, path, state)
+        assert sign(client, path, state)["decision"]["ok"]
+        assert client.get(path + "/export").json()["product_name"] == name
+        signed = client.get(path).json()
+        prepared = act(client, endpoint(path, signed), signed, report)
+        assert prepared.status_code == 200, prepared.text
+
+
+def test_local_working_name_patch_skips_execution_graph(database, monkeypatch):
+    name, modules, criterion = "计数器", ["计数"], "点击加一后显示当前计数加一。"
+    use_fixture_provider(monkeypatch, modules, criterion)
+    with TestClient(create_app(database)) as client:
+        path, state = open_design(client, create_project(client, name), name, modules, criterion)
+        work = state["initial_draft"]
+        proposal = client.post(path + "/changes", headers=key(), json={
+            "source": "requirement_change", "scope": "local",
+            "target": {"kind": "working_draft", "item_id": "@product_name"},
+            "description": "将产品名称改为桌面计数器", "base_draft_id": work["draft_id"],
+            "base_revision": work["revision"], "input_version": state["input_version"],
+            "expected_state_version": state["state_version"], "analysis_required": True,
+        })
+        assert proposal.status_code == 201, proposal.text
+        url = path + "/changes/" + proposal.json()["change_id"]
+        version = {"expected_state_version": state["state_version"]}
+        report = client.post(url + "/impact", headers=key(), json=version)
+        assert report.status_code == 200 and report.json()["usage"]["model_calls"] == 0, report.text
+        confirmed = client.post(f"{url}/impact/{report.json()['report_id']}/actions",
+                                headers=key(), json={**version, "action": "confirm"})
+        assert confirmed.status_code == 200, confirmed.text
+        response = client.post(url + "/patches/generate", headers=key(), json=version)
+        assert response.status_code == 201 and response.json()["preview"]["can_merge"], response.text
+        assert client.get(url + "/execution").json()["plan"] is None
+        applied = apply(client, url, state, response.json())
+        assert applied.status_code == 200 and applied.json()["decision"]["ok"], applied.text
+        current = client.get(path).json()
+        updated = current["initial_draft"]["working_draft"]["content"]
+        assert updated["product_name"] == "桌面计数器"
+        assert updated["modules"] == work["working_draft"]["content"]["modules"]
+        assert current["input_version"] == state["input_version"]
+
+
 @pytest.mark.parametrize(("name", "names", "criterion"), CASES)
 def test_design_freeze_export_planning_and_restart(database, monkeypatch, name, names, criterion):
     use_fixture_provider(monkeypatch, names, criterion)

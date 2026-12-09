@@ -175,13 +175,8 @@ export function AgentMessageText({ message, references, mode, important, structu
     if (distinctSummary) return mode === 'compact' && !important ? messagePreview(distinctSummary, 240) : distinctSummary;
     return important ? message.text : messagePreview(message.text, mode === 'compact' ? 360 : 700);
   }, [detailed, distinctSummary, important, message.text, mode, structured]);
-  const leadTitle = !detailed && distinctSummary && (
-    message.kind === 'agenda' && message.role === 'host' ? '议题概览' :
-    message.kind === 'statement' && message.role === 'product' ? '核心建议' :
-    message.kind === 'statement' && message.role === 'architect' ? '架构建议' : undefined);
   return <>
     {selected && <div className="agent-reading-body" data-lead={!!distinctSummary && !detailed}>
-      {leadTitle && <h3 className="agent-reading-title">{leadTitle}</h3>}
       <DiscussionMessageText text={selected} agentProse={!detailed} />
     </div>}
     {!detailed && distinctSummary && selected && selected !== distinctSummary &&

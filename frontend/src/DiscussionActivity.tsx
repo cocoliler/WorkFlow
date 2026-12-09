@@ -5,6 +5,10 @@ import type { DiscussionEvent, DisplayMode } from './discussionTimeline';
 
 const attentionStates = new Set(['failed', 'timed_out', 'abandoned']);
 const activeStates = new Set(['running', 'queued', 'pending']);
+const liveActions: Record<string, string> = {
+  statement: '正在讨论', challenge: '正在核对风险', response: '正在回应', stance: '正在比较方案',
+  scoring: '正在比较方案', integration: '正在整合', draft: '正在成稿',
+};
 type RunLink = { workflow_run_id: string; artifact_id: string; relation: 'execution' | 'artifact_reference'; view_url?: string };
 const attemptErrors: Record<string, string> = {
   draft_consistency: '章节一致性校验未通过',
@@ -77,20 +81,26 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
   const [retry, setRetry] = useState(0);
   const [historyError, setHistoryError] = useState(false);
   const [runLinks, setRunLinks] = useState<RunLink[]>([]);
-  const readsActivity = expanded || mode !== 'compact';
+  const readsActivity = expanded || mode === 'detailed';
   const current = session.participants.filter((person) => person.role !== 'user');
   const roles = current.filter((person) => activeStates.has(person.status) || attentionStates.has(person.status));
-  const running = new Set([
-    ...current.filter((person) => person.status === 'running').map(person => person.role),
-    ...(session.directed_tasks ?? []).filter(task => task.input_version === session.input_version &&
-      task.execution_status === 'RUNNING').map(task => task.target_role),
-  ]).size;
-  const failures = current.filter((person) => attentionStates.has(person.status)).length;
+  const live = new Map<string, string>();
+  if (['discussing', 'clarifying', 'reviewing', 'awaiting_confirmation'].includes(session.status)) {
+    for (const person of current) {
+      if (person.status !== 'running') continue;
+      const task = session.pending_tasks?.find(item => item.role === person.role && item.input_version === session.input_version);
+      live.set(person.role, task?.focus_seq != null ? '正在回应'
+        : liveActions[task?.kind ?? ''] ?? (session.waiting_for === 'review' ? '正在评审'
+          : session.waiting_for === 'host_agenda' ? '正在准备议题' : '正在处理'));
+    }
+    for (const task of session.directed_tasks ?? []) {
+      if (task.input_version === session.input_version && task.execution_status === 'RUNNING') {
+        live.set(task.target_role, task.interaction_type === 'ask_agent' ? '正在回应' : '正在分析');
+      }
+    }
+  }
   const draft = session.adaptive_draft;
-  const status = [
-    session.status === 'awaiting_confirmation' ? '等待确认' : session.status === 'clarifying' && session.waiting_for === 'user_input' ? '等待补充' : '',
-    running > 0 ? `${running} 个 Agent 执行中` : '', failures > 0 ? `${failures} 个 Agent 执行异常` : '',
-  ].filter(Boolean).join(' · ');
+  const status = [...live].map(([role, action]) => `${labels.role[role] ?? role}${action}`).join(' · ');
   const groups = useMemo(() => {
     const items = new Map((older?.items ?? []).map((attempt) => [attempt.id, attempt]));
     for (const attempt of latest?.items ?? []) items.set(attempt.id, attempt);
@@ -130,10 +140,10 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
   return <section className="discussion-activity" aria-label="Agent 执行活动">
     <details open={mode === 'detailed' || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className="activity-heading">
-        <span>执行记录</span>
+        <span>活动记录</span>
         <span className="activity-status" role="status">{status}</span>
-        {session.agent_mode === 'simulation' && <span className="activity-mode">模拟模式</span>}
       </summary>
+      {session.agent_mode === 'simulation' && <p className="activity-mode">模拟模式</p>}
       {!!runLinks.length && <ul className="activity-roles" aria-label="全局运行关联">
         {runLinks.map(link => <li key={`${link.workflow_run_id}:${link.relation}:${link.artifact_id}`}>
           {link.view_url

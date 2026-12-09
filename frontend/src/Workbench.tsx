@@ -206,7 +206,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [highlight, setHighlight] = useState<number | null>(null);
   const [mode, setMode] = useState<DisplayMode>(() => {
     const saved = readStorage(displayModeKey);
-    return saved === 'standard' || saved === 'detailed' ? saved : 'compact';
+    return saved === 'compact' || saved === 'detailed' ? saved : 'standard';
   });
   const [activityRevision, setActivityRevision] = useState(0);
   const [workingRef, setWorkingRef] = useState<{ id: string | null } | null>(null);
@@ -227,7 +227,6 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [agendaDraft, setAgendaDraft] = useState<{ version: number; text: string } | null>(null);
   const thread = useRef<HTMLDivElement>(null);
   const readingAnchor = useRef<{ element?: HTMLElement; offset: number; scrollTop: number; follow: boolean } | null>(null);
-  const firstDraftSeen = useRef<string | null>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const [canJumpToBottom, setCanJumpToBottom] = useState(false);
   const [activeRound, setActiveRound] = useState<number | null>(null);
@@ -236,6 +235,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [expandedRounds, setExpandedRounds] = useState<Set<number>>(() => new Set());
   const messageAuthors = useMemo(() => new Map(messages.map(message =>
     [message.seq, roleLabels[message.role] ?? message.role])), [messages]);
+  const messagesBySeq = useMemo(() => new Map(messages.map(message => [message.seq, message])), [messages]);
   const readChallengeIssue = useChallengeIssues(session?.id, session?.state_version);
   const taskResults = useMemo(() => new Map(messages.flatMap((message) => message.task_id ? [[message.task_id, message.seq] as const] : [])), [messages]);
   const roundStarts = useMemo(() => discussionRoundStarts(messages), [messages]);
@@ -398,21 +398,15 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       list.scrollTop = pendingScroll.current;
       pendingScroll.current = undefined;
       shouldScroll.current = false;
-      firstDraftSeen.current = session.initial_draft?.draft_id ?? null;
       updateThreadPosition(list);
       return;
     }
-    const draft = session?.initial_draft;
     if (shouldScroll.current && !readingAnchor.current) {
-      const readyDraft = draft?.revision === 1 && firstDraftSeen.current !== draft.draft_id;
-      const target = readyDraft ? list.querySelector('#working-draft-card')
-        : list.querySelector(':scope > .clarification-card:not([hidden])');
+      const target = list.querySelector(':scope > .clarification-card:not([hidden])');
       list.scrollTop = target
         ? list.scrollTop + target.getBoundingClientRect().top - list.getBoundingClientRect().top - 12
         : list.scrollHeight;
-      if (readyDraft && target) shouldScroll.current = isAtThreadBottom(list);
     }
-    firstDraftSeen.current = draft?.draft_id ?? null;
     updateThreadPosition(list);
   }, [messages.length, id, session?.id, session?.initial_draft?.draft_id, updateThreadPosition]);
 
@@ -1202,6 +1196,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
         : session?.status === 'awaiting_confirmation'
           ? (canConfirm ? activeDraft?.review_verdict === 'revise' ? '建议修订，可签收或退回' : '待签收或退回' : '待处理评审问题')
           : session && waitingLabels[session.waiting_for];
+  const artifactShowsStatus = artifact && !pendingAnalysis &&
+    (session?.status === 'completed' || (session?.status === 'awaiting_confirmation' && canConfirm));
   const workingDraftCard = session && (session.initial_draft || session.has_working_draft_history || waitingForAgenda)
     ? <WorkingDraftCard key={session.id} sessionId={session.id} draft={session.initial_draft}
         hasHistory={session.has_working_draft_history} checkpoint={session.working_draft_checkpoint} inputVersion={session.input_version}
@@ -1333,11 +1329,9 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
               const hiddenCount = round.entries.filter(entry => entry.type !== 'Progress' && !primaryMessages.has(entry.message.seq)
                 && entry.message.seq !== workingDraftSeq).length;
               const showAll = expandedRounds.has(round.key);
-              const integration = round.messages.filter(message => message.role === 'host' && message.kind === 'integration').at(-1);
               return <details open className="discussion-round" key={round.key}>
                 <summary><strong>{round.round ? `第 ${round.round} 轮` : '讨论开场'}</strong>
-                  {round.topic && <span>{round.topic}</span>}<span>{round.messages.length} 条</span>
-                  {integration && <span className="round-summary">{integration.plain_summary || integration.text}</span>}
+                  {round.topic && <span>{round.topic}</span>}{mode === 'detailed' && <span>{round.messages.length} 条</span>}
                 </summary>
                 {mode === 'compact' && hiddenCount > 0 && <button type="button" className="round-more" aria-expanded={showAll}
                   onClick={() => setExpandedRounds(previous => {
@@ -1359,7 +1353,18 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 ...session.open_issues.filter(issue => issue.input_version === message.input_version && issue.source_seqs.includes(message.seq))
                   .map(issue => issue.issue_id),
               ])] : [];
-              const linkedSources = messageReferences(message, directedResult ? directedTask?.focus_seq : undefined, !challengeIds.length);
+              const peerSource = !directedResult && ['statement', 'response', 'challenge', 'stance'].includes(message.kind)
+                ? message.source_seqs?.slice().reverse().find(seq => {
+                  const source = messagesBySeq.get(seq);
+                  return source && source.role !== message.role && source.role !== 'user'
+                    && ['statement', 'response', 'challenge', 'stance'].includes(source.kind);
+                }) : undefined;
+              const inlineSource = directedResult ? undefined : message.reply_to_seq ?? peerSource;
+              const linkedSources = messageReferences(message, directedResult ? directedTask?.focus_seq : inlineSource, !challengeIds.length);
+              const showLabel = mode === 'detailed' || supersededAnswers.has(message.seq) || !!message.interaction_type
+                || ['decision', 'clarification', 'integration'].includes(message.kind);
+              const reviewNeedsAction = review === currentReview && session?.status === 'awaiting_confirmation'
+                && review?.verdict !== 'pass';
               const answers = clarificationAnswers.get(message.seq);
               const questions = message.kind === 'clarification' ? (message.clarification_questions?.length ? message.clarification_questions
                 : session?.clarification?.message_seq === message.seq && session.clarification.questions.length ? session.clarification.questions
@@ -1376,17 +1381,22 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 {directedRoles.some((role) => role.role === message.role) && !paused
                   ? <button type="button" className="directed-author" disabled={busy} onClick={() => beginDirected('ask_agent', message)}>
                     {roleLabels[message.role] ?? message.role}</button> : <strong>{roleLabels[message.role] ?? message.role}</strong>}
-                <span className="event-label">{supersededAnswers.has(message.seq) ? '答案已替换'
+                {showLabel && <span className="event-label">{supersededAnswers.has(message.seq) ? '答案已替换'
                   : directedTask ? (directedResult
                     ? directedTask.interaction_type === 'ask_agent' ? '回答' : '专项分析'
                     : directedLabels[directedTask.interaction_type])
                   : message.interaction_type === 'question' ? (message.role === 'user' ? '提问' : '回答')
                   : message.interaction_type === 'directed_analysis' ? (message.role === 'user' ? '请求分析' : '专项分析')
                   : message.interaction_type === 'requirement_change' ? (message.change_scope === 'local' ? '局部需求修改' : '全局需求变更')
-                  : message.substantive === false ? '随手备注' : kindLabels[message.kind] ?? message.kind}</span><span className="sequence">#{message.seq}</span>
+                  : message.substantive === false ? '随手备注' : kindLabels[message.kind] ?? message.kind}</span>}
+                <span className="sequence">#{message.seq}</span>
                 {editableAnswers.includes(message) && editMessage !== message && <button className="message-edit" disabled={busy}
                   onClick={() => reanswer(message.seq)}>修改回答</button>}
               </header>
+                {inlineSource !== undefined && <button type="button" className="thread-reply-link"
+                  onClick={() => locate(inlineSource)}>
+                  {message.reply_to_seq != null ? '回复' : '参考'} {sourceLabel(inlineSource)}
+                </button>}
                 {session && editMessage === message ? <ClarificationForm
                   questions={editAnswers.map((answer) => answer.question)} initialAnswers={editAnswers}
                   options={Object.fromEntries(editAnswers.map((answer) => [answer.question, answer.options]))} busy={busy} error={error}
@@ -1402,15 +1412,17 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 : <>{answers || questions.length
                   ? <ClarificationRecord message={message} questions={questions.length ? questions : undefined} answers={answers} mode={mode} />
                   : review ? <>
-                    <ReviewConclusion review={review} version={session?.drafts.find(d => d.draft_id === review.draft_id)?.version}
-                      summary={message.plain_summary} />
-                    {!!review.findings.length && <ReviewFindings findings={review.findings} locate={locate}
+                    <ReviewConclusion review={review} version={session?.drafts.find(d => d.draft_id === review.draft_id)?.version} />
+                    {!!review.findings.length && <details className="agent-message-details" open={mode === 'detailed' || reviewNeedsAction || undefined}>
+                      <summary>查看评审意见</summary>
+                      <ReviewFindings findings={review.findings} locate={locate}
                       requirements={activeDraft?.draft_id === review.draft_id ? activeDraft.content.requirements : undefined}
-                      openRequirement={id => showReference(id, review.draft_id)} sourceLabel={sourceLabel} detailed={mode === 'detailed'} />}
-                    {message.plain_summary && <MessageOriginal text={message.plain_summary}
-                      label="查看完整评审摘要" detailed={mode === 'detailed'} />}
+                      openRequirement={id => showReference(id, review.draft_id)} sourceLabel={sourceLabel} detailed={mode === 'detailed'} />
+                    </details>}
+                    {message.plain_summary && message.plain_summary.trim() !== message.text.trim() && <MessageOriginal text={message.plain_summary}
+                      label="查看评审摘要" />}
                     <MessageOriginal text={message.text} label="查看完整评审原文"
-                      detailed={mode === 'detailed' || (!review.findings.length && !message.plain_summary)} />
+                      detailed={mode === 'detailed'} />
                     {linkedSources && <details className="agent-message-details" open={mode === 'detailed' || undefined}>
                       <summary>查看引用与依据</summary>{linkedSources}
                     </details>}
@@ -1421,7 +1433,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   </ChallengeIssues> : usesAgentPreview(message) ? <AgentMessageText message={message} mode={mode} important={isCriticalMessage(message)}
                     references={linkedSources} />
                     : <DiscussionMessageText text={message.text} />}
-                  {!review && !usesAgentPreview(message) && linkedSources}
+                  {!review && !usesAgentPreview(message) && linkedSources &&
+                    <details className="agent-message-details" open={mode === 'detailed' || undefined}>
+                      <summary>查看引用与依据</summary>{linkedSources}
+                    </details>}
                   {review && <div className="references">
                     <button type="button" onClick={() => showReference(null, review.draft_id, 'reviews')}>查看该版本评审</button>
                     {(canReopen || canRevise) && message.seq === currentReviewSeq &&
@@ -1514,7 +1529,9 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   confirmed={report.analysis_status === 'confirmed'} busy={busy} locate={locate}
                   refresh={() => { void refresh.current(); setImpactRefresh(value => value + 1); }} />} />;
             })}
-            {session && nextStep && !clarificationKey && !editMessage && <section className="next-step" data-attention={failedAgent ? 'failure' : paused || session.status === 'awaiting_confirmation' ? 'waiting' : undefined} aria-labelledby="next-step-title">
+            {session && nextStep && !artifactShowsStatus && !clarificationKey && !editMessage &&
+              (!agentRunning || pendingAnalysis || paused || terminal) &&
+              <section className="next-step" data-attention={failedAgent ? 'failure' : paused || session.status === 'awaiting_confirmation' ? 'waiting' : undefined} aria-labelledby="next-step-title">
               <div className="next-step-heading"><span className="step-symbol" aria-hidden="true"><SidebarIcon kind={failedAgent ? 'alert' : terminal ? 'check' : agentRunning ? 'progress' : 'clock'} /></span><div>
                 <h2 id="next-step-title" role="status">{nextStep}</h2>
                 {failedAgent?.error_code === 'AGENT_NO_PROGRESS' && <p>这次执行没有推进待处理任务，已停止自动重复调用。</p>}
@@ -1545,9 +1562,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 event.preventDefault();
                 startDiscussion();
               }}>
-                {editingAgenda || !latestIdea ? <label>要讨论什么？<textarea autoFocus={editingAgenda} required rows={2} maxLength={8000}
-                  value={agendaText} onChange={(event) => setAgendaDraft({ version: session.input_version, text: event.target.value })} /></label>
-                  : <p className="agenda-preview">{latestIdea}</p>}
+                {(editingAgenda || !latestIdea) && <label>要讨论什么？<textarea autoFocus={editingAgenda} required rows={2} maxLength={8000}
+                  value={agendaText} onChange={(event) => setAgendaDraft({ version: session.input_version, text: event.target.value })} /></label>}
                 <div className="action-row">
                   <button className="primary" disabled={busy || !agendaText.trim()}>开始讨论</button>
                   {latestIdea && (editingAgenda
@@ -1706,7 +1722,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           </p>}
           {changingRequirements && !paused && !revision && <details className="composer-change-impact">
             <summary id="composer-change-impact"><SidebarIcon kind="alert" />{impactDraft ? '先分析变更影响' : '提交将更新需求版本'}</summary>
-            <p>{impactDraft ? '影响报告将标明相关对象、风险和待确认问题。' : '当前没有草稿基线，提交会重建讨论快照。'}</p>
+            <p>{impactDraft ? '明确的局部修改可由补丁预览确认。影响报告将标明相关对象、风险和待确认问题。'
+              : '当前没有草稿基线，提交会重建讨论快照。'}</p>
           </details>}
         </footer>}
       </main>

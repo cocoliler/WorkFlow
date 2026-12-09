@@ -752,24 +752,36 @@ class DiscussionEngine:
                     open_by_fingerprint[key] = issue
         messages = {message.seq: message for message in session.messages} if deferred_at else {}
         accepted = []
+        accepted_positions = {}
         for issue in output.raised_issues:
             key = issue_fingerprint(issue)
+            if key in accepted_positions:
+                position = accepted_positions[key]
+                first = accepted[position]
+                accepted[position] = replace(
+                    first, severity=(issue.severity if issue.severity == Severity.BLOCKING
+                                     or first.severity == Severity.MINOR else first.severity),
+                    source_seqs=tuple(dict.fromkeys((*first.source_seqs, *issue.source_seqs))),
+                )
+                continue
             existing = open_by_fingerprint.get(key)
             if existing and existing.severity != Severity.BLOCKING and issue.severity == Severity.BLOCKING:
                 issue = replace(existing, severity=Severity.BLOCKING,
                                 source_seqs=tuple(dict.fromkeys((*existing.source_seqs, *issue.source_seqs))))
                 open_by_fingerprint[key] = issue
+                accepted_positions[key] = len(accepted)
                 accepted.append(issue)
                 continue
             novel = {seq for seq in issue.source_seqs if seq > closed_at.get(key, 0)} - earlier.get(key, set())
             if novel and (key not in deferred_at or has_new_user_evidence(messages, novel, deferred_at[key])):
+                accepted_positions[key] = len(accepted)
                 accepted.append(issue)
         repeated = len(output.raised_issues) - len(accepted)
         if not repeated:
             return replace(output, raised_issues=tuple(accepted))
         if not accepted and output.kind == TaskKind.STATEMENT:
             return replace(output, raised_issues=(), disposition="suggestion" if output.draft_suggestions else "no_new_input")
-        return replace(output, raised_issues=tuple(accepted), text=f"{output.text}\n\n{repeated} 条异议已有记录且没有新证据，未重新派发。")
+        return replace(output, raised_issues=tuple(accepted), text=f"{output.text}\n\n{repeated} 条异议已合并或没有新证据，未重复派发。")
 
     def submit_review(self, session: DiscussionSession, review: ReviewResult) -> Decision:
         """评审结论绑定草稿版本与输入版本。"""
@@ -1466,6 +1478,19 @@ class DiscussionEngine:
         )
         session.scorecards.append(stored)
         item = session.current_item()
+        stance_roles = item.required_roles if item else ()
+        if item and task.issue_ids:
+            issues = [session.issues[issue_id] for issue_id in task.issue_ids if issue_id in session.issues]
+            sources = {source for issue in issues for source in issue.source_seqs}
+            contributors = {issue.raised_by for issue in issues}
+            contributors.update(message.role for message in session.messages
+                                if message.seq in sources and message.seq < seq
+                                and message.input_version == task.input_version)
+            relevant = tuple(role for role in item.role_scope if role in contributors)
+            if relevant:
+                independent = tuple(role for role in dict.fromkeys((*item.required_roles, *item.role_scope))
+                                    if role not in contributors)
+                stance_roles = (*relevant, *independent[:max(0, 2 - len(relevant))])
         message_seqs = tuple(number for number in self._context_seqs(session) if number < seq)
         stance_tasks = tuple(
             SpeakerTask(
@@ -1477,7 +1502,7 @@ class DiscussionEngine:
                 issue_ids=task.issue_ids,
                 working_draft_id=task.working_draft_id,
             )
-            for role in (item.required_roles if item else ())
+            for role in stance_roles
         )
         for task in stance_tasks:
             session.tasks[task.task_id] = task

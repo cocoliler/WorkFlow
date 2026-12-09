@@ -1,6 +1,7 @@
 """Persistence, review controls and bounded semantic diagnostics for gap reports."""
 import asyncio
 import json
+import re
 from time import monotonic
 from typing import Annotated, Literal
 
@@ -11,6 +12,7 @@ from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_values
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
 from backend.roles.provider import ProviderError
 from discussion_orchestration.models import ClarificationAnswer
+from spec_handoff.draft import DraftSpec
 
 from .changes import ChangeProposal, ChangeTarget, ObjectId, change_identity, draft_revision
 from .design_objects import build_index
@@ -37,6 +39,7 @@ class GapAction(DraftModel):
     action: Literal["defer", "resume", "answer", "pause", "select"]
     suggestion_ids: tuple[ObjectId, ...] = Field(default=(), max_length=12)
     answer: Text | None = None
+    answers: dict[ObjectId, Text] = Field(default_factory=dict, max_length=12)
     guidance: Text | None = None
 
 
@@ -66,6 +69,31 @@ def is_current(session, report):
                 and draft.input_version == report.input_version and content_hash(draft.content) == report.content_hash)
 
 
+ACCEPTANCE_RULES = {"acceptance.observable", "engineering.acceptance"}
+
+
+def _recommended_answers(draft, report):
+    requirements = {req.requirement_id: req for req in DraftSpec.parse(draft.content).requirements}
+    recommendations = {}
+    for gap in report.gaps:
+        if gap.rule_id not in ACCEPTANCE_RULES or len(gap.target_object_refs) != 1:
+            continue
+        req = requirements.get(gap.target_object_refs[0])
+        if not req:
+            continue
+        text = req.text.strip()
+        if re.search(r"网页|页面|界面|首屏|按钮", text):
+            text = re.sub(r"(页面|界面|首屏)中?包含", r"\1显示", text)
+            text = re.sub(r"(点击(?:[一二两三四五六七八九十\d]+次)?|首屏|初始)\s*(?:为|[:：])?\s*(\d+)", r"\1显示 \2", text)
+            if "点击" in text and "逐次累加计数" in text:
+                text = text.replace("快速连续点击", "连续点击").replace("逐次累加计数", "每次点击后显示累加后的计数")
+        candidates = (*req.acceptance_criteria, text)
+        if answer := next((line for line in candidates if len(line) <= 650 and engineering_acceptance(line)
+                           and (req.kind != "nonfunctional" or re.search(r"\d", line))), None):
+            recommendations[gap.gap_id] = answer
+    return recommendations
+
+
 def read_gap_reports(service, sid, kind):
     session, _ = service._load(sid)
     items = service.repo.read_gap_reports(sid, kind)
@@ -76,7 +104,9 @@ def read_gap_reports(service, sid, kind):
         signed = report.signed or bool(handoff and handoff["draft_id"] == report.draft_id
                                        and handoff["input_version"] == report.input_version)
         reports.append(report.model_copy(update={"stale": index > 0 or not is_current(session, report), "signed": signed}))
-    return {"items": reports, "answers": items[0]["answers"] if items else {},
+    current = reports[0] if reports and not reports[0].stale else None
+    recommendations = _recommended_answers(baseline(session, kind), current) if current and kind == "candidate" else {}
+    return {"items": reports, "answers": items[0]["answers"] if items else {}, "recommended_answers": recommendations,
             "linked_changes": service.repo.gap_links(sid, kind)}
 
 
@@ -222,6 +252,8 @@ def handle_gap_action(service, sid, report_id, body, replay):
         raise ApiError("REVISION_CONFLICT", "规格已签收，请在新版本中完善", status=409)
     if body.action == "select":
         return _select(service, session, report, saved, selected, ids, body, replay)
+    if body.answers:
+        raise ApiError("VALIDATION_FAILED", "补充回答必须与所选建议一起提交", status=422)
     if (body.action in {"answer", "defer"} and not ids) or (body.action == "pause" and ids):
         raise ApiError("VALIDATION_FAILED", "请选择适用的建议", status=422)
     if body.action == "answer":
@@ -258,7 +290,12 @@ def _select(service, session, report, saved, selected, ids, body, replay):
         raise ApiError("VALIDATION_FAILED", "请选择可编辑且在范围内的建议", status=422)
     if ids.intersection(saved["deferred"]):
         raise ApiError("VALIDATION_FAILED", "请先恢复暂缓建议", status=422)
-    answers = saved["answers"]
+    answers = dict(saved["answers"])
+    answerable = {item.suggestion_id: item.related_gap_ids[0] for item in selected
+                  if item.priority == "NEEDS_USER" and len(item.related_gap_ids) == 1}
+    if any(key not in answerable or not text.strip() for key, text in body.answers.items()):
+        raise ApiError("VALIDATION_FAILED", "回答必须对应所选且需要确认的建议", status=422)
+    answers.update({answerable[key]: {"text": text.strip()} for key, text in body.answers.items()})
     if any(item.priority == "NEEDS_USER" and not set(item.related_gap_ids) <= answers.keys() for item in selected):
         raise ApiError("VALIDATION_FAILED", "请先确认所选建议的业务问题", status=422)
     targets = sorted({key for item in selected for key in item.target_object_refs})
@@ -269,7 +306,7 @@ def _select(service, session, report, saved, selected, ids, body, replay):
     if body.guidance:
         description += f"\n用户指导：{body.guidance}"
     clauses = {gap.target_object_refs[0]: answers[gap.gap_id]["text"] for gap in gaps
-               if gap.rule_id in {"acceptance.observable", "engineering.acceptance"}
+               if gap.rule_id in ACCEPTANCE_RULES
                and gap.gap_id in answers and len(gap.target_object_refs) == 1}
     strict_targets = {gap.target_object_refs[0] for gap in gaps
                       if gap.rule_id == "engineering.acceptance" and gap.target_object_refs}

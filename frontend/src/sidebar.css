@@ -20,6 +20,7 @@
   --composer-menu: var(--surface);
   --composer-border: var(--border);
   min-width: 0;
+  position: relative;
 }
 .workbench-shell[data-workbench-theme='dark'] .sidebar-slot {
   --sidebar-bg: #191a1c;

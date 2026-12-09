@@ -106,12 +106,6 @@
 .workbench-shell #live-spec-panel .review-toolbar { border-color: var(--room-divider); }
 .workbench-shell .discussion-composer.composer-unified { background: var(--room-field); --composer-menu: var(--room-popover); }
 .workbench-shell .discussion-composer.composer-unified:focus-within { border-color: var(--room-strong-line); }
-.workbench-shell .discussion-layout .thread > [aria-label='规格成果'] {
-  background: var(--room-paper);
-  border-color: var(--room-divider);
-  border-radius: var(--room-radius-surface);
-  padding: var(--room-space-between) var(--room-space-md);
-}
 .workbench-shell .discussion-layout .artifact-heading span { color: var(--muted); }
 .review-heading h3 { font-size: var(--room-title-size); font-weight: 600; letter-spacing: -.02em; }
 .discussion-layout .message-body > header :is(strong,.directed-author) { font-size: var(--room-body-size); font-weight: 600; }
@@ -119,12 +113,6 @@
 .discussion-layout .message-markdown blockquote { border-color: var(--room-strong-line); }
 .discussion-layout .message-markdown code { font-family: ui-monospace, Consolas, monospace; font-size: .89em; }
 .discussion-layout .message:is([data-kind='review'],[data-kind='clarification']) .message-body { padding-inline-start: 0; border: 0; }
-.discussion-layout .message[data-kind='integration'] .message-markdown:first-of-type,
-.discussion-layout .message[data-kind='decision'] .message-markdown:first-of-type {
-  padding: 10px 14px;
-  background: color-mix(in srgb,var(--discussion-accent) 7%,var(--room-paper));
-  border-radius: 6px;
-}
 .workbench-shell .review-conclusion {
   --verdict-tone: var(--muted);
   border-inline-start: 3px solid var(--verdict-tone);
@@ -157,10 +145,16 @@
 #live-spec-panel .spec-tabs button[aria-pressed=true] { border-color: var(--accent); color: var(--ink); }
 .spec-overview h4 { font-size: var(--room-body-size); font-weight: 600; color: var(--ink); }
 .workbench-shell .review-conclusion[data-verdict='pass'] { --verdict-tone: var(--room-success); }
+.workbench-shell .discussion-layout .review-conclusion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+}
+.discussion-layout .review-conclusion h3 { margin: 0; font-size: var(--room-body-size); }
+.discussion-layout .review-conclusion .finding-counts { margin: 0; }
 .requirement-group { color: var(--muted); font-size: var(--room-meta-size); margin: 20px 0 0; }
 .requirement-group + section { border-top: 0; }
-
-.working-draft-brief { display: grid; gap: var(--room-space-sm); margin-block: var(--room-space-between); }
-.working-draft-brief > div { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--room-space-between); }
-.working-draft-brief dt { color: var(--muted); }
-.working-draft-brief dd { margin: 0; }

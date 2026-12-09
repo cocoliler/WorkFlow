@@ -6,7 +6,7 @@ import re
 from backend.roles.provider import ProviderError
 
 from .errors import ApiError
-from .spec_patch import PatchOperation, _target, content_hash
+from .spec_patch import PatchOperation, _target, base_content, content_hash
 
 CAPABILITIES = {
     "product": {"requirement", "product_name", "positioning", "goal", "actor", "module", "scope", "scope_in",
@@ -130,6 +130,27 @@ def _contexts(session, draft, change, report, role, *, expand=False):
 
 
 async def generate_patch(service, session_id, change_id, version, replay):
-    from .execution_service import generate
+    from .execution_service import _rules, generate
+    from .patch_service import patch_context, preview_patch
 
+    if recorded := service._replay(*replay):
+        return recorded
+    loaded = patch_context(service, session_id, change_id, version, replay)
+    if len(loaded) == 2:
+        return loaded
+    session, _, change, report, draft = loaded
+    if (change.source == "requirement_change" and change.scope == "local"
+            and change.target.kind == "working_draft"
+            and session.status.value in {"discussing", "awaiting_confirmation"} and not session.tasks
+            and report.effective_scope == "DIRECT" and report.risk_level == "low"
+            and not report.approved_constraint_ids and not report.related_issue_ids
+            and not service.repo.get_handoff(session_id)
+            and not service.repo.read_execution(session_id, change_id)):
+        operations = tuple(
+            _operation(base_content(draft), "working_draft", "rules", raw, index)
+            for index, raw in enumerate(_rules(change, report, draft), 1)
+        )
+        if operations:
+            return preview_patch(service, session_id, change_id, version, operations, replay,
+                                 author="rules", usage={"mode": "rules", "model_calls": 0})
     return await generate(service, session_id, change_id, version, replay)

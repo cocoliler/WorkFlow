@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Mapping
 
-from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, Role
+from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, MessageKind, Role, SessionStatus, WaitingFor
 from discussion_orchestration.models import ClarificationAnswer
 from discussion_orchestration.scoring import rank_options
 from spec_handoff import DraftSpec, content_hash as signed_content_hash
@@ -434,7 +434,7 @@ class DiscussionService:
         *,
         text: str,
         reply_to_seq: int | None,
-        substantive: bool,
+        substantive: bool | None,
         expected_state_version: int,
         input_version: int | None = None,
         clarification_answers: tuple[dict[str, Any], ...] = (),
@@ -472,6 +472,16 @@ class DiscussionService:
         if reply_to_seq is not None:
             self._assert_local_reference(session_id, [reply_to_seq], meta)
 
+        if substantive is None:
+            substantive = bool(
+                clarification_answers or replaces_answer_seq is not None
+                or (session.status == SessionStatus.CLARIFYING and session.waiting_for == WaitingFor.USER_INPUT and (
+                    reply_to_seq is None or any(
+                        message.seq == reply_to_seq and message.kind == MessageKind.CLARIFICATION
+                        and message.input_version == session.input_version for message in session.messages
+                    )
+                ))
+            )
         clarification = {}
         if clarification_answers:
             clarification["clarification_answers"] = tuple(
