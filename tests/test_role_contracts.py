@@ -383,6 +383,19 @@ class RoleContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RoleRuleError, "already tracked"):
             self.check(req, dict(result, new_findings=[dict(repeated, target_item="background")]))
 
+    def test_review_keeps_frozen_spec_and_cited_evidence_when_compacting_history(self):
+        messages = [message(7, text="规格证据" * 400), message(8, role="user", text="用户要求" * 400),
+                    message(9, text="历史建议" * 400, analysis={"reason": "说明" * 400})]
+        draft = dict(frozen(), analysis={"summary": "重复摘要" * 300})
+        req = task("reviewer", draft=draft, messages=messages, issues=[dict(issue(), source_seqs=[7])])
+        data = json.loads(build_messages(req)[1]["content"])
+        self.assertEqual(data["draft"]["content"], draft["content"])
+        self.assertEqual(data["messages"][:2], messages[:2])
+        self.assertEqual(data["messages"][2]["seq"], 9)
+        self.assertLess(len(data["messages"][2]["text"]), 400)
+        self.assertNotIn("analysis", data["messages"][2])
+        self.assertNotIn("analysis", data["draft"])
+
     def test_scribe_rejects_an_oversize_draft_before_send_to_review(self):
         template = SPEC["requirements"][0]
         items = [{**template, "id": f"FR-{index:03d}",
