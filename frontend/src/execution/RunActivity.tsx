@@ -65,6 +65,7 @@ function terminalStatus(status: string) {
 
 export function RunActivity({ root, projectId, runId }: { root: string; projectId: string; runId: string }) {
   const [snapshot, setSnapshot] = useState<RunSnapshot | null>(null);
+  const latestSnapshot = useRef<RunSnapshot | null>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [error, setError] = useState('');
   const [streamError, setStreamError] = useState('');
@@ -82,6 +83,13 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
 
   useEffect(() => () => cancelRequest.current?.abort(), [path]);
 
+  function updateSnapshot(value: RunSnapshot) {
+    const current = acceptSnapshot(latestSnapshot.current, value);
+    latestSnapshot.current = current;
+    setSnapshot(current);
+    return current;
+  }
+
   async function requestCancel() {
     if (cancellation !== 'available' || cancelRequest.current) return;
     const controller = new AbortController();
@@ -91,7 +99,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
     try {
       const value = await api<RunSnapshot>(path + '/cancel', {}, undefined, controller.signal);
       if (!controller.signal.aborted) {
-        setSnapshot(previous => acceptSnapshot(previous, value));
+        updateSnapshot(value);
       }
     } catch (cause) {
       if (!controller.signal.aborted) setCancelError(cause instanceof Error ? cause.message : '无法请求取消运行。');
@@ -141,10 +149,10 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
       try {
         const value = await api<RunSnapshot>(path, undefined, undefined, controller.signal);
         if (controller.signal.aborted) return;
-        setSnapshot(previous => acceptSnapshot(previous, value));
+        const current = updateSnapshot(value);
         setError('');
-        if (terminalStatus(value.status)) {
-          last = value.snapshot_seq;
+        if (terminalStatus(current.status)) {
+          last = current.snapshot_seq;
           if (cursor >= last) {
             finish();
             window.clearInterval(poll);
@@ -249,7 +257,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
         </dl>
       </details>
       <RunControls path={path} snapshot={snapshot} refresh={() => setRefresh(value => value + 1)}
-        update={value => setSnapshot(previous => acceptSnapshot(previous, value))} />
+        update={updateSnapshot} />
     </>}
     <div className="execution-run-grid" data-tasks={!!snapshot && tasksOpen}>
       <ActivityFeed events={events} snapshot={snapshot} error={streamError} knownAgents={knownAgents}

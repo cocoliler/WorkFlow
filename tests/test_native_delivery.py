@@ -97,6 +97,7 @@ def test_web_project_repairs_failed_test_then_builds_and_accepts(project, monkey
                    and e["payload"].get("exit_code") == 0 for e in stream)
         delivered = client.get(path + "/delivery").json()
         assert delivered["status"] == "AWAITING_ACCEPTANCE", delivered
+        assert "acceptance_block" not in delivered
         contents = delivered["manifest"]
         assert contents["coverage"][0]["status"] == "PASS"
         assert contents["build_profile"] == "python-web/v1"
@@ -109,6 +110,14 @@ def test_web_project_repairs_failed_test_then_builds_and_accepts(project, monkey
             assert package.testzip() is None
         assert client.post(path + "/delivery/accept", json={"manifest_hash": "sha256:" + "a" * 64}).status_code == 409
         accept = {"manifest_hash": delivered["manifest_hash"]}
+        assert client.patch(base, json={"archived": True}).status_code == 200
+        archived = client.get(path + "/delivery").json()
+        assert archived["status"] == "AWAITING_ACCEPTANCE"
+        assert archived["acceptance_block"]["code"] == "EXECUTION_PROJECT_ARCHIVED"
+        assert client.post(path + "/delivery/accept", json=accept).json()["error"]["code"] == "EXECUTION_PROJECT_ARCHIVED"
+        assert client.get(path + f"/artifacts/{artifact['id']}?download=true").content == download.content
+        assert client.patch(base, json={"archived": False}).status_code == 200
+        assert "acceptance_block" not in client.get(path + "/delivery").json()
         assert client.post(path + "/delivery/accept", json=accept).json()["status"] == "ACCEPTED"
         assert client.post(path + "/delivery/accept", json=accept).json()["status"] == "ACCEPTED"
         assert sum(e["type"] == "delivery.accepted" for e in events(client, path)) == 1
@@ -121,8 +130,47 @@ def test_web_project_repairs_failed_test_then_builds_and_accepts(project, monkey
         assert client.get(path + f"/artifacts/{artifact['id']}?download=true").status_code == 409
         assert client.post(path + "/delivery/accept", json=accept).status_code == 409
         assert sum(e["type"] == "delivery.accepted" for e in events(client, path)) == 1
+        package_path.unlink()
+        assert client.get(path + "/delivery").json()["reason"] == "ARTIFACT_INTEGRITY_FAILED"
+        assert client.get(path + f"/artifacts/{artifact['id']}?download=true").status_code == 409
         package_path.write_bytes(download.content)
         assert client.get(path + "/delivery").json()["status"] == "ACCEPTED"
+
+
+def test_superseded_delivery_exposes_the_acceptance_gate_and_keeps_history(project, monkeypatch):
+    app, frozen = project
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_PYTHON_DELIVERY", "1")
+    with TestClient(app(execution_provider_factory=provider())) as client:
+        base, plan = frozen(client, delivery="目标平台：Web；交付形式：可部署 Web 应用；运行环境：离线。")
+        spec = client.get(base + "/spec-revisions").json()[0]
+        path = launch(client, base, plan, workflow(spec), mode="DEEPSEEK",
+                      check={"kind": "python", "required_names": ["handle"]})
+        [approval] = wait_status(client, path, "WAITING_USER")["approvals"]
+        response = client.post(path + "/approvals/" + approval["id"], json={
+            "subject_hash": approval["subject_hash"], "decision": "approve",
+        })
+        assert response.status_code == 200, response.text
+        assert wait_run(client, path)["status"] == "SUCCEEDED"
+        delivered = client.get(path + "/delivery").json()
+        assert delivered["status"] == "AWAITING_ACCEPTANCE"
+        assert "acceptance_block" not in delivered
+        draft = client.post(base + "/planning-drafts", json={"parent_plan_id": plan["id"]}).json()
+        freeze = client.post(base + "/planning-drafts/" + draft["id"] + "/freeze",
+                             json={"expected_revision": 1, "expected_draft_revision": 1})
+        assert freeze.status_code == 200, freeze.text
+        historical = client.get(path + "/delivery").json()
+        assert historical["status"] == "AWAITING_ACCEPTANCE"
+        assert historical["manifest_hash"] == delivered["manifest_hash"]
+        assert historical["acceptance_block"]["code"] == "EXECUTION_SOURCE_NOT_CURRENT"
+        refusal = client.post(path + "/delivery/accept", json={"manifest_hash": delivered["manifest_hash"]})
+        assert refusal.status_code == 409
+        error = refusal.json()["error"]
+        assert {key: error[key] for key in ("code", "message")} == historical["acceptance_block"]
+        artifact = next(item for item in historical["manifest"]["artifacts"] if item["deliverable_id"] == "package")
+        download = client.get(path + f"/artifacts/{artifact['id']}?download=true")
+        assert download.status_code == 200
+        assert sha256(download.content).hexdigest() == artifact["sha256"]
 
 
 def test_delivery_refuses_a_build_profile_for_the_wrong_target(project, monkeypatch):

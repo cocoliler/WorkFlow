@@ -407,6 +407,11 @@ class ExecutionService:
             conn.execute("BEGIN")
             run = journal.require_run(conn, pid, run_id)
             record = delivery_manifest.status(conn, run)
+            if record["status"] == "AWAITING_ACCEPTANCE":
+                try:
+                    self._require_delivery_source(conn, pid, run)
+                except ApiError as error:
+                    record["acceptance_block"] = {"code": error.code, "message": error.message}
         if record["manifest"] is not None:
             try:
                 for item in record["manifest"]["artifacts"]:
@@ -416,11 +421,16 @@ class ExecutionService:
                         "accepted_at": None, "reason": "ARTIFACT_INTEGRITY_FAILED"}
         return record
 
+    def _require_delivery_source(self, conn, pid, run):
+        binding = self._binding(conn, pid, run["binding_id"])
+        self._require_current(conn, binding["ir"]["source"])
+        if run["status"] != "SUCCEEDED":
+            raise ApiError("REVISION_CONFLICT", "当前运行暂无可验收的对应版本产物", status=409)
+
     def accept_delivery(self, pid, run_id, manifest_hash):
         with self.store._write() as conn:
             run = journal.require_run(conn, pid, run_id)
-            binding = self._binding(conn, pid, run["binding_id"])
-            self._require_current(conn, binding["ir"]["source"])
+            self._require_delivery_source(conn, pid, run)
             return delivery_manifest.accept(conn, run, manifest_hash,
                                             lambda item: read_evidence(self.root / run_id, item))
 

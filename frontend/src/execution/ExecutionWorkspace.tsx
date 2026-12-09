@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../apiClient';
 import { useProject } from '../ProjectContext';
-import { useWorkspaceState } from '../workspaceMemory';
+import { useWorkspaceMemory, useWorkspaceState } from '../workspaceMemory';
 import { RunActivity, runStatus, type RunSnapshot, type RunSummary } from './RunActivity';
 import { useRunSelection } from './runSelection';
+import { finishRunIntent, pendingRunKey } from './startIntent';
 import { parseRequiredNames, type CheckKind } from './runOptions';
 import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
@@ -52,6 +53,7 @@ function parseGitFiles(text: string): GitFile[] | null {
 
 export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void }) {
   const { project, projectId } = useProject();
+  const memory = useWorkspaceMemory();
   const root = '/projects/' + encodeURIComponent(projectId);
   const [runId, setRunId] = useRunSelection();
   const [view, setView] = useWorkspaceState<'launch' | 'history'>('execution.view', () => 'history');
@@ -79,7 +81,6 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [error, setError] = useState('');
   const [startError, setStartError] = useState('');
   const launch = useRef<AbortController | null>(null);
-  const runKeys = useRef(new Map<string, string>());
   const fileReadVersion = useRef(0);
 
   useEffect(() => {
@@ -200,11 +201,12 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
           ...(allowDelegation && { allow_delegation: true }),
         }),
       }, undefined, controller.signal);
-      const key = runKeys.current.get(binding.id) ?? crypto.randomUUID();
-      runKeys.current.set(binding.id, key);
+      if (controller.signal.aborted) return;
+      const intent = projectId + ':execution.pending.' + binding.id;
+      const key = pendingRunKey(memory, intent);
       const run = await api<RunSnapshot>(root + '/execution-runs', { binding_id: binding.id }, key, controller.signal);
       if (controller.signal.aborted) return;
-      runKeys.current.delete(binding.id);
+      finishRunIntent(memory, intent);
       setRuns(current => current && {
         ...current,
         items: [run, ...current.items.filter(item => item.id !== run.id)],

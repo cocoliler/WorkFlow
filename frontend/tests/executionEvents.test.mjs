@@ -4,6 +4,45 @@ import { groupAgentSessions, sessionTokens } from '../src/execution/agentSession
 import { acceptSnapshot, activityRows, cancelState, modelUsage, readRunEvent, terminalRunEvent } from '../src/execution/runEvents.ts';
 
 import { parseRequiredNames } from '../src/execution/runOptions.ts';
+import { finishRunIntent, pendingRunKey } from '../src/execution/startIntent.ts';
+
+test('an unresolved start reuses its key after navigation or reload until acknowledged', t => {
+  const values = new Map();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
+      removeItem: key => values.delete(key) },
+  });
+  t.after(() => previous
+    ? Object.defineProperty(globalThis, 'sessionStorage', previous)
+    : Reflect.deleteProperty(globalThis, 'sessionStorage'));
+  const slot = 'workflow:pending-run:project-a:binding-a';
+  const memory = new Map();
+  const unknown = pendingRunKey(memory, slot);
+  assert.equal(pendingRunKey(memory, slot), unknown);
+  const afterReload = new Map();
+  assert.equal(pendingRunKey(afterReload, slot), unknown);
+  assert.notEqual(pendingRunKey(afterReload, 'workflow:pending-run:project-b:binding-a'), unknown);
+  finishRunIntent(afterReload, slot);
+  assert.notEqual(pendingRunKey(new Map(), slot), unknown);
+});
+
+test('start still works using workspace memory when session storage is denied', t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true, get() { throw new DOMException('Denied', 'SecurityError'); },
+  });
+  t.after(() => previous
+    ? Object.defineProperty(globalThis, 'sessionStorage', previous)
+    : Reflect.deleteProperty(globalThis, 'sessionStorage'));
+  const memory = new Map();
+  const slot = 'workflow:pending-run:project-a:binding-a';
+  const first = pendingRunKey(memory, slot);
+  assert.equal(pendingRunKey(memory, slot), first);
+  finishRunIntent(memory, slot);
+  assert.notEqual(pendingRunKey(memory, slot), first);
+});
 
 const event = {
   schema_version: 'run-event/v1', event_id: 'evt-4', project_id: 'project-a',
@@ -108,6 +147,8 @@ test('session accounting preserves a real zero and distinguishes missing or malf
 test('session accounting keeps confirmed usage separate from unknown model calls', () => {
   const budget = { total_tokens: 4500 };
   assert.deepEqual(sessionTokens({ budget, usage: { total_tokens: 0, unknown_model_calls: 1 } }),
+    { budget: 4500, used: null, unknownCalls: 1 });
+  assert.deepEqual(sessionTokens({ budget, usage: { total_tokens: 0, model_calls: 2, unknown_model_calls: 1 } }),
     { budget: 4500, used: 0, unknownCalls: 1 });
   assert.deepEqual(sessionTokens({ budget, usage: { total_tokens: 1722, unknown_model_calls: 2 } }),
     { budget: 4500, used: 1722, unknownCalls: 2 });

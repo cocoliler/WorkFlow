@@ -5,7 +5,7 @@ export type AgentSession = {
   status: string;
   profile: string;
   budget?: { total_tokens?: number } | null;
-  usage?: { total_tokens?: number; unknown_model_calls?: number } | null;
+  usage?: { total_tokens?: number; model_calls?: number; unknown_model_calls?: number } | null;
   error_code?: string | null;
 };
 
@@ -32,9 +32,12 @@ function tokenCount(value: unknown): number | null {
 }
 
 export function sessionTokens(session: Pick<AgentSession, 'budget' | 'usage'>) {
+  const used = tokenCount(session.usage?.total_tokens);
+  const calls = tokenCount(session.usage?.model_calls);
+  const unknownCalls = tokenCount(session.usage?.unknown_model_calls);
   return {
     budget: tokenCount(session.budget?.total_tokens),
-    used: tokenCount(session.usage?.total_tokens),
-    unknownCalls: tokenCount(session.usage?.unknown_model_calls),
+    used: used === 0 && unknownCalls && (calls === null || unknownCalls >= calls) ? null : used,
+    unknownCalls,
   };
 }

@@ -170,6 +170,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     let sseCursor = 0;
     let busy = false;
     let needsSync = true;
+    let syncFailed = false;
     let finished = false;
     let scheduled: number | undefined;
     let source: EventSource | undefined;
@@ -203,6 +204,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
           });
           more = page.has_more;
         } while (more);
+        syncFailed = false;
         setEventsError('');
         if (TERMINAL_RUN.has(value.run.status) && pageCursor >= value.run.snapshot_seq) {
           finished = true;
@@ -213,7 +215,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
         if (!controller.signal.aborted) {
           const error = message(cause, '读取实时运行失败。');
           setSnapshotBusy(false); setSnapshotError(error); setEventsError(error);
-          needsSync = false;
+          syncFailed = true;
         }
       } finally {
         busy = false;
@@ -222,6 +224,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     }
 
     function schedule() {
+      if (finished || controller.signal.aborted) return;
       needsSync = true;
       if (scheduled !== undefined) return;
       scheduled = window.setTimeout(() => { scheduled = undefined; void sync(); }, 600);
@@ -243,7 +246,7 @@ export function RunView({ view, title, openEvents, openView }: Props) {
     }
     connect();
     const timer = window.setInterval(() => {
-      if (source?.readyState !== EventSource.OPEN) {
+      if (syncFailed || source?.readyState !== EventSource.OPEN) {
         schedule();
         if (source?.readyState === EventSource.CLOSED) {
           sseCursor = Math.max(sseCursor, pageCursor);
