@@ -138,7 +138,8 @@ function ProjectHome({ navigate, intent }: { navigate: Navigate; intent: Workspa
         {rename?.id === project.id ? <form onSubmit={event => { event.preventDefault(); void update(project.id, { name: rename.name }); }}>
           <label>项目名称<input required maxLength={120} value={rename.name} onChange={event => setRename({ id: project.id, name: event.target.value })} /></label>
           <button disabled={busy || !rename.name.trim()}>保存</button><button type="button" onClick={() => setRename(null)}>取消</button>
-        </form> : <button className="project-title" onClick={() => navigate(intent ? projectPath(project.id, intent) : recordedPath(project))}><strong>{project.name}</strong>
+        </form> : <button className="project-title" title={project.name}
+          onClick={() => navigate(intent ? projectPath(project.id, intent) : recordedPath(project))}><strong>{project.name}</strong>
           {project.description && <span>{project.description}</span>}</button>}
         <p className="home-meta">{workspaceLabels[project.stage]} · <time dateTime={project.updated_at}>{new Date(project.updated_at).toLocaleString('zh-CN')}</time></p>
         <div className="home-actions">

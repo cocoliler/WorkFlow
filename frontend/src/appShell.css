@@ -35,7 +35,8 @@
 .project-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: center; border-bottom: 1px solid var(--home-border); padding: 10px 0; }
 .workflow-home .project-title { display: grid; gap: 3px; min-width: 0; text-align: start; background: transparent; border-color: transparent; }
 .project-title:hover { text-decoration: underline; }
-.project-title span { color: var(--home-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-title :is(strong, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-title span { color: var(--home-muted); }
 .home-meta { font-size: 12px; margin: 0; }
 .project-shell { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); }
 .project-shell > [hidden], .project-content > [hidden] { display: none !important; }
