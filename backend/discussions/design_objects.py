@@ -33,6 +33,11 @@ def unique_seqs(*groups):
     return tuple(sorted({seq for group in groups for seq in group}))
 
 
+def text_object_key(parent, kind, value):
+    digest = sha256(value.strip().encode()).hexdigest()[:24]
+    return f"{parent}:{kind}:{digest}"
+
+
 class DesignObjectIndex:
     def __init__(self, draft, revision: int):
         self.draft = draft
@@ -59,8 +64,7 @@ class DesignObjectIndex:
         return object_id
 
     def text_object(self, parent, kind, value, **fields):
-        digest = sha256(value.strip().encode()).hexdigest()[:24]
-        key = f"{parent}:{kind}:{digest}"
+        key = text_object_key(parent, kind, value)
         self._occurrence[key] += 1
         return self.add(f"@{key}:{self._occurrence[key]}", kind, value, **fields)
 

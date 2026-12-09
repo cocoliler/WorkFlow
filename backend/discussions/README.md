@@ -83,6 +83,8 @@ install(app, with_agents=True, with_export=True)  # 正式工作台的接线方�
 
 工作台基于当前工作草稿或候选规格准备提案，再生成影响报告。提案携带 `analysis_required=true` 时，局部范围允许先留空目标来进行定位。分析、确认和取消保持规格版本、讨论快照及任务队列。确认的计划可以进入规格补丁预览。
 
+替换候选规格中的既有验收用例时，已确认的报告必须直接授权对应需求及具体用例。补丁按原位置逐条校验，删除用例或同时修改未授权用例会被拦截。
+
 | 方法 | 会话下的路径 | 用途 |
 | --- | --- | --- |
 | POST | `/changes/{change_id}/impact` | 分析或重试。传 `expected_state_version`，可传 `requested_scope` 和 `supplement` |

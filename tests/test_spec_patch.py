@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.discussions.design_objects import text_object_key
 from backend.discussions.impact import AffectedObject, AnalysisUsage, DetectedIntent, ImpactReport
 from backend.discussions.routes import build_service, create_app, install
 from backend.discussions.spec_patch import PatchOperation, bind_operations, content_hash, merge_patch
@@ -87,6 +88,27 @@ def test_working_steps_links_and_protection():
     assert result["business_flows"][0]["steps"][0]["module_id"] == "b"
     assert result["modules"][0]["depends_on"] == ["b"]
     assert result["constraints"][0]["text"] == "仅校内"
+
+
+def test_replace_only_the_explicitly_authorized_acceptance_item():
+    item = {"id": "FR-1", "kind": "functional", "priority": "must", "text": "拒绝非法输入",
+            "acceptance_criteria": ["范围待确认", "缺少字段返回 INVALID"], "source_seqs": [1]}
+    base = {"requirements": [item]}
+
+    target = "@" + text_object_key("FR-1", "acceptance", "范围待确认") + ":1"
+    targeted = approval(("FR-1", "requirement", "UPDATE"), (target, "acceptance", "UPDATE"))
+    only_requirement = approval(("FR-1", "requirement", "UPDATE"))
+    expected = item["acceptance_criteria"]
+    updated = ["小数返回 INVALID，测试待执行", expected[1]]
+    revise = operation("replace-acceptance", "requirement", "UPDATE_FIELD", "FR-1",
+                       field="acceptance_criteria", expected=expected, value=updated)
+    preview, result = merge_patch(base, "candidate", targeted, (revise,))
+    assert preview.can_merge and result["requirements"][0]["acceptance_criteria"] == updated
+    denied, _ = merge_patch(base, "candidate", only_requirement, (revise,))
+    assert not denied.can_merge and denied.conflicts[0].code == "outside_authority"
+    for extra in (updated[:1], [updated[0], "另一个未授权用例"]):
+        denied, _ = merge_patch(base, "candidate", targeted, (revise.model_copy(update={"value": extra}),))
+        assert not denied.can_merge and denied.conflicts[0].code == "outside_authority"
 
 
 @pytest.mark.parametrize("case,expected", [
