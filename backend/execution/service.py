@@ -406,7 +406,15 @@ class ExecutionService:
         with self.store.connect() as conn:
             conn.execute("BEGIN")
             run = journal.require_run(conn, pid, run_id)
-            return delivery_manifest.status(conn, run)
+            record = delivery_manifest.status(conn, run)
+        if record["manifest"] is not None:
+            try:
+                for item in record["manifest"]["artifacts"]:
+                    read_evidence(self.root / run_id, item)
+            except ExecutionFailure:
+                return {"status": "NOT_DELIVERED", "manifest": None, "manifest_hash": None,
+                        "accepted_at": None, "reason": "ARTIFACT_INTEGRITY_FAILED"}
+        return record
 
     def accept_delivery(self, pid, run_id, manifest_hash):
         with self.store._write() as conn:

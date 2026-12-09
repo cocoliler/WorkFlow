@@ -71,7 +71,7 @@ def provider():
     return Model
 
 
-def test_web_project_repairs_failed_test_then_builds_and_accepts(project, monkeypatch):
+def test_web_project_repairs_failed_test_then_builds_and_accepts(project, monkeypatch, tmp_path):
     app, frozen = project
     monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
     monkeypatch.setenv("FLOWSTUDIO_ENABLE_PYTHON_DELIVERY", "1")
@@ -112,6 +112,17 @@ def test_web_project_repairs_failed_test_then_builds_and_accepts(project, monkey
         assert client.post(path + "/delivery/accept", json=accept).json()["status"] == "ACCEPTED"
         assert client.post(path + "/delivery/accept", json=accept).json()["status"] == "ACCEPTED"
         assert sum(e["type"] == "delivery.accepted" for e in events(client, path)) == 1
+        package_path = tmp_path / "control.sqlite3.execution" / done["id"] / artifact["path"]
+        package_path.write_bytes(b"damaged package")
+        unavailable = client.get(path + "/delivery").json()
+        assert unavailable["status"] == "NOT_DELIVERED"
+        assert unavailable["reason"] == "ARTIFACT_INTEGRITY_FAILED"
+        assert unavailable["manifest"] is None
+        assert client.get(path + f"/artifacts/{artifact['id']}?download=true").status_code == 409
+        assert client.post(path + "/delivery/accept", json=accept).status_code == 409
+        assert sum(e["type"] == "delivery.accepted" for e in events(client, path)) == 1
+        package_path.write_bytes(download.content)
+        assert client.get(path + "/delivery").json()["status"] == "ACCEPTED"
 
 
 def test_delivery_refuses_a_build_profile_for_the_wrong_target(project, monkeypatch):

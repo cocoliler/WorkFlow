@@ -46,3 +46,5 @@ S2 签收版本继续保存原始正文。S3.1 复用 SE-lib DesignSpecContent �
 [S4 字段映射与执行边界](EXECUTION_PREPARATION.md) · [JSON Schema](../../tech/artifacts/schema/execution-preparation.schema.json) · [TEST 样例](../../tech/artifacts/examples/execution-preparation.test.json)。
 
 - `GET /planning-plans/{plan_id}/engineering-plan-package` 读取 Engineering Plan Package 1.0。交付包聚合签收规格、冻结计划、权威任务 DAG、分层工作流、验收与产物契约及抽象能力要求。`POST` 提交 `expected_package_hash`，仅对通过版本门禁及校验的当前真实计划登记 `planning.package_prepared`。完整契约随 OpenAPI 发布。[Engineering Plan Package](ENGINEERING_PLAN_PACKAGE.md)
+
+正式交付清单关联 Run、冻结版本和已登记产物。交付读取在返回清单前核验文件与登记摘要。文件缺失或损坏时，返回 `NOT_DELIVERED` 和 `ARTIFACT_INTEGRITY_FAILED`，原清单与签收记录继续保存在账本中。下载与验收各自在操作时再次核验。 [R5 验收记录](../reports/R5-end-to-end-acceptance.md)

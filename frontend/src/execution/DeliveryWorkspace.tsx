@@ -111,8 +111,10 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     </label>}
     {runs?.length && runId && !run ? <p role="status">这个 Run 暂无可查看的原生交付。请选择已有工程运行。</p> : null}
     {run && !record && !error && <p role="status">正在读取交付状态…</p>}
-    {record?.status === 'NOT_DELIVERED' && <div className="execution-empty"><h2>尚无交付产物</h2>
-      <p role="status">本次运行{run ? ' · ' + runStatus(run.status) : ''}{record.reason && <> · <code>{record.reason}</code></>}</p>
+    {record?.status === 'NOT_DELIVERED' && <div className="execution-empty">
+      <h2>{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付产物完整性检查失败' : '尚无交付产物'}</h2>
+      <p role="status">{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付文件缺失或摘要已变化。'
+        : <>本次运行{run ? ' · ' + runStatus(run.status) : ''}{record.reason && <> · <code>{record.reason}</code></>}</>}</p>
       <button type="button" onClick={openExecution}>查看运行详情</button></div>}
     {!!manifest && <div className="execution-delivery-body">
       <div className="execution-delivery-result">

@@ -73,7 +73,9 @@ Copy-Item .env.example .env
 
 在「执行」页可上传显式工作流 JSON，绑定到已冻结计划。工作台按定义呈现门禁、分支和阶段，并提供运行暂停、指导、审批和重试。 [工作流定义](docs/integration/S4_4_REPORT.md) · [运行控制](docs/integration/S4_5_REPORT.md)
 
-采用 `python-web/v1` 交付类型时，在同一环境设置 `FLOWSTUDIO_ENABLE_PYTHON_DELIVERY=1`，绑定签收的 Web 目标和冻结验收用例。正式构建需审批本次源码和测试证据，产物在「软件交付」中下载或验收。 [Python Web 交付](docs/integration/S4_7_REPORT.md)
+普通工程执行从任务规划的冻结交付包进入「开发执行」，可直接使用冻结编排。采用 `python-web/v1` 交付类型时，在同一环境设置 `FLOWSTUDIO_ENABLE_PYTHON_DELIVERY=1`，使用已有的显式交付配置绑定签收的 Web 目标和冻结验收用例。正式构建需审批本次源码和测试证据，产物在「软件交付」中下载或验收。交付页会检查已登记文件的完整性，并在文件缺失或损坏时提示重新核对。 [Python Web 交付](docs/integration/S4_7_REPORT.md) · [R5 验收记录](docs/reports/R5-end-to-end-acceptance.md)
+
+将已下载的 Web 包解压到独立目录，按包内 README 使用 CPython 3.11 或以上运行 `python app.pyz --check verification-cases.json` 和 `python app.pyz --serve --port 8765`。启动后打开 `http://127.0.0.1:8765/`。程序将运行状态保存到启动目录的 `state.json`。
 
 ## 数据与升级
 
