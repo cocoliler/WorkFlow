@@ -591,7 +591,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   }
 
   async function handSignedSpec(draftId: string) {
-    if (!session || writing.current || busy) return;
+    const signal = sessionRead.current?.signal;
+    if (!session || !signal || signal.aborted || writing.current || busy) return;
+    const token = Symbol();
+    writing.current = token;
     setBusy(true); setError('');
     const base = discussionPath(session.id);
     const path = base + '/drafts/' + encodeURIComponent(draftId) + '/engineering-handoff';
@@ -600,13 +603,16 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       spec_revision?: number; submissions: { status: string }[]; blockers: { description: string }[];
     };
     try {
-      let status = await api<HandoffStatus>(path);
+      let status = await api<HandoffStatus>(path, undefined, undefined, signal);
+      if (signal.aborted) return;
       if (status.submissions.some(row => row.status === 'SUCCEEDED')) { openPlanning(draftId); return; }
       if (!status.handoff_ready && !status.report_id) {
         await api(base + '/spec-gaps', {
           kind: 'candidate', depth: 'handoff_ready', expected_state_version: status.state_version,
-        }, crypto.randomUUID());
-        status = await api<HandoffStatus>(path);
+        }, crypto.randomUUID(), signal);
+        if (signal.aborted) return;
+        status = await api<HandoffStatus>(path, undefined, undefined, signal);
+        if (signal.aborted) return;
       }
       if (status.local_project_id !== projectId || !status.spec_revision || !status.handoff_ready) {
         throw new Error(status.blockers[0]?.description ?? '此签收规格尚未通过工程交接检查。');
@@ -614,14 +620,21 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       const result = await api<{ submission: { status: string } }>(path, {
         action: 'submit', expected_state_version: status.state_version, report_id: status.report_id,
         project_id: projectId, expected_revision: status.spec_revision - 1,
-      }, crypto.randomUUID());
+      }, crypto.randomUUID(), signal);
+      if (signal.aborted) return;
       if (result.submission.status !== 'SUCCEEDED') throw new Error('规格交接尚未完成，请查看工程交接回执。');
       openPlanning(draftId);
     } catch (cause) {
+      if (signal.aborted) return;
       showReference(null, draftId);
       setEngineeringCheck(value => value + 1);
       setError(describeError(cause));
-    } finally { setBusy(false); }
+    } finally {
+      if (writing.current === token) {
+        writing.current = null;
+        if (!signal.aborted) setBusy(false);
+      }
+    }
   }
 
   async function create() {

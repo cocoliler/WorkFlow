@@ -138,8 +138,13 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   const [constraints, setConstraints] = useWorkspaceState('planning.constraints', () => '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [runError, setRunError] = useState('');
   const [notice, setNotice] = useState('');
   const writes = useRef(new Map<string, string>());
+  const metadataRead = useRef<AbortController | null>(null);
+  const runRead = useRef<AbortController | null>(null);
+  const commandRequest = useRef<AbortController | null>(null);
   const selectedRun = runs.find(run => run.id === selected);
   useEffect(() => {
     if (panel === 'history' && !selected && runs[0]) selectRun(runs[0].id);
@@ -150,57 +155,81 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   const progress = selectedRun?.stage_progress;
   const applied = selectedRun && plans[selectedRun.mode].find(plan => plan.run_id === selectedRun.id);
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    const next = await api<Run[]>(root + '/planning-runs', undefined, undefined, signal);
-    if (!signal?.aborted) setRuns(next);
+  const refresh = useCallback(async (polling = false) => {
+    if (polling && (runRead.current || commandRequest.current)) return;
+    runRead.current?.abort();
+    const controller = new AbortController();
+    runRead.current = controller;
+    try {
+      const next = await api<Run[]>(root + '/planning-runs', undefined, undefined, controller.signal);
+      if (controller.signal.aborted) return;
+      setRuns(next);
+      setRunError('');
+      selectRun(current => current && !next.some(run => run.id === current) ? next[0]?.id ?? '' : current);
+    } catch (cause) {
+      if (!controller.signal.aborted) setRunError(cause instanceof Error ? cause.message : '无法读取规划运行');
+    } finally {
+      if (runRead.current === controller) runRead.current = null;
+    }
+  }, [root, selectRun]);
+
+  const load = useCallback(async () => {
+    metadataRead.current?.abort();
+    const controller = new AbortController();
+    metadataRead.current = controller;
+    if (!commandRequest.current) void refresh();
+    const signal = controller.signal;
+    try {
+      const [settings, revisions, real, test] = await Promise.all([
+        api<Options>(root + '/planning-options', undefined, undefined, signal),
+        listSpecs(root, signal),
+        api<Plan[]>(root + '/planning-plans?mode=REAL', undefined, undefined, signal),
+        api<Plan[]>(root + '/planning-plans?mode=TEST', undefined, undefined, signal),
+      ]);
+      if (signal.aborted) return;
+      setOptions(settings);
+      setSpecs(revisions);
+      selectSpec(current => preferredDraft === 'latest' ? revisions.at(-1)?.id ?? '' :
+        revisions.find(item => item.draft_id === preferredDraft)?.id ||
+        (revisions.some(row => row.id === current) ? current : '') || revisions.at(-1)?.id || '');
+      setPlans({ REAL: real, TEST: test });
+      setLoadError('');
+    } catch (cause) {
+      if (!signal.aborted) setLoadError(cause instanceof Error ? cause.message : '无法读取规划数据');
+      controller.abort();
+    } finally {
+      if (metadataRead.current === controller) metadataRead.current = null;
+    }
+  }, [root, refresh, preferredDraft, selectSpec]);
+
+  useEffect(() => {
+    if (queuedReplan) selectRun(queuedReplan);
+  }, [queuedReplan, selectRun]);
+  useEffect(() => { void load(); }, [queuedReplan, load]);
+  useEffect(() => () => {
+    metadataRead.current?.abort();
+    runRead.current?.abort();
+    commandRequest.current?.abort();
   }, [root]);
-
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const [settings, revisions, real, test] = await Promise.all([
-      api<Options>(root + '/planning-options', undefined, undefined, signal),
-      listSpecs(root, signal),
-      api<Plan[]>(root + '/planning-plans?mode=REAL', undefined, undefined, signal),
-      api<Plan[]>(root + '/planning-plans?mode=TEST', undefined, undefined, signal),
-      refresh(signal),
-    ]);
-    if (signal?.aborted) return;
-    setOptions(settings);
-    setSpecs(revisions);
-    selectSpec(current => preferredDraft === 'latest' ? revisions.at(-1)?.id ?? '' :
-      revisions.find(item => item.draft_id === preferredDraft)?.id ||
-      (revisions.some(row => row.id === current) ? current : '') || revisions.at(-1)?.id || '');
-    setPlans({ REAL: real, TEST: test });
-  }, [root, refresh, preferredDraft]);
-
-  useEffect(() => {
-    if (!queuedReplan) return;
-    selectRun(queuedReplan);
-    const controller = new AbortController();
-    void load(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
-    return () => controller.abort();
-  }, [queuedReplan, load]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
-    return () => controller.abort();
-  }, [load]);
 
   const hasActive = runs.some(active);
   useEffect(() => {
-    if (!hasActive) return;
-    const controller = new AbortController();
+    if (!hasActive || busy) return;
+    let stopped = false;
     let timer: number;
     async function poll() {
-      try { await refresh(controller.signal); }
-      catch (cause) { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法读取规划运行'); }
-      finally { if (!controller.signal.aborted) timer = window.setTimeout(poll, 1000); }
+      await refresh(true);
+      if (!stopped) timer = window.setTimeout(poll, 1000);
     }
     timer = window.setTimeout(poll, 1000);
-    return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [hasActive, refresh]);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [hasActive, busy, refresh]);
 
-  async function command<T>(suffix: string, body: object, action: (result: T) => void, reload = false) {
+  async function command(suffix: string, body: object, action: (run: Run) => void) {
+    if (commandRequest.current) return;
+    const controller = new AbortController();
+    commandRequest.current = controller;
+    runRead.current?.abort();
     setBusy(true);
     setError('');
     setNotice('');
@@ -208,14 +237,18 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     const key = writes.current.get(intent) ?? crypto.randomUUID();
     writes.current.set(intent, key);
     try {
-      const value = await api<T>(root + suffix, body, key);
+      const value = await api<Run>(root + suffix, body, key, controller.signal);
+      if (controller.signal.aborted) return;
       writes.current.delete(intent);
+      setRuns(current => current.some(run => run.id === value.id)
+        ? current.map(run => run.id === value.id ? value : run) : [value, ...current]);
       action(value);
-      if (reload) await load(); else await refresh();
+      await refresh();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '请求失败');
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '请求失败');
     } finally {
-      setBusy(false);
+      if (commandRequest.current === controller) commandRequest.current = null;
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
 
@@ -224,14 +257,15 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     setNotice('');
   }
 
+  const visibleError = error || loadError || runError;
   return <WorkspaceDialog title={panel === 'launch' ? '发起规划' : '规划历史'} open={panel !== null} close={() => setPanel(null)}>
     <div className="planning-run-panel">
-    {error && <p role="alert">{error} <button onClick={() => { setError(''); void load().catch(cause => setError(cause.message)); }}>刷新</button></p>}
+    {visibleError && <p role="alert">{visibleError} <button onClick={() => { setError(''); void load(); }}>刷新</button></p>}
     {notice && <p role="status">{notice}</p>}
     {panel === 'launch' && (!!specs.length ? <form className="backend-section" onSubmit={event => {
       event.preventDefault();
       if (!specId || busy || handoff?.id !== specId || !handoff.ready) return;
-      void command<Run>('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : { strategy }) },
+      void command('/planning-runs', { spec_revision_id: specId, mode, planning_constraints: constraints.split('\n').map(value => value.trim()).filter(Boolean), ...(mode === 'TEST' ? { fixture_id: fixture } : { strategy }) },
         run => { openRun(run.id); setPanel('history'); });
     }}>
       <label>签收规格<select value={specId} onChange={event => { selectSpec(event.target.value); onSelectSpec(); }}>
@@ -279,7 +313,7 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
       </details>}
       {active(selectedRun) && <button disabled={busy} onClick={() => void command('/planning-runs/' + selectedRun.id + '/cancel', {}, () => {})}>取消规划</button>}
       {['FAILED', 'CANCELED'].includes(selectedRun.status) && <button disabled={busy}
-        onClick={() => void command<Run>('/planning-runs/' + selectedRun.id + '/retry', {}, run => openRun(run.id))}>
+        onClick={() => void command('/planning-runs/' + selectedRun.id + '/retry', {}, run => openRun(run.id))}>
         {selectedRun.strategy === 'STAGED' ? '从检查点恢复' : '重试规划'}</button>}
       {proposal && <>
         <details><summary>候选 JSON、校验诊断与用量</summary>
