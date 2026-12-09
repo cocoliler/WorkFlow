@@ -10,8 +10,8 @@ FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个
 | --- | --- |
 | 讨论 | 生成初稿，组织专业角色讨论、质疑与回应，支持定向修订、独立评审和用户签收。规格保留需求 ID、验收条件和来源 |
 | 规划 | 根据已交接的签收规格生成候选任务。规划活动、任务列表和工作流画布共享同一份计划。可审核、增删任务、调整依赖、保存布局、导出 PNG 和冻结版本 |
-| 观测 | 从项目左栏进入。总览、工作流、Agent、分析和回放提供页面框架。事件时间线读取当前项目记录，支持筛选、搜索和查看事件详情 |
-| 执行与交付 | 当前已签收规格的最新 REAL 冻结计划可通过执行准备契约启动本机验证或 DeepSeek 原生工程运行，查看审批、回放和证据。原生交付支持登记的 Python Web 配置。历史 D 流程保留补丁集成、集成测试、审批后 EXE 构建、交付清单及桌面待办案例。 |
+| 观测 | 从项目左栏进入，查看运行总览、任务时间线、调用追踪与运行证据。历史运行继续通过已有适配器读取。 |
+| 执行与交付 | 当前已签收规格的最新 REAL 冻结计划可用于本机验证或 DeepSeek 原生工程运行。原生交付支持已登记的 Python Web 配置。 |
 
 编排器校验依赖、循环和需求覆盖，并计算拓扑顺序与并行批次。批次表示依赖允许的并行机会。新规格签收会将旧计划标为过期，可查看可能受影响的任务，并基于新规格重新规划。
 
@@ -47,7 +47,7 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port 8000
 ```
 
-真实模式会将任务所需的项目输入、规格或讨论上下文发送给 DeepSeek。`.env` 仅保存在本机。S3.3 验收覆盖了固定样例与离线模型协议，在线 DeepSeek 调用尚未验收。 [讨论角色与模型配置](backend/roles/README.md)
+真实模式会将任务所需的项目输入、规格或讨论上下文发送给 DeepSeek。`.env` 仅保存在本机。R5 验收使用离线模型夹具和实际交付包，真实 DeepSeek 工程闭环仍待验收。 [讨论角色与模型配置](backend/roles/README.md) · [R5 验收记录](docs/reports/R5-end-to-end-acceptance.md)
 
 ## FlowStudio 交接
 
@@ -55,7 +55,7 @@ Copy-Item .env.example .env
 2. 签收后可从成果卡直接进入规划。系统核对工程交接门禁；如有阻断项，可在规格面板的「开发就绪与工程交接」处理后重试。
 3. 从签收成果卡点「进入规划」，也可通过顶部「规划」进入。选择已交接的规格版本，补充规划要求并发起规划。有密钥时可选择「真实模型」。内置「固定样例」用于匹配规格的回归测试，任务来自预置数据。
 4. 点击「打开候选并审核」，在任务列表或画布上编辑任务，查看编排诊断。解决阻断项、确认假设后，显式冻结计划。
-5. 在冻结版本上选择「生成执行准备信息」。当前 REAL 计划可用于本地执行绑定。TEST、过期及被替代计划仅可预览。
+5. 在冻结版本的「工程规划交付包」中选择「打开开发执行」。当前 REAL 计划可用于本地执行绑定。TEST、过期及被替代计划仅可预览。
 
 规格继续使用 `DesignSpecContent` v1.0。需要跨工具交换时，可在规格面板下载「导出签收 JSON」。同项目规划直接读取已交接的规格版本。 [规格导出](spec_handoff/README.md) · [规划与执行准备契约](docs/integration/CONTRACTS.md)
 
@@ -100,7 +100,7 @@ node --experimental-strip-types --test tests/*.test.mjs
 Pop-Location
 ```
 
-S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，生产构建成功。讨论前后对照、计划编辑和冻结、刷新恢复、跨项目切换均有浏览器验收记录。 [测试记录与截图](docs/integration/S3_REPORT.md)
+当前主线的闭环验收和限制见 R5 报告。S3.3 的测试数量和截图保留在当时的阶段记录中。 [R5 闭环验收](docs/reports/R5-end-to-end-acceptance.md) · [S3 历史测试与截图](docs/integration/S3_REPORT.md)
 
 ## 观测工作台（作业三 E/F）
 
@@ -112,16 +112,7 @@ S3.3 验收记录为 Python 551 项通过、9 项跳过，前端 24 项通过，
 
 默认地址 <http://127.0.0.1:8010>，数据目录 `observatory\.data`。设置 `WORKFLOW_OBSERVATORY_URL=http://127.0.0.1:8010/` 并重启 FlowStudio 后，执行活动关联会给出带 `workflow_run_id` 的「查看全局运行」链接。
 
-固定 D 交付案例可直接运行：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-desktop-todo-demo.ps1 `
-  -AutoApprove -OpenBrowser
-```
-
-默认地址 <http://127.0.0.1:8020/>。该入口创建独立目标 Git 仓，用 T01/T02 固定补丁执行
-集成、测试、审批、PyInstaller 构建和 EXE 自检。详细配置与错误码见
-[D 交付执行说明](observatory/docs/delivery/README.md)。
+桌面待办与 EXE 构建属于历史 D 交付记录。当前可复现的原生软件交付入口见上文的 Python Web 交付。 [历史执行与交付设计](observatory/docs/main-control/04-execution-and-delivery.md)
 
 观测工作区经 `GET /api/v1/projects/{project_id}/runs`、`.../runs/{run_id}`、`.../events`、`.../report` 读取运行快照、增量事件与复盘，读取前强制校验 `run_refs` 归属；观测服务掉线时列表降级为「已登记但无观测数据」，不整页失败。登记入口是 `POST /api/v1/projects/{project_id}/runs`（需 `Idempotency-Key`）。
 
@@ -129,14 +120,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-desktop-todo-dem
 
 ## 开发文档
 
-- [文档索引与权威范围](docs/README.md)
+- [R0–R5 工程阶段报告](docs/reports) · [当前闭环验收](docs/reports/R5-end-to-end-acceptance.md)
 - [观测功能专项开发交接](docs/integration/OBSERVABILITY_IMPLEMENTATION_SPEC.md) · [观测工作区设计与截图](docs/integration/OBSERVABILITY_UI_DESIGN.md) · [观测开发环境与截图复现](frontend/src/observation/README.md)
 - [S3-R3 左侧导航与专业工作区](docs/integration/S3_UI_ARCHITECTURE_REFINEMENT.md)
 - [S3-R2 项目工作区与截图](docs/integration/PROJECT_WORKSPACE_REDESIGN.md)
-- [融合文档索引](docs/integration/README.md) · [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [路线图](docs/integration/ROADMAP.md)
+- [融合架构](docs/integration/ARCHITECTURE.md) · [源文件迁移矩阵](docs/integration/MIGRATION_MATRIX.md) · [历史路线图](docs/integration/ROADMAP.md)
 - [讨论编排](discussion_orchestration/README.md) · [初稿恢复](backend/initial_drafts/README.md) · [讨论 API](backend/discussions/README.md) · [前端开发](frontend/README.md)
 - [S4 实施状态](docs/integration/S4_IMPLEMENTATION_STATUS.md) · [S4.1 原生工程执行验证](docs/integration/S4_1_REPORT.md) · [S4.2 真实模型验收](docs/integration/S4_2_REPORT.md)
 - [S4 执行准备契约](docs/integration/EXECUTION_PREPARATION.md) · [JSON Schema](tech/artifacts/schema/execution-preparation.schema.json) · [固定样例](tech/artifacts/examples/execution-preparation.test.json)
 - [作业三 E/F 观测工作台接入](docs/integration/WF_OBSERVE.md)
-- [D 执行、集成、测试、构建与交付](observatory/docs/delivery/README.md)
 - [签收、计划、执行回执与观测接口的公共契约](observatory/docs/main-control/03-contracts.md)

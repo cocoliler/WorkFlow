@@ -78,7 +78,8 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
     review = PlanningReview(planning)
     engineering_packages = EngineeringPlanPackages(review)
     workflows = WorkflowService(WorkflowRepository(store, services.projects), spec_handoff)
-    execution_key = settings.models.api_key if os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK") == "1" else ""
+    execution_online = os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK") == "1"
+    execution_key = settings.models.api_key if execution_online else ""
     model = execution_provider_factory(execution_key, "deepseek-flash") if execution_key else None
     execution = ExecutionService(store, services, engineering_packages,
                                  enabled=os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE") == "1",
@@ -92,6 +93,8 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
     async def lifespan(app):
         owner.acquire()
         try:
+            if execution_online and not execution_key:
+                logger.warning("已请求启用 DeepSeek 工程执行，但未配置 DEEPSEEK_API_KEY。真实工程执行不可用。")
             repository.init_schema()
             migration = services.migrate(store, repository)
             repository.mark_interrupted_attempts()

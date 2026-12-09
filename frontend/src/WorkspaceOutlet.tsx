@@ -31,7 +31,7 @@ export function WorkspaceOutlet({ stage, navigate, openDemo }: {
     </Suspense>
   </div>;
   if (stage === 'execution') return <Suspense fallback={<p role="status">正在加载执行工作区…</p>}>
-    <ExecutionWorkspace key={project.id} openPlanning={() => navigate(projectPath(project.id, 'planning'))} />
+    <ExecutionWorkspace key={new URLSearchParams(location.search).get('plan') ?? ''} openPlanning={() => navigate(projectPath(project.id, 'planning'))} />
   </Suspense>;
   if (stage === 'observation') return <Suspense fallback={<p role="status">正在加载观测工作区…</p>}><ObservationWorkspace /></Suspense>;
   if (stage === 'overview') return <main className="project-overview">

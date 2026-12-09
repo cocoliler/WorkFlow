@@ -32,6 +32,19 @@ def create_project(client, name, request_headers=None):
     return response.json()
 
 
+def test_missing_execution_key_leaves_projects_available(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    database = tmp_path / "db.sqlite3"
+    with TestClient(create_app(database)) as client:
+        project = create_project(client, "Local project")
+        runs = client.get(f"/api/v1/projects/{project['id']}/execution-runs")
+        assert runs.json()["real_enabled"] is False
+    assert any("未配置 DEEPSEEK_API_KEY" in record.message for record in caplog.records)
+    with TestClient(create_app(database)) as client:
+        assert client.get(f"/api/v1/projects/{project['id']}").json() == project
+
+
 def test_project_authority_and_correlated_errors(tmp_path, monkeypatch):
     secret = "secret-used-only-by-test"
     monkeypatch.setenv("DEEPSEEK_API_KEY", secret)

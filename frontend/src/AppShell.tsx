@@ -12,6 +12,10 @@ import './appShell.css';
 
 type Navigate = (path: string) => void;
 
+function browserPath() {
+  return location.pathname + location.search;
+}
+
 function readPreference(key: string) {
   try { return localStorage.getItem(key); } catch { return null; }
 }
@@ -42,7 +46,8 @@ export function AppShell({ openDemo }: { openDemo: () => void }) {
 function Application({ openDemo }: { openDemo: () => void }) {
   const { theme } = useTheme();
   const memory = useWorkspaceMemory();
-  const [path, setPath] = useState(location.pathname);
+  const [locationPath, setLocationPath] = useState(browserPath);
+  const path = locationPath.split('?')[0];
   const [expanded, setExpanded] = useState(() => readPreference('workflow.nav.expanded') === 'true');
   const [intent, chooseProject] = useState<WorkspaceStage | null>(null);
   function toggle() {
@@ -50,7 +55,7 @@ function Application({ openDemo }: { openDemo: () => void }) {
     setExpanded(next); remember('workflow.nav.expanded', String(next));
   }
   useEffect(() => {
-    const onPop = () => setPath(location.pathname);
+    const onPop = () => setLocationPath(browserPath());
     function beforeUnload(event: BeforeUnloadEvent) {
       if (hasUnsavedPlan(memory)) event.preventDefault();
     }
@@ -62,9 +67,9 @@ function Application({ openDemo }: { openDemo: () => void }) {
     };
   }, [memory]);
   function navigate(next: string) {
-    if (next !== location.pathname) history.pushState(null, '', next);
+    if (next !== browserPath()) history.pushState(null, '', next);
     if (next === '/') chooseProject(null);
-    setPath(next);
+    setLocationPath(browserPath());
   }
   const match = path.match(/^\/projects\/([0-9a-f-]{36})(?:\/([a-z]+))?\/?$/i);
   const candidate = match?.[2] ?? 'overview';
@@ -157,25 +162,35 @@ function CreateProject({ navigate }: { navigate: Navigate }) {
   const created = useRef<Project | null>(null);
   const projectKey = useRef<{ signature: string; key: string } | null>(null);
   const requestKey = useRef<string | null>(null);
+  const submission = useRef<AbortController | null>(null);
   useEffect(() => installDiscardGuard(!busy && !!(name.trim() || idea.trim())), [name, idea, busy]);
+  useEffect(() => () => submission.current?.abort(), []);
   async function create(event: FormEvent) {
     event.preventDefault();
-    if (busy || !name.trim()) return;
+    if (submission.current || !name.trim()) return;
+    const controller = new AbortController();
+    submission.current = controller;
     const body = { name: name.trim(), description: idea.trim() };
     const signature = JSON.stringify(body);
     if (projectKey.current?.signature !== signature) projectKey.current = { signature, key: crypto.randomUUID() };
     requestKey.current ??= crypto.randomUUID();
     setBusy(true); setError('');
     try {
-      const project = created.current ?? await api<Project>('/projects', body, projectKey.current.key);
+      const project = created.current ?? await api<Project>('/projects', body, projectKey.current.key, controller.signal);
+      if (controller.signal.aborted) return;
       created.current = project;
       if (body.description) {
-        const discussion = await api<{ id: string }>('/projects/' + project.id + '/discussions', { idea: body.description }, requestKey.current);
+        const discussion = await api<{ id: string }>('/projects/' + project.id + '/discussions', { idea: body.description }, requestKey.current, controller.signal);
+        if (controller.signal.aborted) return;
         remember('design-room.discussion.' + project.id, discussion.id);
       }
       navigate(projectPath(project.id, 'discussion'));
-    } catch (cause) { setError(cause instanceof Error ? cause.message : '创建项目失败'); }
-    finally { setBusy(false); }
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '创建项目失败');
+    } finally {
+      submission.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
   }
   return <main className="workflow-home narrow">
     <button onClick={() => {
