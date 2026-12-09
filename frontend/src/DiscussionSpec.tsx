@@ -94,7 +94,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
   const verdict = latestReview?.verdict ?? draft?.review_verdict;
   const deliveryLabels = {
     pending_review: '导入预检通过，待评审',
-    blocked_review: '导入预检通过，评审阻断仍待处理',
+    blocked_review: '导入预检通过，当前版本尚未通过独立评审',
     invalid: '导入预检未通过',
     ready: '已通过 FlowStudio 导入预检',
   };
