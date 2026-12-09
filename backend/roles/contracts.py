@@ -842,8 +842,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "可以把相关发现合在一个段落里。若需要用户决定，最后直接问他需要确认的具体事项。"
             "draft_id 原样复制 draft.id。每条记录的 source_seqs 至少填一个当前 messages 中的整数 seq。"
             "新增问题放入 new_findings，系统将登记为开放。填写全新的 issue_id、target_item、severity 和可验证的 closure_condition。"
-            "新发现的 target_item 使用 draft.source_map 的需求 ID、draft.content 的顶层字段名，"
-            "或 draft.design_context 的模块和决策 ID。核对跨模块职责、数据边界与依赖，缺少依据的细节应留待验证。"
+            "新发现的 target_item 直接复制 _task_constraints.review_target_ids 中的 ID。"
+            "验收项等子字段使用所属需求 ID，在 description 指明具体条目。"
+            "核对跨模块职责、数据边界与依赖，缺少依据的细节应留待验证。"
             "severity 仅 blocking/advisory。"
             "历史项只放入 reassessments，逐项复制 issues 中的 issue_id，按原关闭条件填 open 或 closed，"
             "在 description 说明复核结果并引用证据。若目标已移除，核对移除是否实际解决问题。"
@@ -872,7 +873,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                                   tuple(global_rules), tuple(instructions), spec_schema_index)
     if system_sizes is not None:
         system_sizes.update(sizes)
-    return [{"role": "system", "content": system}, {"role": "user", "content": encode_task(request)}]
+    targets = sorted(review_target_ids(request.draft)) if role == "reviewer" and request.draft else None
+    return [{"role": "system", "content": system}, {"role": "user", "content": encode_task(request, review_targets=targets)}]
 
 
 @lru_cache(maxsize=32)
@@ -945,6 +947,13 @@ def build_draft_content(output: dict) -> dict:
         **({"design_decisions": output["design_decisions"]} if output.get("design_decisions") else {})}
 
 
+def review_target_ids(draft):
+    design = draft.design_context or {}
+    return draft.source_map.keys() | draft.content.keys() | {
+        item["id"] for item in (*design.get("module_index", ()), *design.get("design_decisions", ()))
+    }
+
+
 def check_review(request, output, visible):
     draft = request.draft
     if output.draft_id != draft.id:
@@ -956,9 +965,7 @@ def check_review(request, output, visible):
         check_sources(report.source_seqs, visible)
         if set(report.finding_ids) - {item.issue_id for item in output.findings}:
             raise RoleRuleError("module_reviews contains an unknown finding")
-    targets = draft.source_map.keys() | draft.content.keys() | {
-        item["id"] for item in (*design.get("module_index", ()), *design.get("design_decisions", ()))
-    }
+    targets = review_target_ids(draft)
     previous = {issue.issue_id: issue for issue in request.issues}
     ids = [finding.issue_id for finding in output.findings]
     unique(ids, "finding IDs")
@@ -994,11 +1001,17 @@ def check_review(request, output, visible):
 
 def merge_review_report(report: ReviewReport, issues: list[PriorIssue]) -> ReviewOutput:
     previous = {issue.issue_id: issue for issue in issues}
+    reassessed = {entry.issue_id for entry in report.reassessments}
     findings = []
     for index, finding in enumerate(report.new_findings):
-        if finding.issue_id in previous:
-            raise RoleRuleError(f"new_findings/{index}/issue_id is already tracked; use reassessments")
-        findings.append(Finding(**finding.model_dump(), status="open"))
+        if prior := previous.get(finding.issue_id):
+            if finding.issue_id in reassessed or finding.target_item != prior.target_item:
+                raise RoleRuleError(f"new_findings/{index}/issue_id is already tracked; use reassessments")
+            metadata = prior.model_dump(include=HISTORICAL_FINDING_FIELDS)
+            findings.append(Finding(issue_id=finding.issue_id, status="open", description=finding.description,
+                                    source_seqs=finding.source_seqs, **metadata))
+        else:
+            findings.append(Finding(**finding.model_dump(), status="open"))
     for index, entry in enumerate(report.reassessments):
         issue = previous.get(entry.issue_id)
         if not issue:

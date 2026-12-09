@@ -367,6 +367,22 @@ class RoleContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RoleRuleError, "all previous issues"):
             self.check(req, dict(result, new_findings=[new], reassessments=[]))
 
+    def test_review_repeat_preserves_open_issue_and_lists_current_targets(self):
+        req = task("reviewer", kind="review", draft=frozen(), issues=[issue()])
+        result = review(verdict="REVISE")
+        result.pop("findings")
+        repeated = dict(issue(), severity="advisory", closure_condition="模型建议缩小范围", source_seqs=[7])
+        result.update(new_findings=[repeated], reassessments=[])
+        output = self.check(req, result)
+        self.assertEqual(len(output.findings), 1)
+        finding = output.findings[0]
+        self.assertEqual((finding.status, finding.severity, finding.closure_condition),
+                         ("open", issue()["severity"], issue()["closure_condition"]))
+        constraints = json.loads(build_messages(req)[1]["content"])["_task_constraints"]
+        self.assertIn(issue()["target_item"], constraints["review_target_ids"])
+        with self.assertRaisesRegex(RoleRuleError, "already tracked"):
+            self.check(req, dict(result, new_findings=[dict(repeated, target_item="background")]))
+
     def test_scribe_rejects_an_oversize_draft_before_send_to_review(self):
         template = SPEC["requirements"][0]
         items = [{**template, "id": f"FR-{index:03d}",
