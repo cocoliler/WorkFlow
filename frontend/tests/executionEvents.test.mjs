@@ -4,7 +4,7 @@ import { groupAgentSessions, sessionTokens } from '../src/execution/agentSession
 import { acceptSnapshot, activityRows, cancelState, modelUsage, readRunEvent, terminalRunEvent } from '../src/execution/runEvents.ts';
 
 import { parseRequiredNames } from '../src/execution/runOptions.ts';
-import { finishRunIntent, pendingRunKey } from '../src/execution/startIntent.ts';
+import { finishRequestIntent, pendingRequestKey } from '../src/requestIntent.ts';
 
 test('an unresolved start reuses its key after navigation or reload until acknowledged', t => {
   const values = new Map();
@@ -19,13 +19,13 @@ test('an unresolved start reuses its key after navigation or reload until acknow
     : Reflect.deleteProperty(globalThis, 'sessionStorage'));
   const slot = 'workflow:pending-run:project-a:binding-a';
   const memory = new Map();
-  const unknown = pendingRunKey(memory, slot);
-  assert.equal(pendingRunKey(memory, slot), unknown);
+  const unknown = pendingRequestKey(memory, slot);
+  assert.equal(pendingRequestKey(memory, slot), unknown);
   const afterReload = new Map();
-  assert.equal(pendingRunKey(afterReload, slot), unknown);
-  assert.notEqual(pendingRunKey(afterReload, 'workflow:pending-run:project-b:binding-a'), unknown);
-  finishRunIntent(afterReload, slot);
-  assert.notEqual(pendingRunKey(new Map(), slot), unknown);
+  assert.equal(pendingRequestKey(afterReload, slot), unknown);
+  assert.notEqual(pendingRequestKey(afterReload, 'workflow:pending-run:project-b:binding-a'), unknown);
+  finishRequestIntent(afterReload, slot);
+  assert.notEqual(pendingRequestKey(new Map(), slot), unknown);
 });
 
 test('start still works using workspace memory when session storage is denied', t => {
@@ -38,10 +38,10 @@ test('start still works using workspace memory when session storage is denied', 
     : Reflect.deleteProperty(globalThis, 'sessionStorage'));
   const memory = new Map();
   const slot = 'workflow:pending-run:project-a:binding-a';
-  const first = pendingRunKey(memory, slot);
-  assert.equal(pendingRunKey(memory, slot), first);
-  finishRunIntent(memory, slot);
-  assert.notEqual(pendingRunKey(memory, slot), first);
+  const first = pendingRequestKey(memory, slot);
+  assert.equal(pendingRequestKey(memory, slot), first);
+  finishRequestIntent(memory, slot);
+  assert.notEqual(pendingRequestKey(memory, slot), first);
 });
 
 const event = {

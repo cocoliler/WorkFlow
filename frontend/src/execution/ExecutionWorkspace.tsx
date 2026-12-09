@@ -4,7 +4,7 @@ import { useProject } from '../ProjectContext';
 import { useWorkspaceMemory, useWorkspaceState } from '../workspaceMemory';
 import { RunActivity, runStatus, type RunSnapshot, type RunSummary } from './RunActivity';
 import { useRunSelection } from './runSelection';
-import { finishRunIntent, pendingRunKey } from './startIntent';
+import { finishRequestIntent, pendingRequestKey } from '../requestIntent';
 import { parseRequiredNames, type CheckKind } from './runOptions';
 import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
@@ -203,10 +203,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       }, undefined, controller.signal);
       if (controller.signal.aborted) return;
       const intent = projectId + ':execution.pending.' + binding.id;
-      const key = pendingRunKey(memory, intent);
+      const key = pendingRequestKey(memory, intent);
       const run = await api<RunSnapshot>(root + '/execution-runs', { binding_id: binding.id }, key, controller.signal);
       if (controller.signal.aborted) return;
-      finishRunIntent(memory, intent);
+      finishRequestIntent(memory, intent);
       setRuns(current => current && {
         ...current,
         items: [run, ...current.items.filter(item => item.id !== run.id)],

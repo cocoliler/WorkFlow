@@ -8,6 +8,7 @@ import { GlobalNavigation } from './GlobalNavigation';
 import { GlobalSettings } from './GlobalSettings';
 import { WorkspaceOutlet } from './WorkspaceOutlet';
 import { hasUnsavedPlan, useWorkspaceMemory } from './workspaceMemory';
+import { finishRequestIntent, pendingRequestKey } from './requestIntent';
 import './appShell.css';
 
 type Navigate = (path: string) => void;
@@ -156,13 +157,12 @@ function ProjectHome({ navigate, intent }: { navigate: Navigate; intent: Workspa
 }
 
 function CreateProject({ navigate }: { navigate: Navigate }) {
+  const memory = useWorkspaceMemory();
   const [name, setName] = useState('');
   const [idea, setIdea] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const created = useRef<Project | null>(null);
-  const projectKey = useRef<{ signature: string; key: string } | null>(null);
-  const requestKey = useRef<string | null>(null);
+  const created = useRef<{ project: Project; intent: string } | null>(null);
   const submission = useRef<AbortController | null>(null);
   useEffect(() => installDiscardGuard(!busy && !!(name.trim() || idea.trim())), [name, idea, busy]);
   useEffect(() => () => submission.current?.abort(), []);
@@ -172,19 +172,25 @@ function CreateProject({ navigate }: { navigate: Navigate }) {
     const controller = new AbortController();
     submission.current = controller;
     const body = { name: name.trim(), description: idea.trim() };
-    const signature = JSON.stringify(body);
-    if (projectKey.current?.signature !== signature) projectKey.current = { signature, key: crypto.randomUUID() };
-    requestKey.current ??= crypto.randomUUID();
     setBusy(true); setError('');
     try {
-      const project = created.current ?? await api<Project>('/projects', body, projectKey.current.key, controller.signal);
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(body)));
       if (controller.signal.aborted) return;
-      created.current = project;
+      const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const projectIntent = 'workflow:create-project:' + fingerprint;
+      const project = created.current?.project ?? await api<Project>('/projects', body,
+        pendingRequestKey(memory, projectIntent), controller.signal);
+      if (controller.signal.aborted) return;
+      created.current = { project, intent: projectIntent };
       if (body.description) {
-        const discussion = await api<{ id: string }>('/projects/' + project.id + '/discussions', { idea: body.description }, requestKey.current, controller.signal);
+        const discussionIntent = 'workflow:create-initial-discussion:' + project.id;
+        const discussion = await api<{ id: string }>('/projects/' + project.id + '/discussions',
+          { idea: body.description }, pendingRequestKey(memory, discussionIntent), controller.signal);
         if (controller.signal.aborted) return;
         remember('design-room.discussion.' + project.id, discussion.id);
+        finishRequestIntent(memory, discussionIntent);
       }
+      finishRequestIntent(memory, projectIntent);
       navigate(projectPath(project.id, 'discussion'));
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '创建项目失败');
@@ -195,7 +201,10 @@ function CreateProject({ navigate }: { navigate: Navigate }) {
   }
   return <main className="workflow-home narrow">
     <button onClick={() => {
-      if (created.current) navigate(projectPath(created.current.id, 'discussion'));
+      if (created.current) {
+        finishRequestIntent(memory, created.current.intent);
+        navigate(projectPath(created.current.project.id, 'discussion'));
+      }
       else if ((!name.trim() && !idea.trim()) || window.confirm('放弃未提交的项目信息？')) navigate('/');
     }}>{created.current ? '打开已创建项目' : '返回项目首页'}</button>
     <h1>新建项目</h1>
