@@ -36,6 +36,7 @@ export type RunAttempt = {
 
 export type RunTool = {
   tool_call_id: string; tool_name: string; task_id: string; status: string; attempt_id?: string;
+  agent_id?: string | null;
   started_at?: string; ended_at?: string; duration_ms?: number; progress?: number;
   error?: { code?: string; message?: string };
 };
@@ -100,6 +101,8 @@ export type RunReport = {
   metrics: {
     queue_wait_ms: number; execution_ms: number; approval_wait_ms: number;
     token_input: number | null; token_output: number | null; estimated_cost: number | null;
+    token_total?: number | null; token_cache_hit?: number | null; token_cache_miss?: number | null;
+    delegated_tokens?: number | null; cache_usage_events?: number; model_calls?: number; tool_calls?: number;
     usage_coverage?: { usage_events: number; input_token_events: number; output_token_events: number };
   };
   critical_path: string[]; tasks: ReportTask[];
@@ -172,6 +175,10 @@ export function formatDuration(ms?: number | null) {
   const minutes = Math.floor(ms / 60_000);
   const seconds = Math.round((ms % 60_000) / 1000);
   return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
+}
+
+export function formatCount(value?: number | null) {
+  return value == null ? '未采集' : value.toLocaleString('zh-CN');
 }
 
 export function wallClock(snapshot: RunSnapshot | null) {

@@ -63,8 +63,9 @@ export function RunControls({ path, snapshot, refresh, update }: {
       {canRetry && <button type="button" disabled={busy || !!snapshot.reconciliation_required && !reconciled}
         onClick={() => command('retry')}>重试未完成任务</button>}
     </div>}
-    {!!snapshot.approvals?.length && <div>
-      <h3>人工审批</h3>
+    {!!snapshot.approvals?.length && <details className="execution-control-detail"
+      open={snapshot.approvals.some(approval => approval.status === 'PENDING') || undefined}>
+      <summary>人工审批</summary>
       <ul className="execution-list">
         {snapshot.approvals.map(approval => <li key={approval.id}>
           <strong>{approval.subject.title || approval.node_id}</strong> · {decisionLabels[approval.status] || approval.status}
@@ -86,8 +87,9 @@ export function RunControls({ path, snapshot, refresh, update }: {
           </div>}
         </li>)}
       </ul>
-    </div>}
-    {isActive && snapshot.accepts_guidance && <form onSubmit={event => {
+    </details>}
+    {isActive && snapshot.accepts_guidance && <details className="execution-control-detail">
+      <summary>补充实现指导</summary><form onSubmit={event => {
       event.preventDefault();
       if (!note.trim() || !targetValid) return;
       void submit('/instructions', {
@@ -106,7 +108,7 @@ export function RunControls({ path, snapshot, refresh, update }: {
         <textarea rows={2} maxLength={1500} value={note} onChange={event => setNote(event.target.value)} />
       </label>
       <button type="submit" disabled={busy || !note.trim() || !targetValid}>发送指导</button>
-    </form>}
+    </form></details>}
     {feedback && <p role="status">{feedback}</p>}
     {error && <p role="alert">{error}</p>}
   </section>;

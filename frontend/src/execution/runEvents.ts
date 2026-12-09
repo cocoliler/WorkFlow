@@ -38,3 +38,31 @@ export function modelUsage(event: RunEvent) {
   if (!tokenCount(input) || !tokenCount(output) || !tokenCount(total) || input + output !== total) return null;
   return { input, output, total };
 }
+
+export function acceptSnapshot<T extends { snapshot_seq: number; control_revision: number }>(current: T | null, incoming: T): T {
+  if (current && (incoming.snapshot_seq < current.snapshot_seq
+      || incoming.control_revision < current.control_revision)) return current;
+  return current && incoming.snapshot_seq === current.snapshot_seq
+    && incoming.control_revision === current.control_revision ? current : incoming;
+}
+
+const technicalEvents = new Set([
+  'run.created', 'run.checkpoint_restored', 'run.reconciled', 'run.requeued',
+  'node.ready', 'attempt.started', 'attempt.completed', 'attempt.heartbeat',
+  'agent.context.compacted', 'agent.context.reused',
+]);
+
+export function activityRows(events: RunEvent[], includeTechnical: boolean) {
+  const rows: { main: RunEvent; start?: RunEvent }[] = [];
+  for (const event of events) {
+    if (!includeTechnical && technicalEvents.has(event.type)) continue;
+    const previous = rows.at(-1);
+    const completion = event.type === 'tool.completed' ? 'tool.started'
+      : event.type === 'model.completed' ? 'model.started' : null;
+    if (completion && previous && previous.main.type === completion
+        && event.activity_id && previous.main.activity_id === event.activity_id) {
+      rows[rows.length - 1] = { main: event, start: previous.main };
+    } else rows.push({ main: event });
+  }
+  return rows;
+}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { groupAgentSessions, sessionTokens } from '../src/execution/agentSessions.ts';
-import { cancelState, modelUsage, readRunEvent, terminalRunEvent } from '../src/execution/runEvents.ts';
+import { acceptSnapshot, activityRows, cancelState, modelUsage, readRunEvent, terminalRunEvent } from '../src/execution/runEvents.ts';
 
 import { parseRequiredNames } from '../src/execution/runOptions.ts';
 
@@ -29,6 +29,23 @@ test('execution activity disregards malformed frames and recognizes only run ter
   assert.equal(terminalRunEvent('run.failed'), true);
   assert.equal(terminalRunEvent('run.interrupted'), true);
   assert.equal(terminalRunEvent('node.succeeded'), false);
+});
+
+test('activity pairs only adjacent receipts for the same call and keeps technical events available', () => {
+  const start = { ...event, seq: 2, type: 'tool.started' };
+  const heartbeat = { ...event, seq: 3, type: 'attempt.heartbeat' };
+  assert.deepEqual(activityRows([start, heartbeat, event], false), [{ main: event, start }]);
+  assert.deepEqual(activityRows([start, heartbeat, event], true), [{ main: start }, { main: heartbeat }, { main: event }]);
+  assert.deepEqual(activityRows([{ ...start, activity_id: 'other' }, event], false).map(row => row.main.seq), [2, 4]);
+});
+
+test('a late snapshot cannot overwrite the current receipt or a newer control revision', () => {
+  const prior = { snapshot_seq: 10, control_revision: 2, status: 'SUCCEEDED' };
+  assert.equal(acceptSnapshot(prior, { ...prior, snapshot_seq: 9, status: 'RUNNING' }), prior);
+  assert.equal(acceptSnapshot(prior, { ...prior, control_revision: 1, snapshot_seq: 11 }), prior);
+  assert.equal(acceptSnapshot(prior, { ...prior, status: 'RUNNING' }), prior);
+  const retried = { snapshot_seq: 11, control_revision: 3, status: 'QUEUED' };
+  assert.equal(acceptSnapshot(prior, retried), retried);
 });
 
 test('cancel request does not present the run as canceled before the terminal snapshot', () => {

@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../apiClient';
+import { formatTime, statusLabel, statusTone } from '../observation/runModel';
+import { useWorkspaceState } from '../workspaceMemory';
 import { RunControls } from './RunControls';
-import { groupAgentSessions, sessionTokens, type AgentSession } from './agentSessions';
-import { cancelState, modelUsage, readRunEvent, terminalRunEvent, type RunEvent } from './runEvents';
-import { groupWorkflowNodes, workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
+import type { AgentSession } from './agentSessions';
+import { agentAnchor, AgentSessions, nodeAnchor, TaskInspector } from './TaskInspector';
+import { ErrorCode } from './ExecutionErrorCode';
+import { acceptSnapshot, activityRows, cancelState, modelUsage, readRunEvent, type RunEvent } from './runEvents';
+import { workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
 
 export type RunSummary = {
   id: string; binding_id: string; plan_revision_id: string;
@@ -25,18 +29,8 @@ export type RunSnapshot = RunSummary & {
   artifacts: { id: string; node_id: string; deliverable_id: string; path: string; sha256: string; size_bytes: number }[];
 };
 
-const states: Record<string, string> = {
-  PENDING: '等待', QUEUED: '已排队', READY: '就绪', RUNNING: '运行中', SUCCEEDED: '验证通过',
-  FAILED: '失败', BLOCKED: '已阻塞', INTERRUPTED: '已中断', CANCELED: '已取消', CANCELLED: '已取消',
-  SKIPPED: '已跳过', PAUSING: '正在等待安全暂停点', PAUSED: '已暂停',
-  WAITING_USER: '等待人工审批', WAITING_APPROVAL: '待审批',
-};
-const nodeKinds: Record<string, string> = {
-  start: '开始', end: '结束', agent: 'Agent', review: '评审',
-  condition: '分支判断', tool: '校验工具', build: '打包', human: '人工审批', llm: '结构化模型',
-};
 const names: Record<string, string> = {
-  'run.created': '创建运行', 'run.started': '开始运行', 'run.succeeded': '运行验证通过',
+  'run.created': '创建运行', 'run.started': '开始运行', 'run.succeeded': '运行完成',
   'run.failed': '运行失败', 'run.interrupted': '运行中断', 'run.cancel_requested': '请求取消运行',
   'run.pause_requested': '请求暂停', 'run.paused': '已保存暂停检查点', 'run.resumed': '请求恢复',
   'run.waiting_user': '等待人工审批', 'run.retry_requested': '重新调度未完成任务',
@@ -44,7 +38,7 @@ const names: Record<string, string> = {
   'approval.requested': '请求审批', 'approval.resolved': '审批已处理',
   'instruction.received': '收到用户指导', 'instruction.applied': '指导已进入 Agent 上下文',
   'instruction.rejected': '指导未应用',
-  'node.ready': '任务就绪', 'node.started': '开始任务', 'node.succeeded': '任务验证通过',
+  'node.ready': '任务就绪', 'node.started': '开始任务', 'node.succeeded': '任务完成',
   'node.failed': '任务失败', 'node.blocked': '任务阻塞', 'node.skipped': '已跳过任务',
   'condition.selected': '已选择分支', 'condition.resolved': '已选择分支',
   'workflow.check.completed': '工作流校验完成',
@@ -63,17 +57,7 @@ const names: Record<string, string> = {
   'artifact.diff': '候选文件变更',
 };
 
-export function runStatus(status: string) { return states[status] ?? status; }
-
-const errorLabels: Record<string, string> = {
-  REVIEW_CHANGES_REQUIRED: '评审要求修改',
-  REVIEW_REPAIR_EVIDENCE_INVALID: '复审需要同类型的有效修订文件',
-  REVIEW_REPAIRED_INPUT_STALE: '下游绑定了复审前的旧产物',
-};
-
-function ErrorCode({ code }: { code: string }) {
-  return errorLabels[code] ? <span title={code}>{errorLabels[code]}</span> : <code>{code}</code>;
-}
+export const runStatus = statusLabel;
 
 function terminalStatus(status: string) {
   return status === 'SUCCEEDED' || status === 'FAILED' || status === 'INTERRUPTED';
@@ -88,6 +72,8 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
   const [sendingCancel, setSendingCancel] = useState(false);
   const [cancelError, setCancelError] = useState('');
   const cancelRequest = useRef<AbortController | null>(null);
+  const cursorRef = useRef(0);
+  const [tasksOpen, setTasksOpen] = useWorkspaceState('execution.tasks.open', () => true);
 
   const path = root + '/execution-runs/' + encodeURIComponent(runId);
   const knownAgents = new Set(snapshot?.agents?.map(agent => agent.id));
@@ -105,7 +91,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
     try {
       const value = await api<RunSnapshot>(path + '/cancel', {}, undefined, controller.signal);
       if (!controller.signal.aborted) {
-        setSnapshot(previous => previous && previous.snapshot_seq > value.snapshot_seq ? previous : value);
+        setSnapshot(previous => acceptSnapshot(previous, value));
       }
     } catch (cause) {
       if (!controller.signal.aborted) setCancelError(cause instanceof Error ? cause.message : '无法请求取消运行。');
@@ -118,94 +104,132 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
   useEffect(() => {
     const controller = new AbortController();
     let stream: EventSource | null = null;
-    let cursor = 0;
+    let cursor = cursorRef.current;
     let last = -1;
-    let timer: number | undefined;
+    let poll: number | undefined;
     let reconnect: number | undefined;
-    let retriedGap = false;
+    let flush: number | undefined;
+    let snapshotTimer: number | undefined;
+    let loading = false;
+    let snapshotNeeded = false;
+    let retries = 0;
+    let buffered: RunEvent[] = [];
 
-    setEvents([]);
     setError('');
     setStreamError('');
+
+    function flushEvents() {
+      window.clearTimeout(flush);
+      flush = undefined;
+      if (!buffered.length) return;
+      const batch = buffered;
+      buffered = [];
+      cursorRef.current = batch[batch.length - 1].seq;
+      setEvents(previous => [...previous, ...batch]);
+    }
 
     function finish() {
       stream?.close();
       stream = null;
+      window.clearTimeout(reconnect);
       setStreamError('');
     }
 
     async function loadSnapshot() {
+      if (loading || controller.signal.aborted) return;
+      loading = true;
       try {
         const value = await api<RunSnapshot>(path, undefined, undefined, controller.signal);
-        if (controller.signal.aborted) return false;
-        setSnapshot(previous => previous && previous.snapshot_seq > value.snapshot_seq ? previous : value);
+        if (controller.signal.aborted) return;
+        setSnapshot(previous => acceptSnapshot(previous, value));
         setError('');
         if (terminalStatus(value.status)) {
           last = value.snapshot_seq;
-          window.clearInterval(timer);
-          if (cursor >= last) finish();
-        }
-        return true;
+          if (cursor >= last) {
+            finish();
+            window.clearInterval(poll);
+          }
+        } else last = -1;
       } catch (cause) {
         if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '读取运行详情失败。');
-        return false;
+      } finally {
+        loading = false;
+        if (snapshotNeeded && !controller.signal.aborted) scheduleSnapshot();
       }
     }
 
+    function scheduleSnapshot() {
+      snapshotNeeded = true;
+      if (loading || snapshotTimer !== undefined) return;
+      snapshotTimer = window.setTimeout(() => {
+        snapshotTimer = undefined;
+        snapshotNeeded = false;
+        void loadSnapshot();
+      }, 160);
+    }
+
+    function recover(source: EventSource) {
+      if (stream !== source || controller.signal.aborted) return;
+      source.close();
+      stream = null;
+      setStreamError('活动连接已断开，正在补读。');
+      reconnect = window.setTimeout(subscribe, Math.min(4000, 500 * 2 ** Math.min(retries++, 3)));
+    }
+
     function subscribe() {
+      if (controller.signal.aborted || (last >= 0 && cursor >= last)) return;
       const source = new EventSource('/api/v1' + path + '/events?after_seq=' + cursor);
       stream = source;
       source.onopen = () => { if (stream === source) setStreamError(''); };
-      source.onerror = () => {
-        if (stream !== source) return;
-        if (source.readyState !== EventSource.CLOSED) setStreamError('活动连接已断开，正在重连。');
-        else setStreamError('活动连接已关闭，可手动重新同步。');
-      };
+      source.onerror = () => recover(source);
       source.onmessage = message => {
         if (stream !== source) return;
         const result = readRunEvent(message.data, projectId, runId, cursor);
-        if (result?.gap) {
-          source.close();
-          stream = null;
-          setStreamError('活动记录有缺口，正在补读。');
-          if (!retriedGap) reconnect = window.setTimeout(subscribe, 500);
-          else setStreamError('活动记录补读失败，可手动重新同步。');
-          retriedGap = true;
-          return;
-        }
+        if (result?.gap) return recover(source);
         if (!result?.event) return;
         const event = result.event;
         cursor = event.seq;
-        retriedGap = false;
-        setEvents(previous => [...previous, event]);
-        if (terminalRunEvent(event.type)) {
+        retries = 0;
+        buffered.push(event);
+        flush ??= window.setTimeout(flushEvents, 45);
+        if (/^(run|node|approval|artifact)\./.test(event.type)) scheduleSnapshot();
+        if (last >= 0 && cursor >= last) {
           finish();
-          void loadSnapshot();
-        } else if (last >= 0 && cursor >= last) {
-          finish();
+          window.clearInterval(poll);
         }
       };
     }
 
-    void loadSnapshot().then(loaded => {
-      if (!loaded || controller.signal.aborted) return;
-      if (last < 0) timer = window.setInterval(() => void loadSnapshot(), 1500);
-      if (cursor < last || last < 0) subscribe();
+    void loadSnapshot().then(() => {
+      if (controller.signal.aborted || (last >= 0 && cursor >= last)) return;
+      poll = window.setInterval(() => void loadSnapshot(), 6000);
+      subscribe();
     });
 
     return () => {
       controller.abort();
       stream?.close();
       stream = null;
-      window.clearInterval(timer);
+      window.clearInterval(poll);
       window.clearTimeout(reconnect);
+      window.clearTimeout(flush);
+      window.clearTimeout(snapshotTimer);
     };
   }, [path, projectId, refresh, runId]);
 
-  return <section aria-labelledby="execution-activity-title" className="execution-section">
-    <header className="execution-row">
-      <h2 id="execution-activity-title">运行详情</h2>
+  return <section aria-labelledby="execution-activity-title" className="execution-run">
+    <header className="execution-row execution-run-heading">
+      <div>
+        <h2 id="execution-activity-title">运行详情</h2>
+        {snapshot && <p className="execution-status" data-tone={statusTone(snapshot.status)} role="status">
+          {cancellation === 'canceled' ? '已取消' : runStatus(snapshot.status)}
+          {cancellation === 'requested' && ' · 正在取消'}
+          {snapshot.error_code && cancellation !== 'canceled' && <> · <ErrorCode code={snapshot.error_code} /></>}
+        </p>}
+      </div>
       <div className="execution-actions">
+        {snapshot && <button type="button" aria-expanded={tasksOpen} aria-controls="execution-task-panel"
+          onClick={() => setTasksOpen(!tasksOpen)}>{tasksOpen ? '收起任务' : '展开任务'}</button>}
         {(cancellation === 'available' || cancellation === 'requested') && <button type="button"
           disabled={sendingCancel || cancellation === 'requested'} onClick={() => void requestCancel()}>
           {sendingCancel ? '发送取消请求…' : cancellation === 'requested' ? '已请求取消' : '取消运行'}
@@ -217,106 +241,82 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
     {cancelError && <p role="alert">{cancelError}</p>}
     {!snapshot && !error && <p role="status">正在读取运行详情…</p>}
     {snapshot && <>
-      <p className="execution-status" role="status">
-        {cancellation === 'canceled' ? '已取消' : runStatus(snapshot.status)}
-        {cancellation === 'requested' && ' · 正在取消'}
-        {snapshot.error_code && cancellation !== 'canceled' && <> · <ErrorCode code={snapshot.error_code} /></>}
-      </p>
-      <dl className="execution-meta">
-        <dt>运行 ID</dt><dd><code>{snapshot.id}</code></dd>
-        <dt>冻结计划 ID</dt><dd><code>{snapshot.plan_revision_id}</code></dd>
-      </dl>
+      <details className="execution-run-source"><summary>运行来源</summary>
+        <dl className="execution-meta">
+          <dt>运行</dt><dd><code>{snapshot.id}</code></dd>
+          <dt>冻结计划</dt><dd><code>{snapshot.plan_revision_id}</code></dd>
+          <dt>创建于</dt><dd>{formatTime(snapshot.created_at)}</dd>
+        </dl>
+      </details>
       <RunControls path={path} snapshot={snapshot} refresh={() => setRefresh(value => value + 1)}
-      update={value => setSnapshot(previous => previous && previous.snapshot_seq > value.snapshot_seq ? previous : value)} />
-    {!!snapshot.nodes.length && <WorkflowNodes nodes={snapshot.nodes} stages={snapshot.stages} />}
-      {!!snapshot.agents?.length && <AgentSessions sessions={snapshot.agents} />}
-      {!!snapshot.artifacts.length && <><h3>验证产物</h3><ul className="execution-list">
-        {snapshot.artifacts.map(artifact => <li key={artifact.id}>
-          <strong>{artifact.deliverable_id}</strong> · {artifact.size_bytes.toLocaleString('zh-CN')} B
-          <code>{artifact.path}</code>
-          <small>SHA-256 <code>{artifact.sha256}</code></small>
-        </li>)}
-      </ul></>}
+        update={value => setSnapshot(previous => acceptSnapshot(previous, value))} />
     </>}
-    <h3>执行活动</h3>
-    {streamError && <p role="status">{streamError}</p>}
-    {events.length ? <ol className="execution-list execution-events">
-      {events.map(event => <ActivityEntry key={event.seq} event={event} knownAgents={knownAgents} />)}
-    </ol> : <p>暂无执行活动。</p>}
-  </section>;
-}
-
-function nodeAnchor(nodeId: string) {
-  return 'execution-node-' + nodeId;
-}
-
-function WorkflowNodes({ nodes, stages }: { nodes: WorkflowNode[]; stages?: WorkflowStage[] }) {
-  const groups = groupWorkflowNodes(nodes, stages);
-  return <>
-    <h3>任务</h3>
-    {groups.map(group => <div key={group.stageId ? 'stage:' + group.stageId : 'unassigned'}>
-      {(group.stageId || groups.length > 1) &&
-        <h4 className="execution-stage-title">{group.stageId ? <>阶段 <code>{group.stageId}</code></> : '未分组'}</h4>}
-      <ul className="execution-list">
-        {group.nodes.map(node => {
-          const outcome = node.kind === 'condition' || node.kind === 'review' ? workflowOutcomeLabel(node.outcome) : null;
-          return <li id={nodeAnchor(node.node_id)} key={node.node_id}>
-            <strong>{node.title}</strong>
-            {node.kind && nodeKinds[node.kind] && <> · {nodeKinds[node.kind]}</>}
-            {' · '}{node.kind === 'review' && outcome ? '已出具报告' : runStatus(node.status)}
-            {outcome && <> · {node.kind === 'condition' ? '分支' : '评审结果'} {outcome}</>}
-          </li>;
-        })}
-      </ul>
-    </div>)}
-  </>;
-}
-
-function agentAnchor(agentId: string) {
-  return 'execution-agent-' + agentId;
-}
-
-function agentRole(agent: AgentSession) {
-  if (!agent.parent_agent_id) return '主 Agent';
-  if (agent.profile === 'implementation') return '实施子 Agent';
-  if (agent.profile === 'review') return '评审子 Agent';
-  return '子 Agent';
-}
-
-function AgentSessionSummary({ session }: { session: AgentSession }) {
-  const { budget, used, unknownCalls } = sessionTokens(session);
-  const hasUnknownUsage = unknownCalls !== null && unknownCalls > 0;
-  const nodeLink = '#' + encodeURIComponent(nodeAnchor(session.node_id));
-  return <div id={agentAnchor(session.id)} className="execution-agent">
-    <div>
-      <strong>{agentRole(session)}</strong> · <code title={session.id}>{session.id.slice(0, 8)}</code>
-      {' · '}<a href={nodeLink}><code>{session.node_id}</code></a> · {runStatus(session.status)}
-      {session.error_code && <> · <code>{session.error_code}</code></>}
+    <div className="execution-run-grid" data-tasks={!!snapshot && tasksOpen}>
+      <ActivityFeed events={events} snapshot={snapshot} error={streamError} knownAgents={knownAgents}
+        openTasks={() => setTasksOpen(true)} />
+      {snapshot && <aside id="execution-task-panel" hidden={!tasksOpen} className="execution-task-panel" aria-label="工程任务">
+        <TaskInspector snapshot={snapshot} events={events} />
+        {!!snapshot.agents?.length && <details><summary>Agent 会话与资源</summary>
+          <AgentSessions sessions={snapshot.agents} /></details>}
+      </aside>}
     </div>
-    {(budget !== null || used !== null || hasUnknownUsage) && <small className="execution-agent-tokens">
-      {budget !== null && <span>{session.parent_agent_id ? '预留' : '总额度'} {budget.toLocaleString('zh-CN')} token</span>}
-      {used !== null && <span>{hasUnknownUsage ? '已确认用量' : '实际用量'} {used.toLocaleString('zh-CN')} token</span>}
-      {hasUnknownUsage && <span>{unknownCalls.toLocaleString('zh-CN')} 次模型调用的用量未知</span>}
-    </small>}
-  </div>;
-}
-
-function AgentSessions({ sessions }: { sessions: AgentSession[] }) {
-  const groups = groupAgentSessions(sessions);
-  return <section aria-labelledby="execution-agents-title">
-    <h3 id="execution-agents-title">Agent 会话</h3>
-    <ul className="execution-agents">
-      {groups.map(({ parent, children }) => <li key={parent?.id ?? 'detached-sessions'}>
-        {parent && <AgentSessionSummary session={parent} />}
-        {children.length > 0 && <ul className="execution-agent-children" aria-label={parent ? '子会话' : '未关联主会话的子会话'}>
-          {children.map(child => <li key={child.id}><AgentSessionSummary session={child} /></li>)}
-        </ul>}
-      </li>)}
-    </ul>
   </section>;
 }
 
-function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: Set<string> }) {
+function ActivityFeed({ events, snapshot, error, knownAgents, openTasks }: {
+  events: RunEvent[]; snapshot: RunSnapshot | null; error: string; knownAgents: Set<string>; openTasks: () => void;
+}) {
+  const [technical, setTechnical] = useState(false);
+  const [older, setOlder] = useState(0);
+  const [atBottom, setAtBottom] = useState(true);
+  const [readerStart, setReaderStart] = useState<number | null>(null);
+  const pane = useRef<HTMLDivElement>(null);
+  const prepend = useRef<number | null>(null);
+  const rows = useMemo(() => activityRows(events, technical), [events, technical]);
+  const titles = useMemo(() => new Map(snapshot?.nodes.map(node => [node.node_id, node.title])), [snapshot?.nodes]);
+  const start = Math.min(Math.max(0, rows.length - 70 - older), readerStart ?? Infinity);
+  useLayoutEffect(() => {
+    if (!pane.current) return;
+    if (prepend.current !== null) {
+      pane.current.scrollTop += pane.current.scrollHeight - prepend.current;
+      prepend.current = null;
+    } else if (atBottom) pane.current.scrollTop = pane.current.scrollHeight;
+  }, [atBottom, rows.length, start]);
+  function scrolled() {
+    const area = pane.current;
+    if (!area) return;
+    const bottom = area.scrollHeight - area.clientHeight - area.scrollTop < 36;
+    setAtBottom(bottom);
+    setReaderStart(previous => bottom ? null : previous ?? start);
+  }
+  return <section className="execution-feed" aria-labelledby="execution-feed-heading">
+    <header className="execution-row">
+      <h3 id="execution-feed-heading">Agent 活动</h3>
+      <label className="execution-feed-toggle"><input type="checkbox" checked={technical}
+        onChange={event => { setTechnical(event.target.checked); setOlder(0); setAtBottom(true); setReaderStart(null); }} /> 技术事件</label>
+    </header>
+    {error && <p role="status">{error}</p>}
+    <div className="execution-feed-scroll" ref={pane} onScroll={scrolled} aria-label="Agent 活动记录" tabIndex={0}>
+      {start > 0 && <button type="button" onClick={() => {
+        prepend.current = pane.current?.scrollHeight ?? null;
+        setOlder(count => count + 70);
+        setReaderStart(value => value === null ? null : Math.max(0, value - 70));
+      }}>加载较早活动</button>}
+      {rows.length ? <ol className="execution-list execution-events">
+        {rows.slice(start).map(row => <ActivityEntry key={row.start?.seq ?? row.main.seq}
+          event={row.main} paired={row.start} knownAgents={knownAgents} titleFor={id => titles.get(id) ?? id}
+          openTasks={openTasks} />)}
+      </ol> : <p>暂无执行活动。</p>}
+    </div>
+    {!atBottom && <button className="execution-feed-latest" type="button" onClick={() => {
+      setReaderStart(null); setAtBottom(true);
+    }}>回到最新活动</button>}
+  </section>;
+}
+
+function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
+  event: RunEvent; paired?: RunEvent; knownAgents: Set<string>; titleFor: (id: string) => string; openTasks: () => void;
+}) {
   const { type, timestamp, node_id: nodeId, agent_id: agentId, parent_agent_id: parentAgentId,
     activity_id: activityId, payload } = event;
   const usage = modelUsage(event);
@@ -330,20 +330,43 @@ function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: S
   const change = payload.git_change;
   const gitPath = type === 'artifact.diff' && typeof change === 'object' && change !== null
     && 'path' in change && typeof change.path === 'string' ? change.path : null;
-  if (gitPath) title = 'Git 补丁已验证';
-  return <li id={type === 'tool.started' ? toolAnchor : undefined}>
+  if (gitPath) title = 'Git 补丁已验证 · ' + gitPath;
+  if (type === 'tool.completed' && payload.status === 'SUCCEEDED') {
+    const toolLabels: Record<string, string> = {
+      read_content: '读取授权文件或产物', list_workspace: '检查工作区',
+      write_candidate: '保存候选文件', write_and_submit: '写入并提交验证', submit: '提交产物验证',
+    };
+    if (typeof payload.tool === 'string') title = toolLabels[payload.tool] ?? title;
+  }
+  if (type === 'verification.completed') {
+    if (payload.status === 'FAILED') title = '验证发现问题';
+    if (payload.status === 'SUCCEEDED') title = '独立验证通过';
+  }
+  if (payload.status === 'FAILED' && type === 'tool.completed') title = '工具调用失败';
+  if (event.type === 'artifact.registered' && typeof payload.deliverable_id === 'string') title += ' · ' + payload.deliverable_id;
+  return <li id={type === 'tool.started' || paired?.type === 'tool.started' ? toolAnchor : undefined}
+    data-event-seq={event.seq} data-tone={payload.status === 'FAILED' || type.endsWith('.failed') ? 'bad' : undefined}>
     <small><time dateTime={timestamp}>{new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false })}</time></small>
     <div>
       <strong>{canceled ? '运行已取消' : title}</strong>
-      {nodeLink && <> · <a href={nodeLink}><code>{nodeId}</code></a></>}
+      {nodeLink && nodeId && <> · <a href={nodeLink} onClick={click => {
+        click.preventDefault();
+        openTasks();
+        requestAnimationFrame(() => {
+          const task = document.getElementById(nodeAnchor(nodeId));
+          if (task instanceof HTMLDetailsElement) {
+            task.open = true;
+            task.scrollIntoView({ block: 'nearest' });
+            task.querySelector('summary')?.focus({ preventScroll: true });
+          }
+        });
+      }}>{titleFor(nodeId)}</a></>}
       {outcome && <> · {outcome}</>}
       {agentId && <> · {knownAgents.has(agentId)
         ? <a href={'#' + encodeURIComponent(agentAnchor(agentId))}>
           {parentAgentId ? '子 Agent' : '主 Agent'} <code>{agentId.slice(0, 8)}</code>
         </a>
         : <span>{parentAgentId ? '子 Agent' : 'Agent'} <code>{agentId.slice(0, 8)}</code></span>}</>}
-      {typeof payload.model === 'string' && <> · <code>{payload.model}</code></>}
-      {typeof payload.tool === 'string' && <> · <code>{payload.tool}</code></>}
       {toolOutput && toolAnchor && <> · <a href={'#' + encodeURIComponent(toolAnchor)}>查看工具调用</a></>}
       {typeof payload.code === 'string' && !canceled && <> · <ErrorCode code={payload.code} /></>}
       {typeof payload.exit_code === 'number' && <> · 退出码 {payload.exit_code}</>}
@@ -357,6 +380,9 @@ function ActivityEntry({ event, knownAgents }: { event: RunEvent; knownAgents: S
         <pre><code>{payload.diff}</code></pre>
         {payload.truncated === true && <small>仅显示部分差异</small>}
       </details>}
+      <details className="execution-event-detail"><summary>执行证据</summary>
+        <pre>{JSON.stringify(paired ? [paired, event] : event, null, 2)}</pre>
+      </details>
     </div>
   </li>;
 }

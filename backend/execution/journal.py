@@ -1,4 +1,5 @@
 """工程 Run 状态和事件在共享 SQLite 中提交。"""
+from collections import defaultdict
 import json
 
 from backend.discussions.errors import ApiError
@@ -290,6 +291,27 @@ def snapshot(conn, run):
     binding = conn.execute("SELECT binding_json FROM execution_bindings WHERE id=?", (run["binding_id"],)).fetchone()
     bound = json.loads(binding["binding_json"])
     ir = bound["ir"]
+    definitions = {node["node_id"]: node for node in ir.get("nodes", [])}
+    inputs_by_node = defaultdict(list)
+    for ref in ir.get("data_bindings", []):
+        if ref.get("type") == "artifact_ref":
+            inputs_by_node[ref["to_node"]].append({
+                "node_id": ref["from_node"], "deliverable_id": ref["from_port"], "port": ref["to_port"],
+            })
+    for node in result["nodes"]:
+        definition = definitions.get(node["node_id"])
+        if definition is None:
+            continue
+        context = definition.get("task_context") or {}
+        node["details"] = {
+            "source_task_id": definition.get("source_task_id"),
+            "objective": definition.get("objective"),
+            "requirement_refs": definition.get("requirement_refs", []),
+            "acceptance_criteria": definition.get("acceptance_criteria", []),
+            "input_artifacts": inputs_by_node[node["node_id"]],
+            "work_packages": [{"id": module["id"], "title": module["name"]}
+                              for module in context.get("modules", []) if module.get("kind") == "WORK_PACKAGE"],
+        }
     result["accepts_guidance"] = bound["configuration"].get("profile_revision", PROFILE) != PROFILE if "configuration" in bound else False
     retries = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
                            (run["id"],)).fetchone()[0]

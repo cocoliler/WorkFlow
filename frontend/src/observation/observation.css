@@ -186,3 +186,28 @@
     .observation-events time { grid-column: 2; }
   }
 }
+.observation-review-links { margin-block-start: 10px; border-block-start: 1px solid var(--home-border); }
+.observation-review-links summary { cursor: pointer; padding: 10px 8px; color: var(--home-muted); }
+.observation-review-links button { width: 100%; text-align: start; }
+.observation-task-timeline, .observation-trace-branches, .observation-trace-branches ul {
+  list-style: none; margin: 6px 0; padding: 0;
+}
+.observation-task-timeline li { border-block-end: 1px solid var(--home-border); padding: 12px 0; }
+.observation-task-timeline small, .observation-trace-task small { color: var(--home-muted); overflow-wrap: anywhere; }
+.observation-time-track { height: 7px; background: var(--home-border); position: relative; margin: 10px 0; border-radius: 3px; }
+.observation-time-track i {
+  position: absolute; inset-block: 0; display: block; min-width: 2px;
+  border-radius: 3px; background: var(--home-accent);
+}
+.observation-time-track i[data-tone='bad'] { background: var(--danger); }
+.observation-time-track i[data-tone='ok'] { background: var(--success); }
+.observation-run-summary dl:first-of-type { grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); }
+.observation-run .observation-agents { display: block; }
+.observation-trace-task { padding: 11px 0; border-block-end: 1px solid var(--home-border); }
+.observation-trace-task summary { cursor: pointer; overflow-wrap: anywhere; }
+.observation-trace-task summary > * { margin-inline-end: 9px; }
+.observation-trace-task[open] > summary { margin-block-end: 9px; }
+.observation-trace-branches, .observation-trace-branches ul {
+  margin-inline-start: 8px; padding-inline-start: 12px; border-inline-start: 1px solid var(--home-border);
+}
+.observation-trace-branches li { padding-block: 3px; overflow-wrap: anywhere; }

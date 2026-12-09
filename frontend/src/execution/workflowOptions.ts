@@ -44,6 +44,15 @@ export type WorkflowNode = {
   stage_id?: string | null;
   kind?: string | null;
   outcome?: string | null;
+  error_code?: string | null;
+  details?: {
+    source_task_id: string | null;
+    objective: string | null;
+    requirement_refs: string[];
+    acceptance_criteria: string[];
+    input_artifacts: { node_id: string; deliverable_id: string; port: string }[];
+    work_packages: { id: string; title: string }[];
+  };
 };
 
 export type WorkflowStage = { stage_id: string; node_ids: string[] };

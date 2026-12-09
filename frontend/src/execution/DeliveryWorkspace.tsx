@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../apiClient';
 import { useProject } from '../ProjectContext';
-import { useWorkspaceState } from '../workspaceMemory';
+import { formatTime, statusTone } from '../observation/runModel';
 import { runStatus, type RunSummary } from './RunActivity';
+import { useRunSelection } from './runSelection';
 import './execution.css';
 
-type Artifact = { id: string; node_id: string; deliverable_id: string; sha256: string; size_bytes: number };
+type Artifact = { id: string; node_id: string; deliverable_id: string; path?: string; sha256: string; size_bytes: number };
 type Manifest = {
   build_profile: string; build_environment: string; generated_at: string; artifacts: Artifact[];
+  source?: { plan_revision_id: string }; package_contents?: Record<string, { sha256: string; size_bytes: number }>;
+  source_snapshot?: { id: string; name: string }[];
+  known_limitations?: string[];
   checks: { case_id: string; status: string; node_id: string; evidence_id: string }[];
   coverage: { requirement_id: string; status: string; checks: string[] }[];
   reproduction_commands: string[];
@@ -20,7 +24,7 @@ type Delivery = {
 export function DeliveryWorkspace({ openExecution }: { openExecution: () => void }) {
   const { projectId, project } = useProject();
   const base = '/projects/' + encodeURIComponent(projectId) + '/execution-runs';
-  const [runId, setRunId] = useWorkspaceState('delivery.selectedRun', () => '');
+  const [runId, setRunId] = useRunSelection();
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [delivery, setDelivery] = useState<{ runId: string; record: Delivery } | null>(null);
   const [error, setError] = useState('');
@@ -34,13 +38,18 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     void api<{ items: RunSummary[] }>(base, undefined, undefined, controller.signal).then(page => {
       if (controller.signal.aborted) return;
       setRuns(page.items);
-      setRunId(id => page.items.some(item => item.id === id) ? id : page.items[0]?.id ?? '');
     }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
     return () => controller.abort();
-  }, [base, viewRevision, setRunId]);
+  }, [base, viewRevision]);
 
   useEffect(() => {
-    if (!runId) return;
+    if (!runId && runs?.[0]) setRunId(runs[0].id);
+  }, [runId, runs, setRunId]);
+
+  const run = runs?.find(item => item.id === runId);
+  const available = !!run;
+  useEffect(() => {
+    if (!available) return;
     const controller = new AbortController();
     setError('');
     void api<Delivery>(base + '/' + encodeURIComponent(runId) + '/delivery',
@@ -51,13 +60,19 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
       controller.abort();
       acceptance.current?.abort(); acceptance.current = null;
     };
-  }, [base, runId, viewRevision]);
+  }, [base, runId, available, viewRevision]);
 
   const record = delivery?.runId === runId ? delivery.record : null;
   const manifest = record?.manifest;
-  const run = runs?.find(item => item.id === runId);
   const path = base + '/' + encodeURIComponent(runId);
   const canAccept = record?.status === 'AWAITING_ACCEPTANCE' && !project.archived_at;
+  const packageFile = manifest?.artifacts.find(item => item.deliverable_id === 'package');
+  const download = (artifact: Artifact) => '/api/v1' + path + '/artifacts/' + encodeURIComponent(artifact.id) + '?download=true';
+  function artifactLabel(artifact: Artifact) {
+    if (artifact.id === packageFile?.id) return artifact.path?.endsWith('.zip') ? '软件包（ZIP）' : '软件包';
+    if (manifest?.checks.some(check => check.evidence_id === artifact.id)) return '验证报告';
+    return manifest?.source_snapshot?.find(source => source.id === artifact.id)?.name ?? artifact.deliverable_id;
+  }
 
   async function accept() {
     if (!canAccept || !record?.manifest_hash || acceptance.current) return;
@@ -76,8 +91,8 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     }
   }
 
-  return <main className="execution-workspace" aria-labelledby="delivery-title">
-    <header className="execution-row">
+  return <main className="execution-workspace execution-main execution-delivery" aria-labelledby="delivery-title">
+    <header className="execution-row execution-page-heading">
       <h1 id="delivery-title">软件交付</h1>
       <div className="execution-actions">
         <button type="button" onClick={() => { setViewRevision(value => value + 1); setAccepting(false); }}>刷新结果</button>
@@ -86,37 +101,71 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     </header>
     {error && <p role="alert">{error}</p>}
     {!runs && !error && <p role="status">正在读取运行记录…</p>}
-    {runs?.length === 0 && <p>当前项目还没有工程运行。</p>}
-    {!!runs?.length && <label className="execution-field">工程运行
+    {runs?.length === 0 && <div className="execution-empty"><h2>还没有工程运行</h2>
+      <p>完成实际构建并生成交付清单后，产物会显示在这里。</p></div>}
+    {!!runs?.length && <label className="execution-run-picker">工程运行
       <select value={runId} onChange={event => { setRunId(event.target.value); setAccepting(false); }}>
-        {runs.map(row => <option key={row.id} value={row.id}>{row.id.slice(0, 8)} · {runStatus(row.status)}</option>)}
+        {runId && !run && <option value={runId} disabled>当前选择不在原生运行列表</option>}
+        {runs.map(row => <option key={row.id} value={row.id}>{formatTime(row.created_at)} · {runStatus(row.status)}</option>)}
       </select>
     </label>}
+    {runs?.length && runId && !run ? <p role="status">这个 Run 暂无可查看的原生交付。请选择已有工程运行。</p> : null}
     {run && !record && !error && <p role="status">正在读取交付状态…</p>}
-    {record?.status === 'NOT_DELIVERED' && <p role="status">本次运行未生成正式交付物。{record.reason && <> <code>{record.reason}</code></>}</p>}
-    {!!manifest && <div className="execution-section">
-      <p role="status">{record?.status === 'ACCEPTED' ? '已验收' : '构建通过，等待验收'}</p>
-      <dl className="execution-meta">
-        <dt>构建配置</dt><dd><code>{manifest.build_profile}</code> · {manifest.build_environment}</dd>
-        <dt>清单 SHA-256</dt><dd><code>{record?.manifest_hash}</code></dd>
-        {record?.accepted_at && <><dt>验收时间</dt><dd>{new Date(record.accepted_at).toLocaleString('zh-CN')}</dd></>}
+    {record?.status === 'NOT_DELIVERED' && <div className="execution-empty"><h2>尚无交付产物</h2>
+      <p role="status">本次运行{run ? ' · ' + runStatus(run.status) : ''}{record.reason && <> · <code>{record.reason}</code></>}</p>
+      <button type="button" onClick={openExecution}>查看运行详情</button></div>}
+    {!!manifest && <div className="execution-delivery-body">
+      <div className="execution-delivery-result">
+        <div><p role="status" data-tone={record?.status === 'ACCEPTED' ? 'ok' : undefined}>
+          {record?.status === 'ACCEPTED' ? '已验收' : '构建通过，等待验收'}</p>
+          <h2>{project.name}{packageFile ? ' · ' + artifactLabel(packageFile) : ' · 交付清单'}</h2>
+          <p>{manifest.build_profile} · {manifest.build_environment}</p>
+        </div>
+        <div className="execution-actions">
+          {packageFile && <a className="execution-download" href={download(packageFile)}>下载软件包</a>}
+          {canAccept && <button className="primary" type="button" disabled={accepting} onClick={() => void accept()}>
+            {accepting ? '正在验收…' : '验收此版本产物'}</button>}
+        </div>
+      </div>
+      <dl className="execution-delivery-stages">
+        <div><dt>执行</dt><dd data-tone={statusTone(run?.status)}>{runStatus(run?.status ?? '')}</dd></div>
+        <div><dt>验证</dt><dd>{manifest.checks.filter(check => check.status === 'PASS').length} / {manifest.checks.length} 用例通过</dd></div>
+        <div><dt>构建与产物</dt><dd>构建完成 · {manifest.artifacts.length} 项已登记</dd></div>
+        <div><dt>交付验收</dt><dd>{record?.accepted_at ? formatTime(record.accepted_at) : '等待验收'}</dd></div>
       </dl>
-      <h2>产物与测试</h2>
+      <section className="execution-section"><h2>交付文件</h2>
       <ul className="execution-list">{manifest.artifacts.map(artifact => <li key={artifact.id}>
-        <a href={'/api/v1' + path + '/artifacts/' + encodeURIComponent(artifact.id) + '?download=true'}>
-          {artifact.deliverable_id === 'package' ? '下载软件包' : '下载 ' + artifact.deliverable_id}
-        </a>
-        <small> · {artifact.size_bytes.toLocaleString('zh-CN')} B · <code>{artifact.sha256}</code></small>
+        <a href={download(artifact)}>{artifactLabel(artifact)}</a>
+        <small>{artifact.size_bytes.toLocaleString('zh-CN')} B</small>
       </li>)}</ul>
-      <h2>需求验证</h2>
+      </section>
+      <section className="execution-section"><h2>需求验证</h2>
       <ul className="execution-list">{manifest.coverage.map(row => <li key={row.requirement_id}>
         <code>{row.requirement_id}</code> · {row.status === 'PASS' ? '用例通过' : '未验证'}
         {row.checks.length ? ' · ' + row.checks.join('、') : ''}
       </li>)}</ul>
-      <details><summary>运行与复测命令</summary>
+      </section>
+      <details className="execution-section"><summary>运行与复测命令</summary>
         {manifest.reproduction_commands.map(command => <pre key={command}><code>{command}</code></pre>)}
+        {manifest.known_limitations?.map(item => <p key={item}>{item}</p>)}
       </details>
-      {canAccept && <button type="button" disabled={accepting} onClick={() => void accept()}>验收此版本产物</button>}
+      <details className="execution-section"><summary>来源与交付证据</summary>
+        <dl className="execution-meta">
+          <dt>来源 Run</dt><dd><code>{runId}</code></dd>
+          <dt>冻结计划</dt><dd><code>{manifest.source?.plan_revision_id ?? run?.plan_revision_id}</code></dd>
+          <dt>生成时间</dt><dd>{formatTime(manifest.generated_at)}</dd>
+          <dt>清单 SHA-256</dt><dd><code>{record?.manifest_hash}</code></dd>
+        </dl>
+        {!!manifest.checks.length && <ul className="execution-list">{manifest.checks.map(check => {
+          const evidence = manifest.artifacts.find(item => item.id === check.evidence_id);
+          return <li key={check.case_id}><code>{check.case_id}</code> · {check.status}
+            {evidence && <> · <a href={download(evidence)}>验证回执</a></>}</li>;
+        })}</ul>}
+        <ul className="execution-list">{manifest.artifacts.map(artifact =>
+          <li key={artifact.id}>{artifact.path ?? artifact.deliverable_id}<small><code>{artifact.sha256}</code></small></li>)}</ul>
+        {Object.entries(manifest.package_contents ?? {}).map(([name, item]) =>
+          <p key={name}><code>{name}</code> · {item.size_bytes.toLocaleString('zh-CN')} B · <code>{item.sha256}</code></p>)}
+      </details>
     </div>}
   </main>;
 }

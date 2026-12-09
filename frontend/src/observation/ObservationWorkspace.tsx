@@ -10,10 +10,13 @@ import './observation.css';
 
 const sections = [
   ['overview', '运行总览'],
-  ['workflow', '实时工作流'],
-  ['agents', 'Agent 协作'],
-  ['events', '事件时间线'],
-  ['analysis', '运行分析'],
+  ['timeline', '任务时间线'],
+  ['agents', '调用追踪'],
+  ['events', '运行证据'],
+] as const;
+const reviewSections = [
+  ['analysis', '资源与诊断'],
+  ['workflow', '工作流拓扑'],
   ['replay', '历史回放'],
   ['postmortem', '事后复盘'],
   ['history', 'Run 历史'],
@@ -60,7 +63,7 @@ export function ObservationWorkspace() {
   const [view, setView] = useWorkspaceState<View>('observation.view', () => 'overview');
   const [collapsed, setCollapsed] = useWorkspaceState('observation.context.collapsed', () => false);
   const size = usePaneSize('workflow.width.observation', 258, 210, 390, 'right');
-  const [, title] = sections.find(([key]) => key === view) ?? sections[0];
+  const [, title] = [...sections, ...reviewSections].find(([key]) => key === view) ?? sections[0];
 
   return <div className="observation-workspace-root deferred-workspace" data-collapsed={collapsed}
     style={paneCss('--context-width', size.width)}>
@@ -69,7 +72,13 @@ export function ObservationWorkspace() {
       <nav className="observation-nav" aria-label="观测视图">{sections.map(([key, name]) =>
         <button key={key} type="button" aria-current={view === key ? 'page' : undefined} onClick={() => setView(key)}>
           <span aria-hidden="true" />{name}
-        </button>)}</nav>
+        </button>)}
+        <details className="observation-review-links" open={reviewSections.some(([key]) => key === view) || undefined}>
+          <summary>诊断与历史</summary>
+          {reviewSections.map(([key, name]) => <button key={key} type="button"
+            aria-current={view === key ? 'page' : undefined} onClick={() => setView(key)}>{name}</button>)}
+        </details>
+      </nav>
     </ContextSidebar>
     {view === 'project-events' ? <ProjectActivity key={projectId} projectId={projectId} /> :
       <RunView key={projectId} view={view} title={title} openEvents={() => setView('project-events')}

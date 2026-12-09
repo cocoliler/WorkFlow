@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../apiClient';
-import { ContextSidebar } from '../ContextSidebar';
-import { paneCss, usePaneSize } from '../PaneResize';
 import { useProject } from '../ProjectContext';
 import { useWorkspaceState } from '../workspaceMemory';
 import { RunActivity, runStatus, type RunSnapshot, type RunSummary } from './RunActivity';
+import { useRunSelection } from './runSelection';
 import { parseRequiredNames, type CheckKind } from './runOptions';
 import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
@@ -54,10 +53,8 @@ function parseGitFiles(text: string): GitFile[] | null {
 export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void }) {
   const { project, projectId } = useProject();
   const root = '/projects/' + encodeURIComponent(projectId);
-  const [view, setView] = useWorkspaceState<'launch' | 'history'>('execution.view', () => 'launch');
-  const [runId, setRunId] = useWorkspaceState('execution.selectedRun', () => '');
-  const [collapsed, setCollapsed] = useWorkspaceState('execution.context.collapsed', () => false);
-  const size = usePaneSize('workflow.width.execution', 258, 210, 390, 'right');
+  const [runId, setRunId] = useRunSelection();
+  const [view, setView] = useWorkspaceState<'launch' | 'history'>('execution.view', () => 'history');
 
   const [runs, setRuns] = useState<RunList | null>(null);
   const [plans, setPlans] = useState<Plan[]>([]);
@@ -225,21 +222,17 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   }
 
   const selected = runs?.items.find(run => run.id === runId) ?? runs?.items[0];
-  return <div className="execution-workspace-root deferred-workspace" data-collapsed={collapsed}
-    style={paneCss('--context-width', size.width)}>
-    <ContextSidebar label="开发执行导航" collapsed={collapsed} toggle={() => setCollapsed(!collapsed)}
-      resize={size.handle('调整执行侧栏宽度')}>
-      <nav aria-label="执行视图">{views.map(([key, label]) =>
-        <button type="button" key={key} aria-current={key === view ? 'page' : undefined}
-          onClick={() => {
-            setView(key);
-            if (key === 'history' && view !== key) setRefresh(value => value + 1);
-          }}>{label}</button>)}</nav>
-    </ContextSidebar>
-    <main className="execution-workspace">
-      <header className="execution-row">
-        <h1>{view === 'launch' ? '新建验证运行' : '运行历史'}</h1>
-        <button type="button" disabled={loading || busy} onClick={() => setRefresh(value => value + 1)}>刷新列表</button>
+  useEffect(() => {
+    if (!runId && selected) setRunId(selected.id);
+  }, [runId, selected, setRunId]);
+  return <main className="execution-workspace execution-main">
+      <header className="execution-row execution-page-heading">
+        <h1>{view === 'launch' ? '新建验证运行' : '开发执行'}</h1>
+        <nav className="execution-actions" aria-label="执行视图">{views.map(([key, label]) =>
+          <button type="button" key={key} aria-current={key === view ? 'page' : undefined}
+            onClick={() => setView(key)}>{label}</button>)}
+          <button type="button" disabled={loading || busy} onClick={() => setRefresh(value => value + 1)}>刷新列表</button>
+        </nav>
       </header>
       {loading && <p role="status">正在读取冻结计划和运行历史…</p>}
       {error && <p role="alert">{error}</p>}
@@ -365,15 +358,19 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       </>}
       {startError && <p role="alert">{startError}</p>}
       {view === 'history' && runs && (selected ? <>
-        <label className="execution-field">运行
-          <select value={selected.id} onChange={event => setRunId(event.target.value)}>
-            {runs.items.map(run => <option key={run.id} value={run.id}>
-              {new Date(run.created_at).toLocaleString('zh-CN', { hour12: false })} · {run.id.slice(0, 8)}
+        <label className="execution-run-picker">选择运行
+          <select value={runId || selected.id} onChange={event => setRunId(event.target.value)}>
+            {runId && selected.id !== runId && <option value={runId} disabled>当前选择不在原生运行列表</option>}
+            {runs.items.map((run, index) => <option key={run.id} value={run.id}>
+              {index === 0 ? '最近一次' : '历史'} · {runStatus(run.status)} · {new Date(run.created_at).toLocaleString('zh-CN', { hour12: false })}
             </option>)}
           </select>
         </label>
-        <RunActivity key={selected.id} root={root} projectId={projectId} runId={selected.id} />
-      </> : <p>暂无验证运行。</p>)}
-    </main>
-  </div>;
+        {runId && runId !== selected.id ? <p role="status">所选运行不在本页的原生运行列表中。
+          <button type="button" onClick={() => setRunId(selected.id)}>查看最近一次原生运行</button></p> :
+          <RunActivity key={selected.id} root={root} projectId={projectId} runId={selected.id} />}
+      </> : <div className="execution-empty"><h2>暂无工程运行</h2>
+        <p>选择已冻结的计划，开始一次工程验证。</p>
+        <button className="primary" type="button" onClick={() => setView('launch')}>新建运行</button></div>)}
+    </main>;
 }
