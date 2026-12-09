@@ -83,6 +83,7 @@ class Projection:
         self.attempts, self.tools, self.approvals, self.artifacts, self.agents = {}, {}, {}, {}, {}
         self.status, self.start, self.end, self.code = "QUEUED", None, None, None
         self.tokens, self.model_calls, self.usage_events = Counter(), Counter(), 0
+        self.efficiency = defaultdict(Counter)
         self.failures, self.validations, self.ready = {}, defaultdict(list), {}
         for event in events:
             self._apply(event)
@@ -150,8 +151,25 @@ class Projection:
             agent["status"] = "QUEUED" if kind == "agent.spawned" else "RUNNING"
         elif kind in journal.SESSION_END and agent_id in self.agents:
             self.agents[agent_id].update(status=journal.SESSION_END[kind], artifacts=payload.get("artifacts", []))
+        metrics = self.efficiency[node_id]
         if kind == "model.started":
             self.model_calls[node_id] += 1
+            prompt_bytes = payload.get("prompt_bytes")
+            if type(prompt_bytes) is int and prompt_bytes >= 0:
+                metrics["prompt_bytes"] += prompt_bytes
+                metrics["peak_prompt_bytes"] = max(metrics["peak_prompt_bytes"], prompt_bytes)
+                metrics["prompt_size_events"] += 1
+        elif kind == "tool.started":
+            metrics["tool_calls"] += 1
+        elif kind == "agent.context.reused":
+            metrics["repeated_reads"] += 1
+            metrics["reused_read_results"] += int(payload.get("reference_only") is True)
+        elif kind == "agent.context.compacted":
+            metrics["compactions"] += 1
+        elif kind == "agent.repair.requested":
+            metrics["repairs"] += 1
+        elif kind == "agent.spawned":
+            metrics["delegations"] += 1
         if kind == "model.completed":
             counts = [payload.get(field) for field in ("input_tokens", "output_tokens", "total_tokens")]
             if all(type(count) is int and count >= 0 for count in counts) and sum(counts[:2]) == counts[2]:
@@ -160,6 +178,17 @@ class Projection:
                 self.tokens["output"] += counts[1]
                 self.tokens[node_id, "total"] += counts[2]
                 self.tokens[node_id, "rec"] += 1
+                metrics["input_tokens"] += counts[0]
+                metrics["output_tokens"] += counts[1]
+                metrics["usage_events"] += 1
+                hit, miss = payload.get("cache_hit_tokens"), payload.get("cache_miss_tokens")
+                if type(hit) is int and type(miss) is int and min(hit, miss) >= 0 and hit + miss == counts[0]:
+                    metrics["cache_hit_tokens"] += hit
+                    metrics["cache_miss_tokens"] += miss
+                    metrics["cache_usage_events"] += 1
+                if event["parent_agent_id"] is not None:
+                    metrics["child_tokens"] += counts[2]
+                    metrics["child_usage_events"] += 1
         if kind == "artifact.registered":
             artifact_id = payload["artifact_id"]
             row = self.by_id.get(artifact_id)
@@ -190,8 +219,13 @@ class Projection:
                 "counters": self.counters, "control_edges": self.binding["ir"]["control_edges"]}
 
     def report(self):
-        tasks = [{**task, "duration_ms": _duration(task.get("started_at"), task.get("ended_at"))}
-                 for task in self.tasks.values()]
+        tasks = [{**task, "duration_ms": _duration(task.get("started_at"), task.get("ended_at")),
+                  "execution_efficiency": {**self.efficiency[node_id], "model_calls": self.model_calls[node_id]}}
+                 for node_id, task in self.tasks.items()]
+        efficiency = Counter()
+        for stats in self.efficiency.values():
+            efficiency.update(stats)
+        cache_known = efficiency["cache_usage_events"] > 0
         decisions = [{**row, "waited_ms": _duration(row["requested_at"], row.get("resolved_at"))}
                      for row in self.approvals.values()]
         blocks = [{"scope": "task", "task_id": node_id, "code": event["payload"]["code"],
@@ -216,8 +250,14 @@ class Projection:
                             "execution_ms": sum(row.get("duration_ms") or 0 for row in self.attempts.values()),
                             "approval_wait_ms": sum(row["waited_ms"] or 0 for row in decisions),
                             "token_input": self.tokens["input"] if self.usage_events else None,
-                            "token_output": self.tokens["output"] if self.usage_events else None, "estimated_cost": None,
+                            "token_output": self.tokens["output"] if self.usage_events else None,
+                            "token_total": self.tokens["input"] + self.tokens["output"] if self.usage_events else None,
+                            "estimated_cost": None,
                             "model_calls": self.model_calls.total(), "tool_calls": len(self.tools),
+                            "token_cache_hit": efficiency["cache_hit_tokens"] if cache_known else None,
+                            "token_cache_miss": efficiency["cache_miss_tokens"] if cache_known else None,
+                            "cache_usage_events": efficiency["cache_usage_events"],
+                            "delegated_tokens": (efficiency["child_tokens"] if efficiency["child_usage_events"] else None),
                             "usage_coverage": {"usage_events": self.model_calls.total(),
                                 "input_token_events": self.usage_events, "output_token_events": self.usage_events}},
                 "critical_path": self._critical_path(tasks), "tasks": tasks, "decisions": decisions, "blocks": blocks, "findings": findings,

@@ -41,6 +41,8 @@ class ModelReply:
     output_tokens: int
     total_tokens: int
     finish_reason: str
+    cache_hit_tokens: int | None = None
+    cache_miss_tokens: int | None = None
 
 
 def _unique_object(items):
@@ -150,7 +152,10 @@ def _usage(value):
         outputs = value.get("completion_tokens")
         total = value.get("total_tokens")
         if all(type(count) is int and count >= 0 for count in (inputs, outputs, total)) and total == inputs + outputs:
-            return (inputs, outputs, total)
+            hit, miss = value.get("prompt_cache_hit_tokens"), value.get("prompt_cache_miss_tokens")
+            if (type(hit) is not int or type(miss) is not int or min(hit, miss) < 0 or hit + miss != inputs):
+                hit = miss = None
+            return (inputs, outputs, total, hit, miss)
     raise ExecutionFailure("MODEL_USAGE_INVALID")
 
 
@@ -208,7 +213,7 @@ class _Stream:
             raise ExecutionFailure("MODEL_USAGE_MISSING")
         if self.finish in _NO_ACTION:
             # 理由和用量可记账，部分参数及文本不能驱动工具。
-            return ModelReply("", (), *self.usage, self.finish)
+            return ModelReply("", (), *self.usage[:3], self.finish, *self.usage[3:])
         if ((self.finish == "tool_calls") != bool(self.calls)
                 or set(self.calls) != set(range(len(self.calls)))):
             raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
@@ -219,7 +224,7 @@ class _Stream:
         echoed = _json_text([text, *[call.arguments for call in calls]], "MODEL_INVALID_RESPONSE")
         if key in echoed or json.dumps(key)[1:-1] in echoed or any(key in call.id or key in call.name for call in calls):
             raise ExecutionFailure("MODEL_CREDENTIAL_ECHO")
-        return ModelReply(text, calls, *self.usage, self.finish)
+        return ModelReply(text, calls, *self.usage[:3], self.finish, *self.usage[3:])
 
 
 def _http_failure(status):

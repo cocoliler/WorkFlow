@@ -56,7 +56,7 @@ def test_real_execution_is_explicit_and_cancellation_stops_before_write(tmp_path
                 ToolCall("submit", "submit", {}),
             )
             return ModelReply(text="", calls=calls, input_tokens=42, output_tokens=32, total_tokens=74,
-                              finish_reason="tool_calls")
+                              finish_reason="tool_calls", cache_hit_tokens=18, cache_miss_tokens=24)
 
     db = tmp_path / "real.sqlite3"
     with TestClient(create_app(db, planning_provider_factory=planning_provider,
@@ -84,6 +84,12 @@ def test_real_execution_is_explicit_and_cancellation_stops_before_write(tmp_path
         data = path.read_bytes()
         assert hashlib.sha256(data).hexdigest() == artifact["sha256"]
         assert data.decode("utf-8").startswith("def answer")
+        report = client.get(base + "/runs/" + run["id"] + "/report").json()
+        assert report["metrics"]["token_total"] == 74
+        assert report["metrics"]["token_cache_hit"] == 18 and report["metrics"]["token_cache_miss"] == 24
+        assert report["metrics"]["cache_usage_events"] == 1
+        [task] = report["tasks"]
+        assert task["execution_efficiency"]["prompt_bytes"] > 0
         assert any(json.loads(line[6:])["type"] == "model.completed" for line in client.get(
             base + "/execution-runs/" + run["id"] + "/events?follow=false").text.splitlines() if line.startswith("data: "))
 

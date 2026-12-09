@@ -226,9 +226,9 @@ class DelegationManager:
             if set(outputs).intersection(existing.bases) and existing.status in _ACTIVE:
                 raise ExecutionFailure("DELEGATION_OUTPUT_CONFLICT")
         deliverables = outputs if profile == "implementation" else ("review_report",)
-        request = (profile, objective.casefold(), requirements, inputs, deliverables)
-        if any(request == (job.profile, job.objective.casefold(), job.requirement_ids, job.input_ids,
-                           job.deliverable_ids) for job in self._jobs.values()):
+        request = (profile, objective.casefold(), set(requirements), set(inputs), set(deliverables))
+        if any(request == (job.profile, job.objective.casefold(), set(job.requirement_ids), set(job.input_ids),
+                           set(job.deliverable_ids)) for job in self._jobs.values()):
             raise ExecutionFailure("DELEGATION_DUPLICATE")
         if len(self._jobs) >= _CHILDREN:
             raise ExecutionFailure("DELEGATION_LIMIT_REACHED")

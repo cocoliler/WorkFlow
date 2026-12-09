@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 
 from backend.execution.real_runtime import execute_real_node
+from backend.execution import real_runtime
 from backend.execution.runtime import ExecutionFailure, prepare_workspace
 
 
@@ -64,6 +65,60 @@ def results(messages):
     return [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
 
 
+def test_repeated_candidate_read_references_only_an_intact_visible_revision(tmp_path):
+    source = GOOD + "# enough source to make retaining a second copy wasteful\n" * 12
+    first = call("read_content", source_kind="candidate", id="script")
+    second = call("read_content", source_kind="candidate", id="script")
+    third = call("read_content", source_kind="candidate", id="script")
+    expected_sha = sha256(source.encode()).hexdigest()
+    events = []
+
+    def change(messages):
+        original, reference = [row for row in results(messages) if "content" in row or "unchanged_from_tool_call_id" in row]
+        assert original["content"] == source
+        assert reference == {"sha256": expected_sha, "unchanged_from_tool_call_id": first.id}
+        return reply(write(GOOD, expected_sha), third)
+
+    def verify(messages):
+        assert results(messages)[-1]["content"] == GOOD
+        return reply(call("submit"))
+
+    provider = Provider(reply(write(source), first, second), change, verify)
+    [artifact] = run(setup(tmp_path), provider, events=events)
+    assert artifact["sha256"] == sha256(GOOD.encode()).hexdigest()
+    assert sum(kind == "agent.context.reused" for kind, _, _ in events) == 1
+
+
+def test_unchanged_static_failure_is_rechecked_for_integrity_but_stops_repair(tmp_path, monkeypatch):
+    inspected = []
+    inspect_content = real_runtime._inspect_content
+
+    def inspect(content, check):
+        inspected.append(content)
+        return inspect_content(content, check)
+
+    monkeypatch.setattr(real_runtime, "_inspect_content", inspect)
+    provider = Provider(reply(write("def wrong():\n    return 0\n"), call("submit")), reply(call("submit")))
+    events = []
+    with pytest.raises(ExecutionFailure, match="REPAIR_LIMIT_REACHED"):
+        run(setup(tmp_path), provider, events=events)
+    assert len(inspected) == 1
+    assert sum(kind == "verification.completed" and data["status"] == "FAILED" for kind, data, _ in events) == 2
+    assert len(provider.requests) == 2
+
+
+def test_compaction_preserves_complete_validation_and_frozen_messages():
+    frozen = [{"role": "system", "content": "permissions"}, {"role": "user", "content": "signed constraints"}]
+    messages = [*frozen, {"role": "assistant", "content": "stale" * 1500}]
+    issue = {"issues": [{"deliverable_id": "script", "code": "INVALID_SOURCE", "detail": "x" * 700}]}
+    tools = SimpleNamespace(list_workspace=lambda: {"candidates": [{"sha256": "verified-hash"}]})
+    budget = SimpleNamespace(tokens=2700, output_tokens=512)
+    assert real_runtime._compact_context(messages, [], budget, tools, None, [], [], issue, lambda *_: None)
+    assert messages[:2] == frozen
+    current = json.loads(messages[-1]["content"].removeprefix("Current work state: "))
+    assert current["latest_verification_failure"] == issue
+
+
 def test_unexpected_provider_failure_keeps_a_correlated_failed_model_receipt(tmp_path):
     events = []
 
@@ -78,6 +133,17 @@ def test_unexpected_provider_failure_keeps_a_correlated_failed_model_receipt(tmp
     assert started[2] == stopped[2]
     assert stopped[1]['status'] == 'FAILED' and stopped[1]['code'] == 'EXECUTION_INTERNAL_ERROR'
     assert 'total_tokens' not in stopped[1] and 'private transport detail' not in str(events)
+
+
+def test_observed_token_overrun_of_reservation_blocks_mutation_even_with_local_balance(tmp_path):
+    events = []
+    workspace = setup(tmp_path)
+    provider = Provider(reply(write(GOOD), call("submit"), total_tokens=9000))
+    with pytest.raises(ExecutionFailure, match="TOKEN_BUDGET_EXCEEDED"):
+        run(workspace, provider, events=events)
+    started, stopped = events
+    assert started[1]["reservation_tokens"] < stopped[1]["total_tokens"] < BUDGET["total_tokens"]
+    assert stopped[1]["status"] == "FAILED" and not list(workspace.iterdir())
 
 
 @pytest.mark.parametrize("bad", ["def title(:\n    pass\n", "def title():\n    continue\n"])

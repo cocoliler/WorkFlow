@@ -49,6 +49,16 @@ def complete(model, *, deadline=None, cancelled=lambda: False):
     return model.complete(MESSAGES, TOOLS, max_tokens=64, deadline=deadline or monotonic() + 3, cancelled=cancelled)
 
 
+@pytest.mark.parametrize(("hit", "miss", "expected"), [(100, 130, (100, 130)), (0, 230, (0, 230)),
+                                                       (True, 229, (None, None)), (20, 20, (None, None))])
+def test_optional_cache_usage_is_distinct_from_logical_tokens(hit, miss, expected):
+    wire = sse(chunk({"content": "result"}, finish="stop"),
+               chunk(usage={**USAGE, "prompt_cache_hit_tokens": hit, "prompt_cache_miss_tokens": miss}, no_choice=True))
+    reply = complete(provider(wire))
+    assert (reply.cache_hit_tokens, reply.cache_miss_tokens) == expected
+    assert (reply.input_tokens, reply.output_tokens, reply.total_tokens) == (230, 15, 245)
+
+
 def test_tool_stream_round_trip_shape_and_fragment_assembly():
     wire = sse(
         chunk({"role": "assistant", "content": "读取", "reasoning_content": "PRIVATE"}),
