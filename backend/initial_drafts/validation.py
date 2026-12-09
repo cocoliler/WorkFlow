@@ -105,6 +105,15 @@ def flow_reference_checks(content):
             yield (step.actor_id,), actors, _pointer(*path, "actor_id")
 
 
+def module_reference_checks(modules, module_ids):
+    for index, module in enumerate(modules):
+        path = ("content", "modules", index)
+        yield module.depends_on, module_ids, _pointer(*path, "depends_on")
+        yield module.interacts_with, module_ids - {module.id}, _pointer(*path, "interacts_with")
+        if module.parent_id:
+            yield (module.parent_id,), module_ids, _pointer(*path, "parent_id")
+
+
 def content_evidence_nodes(content):
     if content.positioning:
         yield ("content", "positioning"), content.positioning
@@ -154,8 +163,7 @@ class InitialDraftQualityGate:
         if draft.policy_ref != policy.ref or policy.quality_gate != self.ref:
             add("draft.policy_version", "/policy_ref", "生成策略或质量门禁版本不匹配。", "使用匹配的版本配置。")
 
-        optional_extensions = {field.id for field in template.fields if field.id not in CORE_FIELD_KINDS}
-        for field_id in sorted(content.custom_sections.keys() - optional_extensions):
+        for field_id in sorted(content.custom_sections.keys() - template.extension_fields.keys()):
             add("template.unknown_field", _pointer("content", "custom_sections", field_id),
                 "模板中没有定义此扩展字段。", "移除该字段或在模板中定义。")
         for field_id in sorted(set(policy.required_views) - {field.id for field in template.fields}):
@@ -230,12 +238,9 @@ class InitialDraftQualityGate:
                 add("reference.unknown_id", path, f"未知标识：{', '.join(sorted(unknown))}", "更正引用或补齐相应条目。")
 
         module_ids = set(modules)
+        for refs, available, path in module_reference_checks(content.modules, module_ids):
+            check_refs(refs, available, path)
         for index, module in enumerate(content.modules):
-            check_refs(module.depends_on, module_ids, _pointer("content", "modules", index, "depends_on"))
-            check_refs(module.interacts_with, module_ids - {module.id},
-                       _pointer("content", "modules", index, "interacts_with"))
-            if module.parent_id:
-                check_refs((module.parent_id,), module_ids, _pointer("content", "modules", index, "parent_id"))
             for field, section in (("scenario_ids", "scenarios"), ("boundary_ids", "boundaries"),
                                    ("external_dependency_ids", "external_dependencies"), ("risk_ids", "risks")):
                 check_refs(getattr(module, field), {item.id for item in getattr(content, section)},

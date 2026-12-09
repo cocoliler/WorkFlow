@@ -220,6 +220,10 @@ class DesignStages:
             check_sources(value["source_seqs"], visible)
             return value
         base = await run_unit("global-spec", lambda diagnostic: section(foundation_prompt, global_context, diagnostic), foundation)
+        global_specification = {key: base["content"][key] for key in (
+            "goals", "technical_constraints", "development_constraints", "delivery_requirements", "acceptance_criteria",
+            "confirmed_assumptions",
+        )}
         previous = request.draft
         prior_scopes = (previous.design_context or {}).get("requirement_scopes", {}) if previous else {}
         previous_items = (previous.content["requirements"] if previous else [{"id": rid} for rid in request.previous_requirement_ids])
@@ -244,9 +248,13 @@ class DesignStages:
                               "requirement_changes（删除或合并时填写 previous_id、replacement_ids、reason）和布尔 more。"
                               "可用 design_decisions 保留带依据的建议，包含 id、topic、conclusion、rationale、"
                               "source_seqs、当前段 requirement_ids、module_ids 及 proposed 或 deferred 状态。"
-                              "最多 12 条。省略在此前页已覆盖的需求。旧 ID 必须原样沿用。"
+                              "最多 12 条。以 global_specification 中的统一范围、接口、数据和验收口径为准。"
+                              "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。"
+                              "与用户证据冲突或尚未确认的设计作为决策提议，不能写成硬性需求。"
+                              "省略在此前页已覆盖的需求。旧 ID 必须原样沿用。"
                               "如果仍有未输出的需求则 more=true。没有本范围需求可以返回空数组。契约 " + REQUIREMENTS_SCHEMA)
                     data = {**context, "scope": "module" if mid else "global", "topic": note,
+                            "global_specification": global_specification,
                             "previous": previous_page if page == 0 else [],
                             "covered": [item["text"][:140] for part in result for item in part["requirements"]]}
                     def parse(raw):

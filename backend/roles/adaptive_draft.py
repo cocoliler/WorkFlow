@@ -8,12 +8,14 @@ from time import perf_counter
 
 from pydantic import ValidationError
 
-from backend.initial_drafts.contracts import WorkingDraftContent
-from backend.initial_drafts.generation import InitialDraftOutput, merge_initial_changes
+from backend.initial_drafts.contracts import DraftItem, WorkingDraftContent
+from backend.initial_drafts.generation import (
+    InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes, restore_trusted_constraints,
+)
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
-from backend.initial_drafts.validation import flow_reference_checks
-from .contracts import _json_object, validate_output
+from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
+from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
 from .prompt_builder import _draft_context, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
@@ -47,12 +49,16 @@ class FlowReferenceError(ValueError):
     """A workflow references an ID outside the effective working draft."""
 
 
+class SectionShapeError(ValueError):
+    """Chapter field feedback with no model-provided field names or values."""
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _validated(request, payload):
-    return validate_output(request, _json(payload)).model_dump(mode="json")
+def _validated(request, payload, *, assembled=False):
+    return validate_output(request, _json(payload), assembled_initial_draft=assembled).model_dump(mode="json")
 
 
 def _tokens(messages):
@@ -79,12 +85,14 @@ def _diagnostic(error):
 
 
 def _unit_diagnostic(error):
-    if isinstance(error, FlowReferenceError):
+    if isinstance(error, InitialRoutingError):
+        return f"{error.field}: {error}"
+    if isinstance(error, (FlowReferenceError, SectionShapeError)):
         return str(error)
     if isinstance(error, json.JSONDecodeError):
         return f"invalid_json at line {error.lineno} column {error.colno}"
     if isinstance(error, ValidationError):
-        entry = error.errors(include_input=False, include_context=False, include_url=False)[0]
+        entry = error.errors(include_input=False, include_context=True, include_url=False)[0]
         path = []
         for segment in entry["loc"]:
             if isinstance(segment, int) or segment in DIAGNOSTIC_FIELDS:
@@ -92,6 +100,14 @@ def _unit_diagnostic(error):
             else:
                 break
         location = "/".join(path) or "<root>"
+        if len(path) >= 2 and path[-2] == "constraints" and entry["type"] == "value_error":
+            constraint_error = str(entry.get("ctx", {}).get("error", ""))
+            detail = {
+                "user constraints require message evidence": "origin=user needs visible user source_seqs and no rule_ref",
+                "enterprise constraints require a trusted rule reference": "copy an enterprise rule from required_constraints; move unconfirmed rules to assumptions",
+            }.get(constraint_error)
+            if detail:
+                return f"{location}: {detail}"
         return f"{entry['type']} at {location}"
     return {
         "changes outside assigned section": "changes/section: use only the assigned sections",
@@ -103,6 +119,10 @@ def _unit_diagnostic(error):
             "changes/operation: updates and deletes require an existing ID in the assigned section",
         "UPDATE_OUTLINE delete must omit item": "changes/item: delete must omit item",
         "UPDATE_OUTLINE item.id must match item_id": "changes/item/id: must match item_id",
+        "unknown template section": "template.unknown_field at custom_sections: use only template-declared keys",
+        "unit requires an object": "return a single JSON object",
+        "invalid plan envelope": "return the planned action and allowed top-level routing fields",
+        "invalid chapter plan": "chapter_plan: use the listed chapter names and arrays of short strings",
     }.get(str(error), "schema")
 
 
@@ -204,6 +224,7 @@ class AdaptiveDraftEngine:
         context_limit, model_output, _ = self.provider.draft_capabilities
         cap = min(OUTPUT_LIMIT, model_output, self.provider.max_tokens)
         task = request.initial_task
+        confirmed_sources = set(task.evidence.confirmed_source_seqs)
         budget = min(cap, task.policy.output_token_budget)
         phased = task.strategy == "staged" or _tokens(messages) + budget > context_limit
         initial = "incremental" if task.base_draft else "staged" if phased else "single"
@@ -329,9 +350,10 @@ class AdaptiveDraftEngine:
             state["plan"] = {"plan": [], **groups}
             save()
 
-        def incremental_output(payload):
+        def incremental_output(payload, *, section=False):
             metadata = {key: value for key, value in state["units"]["plan"].items() if key in ENVELOPE_FIELDS}
-            return InitialDraftOutput.model_validate({**metadata, **payload})
+            model = InitialDraftModelOutput if section else InitialDraftOutput
+            return model.model_validate({**metadata, **payload})
 
         def dependency_changes():
             return [change for data in state["units"].values() if isinstance(data, dict)
@@ -390,6 +412,9 @@ class AdaptiveDraftEngine:
                     f"规划任务与路由，只返回 JSON 对象，字段限于 {sorted(ENVELOPE_FIELDS | {'chapter_plan'})}。"
                     f"可选 ASK_USER（仅限真正阻断）或 {action}。不要生成 content、changes 或 plain_summary。"
                     "在 discussion_focus 说明已确定的边界、主题及需要覆盖的关键流程。保留来源和已有澄清决议。"
+                    f"生成草稿时，target_roles 只选择 {request.allowed_roles} 中的角色，每个最多一次，questions 返回空数组。"
+                    "只有 initial_task.previous_questions 中存在的问题才能写入 resolved_questions，须引用较新的用户答复。"
+                    "previous_questions 为空时，resolved_questions 返回空数组。"
                     f"chapter_plan 是对象，按 {list(GROUPS)} 给出各章应覆盖的事实、流程及例外，用简短字符串数组表示。"
                 )
             elif unit.endswith("@index"):
@@ -415,11 +440,29 @@ class AdaptiveDraftEngine:
             else:
                 directive = (
                     f"只输出 JSON 对象，顶级字段严格为 {fields}，值使用原初稿 Schema 对应 content 的类型。"
+                    "不使用 content 包装，不附带调度字段或其它章节。没有内容的数组也必须返回空数组。"
                     f"正文目标约 {min(cap, CHAPTER_TARGET)} token，覆盖必要需求及依据，避免复述其他章节。"
                     "引用其他章节时使用已有 ID 或分片计划 ID。"
+                    "只有 source_seqs 含用户确认依据时才使用 confirmed，否则用 proposed、assumed 或 open。"
                 )
                 if unit in state["shards"]:
                     directive += " 本片只生成 shard 中列出的 ID，每项一条，保持顺序。"
+                if "modules" in fields:
+                    directive += (
+                        " depends_on、interacts_with 和 parent_id 只引用本稿内部模块的 ID，"
+                        "不得引用宿主、外部系统或本模块自身的 interacts_with。"
+                        "宿主和外部系统属于 external_dependencies；没有内部关系时填空数组或省略 parent_id。"
+                    )
+                if "constraints" in fields:
+                    directive += (
+                        " 服务端会保留 evidence.required_constraints，无需重写。新增硬约束只录用户原话，"
+                        "origin 用 user，source_seqs 引用可见用户消息，省略 rule_ref；推断的限制写入 assumptions。"
+                    )
+                if "custom_sections" in fields:
+                    directive += (
+                        f" custom_sections 只允许模板声明的键 {list(task.template.extension_fields)}，没有则返回空对象。"
+                        "将不属于扩展模板的验收建议移入 suggestions，保留依据，不得声称已通过验收。"
+                    )
             previous = state["repairs"].get(unit)
             if previous:
                 directive += f" 修复服务端校验路径 {previous}。保留已分配字段和已有稳定 ID。"
@@ -432,10 +475,10 @@ class AdaptiveDraftEngine:
             )
             if not unit.endswith("@index"):
                 if unit == "plan":
-                    schema = InitialDraftOutput.model_json_schema()
+                    schema = InitialDraftModelOutput.model_json_schema()
                     schema_fields = sorted(ENVELOPE_FIELDS)
                 elif mode == "changes":
-                    schema = InitialDraftOutput.model_json_schema()
+                    schema = InitialDraftModelOutput.model_json_schema()
                     schema_fields = ["changes"]
                 else:
                     schema = WorkingDraftContent.model_json_schema()
@@ -444,6 +487,14 @@ class AdaptiveDraftEngine:
                 if unit == "plan":
                     properties["chapter_plan"] = {"type": "object", "properties": {
                         name: {"type": "array", "items": {"type": "string"}} for name in GROUPS}}
+                    properties["target_roles"] = {"type": "array", "items": {"enum": request.allowed_roles}, "uniqueItems": True}
+                    if not task.previous_questions:
+                        properties["resolved_questions"] = {"type": "array", "maxItems": 0}
+                if "custom_sections" in properties:
+                    properties["custom_sections"] = {"type": "object", "additionalProperties": False, "properties": {
+                        name: {"type": "string"} if field.kind == "text" else {"type": "array", "items": {"type": "string"}}
+                        for name, field in task.template.extension_fields.items()
+                    }}
                 definitions = {}
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
@@ -496,10 +547,7 @@ class AdaptiveDraftEngine:
                 parsed = InitialDraftOutput.model_validate(payload)
                 if parsed.action == "ASK_USER":
                     return _validated(request, payload)
-                if not parsed.target_roles or not parsed.discussion_focus:
-                    raise ValueError("plan missing routing")
-                if state["mode"] == "changes" and parsed.base_draft_id != task.base_draft.draft_id:
-                    raise ValueError("plan must reference assigned base")
+                validate_initial_routing(request, parsed, {message.seq for message in request.messages})
                 if (not isinstance(briefs, dict) or set(briefs) - GROUPS.keys()
                         or any(not isinstance(items, list) or len(items) > 16
                                or any(not isinstance(item, str) or not 1 <= len(item) <= 300 for item in items)
@@ -510,7 +558,7 @@ class AdaptiveDraftEngine:
             if state["mode"] == "changes":
                 if set(payload) != {"changes"} or not isinstance(payload["changes"], list):
                     raise ValueError("invalid changes section")
-                parsed = incremental_output(payload)
+                parsed = incremental_output(payload, section=True)
                 if any(change.section not in fields for change in parsed.changes):
                     raise ValueError("changes outside assigned section")
                 # 先校验局部变更能应用到固定原稿，再把该章节写入检查点。
@@ -523,30 +571,45 @@ class AdaptiveDraftEngine:
                 else:
                     merge_initial_changes(task, parsed)
                 return {"changes": [change.model_dump(mode="json", exclude_none=True) for change in parsed.changes]}
-            if set(payload) != set(fields):
-                raise ValueError("section keys do not match the plan")
-            parsed = WorkingDraftContent.model_validate(payload).model_dump(mode="json")
+            if set(payload) == {"content"} and isinstance(payload["content"], dict):
+                payload = payload["content"]
+            expected = set(fields)
+            missing = expected - payload.keys()
+            unexpected = payload.keys() - expected
+            if missing or unexpected:
+                feedback = [f"missing keys: {', '.join(sorted(missing))}"] if missing else []
+                if unexpected:
+                    feedback.append("unexpected keys: return only the assigned chapter fields")
+                raise SectionShapeError(". ".join(feedback))
+            restore_trusted_constraints(payload, task)
+            content = WorkingDraftContent.model_validate(payload)
+            if "modules" in fields:
+                module_ids = {module.id for module in content.modules}
+                module_ids.update(item["id"] for item in state["units"].get("modules@index", {}).get("items", ()))
+                for refs, available, path in module_reference_checks(content.modules, module_ids):
+                    if set(refs) - available:
+                        raise SectionShapeError(
+                            f"{path.removeprefix('/content/')}: Use a module ID from this draft. "
+                            "Keep external systems in external_dependencies and leave internal references empty if absent."
+                        )
+            parsed = content.model_dump(mode="json")
+            for path, item in content_evidence_nodes(content):
+                if (isinstance(item, DraftItem) and item.status == "confirmed"
+                        and (not item.source_seqs or not confirmed_sources.issuperset(item.source_seqs))):
+                    entry = parsed
+                    for part in path[1:]:
+                        entry = entry[part]
+                    entry["status"] = "proposed"
+            if parsed["custom_sections"].keys() - task.template.extension_fields.keys():
+                raise ValueError("unknown template section")
             if shard := state["shards"].get(unit):
                 id_field = "question_id" if fields[0] == "open_questions" else "id"
                 if [item[id_field] for item in parsed[fields[0]]] != [entry["id"] for entry in shard]:
                     raise ValueError("section items do not match planned IDs")
             return {key: parsed[key] for key in fields}
 
-        if starting_calls and state["mode"] == "changes":
-            # 兼容修复前只做了字段校验的检查点，复用仍能应用到原稿的章节。
-            invalid = False
-            for unit, fields in state["plan"].items():
-                data = state["units"].get(unit)
-                if not isinstance(data, dict) or "changes" not in data:
-                    continue
-                try:
-                    parse_unit(unit, fields, _json(data))
-                except ValueError as exc:
-                    del state["units"][unit]
-                    state["repairs"][unit] = _unit_diagnostic(exc)
-                    invalid = True
-            if invalid:
-                save()
+        # 按计划顺序重新校验旧检查点。计划可能待恢复，流程也可能依赖刚修好的章节。
+        pending_rechecks = set(state["units"]) if starting_calls and state["mode"] == "changes" else set()
 
         async def generate(unit, fields):
             for index in range(UNIT_TRIES):
@@ -586,6 +649,16 @@ class AdaptiveDraftEngine:
         repaired_units = set()
         while True:
             for unit, fields in list(state["plan"].items()):
+                if unit in pending_rechecks:
+                    pending_rechecks.discard(unit)
+                    cached = state["units"].get(unit)
+                    if isinstance(cached, dict) and "changes" in cached:
+                        try:
+                            parse_unit(unit, fields, _json(cached))
+                        except ValueError as exc:
+                            del state["units"][unit]
+                            state["repairs"][unit] = _unit_diagnostic(exc)
+                            save()
                 if unit in state["units"] or unit == "summary":
                     continue
                 data = await generate(unit, fields)
@@ -637,11 +710,14 @@ class AdaptiveDraftEngine:
                             content.update(units[unit])
                     payload["content"] = content
                 try:
-                    output = _validated(request, payload)
+                    output = _validated(request, payload, assembled=True)
                 except ValueError as exc:
                     field, _, path = _diagnostic(exc).partition("/")
                     affected = _affected_unit(state, field, path)
-                    state["repairs"][affected] = f"final/{field or 'routing'}" + (f"/{path}" if path else "")
+                    if isinstance(exc, InitialRoutingError):
+                        state["repairs"][affected] = _unit_diagnostic(exc)
+                    else:
+                        state["repairs"][affected] = f"final/{field or 'routing'}" + (f"/{path}" if path else "")
                     units.pop(affected, None)
                     state["active_unit"] = affected
                     if affected in repaired_units:

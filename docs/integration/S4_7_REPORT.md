@@ -9,7 +9,9 @@ BuildProfile `python-web/v1` 面向签收规格明确要求 Web 应用的项目�
 3. 审阅实际源码和功能测试证据，再批准该次构建。系统构建可运行的 Python ZIP 应用，并通过真实 HTTP 请求执行冒烟用例。
 4. 在软件交付页检查需求覆盖、下载清单中的产物、核对 SHA-256，再验收当前清单。技术完成与用户验收各自记入账本。
 
-`delivery.cases` 每个用例包含 `id`、`requirement_ids` 和 `steps`。每个步骤包含 JSON 对象 `request` 和期望数据 `expected`。所有必需需求须有冻结用例。业务入口 `handle(state, request)` 返回带 `state` 和 `result` 的对象。用例由绑定冻结，Agent 无权修改。
+`delivery.cases` 每个用例包含 `id`、`requirement_ids` 和 `steps`。每个步骤包含 JSON 对象 `request` 和期望数据 `expected`。所有必需需求须有冻结用例。`handle(state, request)` 接收两个字典。返回值必须是仅包含 `state` 和 `result` 两个键的字典，其中 `state` 是下一次请求要读取的状态字典，`result` 是返回给调用方的 JSON 值。宿主从空字典初始化状态，并在成功请求后保存新状态。用例由绑定冻结，Agent 无权修改。
+
+候选测试失败后，Agent 收到失败用例、步骤和候选 SHA。源码限制报告会提供可定位的语法结构和行号。明确的返回形状错误会提示业务入口契约。首次写入需要明确传入 `expected_sha256=null`，修订候选需要使用当前 SHA。过期或漏填 SHA 时，宿主拒绝该次写入并返回当前摘要或空值，Agent 可以核对后在剩余预算内重新提交。同一候选重复冲突时结束本次尝试。
 
 ## 证据与范围
 

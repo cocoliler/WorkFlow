@@ -44,6 +44,8 @@ class BrokenWholeDraft:
                 "content": {key: value for key, value in self.spec.items() if key != "requirements"}}))
         second = bool(data["covered"])
         self.calls["second" if second else "first"] += 1
+        for field in ("goals", "technical_constraints", "delivery_requirements", "acceptance_criteria"):
+            assert data["global_specification"][field] == self.spec[field]
         if second and not self.repair:
             raise ProviderError("output_truncated")
         requirements = self.spec["requirements"][1:] if second else self.spec["requirements"][:1]
