@@ -465,7 +465,7 @@ class IntegrationOutput(RoleOutput):
     disagreements: list[Text]
     assumptions: list[Text]
     risks: list[Text]
-    objections: list[ObjectionInput] = Field(default_factory=list, max_length=2)
+    objections: Annotated[list[ObjectionInput], Field(max_length=2)] | None = None
 
 
 class WorkingIntegrationOutput(IntegrationOutput):
@@ -1506,7 +1506,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     elif isinstance(output, IntegrationOutput):
         if not output.source_seqs:
             raise RoleRuleError("integration source_seqs must cite at least one snapshot message")
-        check_objections(request, output.objections, visible)
+        if output.objections:
+            check_objections(request, output.objections, visible)
         if isinstance(output, WorkingIntegrationOutput):
             ids = [decision.suggestion_id for decision in output.draft_decisions]
             unique(ids, "draft_decisions/suggestion_id")

@@ -957,9 +957,10 @@ class DiscussionService:
 
         handler = {
             "request_analysis": request_analysis,
-            "pause": lambda: engine.pause(session, payload.get("reason", ""), budget_kind=payload.get("budget_kind")),
-            "resume": lambda: engine.resume(session, extra_calls=payload.get("extra_calls", 0),
-                                             extra_tokens=payload.get("extra_tokens", 0)),
+            "pause": lambda: engine.pause(session, payload.get("reason", ""), **(
+                {"budget_kind": payload["budget_kind"]} if payload.get("budget_kind") else {})),
+            "resume": lambda: engine.resume(session, **{
+                field: payload[field] for field in ("extra_calls", "extra_tokens") if field in payload}),
             "skip_peer_review": lambda: engine.skip_peer_review(session, payload.get("task_id", "")),
             "cancel": lambda: engine.cancel(session, payload.get("reason", "")),
             "require_changes": lambda: engine.require_changes(session, payload.get("reason", ""), draft_id=payload.get("draft_id")),
@@ -1244,7 +1245,7 @@ class DiscussionService:
                 "modules": [item["name"] for item in preview["modules"]],
             } if checkpoint else None,
             "has_working_draft_history": bool(previous_outlines),
-            "budget_pause": session.budget_pause,
+            "budget_pause": getattr(session, "budget_pause", None),
             "scorecard": self._scorecard_view(session),
             # §6 要求返回"草稿、评审"：历史以版本摘要呈现，正文在 active_draft
             "drafts": [

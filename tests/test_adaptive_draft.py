@@ -17,6 +17,7 @@ from backend.roles.contracts import build_messages, validate_output
 from backend.roles.provider import Completion, DeepSeekProvider, ProviderError
 from backend.roles.runner import RoleRunner
 from backend.roles.simulation import SimulationProvider
+from discussion_orchestration import Agenda, AgendaItem
 
 
 IDEA = "名称：预约系统。用户：行政人员。目标：预约不冲突。约束：首版只覆盖总部。"
@@ -662,6 +663,20 @@ def test_real_provider_call_budget_survives_restart_and_counts_physical_requests
     with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner", 2)):
         asyncio.run(provider.complete_draft(messages, 32))
     assert restarted.repo.charged_model_calls(sid) == len(sent) == 2
+
+
+def test_optional_peer_review_leaves_budget_for_candidate_and_reviewer(draft_setup):
+    service, job, _, _, _ = draft_setup()
+    state, _ = service.repo.load_state(job.request.session_id)
+    state.topic_id = "T1"
+    state.agenda = Agenda(summary="必要的讨论范围", items=(AgendaItem("T1", "运行环境", "确认目标平台"),))
+    provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash")
+    assert AgentExecution._can_review_optionally(service, state, job, provider)
+    state.call_budget = 4
+    assert not AgentExecution._can_review_optionally(service, state, job, provider)
+    state.call_budget = 96
+    state.token_budget = 1000
+    assert not AgentExecution._can_review_optionally(service, state, job, provider)
 
 
 def test_cancelled_session_revokes_inflight_checkpoint_writer(draft_setup):

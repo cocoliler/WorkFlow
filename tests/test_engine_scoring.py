@@ -11,6 +11,7 @@ from discussion_orchestration import (
     DivergenceKind,
     DiscussionEngine,
     Issue,
+    MessageKind,
     OptionScore,
     Phase,
     ReasonCode,
@@ -209,6 +210,23 @@ class TradeoffScoringFlowTest(unittest.TestCase):
         self.assertEqual(session.chosen_option_id, "B")
         self.assertEqual(session.issues["I-T"].status.value, "closed")
         self.assertEqual(other.status.value, "open")
+
+    def test_scoring_can_cite_still_effective_user_constraint_after_user_supplement(self):
+        session = self.session
+        session.input_version = 2
+        session.issues["I-T"].input_version = 2
+        self.engine._append(session, Role.USER, MessageKind.USER_INPUT, "补充时段规则，沿用首版边界")
+        task, = self.engine.submit_candidate_draft(session).tasks
+        self.assertNotIn(1, task.message_seqs)
+        card = scorecard()
+        high, low = card.options
+        output = SpeakerOutput(
+            task.task_id, session.session_id, task.role, task.kind, task.input_version,
+            task.snapshot_ref, task.round_no, task.topic_id, text="旧边界仍然有效",
+            source_seqs=(1,), scorecard=replace(card, options=(replace(high, constraint_source_seqs=(1,)), low)),
+        )
+        decision = self.engine.submit_output(session, output)
+        self.assertTrue(decision.ok, decision.message)
 
 
 if __name__ == "__main__":

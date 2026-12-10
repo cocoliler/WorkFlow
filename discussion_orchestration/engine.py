@@ -1475,9 +1475,10 @@ class DiscussionEngine:
                 return problem
             if output.scorecard.topic_id and output.scorecard.topic_id != session.topic_id:
                 return (ReasonCode.INVALID_SCORECARD, "评分卡议题与当前议题不一致")
+            # 早期仍生效的用户约束由请求构建器完整保留；轮内消息列表只负责冻结派发时间点。
+            cutoff = max(task.message_seqs, default=0)
             visible_user = {message.seq for message in session.messages
-                            if message.role == Role.USER and message.substantive
-                            and message.seq in task.message_seqs}
+                            if message.role == Role.USER and message.substantive and message.seq <= cutoff}
             visible_user.difference_update(message.replaces_answer_seq for message in session.messages)
             for option in output.scorecard.options:
                 if not set(option.covered_issue_ids) <= set(task.issue_ids):
