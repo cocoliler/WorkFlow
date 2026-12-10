@@ -363,7 +363,7 @@ class AgentExecution:
                 if isinstance(identifier, str) and identifier in requirement_ids:
                     try:
                         scopes[identifier] = parse_scope(item).model_dump()
-                    except ValueError:
+                    except (TypeError, ValueError):
                         # 旧稿无法解析的归属元数据按无模块归属估算，需求 ID 仍计入分页。
                         scopes.pop(identifier, None)
             groups = group_previous_requirements(module_ids, ({"id": rid} for rid in requirement_ids), scopes)

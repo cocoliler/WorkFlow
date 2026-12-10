@@ -274,7 +274,11 @@ def test_optional_review_reserves_tokens_for_segmented_page_and_retry_headroom(t
     assert allowed()
 
 
-@pytest.mark.parametrize("requirements", [None, [None, {}, {"id": "legacy", "module_ids": None}]])
+@pytest.mark.parametrize("requirements", [
+    None,
+    [None, {}, {"id": "legacy", "module_ids": None}],
+    [{"id": "legacy", "module_ids": ["module-0"], "scope": []}],
+])
 def test_optional_review_can_estimate_legacy_candidate_without_scope_metadata(tmp_path, requirements):
     session, allowed = optional_review_fixture(tmp_path, 4)
     session.call_budget = 21
