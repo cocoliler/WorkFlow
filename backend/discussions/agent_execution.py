@@ -20,7 +20,7 @@ from discussion_orchestration import (
     TaskKind,
     WaitingFor,
 )
-from discussion_orchestration.enums import NAMABLE_ROLES
+from discussion_orchestration.enums import NAMABLE_ROLES, RoundKind
 from discussion_orchestration.review_validation import answered_blockers, review_parent
 from spec_handoff.draft import DraftSpec
 
@@ -202,7 +202,7 @@ class AgentExecution:
                     yield
 
             def staged(job):
-                if job.kind == "draft" and (adaptive or job.request.working_review and (
+                if job.kind == "draft" and not job.request.revision_focus and (adaptive or job.request.working_review and (
                     job.request.working_review.from_staged_outline or
                     sum(item.section == "modules" for item in job.request.working_review.entries) >= 4
                 )):
@@ -466,7 +466,11 @@ class AgentExecution:
         if session.status == SessionStatus.REVIEWING and session.waiting_for == WaitingFor.REVIEW and draft:
             prior = review_parent(session, draft)
             metadata = draft.patch_metadata or {}
-            targets = "、".join(metadata.get("review_focus", ()))
+            focus = metadata.get("review_focus", ()) or (
+                tuple(dict.fromkeys(item.target_item for item in prior.findings if item.severity == Severity.BLOCKING))
+                if prior and session.round_kind == RoundKind.REVISION else ()
+            )
+            targets = "、".join(focus)
             if targets:
                 guidance = "全量核对并优先检查" if metadata.get("review_scope") == "full" else "优先检查本次受影响目标"
                 topic = f"{topic or ''}\n{guidance}：{targets}。同时核对父稿未决问题、保护约束及验收条件。"
@@ -657,6 +661,7 @@ class AgentExecution:
         task_id = (task.task_id if task else f"{draft.draft_id}:agent:review" if kind == "review"
                    else f"{session.session_id}:agent:{kind}:v{session.input_version}")
         snapshot = None
+        revision_focus = []
         if draft:
             spec = DraftSpec.parse(draft.content)
             snapshot = DraftSnapshot(id=draft.draft_id, session_id=session.session_id, input_version=draft.input_version,
@@ -666,6 +671,16 @@ class AgentExecution:
                                      design_context=review_context(session, draft) if kind == "review" else
                                      {"requirement_scopes": review_context(session, draft)["requirement_scopes"]}
                                      if kind == "draft" else None)
+            if (kind == "draft" and session.round_kind == RoundKind.REVISION
+                    and draft.input_version == session.input_version and not draft.patch_metadata
+                    and draft.based_on_working_draft_id == (
+                        session.initial_draft.draft_id if session.initial_draft else None)
+                    and not any(m.kind == MessageKind.DECISION and m.role == Role.USER
+                                and m.round_no >= session.round_no - 1 for m in messages)):
+                prior = session.review_of(draft.draft_id)
+                targets = {item.target_item for item in prior.findings if item.severity == Severity.BLOCKING} if prior else set()
+                if targets <= snapshot.source_map.keys():
+                    revision_focus = sorted(targets)
         initial = getattr(session, "initial_draft", None)
         targets_frozen = focus and task and task.focus_draft_id and task.focus_draft_id != task.working_draft_id
         if (kind in {"agenda", "initial_outline", "review"} or targets_frozen or directed_prompt
@@ -715,6 +730,7 @@ class AgentExecution:
             input_version=session.input_version, topic_id=topic_id, topic=topic, user_input=idea,
             round=max(1, session.round_no),
             previous_requirement_ids=list(previous_ids),
+            revision_focus=revision_focus,
             candidate_options=[CandidateOption(option_id=option.option_id, title=option.title) for option in candidates],
             consensus=list(dict.fromkeys(agreement for message in messages for agreement in message.agreements
                                          if len(agreement) <= 600))[-12:],

@@ -254,14 +254,14 @@ def test_stale_superseded_and_transaction_rollback(live, monkeypatch):
     assert apply(client, url, client.get(path).json(), second).status_code == 409
 
 
-def test_revise_verdict_cannot_sign_patched_candidate(live):
+def test_advisory_revise_verdict_can_sign_hash_bound_patched_candidate(live):
     client, _, _, path, state, reviewer = live
     url = app_plan(client, path, state, "将产品名称改为新预约")
     reviewer["value"] = "REVISE"
     assert apply(client, url, state, generate(client, url, state)).json()["decision"]["ok"]
     updated = client.get(path).json()
     assert updated["active_draft"]["review_verdict"] == "revise", updated
-    assert not sign(client, path, updated)["decision"]["ok"]
+    assert sign(client, path, updated)["decision"]["ok"]
 
 
 def test_working_module_preview_uses_existing_quality_gate(live):

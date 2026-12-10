@@ -47,6 +47,7 @@ def _ambiguous_fixture(live):
     session, meta = service._load(state["id"])
     draft = session.current_draft
     item = draft.content["requirements"][0]
+    item["text"] = "预约操作须及时完成，响应期限待确认。"
     item["acceptance_criteria"] = ["操作及时且友好"]
     service.repo.save_after_decision(session, meta["state_version"])
     return client, service, path, client.get(path).json(), item["id"]

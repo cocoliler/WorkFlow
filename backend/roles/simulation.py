@@ -386,9 +386,11 @@ def _review(req):
         target = issue.target_item
         value = items[target]["acceptance_criteria"] if target in items else draft.content.get(target)
         if value is None:
-            raise ProviderError("insufficient_context")
+            design = draft.design_context or {}
+            value = next((entry for field in ("module_details", "design_decisions")
+                          for entry in design.get(field, ()) if entry["id"] == target), None)
         values = value if isinstance(value, list) else [value]
-        sources = list(draft.source_map.get(target, refs))
+        sources = list(draft.source_map.get(target, issue.source_seqs or refs))
         resolved = issue.closure_condition in values
         if issue.issue_id == "AUDIENCE" and target == "target_users":
             answer = _audience_evidence(req)

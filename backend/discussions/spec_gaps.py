@@ -439,7 +439,8 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
 
     review = session.review_of(draft.draft_id)
     verdict = getattr(getattr(review, "verdict", None), "value", getattr(review, "verdict", None))
-    reviewed = bool(review and review.input_version == draft.input_version and verdict == "pass"
+    reviewed = bool(review and review.input_version == draft.input_version and verdict in {"pass", "revise"}
+                    and not any(item.severity.value == "blocking" for item in review.findings)
                     and (not draft.patch_metadata or review.reviewed_content_hash == digest))
     open_blockers = [issue.issue_id for issue in session.issues.values()
                      if issue.input_version == draft.input_version and issue.status.value != "closed"
@@ -503,7 +504,10 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
         editable = tuple(key for key in gap.target_object_refs if not objects[key].protected
                          and (objects[key].kind in primary or gap.rule_id.startswith("engineering.")
                               and key == "delivery_requirements"))
-        question = gap.gap_type in {"AMBIGUOUS", "CONFLICT", "UNTESTABLE"}
+        question = gap.gap_type in {"AMBIGUOUS", "CONFLICT"} or (
+            gap.gap_type == "UNTESTABLE" and (gap.rule_id.startswith("engineering.") or any(
+                key in reqs and (reqs[key].kind == "nonfunctional" or VAGUE.search(reqs[key].text))
+                for key in gap.target_object_refs)))
         priority = ("OUT_OF_SCOPE" if gap.gap_type == "SCOPE_DRIFT" else "NEEDS_USER" if question else
                     "REQUIRED" if gap.severity == "blocking" else "OPTIONAL" if gap.severity == "optional" else "RECOMMENDED")
         suggestions.append(EnrichmentSuggestion(

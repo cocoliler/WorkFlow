@@ -100,7 +100,9 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
     }
   }
   const draft = session.adaptive_draft;
-  const status = [...live].map(([role, action]) => `${labels.role[role] ?? role}${action}`).join(' · ');
+  const byAction = new Map<string, string[]>();
+  for (const [role, action] of live) byAction.set(action, [...(byAction.get(action) ?? []), labels.role[role] ?? role]);
+  const status = [...byAction].map(([action, names]) => `${names.join('、')}${action}`).join(' · ');
   const groups = useMemo(() => {
     const items = new Map((older?.items ?? []).map((attempt) => [attempt.id, attempt]));
     for (const attempt of latest?.items ?? []) items.set(attempt.id, attempt);
@@ -141,7 +143,7 @@ export function DiscussionActivity({ session, mode, revision, labels, openRole, 
     <details open={mode === 'detailed' || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary className="activity-heading">
         <span>活动记录</span>
-        <span className="activity-status" role="status">{status}</span>
+        <span className="activity-status" role="status" title={status || undefined}>{status}</span>
       </summary>
       {session.agent_mode === 'simulation' && <p className="activity-mode">模拟模式</p>}
       {!!runLinks.length && <ul className="activity-roles" aria-label="全局运行关联">

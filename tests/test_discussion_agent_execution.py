@@ -409,7 +409,12 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 source = next(m.seq for m in request.messages if m.role == "architect")
                 return Completion(json.dumps(dict(text="核对技术边界后，无新增异议。",
                                                   source_seqs=[source], no_new_issues=True)), {})
-            return await complete(provider, request, messages)
+            response = await complete(provider, request, messages)
+            if request.kind != "draft":
+                return response
+            output = json.loads(response.content)
+            output["content"]["requirements"][0]["acceptance_criteria"] = ["提交有效器材信息后显示登记编号。"]
+            return Completion(json.dumps(output), response.usage)
 
         with TemporaryDirectory() as directory, patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}):
             service = build_service(Path(directory) / "roles.sqlite")
@@ -525,8 +530,9 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
                 messages = client.get(f"{path}/messages").json()["items"]
                 self.assertEqual([m["role"] for m in messages if m["kind"] == "statement"], ["product"])
-                self.assertNotIn("response", [request.kind for request in requests])
-                review = next(request for request in requests if request.kind == "review")
+                first_review = next(index for index, request in enumerate(requests) if request.kind == "review")
+                self.assertNotIn("response", [request.kind for request in requests[:first_review]])
+                review = [request for request in requests if request.kind == "review"][-1]
                 self.assertIsNone(review.initial_outline)
                 self.assertEqual(review.draft.id, state["active_draft"]["draft_id"])
                 asked = client.post(f"{path}/actions", headers={"Idempotency-Key": str(uuid4())}, json={
@@ -734,12 +740,11 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertTrue(historical["content"]["requirements"])
                 self.assertEqual(historical["review_verdict"], "revise")
                 self.assertEqual(historical["scorecard_id"], historical["scorecard"]["scorecard_id"])
-                self.assertNotEqual(historical["scorecard_id"], state["active_draft"]["scorecard_id"])
+                self.assertEqual(historical["scorecard_id"], state["active_draft"]["scorecard_id"])
                 self.assertTrue(historical["scorecard"]["stances"])
                 self.assertEqual(state["active_draft"]["parent_id"], first["draft_id"])
 
-                self.assertGreaterEqual(len(scoring_requests), 2)
-                self.assertNotEqual(scoring_requests[0].issues[0].issue_id, scoring_requests[-1].issues[0].issue_id)
+                self.assertEqual(len(scoring_requests), 1)
                 for request in scoring_requests:
                     self.assertEqual([issue.kind for issue in request.issues], ["tradeoff"])
                     self.assertTrue(request.issues[0].source_seqs)
@@ -806,6 +811,8 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 if request.role in {"architect", "designer"}:
                     output["stances"][0].update(position="oppose", score_dimension="risk", source_seqs=[evidence],
                                                  reason="同步提交的失败分支仍需控制重复记录和错误提示。")
+            if request.kind == "draft":
+                output["content"]["requirements"][0]["acceptance_criteria"] = ["提交有效预约信息后显示预约编号。"]
             if request.kind in {"agenda", "stance", "review"}:
                 output["plain_summary"] = "先说清楚用户会看到什么。"
             return Completion(json.dumps(output), response.usage)
@@ -916,7 +923,8 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                         break
                     sleep(0.05)
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
-                self.assertEqual(state["active_draft"]["review_verdict"], "revise")
+                self.assertEqual(state["active_draft"]["review_verdict"], "pass")
+                self.assertEqual([review["verdict"] for review in state["reviews"]], ["revise", "pass"])
                 self.assertFalse(state["pending_tasks"])
                 # Show that the background recovery also stopped at the human gate.
                 self.assertEqual(client.get(path).json()["last_seq"], state["last_seq"])
@@ -1012,7 +1020,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertTrue(all(attempt["status"] == "SUCCEEDED" for attempt in attempts))
                 self.assertEqual(len({attempt["logical_task_id"] for attempt in attempts}), len(attempts))
 
-    def test_repeated_unchanged_revision_requests_clarification(self):
+    def test_repeated_unchanged_revision_retains_blocker_without_user_question(self):
         complete = SimulationProvider.complete
 
         async def unresolved_review(provider, request, messages):
@@ -1033,12 +1041,13 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                     "idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。",
                 }, headers={"Idempotency-Key": str(uuid4())})
                 self.assertEqual(created.status_code, 201, created.text)
-                state = self.advance_reviewed_revisions(client, f"/api/v1/discussions/{created.json()['id']}")
-                self.assertEqual(state["status"], "clarifying", state)
+                state = client.get(f"/api/v1/discussions/{created.json()['id']}").json()
+                self.assertEqual(state["status"], "awaiting_confirmation", state)
                 self.assertEqual(state["waiting_for"], "user_input")
                 self.assertEqual(state["active_draft"]["version"], 3)
                 self.assertEqual(state["reviews"][-1]["verdict"], "revise")
-                self.assertTrue(state["clarification"]["questions"])
+                self.assertIsNone(state["clarification"])
+                self.assertEqual(state["active_draft"]["delivery_status"], "blocked_review")
 
     def test_legacy_quota_pause_resumes_without_more_quota(self):
         complete = SimulationProvider.complete
@@ -1127,7 +1136,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 path = f"/api/v1/discussions/{creation.json()['id']}"
                 initial = client.get(path).json()
                 self.assertEqual(initial["status"], "awaiting_confirmation", initial)
-                self.assertEqual(initial["active_draft"]["review_verdict"], "revise")
+                self.assertEqual(initial["active_draft"]["review_verdict"], "pass")
                 self.assertFalse(initial["pending_tasks"])
                 stale = client.post(f"{path}/actions", headers=headers(), json={
                     "type": "require_changes", "payload": {"draft_id": "previous-draft"},
@@ -1141,7 +1150,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                     "expected_input_version": initial["input_version"], "expected_state_version": initial["state_version"],
                 })
                 question.raise_for_status()
-                answer = client.get(f"{path}/messages").json()["items"][-1]
+                answer = client.get(f"{path}/messages?limit=100").json()["items"][-1]
                 self.assertEqual(answer["interaction_type"], "question")
                 self.assertIn("没有授权外部访客使用", answer["text"])
                 current = client.get(path).json()
@@ -1153,12 +1162,12 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 })
                 direct.raise_for_status()
                 self.assertEqual(client.get(path).json()["directed_tasks"][0]["execution_status"], "COMPLETED")
-                self.assertIn("专项模型答复", client.get(f"{path}/messages").json()["items"][-1]["text"])
+                self.assertIn("专项模型答复", client.get(f"{path}/messages?limit=100").json()["items"][-1]["text"])
                 state = self.advance_reviewed_revisions(client, path)
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
                 self.assertEqual([review["verdict"] for review in state["reviews"]], ["revise", "pass"])
                 self.assertEqual(calls.count("reviewer"), 3)
-                self.assertGreater(calls.count("critic"), 1)
+                self.assertEqual(calls.count("critic"), 1)
                 self.assertTrue(all(attempt["usage"]["total_tokens"] == 10 for attempt in service.repo.list_attempts(state["id"])))
                 metrics = client.get(f"{path}/draft-metrics").json()
                 total = metrics["cost_usage"]["total"]

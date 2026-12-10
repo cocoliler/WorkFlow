@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Mapping
 
-from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, MessageKind, Role, SessionStatus, WaitingFor
+from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, MessageKind, Role, RoundKind, SessionStatus, WaitingFor
 from discussion_orchestration.models import ClarificationAnswer
 from discussion_orchestration.scoring import rank_options
 from spec_handoff import DraftSpec, content_hash as signed_content_hash
@@ -601,7 +601,8 @@ class DiscussionService:
                 raise ApiError("VALIDATION_FAILED", "当前会话未启用自动 Agent，无法生成问答或分析", status=409)
             if payload.get("reply_to_seq") is not None:
                 self._assert_local_reference(session_id, [payload["reply_to_seq"]], meta)
-        decision = self._dispatch(session, action, dict(payload), typed_interaction=typed_interaction)
+        decision = self._dispatch(session, action, dict(payload), typed_interaction=typed_interaction,
+                                  agent_review=lease_owner is not None)
         changes = self._capture_changes(session, meta["last_seq"], action, payload) if decision.ok else ()
         return self._commit(
             session,
@@ -809,6 +810,7 @@ class DiscussionService:
                     change_type="revise", target=ChangeTarget(kind="candidate"), scope="global",
                     description="\n".join(f"{item.target_item} · {item.summary} · {item.close_condition}" for item in review.findings),
                     source_seqs=tuple(dict.fromkeys((*message.source_seqs, message.seq))), at=utcnow(),
+                    status="submitted" if session.round_kind == RoundKind.REVISION and session.tasks else "proposed",
                 ))
         if action == "submit_output":
             for message in messages:
@@ -840,7 +842,8 @@ class DiscussionService:
         identity = change_identity(session_id, "review_remediation", review.review_id)
         return next(iter(self.repo.read_changes(session_id, identity)), None)
 
-    def _dispatch(self, session: Any, action: str, payload: dict[str, Any], *, typed_interaction: bool = False) -> Any:
+    def _dispatch(self, session: Any, action: str, payload: dict[str, Any], *, typed_interaction: bool = False,
+                  agent_review: bool = False) -> Any:
         engine = self.engine
         defer_specialists = bool(payload.pop("defer_specialists", False)) if action == "submit_agenda" else False
 
@@ -945,7 +948,7 @@ class DiscussionService:
                 review = replace(review, reviewed_content_hash=digest)
             else:
                 review = replace(review, reviewed_content_hash=None)
-            return engine.submit_review(session, review)
+            return engine.submit_review(session, review, auto_revise=agent_review)
 
         handler = {
             "request_analysis": request_analysis,
@@ -1275,7 +1278,7 @@ class DiscussionService:
             blocked = verdict == "needs_input" or any(getattr(finding.severity, "value", finding.severity) == "blocking"
                                                      for finding in review.findings)
             if draft.patch_metadata:
-                blocked = blocked or verdict != "pass" or review.reviewed_content_hash != draft.patch_metadata["content_hash"]
+                blocked = blocked or review.reviewed_content_hash != draft.patch_metadata["content_hash"]
             delivery_status = "blocked_review" if blocked else "ready"
         return {
             "draft_id": draft.draft_id,

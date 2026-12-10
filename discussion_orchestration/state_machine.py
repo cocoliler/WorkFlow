@@ -14,6 +14,7 @@ ALLOWED_TRANSITIONS: dict[tuple[SessionStatus, SessionStatus], str] = {
     (SessionStatus.DISCUSSING, SessionStatus.CLARIFYING): "host_or_review_needs_user",
     (SessionStatus.DISCUSSING, SessionStatus.REVIEWING): "candidate_draft_frozen",
     (SessionStatus.REVIEWING, SessionStatus.CLARIFYING): "review_needs_input",
+    (SessionStatus.REVIEWING, SessionStatus.DISCUSSING): "review_auto_revision",
     (SessionStatus.REVIEWING, SessionStatus.AWAITING_CONFIRMATION): "review_ready_for_user",
     (SessionStatus.AWAITING_CONFIRMATION, SessionStatus.COMPLETED): "user_confirm",
     (SessionStatus.AWAITING_CONFIRMATION, SessionStatus.DISCUSSING): "user_requires_changes",

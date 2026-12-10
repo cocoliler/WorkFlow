@@ -172,15 +172,13 @@ export function AgentMessageText({ message, references, mode, important, structu
   const selected = useMemo(() => {
     if (detailed) return message.text;
     if (structured) return '';
-    if (distinctSummary) return mode === 'compact' && !important ? messagePreview(distinctSummary, 240) : distinctSummary;
-    return important ? message.text : messagePreview(message.text, mode === 'compact' ? 360 : 700);
+    if (mode === 'compact' && distinctSummary) return messagePreview(distinctSummary, important ? 480 : 300);
+    return messagePreview(message.text, mode === 'compact' ? (important ? 650 : 360) : 1000);
   }, [detailed, distinctSummary, important, message.text, mode, structured]);
   return <>
-    {selected && <div className="agent-reading-body" data-lead={!!distinctSummary && !detailed}>
+    {selected && <div className="agent-reading-body">
       <DiscussionMessageText text={selected} agentProse={!detailed} />
     </div>}
-    {!detailed && distinctSummary && selected && selected !== distinctSummary &&
-      <MessageOriginal text={distinctSummary} label="展开完整摘要" />}
     {!detailed && selected !== message.text &&
       <MessageOriginal text={message.text} label={structured ? '展开完整质疑发言' : undefined} />}
     {detailed && distinctSummary && <MessageOriginal text={distinctSummary} label="查看发言摘要" />}

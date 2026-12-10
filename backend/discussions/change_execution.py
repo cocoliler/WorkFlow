@@ -197,7 +197,8 @@ def convergence(plan, session, patch):
                    and draft.patch_metadata and draft.patch_metadata.get("content_hash") == content_hash(draft.content))
     if matched:
         review = session.review_of(draft.draft_id)
-    semantic = bool(review and review.verdict.value == "pass"
+    semantic = bool(review and review.verdict.value in {"pass", "revise"}
+                    and not any(item.severity.value == "blocking" for item in review.findings)
                     and review.reviewed_content_hash == draft.patch_metadata.get("content_hash"))
     blocked = tuple(issue.issue_id for issue in session.open_issues() if issue.severity.value == "blocking")
     complete = all(task.status in SUCCESS for task in plan.tasks)

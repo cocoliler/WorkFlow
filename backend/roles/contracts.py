@@ -16,6 +16,7 @@ from backend.initial_drafts.delivery import candidate_delivery_fields, delivery_
 from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
 from backend.initial_drafts.contracts import DesignDecision, RequirementScope
 from backend.discussions.project_design import validate_design
+from backend.discussions.spec_gaps import engineering_acceptance
 from spec_handoff.draft import DraftSpec
 from spec_handoff.validation import build_report
 
@@ -224,6 +225,7 @@ class RoleRequest(Contract):
     consensus: list[Text] = Field(default_factory=list)
     candidate_options: list[CandidateOption] = Field(default_factory=list)
     previous_requirement_ids: list[Text] = Field(default_factory=list)
+    revision_focus: list[Text] = Field(default_factory=list)
     issues: list[PriorIssue] = Field(default_factory=list)
     allowed_roles: list[Specialist] = Field(default_factory=lambda: ["product", "architect", "designer"])
     draft: DraftSnapshot | None = None
@@ -492,6 +494,100 @@ def normalize_scribe(payload):
             if not isinstance(existing, dict) or any(key in existing and existing[key] != value for key, value in inline_scope.items()):
                 raise RoleRuleError("requirement_scopes disagrees with inline scope")
             existing.update(inline_scope)
+
+
+def _canonical_id(value, ids):
+    if not isinstance(value, str) or value in ids:
+        return value
+    matches = [key for key in ids if key.strip().casefold() == value.strip().casefold()]
+    return matches[0] if len(matches) == 1 else value
+
+
+def _normalize_candidate(payload, request):
+    content = payload.get("content")
+    if not isinstance(content, dict) or not isinstance(content.get("requirements"), list):
+        return
+    items = content["requirements"]
+    prior_ids = set(request.draft.source_map if request.draft else request.previous_requirement_ids)
+    raw_ids = [item.get("id") for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)]
+    renames = {key: _canonical_id(key, prior_ids) for key in raw_ids}
+    for key, target in renames.items():
+        if key == target and key not in prior_ids and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", key.strip()):
+            renames[key] = key.strip()
+    if len({renames[key] for key in raw_ids}) != len(raw_ids):
+        renames = {}
+
+    for field in ("source_map", "requirement_scopes"):
+        mapping = payload.get(field)
+        if isinstance(mapping, dict):
+            aliases = {key: _canonical_id(key, set(raw_ids)) for key in mapping}
+            targets = {key: renames.get(alias, alias) for key, alias in aliases.items()}
+            if len(set(targets.values())) == len(mapping):
+                payload[field] = {target: mapping[key] for key, target in targets.items()}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("id"), str):
+            item["id"] = renames.get(item["id"], item["id"])
+        for field in ("kind", "priority"):
+            if isinstance(item.get(field), str):
+                normalized = item[field].strip().lower()
+                if normalized in SPEC_SCHEMA["$defs"]["Requirement" + field.title()]["enum"]:
+                    item[field] = normalized
+        criteria = item.get("acceptance_criteria")
+        if isinstance(criteria, str) and criteria.strip():
+            item["acceptance_criteria"] = [criteria.strip()]
+        if (item.get("kind") == "functional" and item.get("acceptance_criteria") in (None, [])
+                and isinstance(item.get("text"), str) and engineering_acceptance(item["text"])):
+            item["acceptance_criteria"] = [item["text"]]
+
+    current_ids = {renames.get(key, key) for key in raw_ids} | set(request.revision_focus)
+    working = request.working_review
+    modules = {item.target_id for item in working.entries if item.section == "modules"} if working else set()
+    constraints = {item.target_id for item in working.constraints} if working else set()
+    linked_fields = {"module_ids": modules, "constraint_ids": constraints}
+    extra_scopes = payload.get("requirement_scopes", {})
+    for field, values, refs in (
+        ("scope", [*items, *(extra_scopes.values() if isinstance(extra_scopes, dict) else ())], linked_fields),
+        ("decision", payload.get("design_decisions"), {"module_ids": modules, "requirement_ids": current_ids}),
+        ("lineage", payload.get("requirement_changes"), {"replacement_ids": current_ids}),
+    ):
+        if not isinstance(values, list):
+            continue
+        for item in values:
+            if not isinstance(item, dict):
+                continue
+            for name, valid in refs.items():
+                if isinstance(item.get(name), list):
+                    item[name] = [_canonical_id(renames.get(value, value) if isinstance(value, str)
+                                                and name in {"requirement_ids", "replacement_ids"} else value, valid)
+                                  for value in item[name]]
+            if field == "lineage" and isinstance(item.get("previous_id"), str):
+                item["previous_id"] = _canonical_id(item["previous_id"], prior_ids)
+
+
+def _expand_focused_revision(payload, request):
+    focus = set(request.revision_focus)
+    if not focus:
+        return
+    content = payload.get("content")
+    if not isinstance(content, dict) or not isinstance(content.get("requirements"), list):
+        return
+    base = request.draft
+    changes = content["requirements"]
+    changed = {item["id"]: item for item in changes if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    if len(changed) != len(changes):
+        raise RoleRuleError("focused revision requires unique requirement IDs")
+    # Full responses remain compatible, but only affected requirements can change.
+    payload["content"] = {**base.content, "requirements": [
+        {**item, **changed.get(item["id"], {})} if item["id"] in focus else item
+        for item in base.content["requirements"]
+    ]}
+    if isinstance(mapping := payload.get("source_map", {}), dict):
+        payload["source_map"] = {**base.source_map, **{key: seqs for key, seqs in mapping.items() if key in focus}}
+    payload["requirement_changes"] = []
+    payload["requirement_scopes"] = (base.design_context or {}).get("requirement_scopes", {})
+    payload["design_decisions"] = []
 
 
 HISTORICAL_FINDING_FIELDS = {"target_item", "severity", "closure_condition", "owner_role", "kind"}
@@ -813,7 +909,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         instructions.append(
             "source_map 的键必须与新 content.requirements 的 id 逐一对应，不能遗漏或保留旧键。"
             "优先使用任务内结构化判断、验证方法和候选方案立场；把反对和有条件赞同的理由保留在 disagreements。"
+            "从现有要求补全普通验收条件，给出触发操作和可观察结果。可逆且低风险的默认值写入 assumptions，说明依据。"
             "如收到上次校验诊断，按提示修正并返回完整 JSON；只引用当前任务快照中的消息。"
+            "修复引用时保留原有关系并指向有依据的目标 ID，禁止通过移除失效引用绕过校验。"
         )
         instructions.append(
             "previous_id 只使用 draft.source_map 的键，或 previous_requirement_ids。"
@@ -830,6 +928,11 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             )
         spec_schema_index = len(instructions)
         instructions.append("content 必须符合此 FlowStudio Schema：" + _SPEC_SCHEMA_JSON)
+    if request.revision_focus:
+        instructions.append(
+            "本轮只修改列出的 revision_focus 需求。content 只需返回 requirements，逐条给出 ID 和变更字段。"
+            "仅在证据变化时补充对应的 source_map；系统会保留其他需求、原有范围与设计决策。"
+        )
     if role == "reviewer":
         instructions.append(
             "在 plain_summary 用连贯段落告诉用户草稿能否继续推进、最需要改什么、这些改动为什么重要。"
@@ -844,13 +947,15 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
             "PASS 不可含开放阻断项；REVISE 至少含一个开放项。这两种结论的 questions 都填 []。"
             "NEEDS_INPUT 至少含一个开放的 blocking 项，并在 questions 列出需要用户回答的问题。"
-            "若评审能根据证据给出具体修订方向，使用 REVISE 和关闭条件。只因可逆的文案、提示或布局选择仍未写明时，给出可验证的修订建议，继续走评审流程。"
+            "只有产品功能取舍、重大冲突或缺少无法推断的业务事实才用 NEEDS_INPUT。"
+            "能由现有需求推导的验收条件、明确的结构整改用 REVISE 和可验证的关闭条件。"
+            "非阻断建议使用 PASS 并保留 advisory 发现。同一根因的发现合并，历史项仍逐条复核。"
             "如收到上次校验诊断，请针对该字段或规则重新生成完整 JSON，依据冻结稿独立作出判断。"
         )
     if role in ("host", "reviewer") and request.kind not in ("scoring", "integration", "draft"):
         instructions.append(
             "如需用户答题，在 question_options 中用每条 questions 的原文作键。每题提供四个简短、不同、贴合需求且可直接提交的答案建议。"
-            "勿把未经用户选择的建议写成已确认事实，也勿加入自由填写选项，界面会自动提供。没有问题时用空对象。"
+            "把推荐答案放在首位。勿把未经用户选择的建议写成已确认事实，也勿加入自由填写选项。没有问题时用空对象。"
         )
     schema_model = output_model(request)
     schema, output_fields = _serialized_schema(schema_model, SCHEMA_VERSION)
@@ -1127,6 +1232,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             for field in ("content", "source_map", "requirement_changes"):
                 payload.pop(field, None)
         if request.kind == "draft":
+            _normalize_candidate(payload, request)
+            _expand_focused_revision(payload, request)
             normalize_scribe(payload)
         if request.kind == "scoring":
             for field in ("target_roles", "issue_ids", "questions", "question_options"):

@@ -84,17 +84,20 @@ export function ChangeExecutionPanel({ sessionId, changeId, version, busy, refre
     'needs_evidence', 'no_effective_changes', 'missing_coverage'].includes(plan.reason ?? '');
   const full = plan.status === 'waiting_user' && plan.reason === 'FULL_DISCUSSION';
   const needsAttention = ['waiting_user', 'failed', 'paused', 'budget'].includes(plan.status);
+  const running = plan.status === 'running';
+  const activeRoles = [...new Set(plan.tasks.filter(task => task.status === 'running').map(task => roles[task.role] ?? task.role))];
+  const statusText = view.convergence?.converged ? '独立评审已通过'
+    : running && activeRoles.length ? `${activeRoles.join('、')}正在处理变更` : statuses[plan.status];
   return <section aria-label="变更执行进度" className="change-execution">
     {(plan.status !== 'ready' || view.convergence?.converged) &&
-      <p className="impact-meta" role="status">{view.convergence?.converged ? '独立评审已通过' : statuses[plan.status]}
-        {plan.status === 'running' && ` · ${completed}/${plan.tasks.length} 项完成`}</p>}
+      <p className="impact-meta" role="status">{statusText}</p>}
     {plan.reason && <p>{reasons[plan.reason] ?? plan.reason}</p>}
     {needsAttention && !!questions.length && <ul>{questions.map(question => <li key={question}>{question}</li>)}</ul>}
-    {!!view.convergence?.blocking_issue_ids.length && <p>阻断问题 {view.convergence.blocking_issue_ids.join('、')}</p>}
     {error && <p role="alert">{error}</p>}
     <details><summary>{plan.status === 'failed' ? '查看失败任务与重试' : '任务、依赖及用量'}</summary>
       <p>{completed}/{plan.tasks.length} 项完成{reused > 0 && ` · ${reused} 项复用`}</p>
       <p>模型调用 {plan.calls}/{plan.budget.max_model_calls} · 计费或预估 {plan.charged_tokens}/{plan.budget.max_total_tokens} token</p>
+      {!!view.convergence?.blocking_issue_ids.length && <p>阻断问题 {view.convergence.blocking_issue_ids.join('、')}</p>}
       {!needsAttention && !!questions.length && <ul>{questions.map(question => <li key={question}>{question}</li>)}</ul>}
       <ul>{plan.tasks.map(task => <li key={task.task_id}>
         <strong>{roles[task.role] ?? task.role}</strong> · {statuses[task.status]}{task.error && ` · ${task.error}`}

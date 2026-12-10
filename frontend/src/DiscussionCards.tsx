@@ -52,9 +52,8 @@ export function ArtifactCard({ event, open, plan }: {
   const { draft, signed } = event;
   return <section className="workbench-artifact" aria-label="规格成果">
     <SidebarIcon kind="file" />
-    <div className="artifact-heading"><span>{signed ? '签收规格' : '候选规格'} · v{draft.version}
-      {!signed && ` · ${draft.review_verdict === 'revise' ? '建议修订' : draft.review_verdict === 'pass' ? '待签收' : draft.review_verdict === 'needs_input' ? '待补充' : '待独立评审'}`}</span>
-      <strong>{draft.content.product_name || '共识规格'}</strong></div>
+    <div className="artifact-heading"><strong>{signed ? '规格已签收' : '候选规格'} v{draft.version}</strong>
+      {!signed && <span>{draft.review_verdict === 'revise' ? '建议修订' : draft.review_verdict === 'pass' ? '待签收' : draft.review_verdict === 'needs_input' ? '待补充' : '待独立评审'}</span>}</div>
     <div className="action-row">
       <button type="button" onClick={open}>查看规格</button>
       {plan && <button type="button" onClick={plan}>进入规划</button>}

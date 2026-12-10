@@ -499,6 +499,110 @@ def test_architecture_approval_creates_reviewed_version_with_user_evidence(datab
         assert client.post(apply_url, json={"expected_revision": 0}).status_code == 409
 
 
+@pytest.mark.parametrize("outcome", ["resolved", "blocked", "decision", "invalid_reference"])
+def test_counter_design_review_converges_and_preserves_handoff(database, monkeypatch, outcome):
+    name, names = "计数器", ["计数"]
+    criterion = "点击加一后显示原计数加一，点击重置后显示 0。"
+    use_fixture_provider(monkeypatch, names, criterion)
+    base = SimulationProvider.complete
+    focused = []
+    question = "重置后是否保留历史计数？"
+
+    class CounterPlanningProvider(FixtureProvider):
+        async def complete_json(self, *, messages, **kwargs):
+            material = json.loads(messages[1]["content"])
+            ids = [item["id"] for item in material["spec"]["requirements"]]
+            task = load_fixture("course-selection")["tasks"][0]
+            task.update(name="实现并验收计数功能", description="验证加一和重置。",
+                        source_requirement_ids=ids, inputs=[{"kind": "spec", "requirement_id": rid} for rid in ids])
+            return ProviderResponse(content=json.dumps({
+                "schema_version": "1.0", "tasks": [task], "blocking_questions": [],
+            }), finish_reason="stop")
+
+    @asynccontextmanager
+    async def planning_provider(settings, mode, fixture):
+        yield CounterPlanningProvider(fixture_id=fixture, fixtures={
+            fixture: ProviderResponse(content="{}", finish_reason="stop"),
+        })
+
+    async def complete(self, request, messages):
+        result = await base(self, request, messages)
+        body = json.loads(result.content)
+        if request.kind == "draft" and not request.draft:
+            target = body["content"]["requirements"][0]
+            target.update(text=criterion, kind=" Functional ", priority=" MUST ", acceptance_criteria=[])
+            body["requirement_scopes"][target["id"]]["module_ids"] = [
+                "UNKNOWN-COUNTER-MODULE" if outcome == "invalid_reference"
+                else working_module_id(request.session_id, names[0]).lower() + " ",
+            ]
+            target["id"] = f" {target['id']} "
+        if request.kind == "draft" and request.draft:
+            focused.append(request.revision_focus)
+            target = request.revision_focus[0]
+            body["content"] = {"requirements": [{"id": target, "acceptance_criteria": [
+                criterion, "连续点击两次加一后显示 2。" if request.draft.revision == 1 else "重置后点击加一显示 1。",
+            ]}]}
+            body["source_map"] = {}
+        if request.kind == "review":
+            target = next(iter(request.draft.source_map))
+            assert request.draft.content["requirements"][0]["acceptance_criteria"][0] == criterion
+            finding = dict(issue_id="COUNTER-ACCEPTANCE", target_item=target, severity="blocking",
+                           owner_role="product", status="open", description="重置后的计数行为需要具体验收。",
+                           closure_condition="给出重置后的计数状态及可观察结果。", source_seqs=[1])
+            body.update(verdict="REVISE", findings=[finding], questions=[])
+            if outcome == "decision":
+                body.update(verdict="NEEDS_INPUT", questions=[question],
+                            question_options={question: ["只清零当前计数", "清零并移除历史计数"]})
+            if outcome == "resolved" and request.draft.revision > 1:
+                body["findings"] = [{**finding, "status": "closed"},
+                                    {**finding, "issue_id": "COUNTER-COPY", "severity": "advisory",
+                                     "description": "可简化重置按钮文案。"}]
+        return Completion(json.dumps(body, ensure_ascii=False), result.usage)
+
+    monkeypatch.setattr(SimulationProvider, "complete", complete)
+    with TestClient(create_app(database, planning_provider_factory=planning_provider)) as client:
+        pid = create_project(client, name)
+        path, state = open_design(client, pid, name, names, criterion)
+        state = start_discussion(client, path, state)
+        draft = state["active_draft"]
+        if outcome == "invalid_reference":
+            assert draft is None
+            assert not state["reviews"]
+            assert any(item["error_code"] == "invalid_output" for item in state["participants"])
+            return
+        assert draft["content"]["requirements"][0]["module_ids"] == [working_module_id(state["id"], names[0])]
+        if outcome == "decision":
+            assert not focused
+            assert state["clarification"]["questions"] == [question]
+            assert draft["delivery_status"] == "blocked_review"
+            return
+        assert not state["clarification"]
+        assert all(focused)
+        if outcome == "blocked":
+            assert len(focused) == 2
+            assert [item["verdict"] for item in state["reviews"]] == ["revise"] * 3
+            assert draft["delivery_status"] == "blocked_review"
+            assert not sign(client, path, state)["decision"]["ok"]
+            return
+        assert len(focused) == 1
+        assert state["reviews"][-1]["verified_findings"][0]["issue_id"] == "COUNTER-ACCEPTANCE"
+        assert draft["delivery_status"] == "ready"
+        report = check(client, path, state)
+        signed = sign(client, path, state)
+        assert signed["decision"]["ok"], signed
+        handoff_url = endpoint(path, signed["session"])
+        prepared = act(client, handoff_url, signed["session"], report)
+        assert prepared.status_code == 200, prepared.text
+        forwarded = act(client, handoff_url, signed["session"], report, action="submit", expected_revision=0)
+        assert forwarded.status_code == 200, forwarded.text
+        planning = forwarded.json()["submission"]["planning"]["input_path"]
+        planning_input = client.get(planning).json()
+        assert planning_input["spec_content"]["product_name"] == name
+        project = f"/api/v1/projects/{pid}"
+        job = run_job(client, project, planning_input["revision"], fixture="campus")
+        assert await_status(client, project, job)["status"] == "SUCCEEDED"
+
+
 def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(database, monkeypatch):
     name, names, criterion = CASES[-1]
     use_fixture_provider(monkeypatch, names, criterion)
@@ -516,6 +620,14 @@ def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(
             finally:
                 active -= 1
         result = await base(self, request, messages)
+        if request.kind == "review" and request.issues:
+            body = json.loads(result.content)
+            body.update(verdict="REVISE", findings=[{
+                "issue_id": issue.issue_id, "severity": issue.severity, "source_seqs": issue.source_seqs,
+                "description": issue.description, "owner_role": issue.owner_role, "target_item": issue.target_item,
+                "closure_condition": issue.closure_condition, "status": "open",
+            } for issue in request.issues])
+            return Completion(json.dumps(body, ensure_ascii=False))
         if request.kind != "review" or not request.logical_task_id.endswith(
             ":module:" + working_module_id(request.session_id, names[-1])
         ):

@@ -783,7 +783,7 @@ class DiscussionEngine:
             return replace(output, raised_issues=(), disposition="suggestion" if output.draft_suggestions else "no_new_input")
         return replace(output, raised_issues=tuple(accepted), text=f"{output.text}\n\n{repeated} 条异议已合并或没有新证据，未重复派发。")
 
-    def submit_review(self, session: DiscussionSession, review: ReviewResult) -> Decision:
+    def submit_review(self, session: DiscussionSession, review: ReviewResult, *, auto_revise: bool = False) -> Decision:
         """评审结论绑定草稿版本与输入版本。"""
 
         if session.status != SessionStatus.REVIEWING or session.waiting_for != WaitingFor.REVIEW:
@@ -804,14 +804,33 @@ class DiscussionEngine:
         if problem := review_problem(session, draft, review):
             return self._reject(session, *problem)
 
-        stalled = review.verdict == Verdict.REVISE and self._revision_stalled(session, draft, review)
+        blockers = tuple(item for item in review.findings if item.severity == Severity.BLOCKING)
+        automatic = auto_revise and review.verdict == Verdict.REVISE
+        ceiling = session.max_revision_rounds if session.max_revision_rounds is not None else 2
+        focused = replace(review, findings=blockers)
+        stalled = review.verdict == Verdict.REVISE and (not automatic or bool(blockers)) and self._revision_stalled(
+            session, draft, focused if automatic else review)
         limit_reached = (
             review.verdict == Verdict.REVISE
             and session.max_revision_rounds is not None
             and session.revision_rounds >= session.max_revision_rounds
         )
-        needs_input = review.verdict == Verdict.NEEDS_INPUT or stalled or limit_reached
+        needs_input = review.verdict == Verdict.NEEDS_INPUT or not automatic and (stalled or limit_reached)
         self._publish_review(session, draft, review)
+        if (automatic and not draft.patch_metadata and blockers and not stalled and session.revision_rounds < ceiling
+                and session.current_item() is not None and not session.tasks):
+            unique = {}
+            for finding in blockers:
+                key = (finding.target_item, " ".join(finding.close_condition.split()).casefold())
+                unique.setdefault(key, finding)
+            assignments = self._revision_assignments(session, replace(focused, findings=tuple(unique.values())))
+            if assignments:
+                self._transition(session, SessionStatus.DISCUSSING)
+                decision = self._begin_round(session, RoundKind.REVISION, assignments=assignments)
+                # The initial design already passed the discussion challenge. The
+                # frozen revision returns to the independent reviewer for rechecks.
+                session.round_challenged = True
+                return decision
         if needs_input:
             self._transition(session, SessionStatus.CLARIFYING)
             session.waiting_for = WaitingFor.USER_INPUT
@@ -884,9 +903,9 @@ class DiscussionEngine:
                 session, ReasonCode.STALE_INPUT_VERSION, "签收的输入版本不是当前版本"
             )
         review = session.review_of(draft.draft_id)
-        if draft.patch_metadata and (review is None or review.verdict != Verdict.PASS
+        if draft.patch_metadata and (review is None
                                      or review.reviewed_content_hash != draft.patch_metadata.get("content_hash")):
-            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "补丁候选稿需要同一内容哈希的独立评审通过")
+            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "补丁候选稿需要同一内容哈希的独立评审")
         if (
             review is None
             or review.verdict not in (Verdict.PASS, Verdict.REVISE)
@@ -902,8 +921,8 @@ class DiscussionEngine:
                 "；".join(code.value for code in blockers),
             )
 
-        if review.module_reviews and any(item.severity == Severity.BLOCKING for item in review.findings):
-            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "模块评审仍有未解决的阻断项")
+        if any(item.severity == Severity.BLOCKING for item in review.findings):
+            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "设计评审仍有未解决的阻断项")
 
         self._transition(session, SessionStatus.COMPLETED)
         session.waiting_for = WaitingFor.NONE

@@ -138,10 +138,11 @@ export function ChangeImpactCard({ proposal, report, busy, analyzing, canRebase,
   </details>;
   return <article className={`change-impact${needsDecision ? ' room-surface' : ''}`} aria-label="需求变更影响报告">
     <header className="impact-heading">
-      <h3 className="room-heading">需求变更</h3>
-      <span className="impact-meta" role="status">{analyzing ? '正在分析影响…' : outcome}</span>
+      {needsDecision && <h3 className="room-heading">需求变更</h3>}
+      <span className="impact-meta" role="status">{analyzing ? '正在分析变更影响…' : needsDecision ? outcome : `需求变更 · ${outcome}`}</span>
     </header>
-    <p className="impact-description">{proposal.description}</p>
+    {needsDecision ? <p className="impact-description">{proposal.description}</p>
+      : <details><summary>查看变更内容</summary><p className="impact-description">{proposal.description}</p></details>}
     {body}
   </article>;
 }

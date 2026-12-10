@@ -81,18 +81,17 @@ export function SpecPatchCard({ sessionId, changeId, version, confirmed, busy, r
   const removed = new Set(changes.filter(item => item.category === 'removed').map(item => item.target_id)).size;
   const applyReady = confirmed && (!executionStatus || executionStatus === 'ready')
     && patch?.status === 'previewed' && patch.preview.can_merge;
+  const outcome = !patch ? '' : patch.status === 'applied' ? '已应用' : patch.status === 'canceled' ? '已取消'
+    : !confirmed ? '基线已过期' : patch.preview.can_merge ? '预合并通过' : '预合并未通过';
+  const historical = patch && (!confirmed || patch.status !== 'previewed');
   return <section aria-label="规格补丁" className="spec-changes">
-    <div className="impact-heading"><h4>规格补丁</h4>
-      {patch && <span className="impact-meta">{
-        patch.status === 'applied' ? '已应用' : patch.status === 'canceled' ? '已取消' : !confirmed ? '基线已过期'
-          : patch.preview.can_merge ? '预合并通过' : '预合并未通过'}</span>}
-    </div>
+    {!historical && patch && <p className="impact-meta">规格补丁 · {outcome}</p>}
     {progress}
     {pending && <p role="status">{pending === 'generate' ? '正在生成规格补丁…' : '正在处理补丁…'}</p>}
     {error && <p role="alert">{error}</p>}
-    {patch?.status === 'previewed' && !patch.preview.can_merge &&
+    {!historical && patch && !patch.preview.can_merge &&
       <p className="impact-notice">{patch.preview.conflicts[0]?.message ?? patch.preview.validation_errors[0]}</p>}
-    {patch && <details><summary>查看补丁差异和校验依据</summary>
+    {patch && <details><summary>{historical ? `规格补丁${outcome} · 查看差异` : '查看补丁差异和校验依据'}</summary>
       <p className="impact-meta">基线 v{patch.base_revision} · 新增 {added} · 修改 {modified} · 移除 {removed}</p>
       {[...patch.preview.conflicts.map(item => item.message), ...patch.preview.validation_errors].map((message, index) =>
         <p key={index} className="impact-notice">{message}</p>)}

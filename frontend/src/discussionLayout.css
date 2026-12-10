@@ -1,5 +1,5 @@
 .discussion-layout {
-  --discussion-width: 740px;
+  --discussion-width: 720px;
   --discussion-gutter: clamp(28px, 4vw, 54px);
   --discussion-canvas: #181818;
   --discussion-layer: #222;
@@ -111,16 +111,16 @@
 .discussion-avatar[data-role='architect'] { --avatar-color: var(--avatar-teal); }
 .discussion-avatar[data-role='challenger'] { --avatar-color: var(--avatar-amber); }
 .workbench-shell .discussion-layout .thread .message {
-  gap: 12px;
+  gap: 14px;
   padding: 0;
-  margin-block: 0 26px;
+  margin-block: 0 28px;
   border: 0;
   border-radius: 0;
   background: transparent;
 }
-.discussion-layout .thread .message > .discussion-avatar { flex-basis: 30px; height: 30px; }
+.discussion-layout .thread .message > .discussion-avatar { flex-basis: 30px; height: 30px; margin-block-start: 1px; border-radius: 8px; }
 .discussion-layout .thread .message > .discussion-avatar svg { width: 16px; height: 16px; }
-.discussion-layout .message-body > header { min-height: 28px; gap: 8px; color: var(--discussion-title); font-size: 14px; flex-wrap: wrap; }
+.discussion-layout .message-body > header { min-height: 28px; gap: 4px 8px; margin-block-end: 3px; color: var(--discussion-title); font-size: 14px; flex-wrap: wrap; }
 .workbench-shell .discussion-layout .directed-author { color: var(--discussion-title); }
 .workbench-shell .discussion-layout .event-label,
 .workbench-shell .discussion-layout .sequence {
@@ -133,10 +133,9 @@
 .workbench-shell .discussion-layout .thread-reply-link {
   display: block;
   max-width: 100%;
-  margin-block: 2px 6px;
-  padding: 2px 8px;
+  margin-block: 0 5px;
+  padding: 2px 0;
   border: 0;
-  border-inline-start: 1px solid var(--discussion-line);
   border-radius: 0;
   background: transparent;
   color: var(--discussion-muted);
@@ -145,7 +144,8 @@
 }
 .workbench-shell .discussion-layout .thread-reply-link:hover {
   color: var(--discussion-title);
-  border-inline-start-color: var(--discussion-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .discussion-layout .message:is(.decision-card,[data-kind='review'],[data-kind='clarification']) .message-body {
   padding-inline-start: 10px;
@@ -208,7 +208,8 @@
   transform: rotate(-45deg);
 }
 .discussion-layout details[open] > .activity-heading::before { transform: rotate(45deg); }
-.discussion-layout .activity-status { color: var(--discussion-title); }
+.discussion-layout .activity-heading > :first-child { flex: none; }
+.discussion-layout .activity-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--discussion-title); }
 .discussion-layout .activity-history { margin-inline-start: 12px; }
 
 @media (max-width: 600px) {
@@ -232,12 +233,15 @@
 }
 .workbench-shell .discussion-layout :is(.round-more,.message-read-more):hover { color: var(--discussion-title); background: var(--discussion-layer); }
 .discussion-layout .round-more { margin-bottom: 12px; }
+.discussion-layout .round-activity { margin-block: 2px 12px; }
+.discussion-layout .round-activity > summary { color: var(--discussion-muted); font-size: 12px; }
+.discussion-layout .round-activity[open] > .progress-events { margin-inline-start: 12px; }
 .discussion-layout .discussion-round .progress-events { margin-block: 4px 8px; padding: 2px 0; }
 .discussion-layout .progress-events > summary { color: var(--discussion-muted); }
 .discussion-layout .progress-events:not([open]) > div { display: none; }
 .discussion-layout .message-markdown { display: block; overflow-wrap: anywhere; }
-.discussion-layout .message-markdown > * { margin-block: 0 13px; }
-.workbench-shell .discussion-layout .message-markdown > p { margin-block: 0 13px; }
+.discussion-layout .message-markdown > * { margin-block: 0 12px; }
+.workbench-shell .discussion-layout .message-markdown > p { margin-block: 0 12px; }
 .discussion-layout .message-markdown > :last-child,
 .workbench-shell .discussion-layout .message-markdown > p:last-child { margin-block-end: 0; }
 .discussion-layout .message-markdown :is(h3,h4,h5,h6) {
@@ -252,10 +256,6 @@
 .discussion-layout .message-markdown li > p { margin-block: 0 6px; }
 .discussion-layout .message-markdown li > p:last-child { margin-block-end: 0; }
 .discussion-layout .message-markdown abbr { text-decoration-color: var(--discussion-muted); }
-.workbench-shell .discussion-layout [data-lead='true'] > .message-markdown > p:first-child {
-  color: var(--discussion-title);
-  font-weight: 500;
-}
 .discussion-layout .message-markdown a { color: var(--discussion-accent); text-underline-offset: 3px; }
 .discussion-layout .message-markdown blockquote p { color: inherit; }
 .discussion-layout .message-markdown blockquote {
@@ -265,7 +265,7 @@
 .message-code { border: 1px solid var(--discussion-line); border-radius: 8px; background: var(--discussion-layer); }
 .discussion-layout .message-code button { margin: 6px 8px 0; padding: 3px 6px; font-size: 12px; }
 .message-code > span { font-size: 12px; color: var(--discussion-muted); }
-.message-code pre { margin: 0; padding: 10px; overflow: auto; white-space: pre; }
+.message-code pre { margin: 0; padding: 10px 12px; overflow: auto; white-space: pre; line-height: 1.6; tab-size: 4; }
 .message-code code { padding: 0; }
 .message-table { overflow-x: auto; }
 .message-table table { border-collapse: collapse; width: max-content; min-width: 100%; font-size: 14px; }
