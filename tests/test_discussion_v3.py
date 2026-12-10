@@ -173,14 +173,18 @@ def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch)
     assert counts[0] == counts[1] and counts[1]["review"] >= 1
 
 
-@pytest.mark.parametrize("missing_first_implementation", [False, True])
-def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeypatch, missing_first_implementation):
+@pytest.mark.parametrize(("missing_first_implementation", "retry_challenger"), [
+    (False, False), (True, False), pytest.param(False, True, id="resume-failed-challenger"),
+])
+def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeypatch, missing_first_implementation,
+                                                              retry_challenger):
     monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
     monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
     monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "1")
     complete = SimulationProvider.complete
     criterion = "当第二次提交同一条登记时，显示重复提示并保留一条记录。"
     calls = []
+    rechecks = []
 
     async def fixture(provider, request, messages):
         calls.append(request)
@@ -195,6 +199,11 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
                     message.seq for message in request.messages if message.seq in issue.source_seqs
                     and message.role == "architect" and criterion in message.text
                 ])
+                if retry_challenger:
+                    rechecks.append((request, messages))
+                    raw = json.dumps({**output, "text": "核对整改原文。\n验收已覆盖重复登记。"}, ensure_ascii=False)
+                    # 先制造两次无法安全转义的返回，手动恢复后复现实际的裸换行问题。
+                    return Completion(raw.replace(r"\n", "\x00" if len(rechecks) <= 2 else "\n"), result.usage)
             else:
                 output["objections"] = [{
                     "description": "重复登记缺少处理规则。", "owner_role": "architect",
@@ -227,9 +236,37 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         response.raise_for_status()
         path = f"/api/v1/discussions/{response.json()['id']}"
         state = client.get(path).json()
+        if retry_challenger:
+            assert state["waiting_for"] == "role_results"
+            task, = state["pending_tasks"]
+            assert task["kind"] == "challenge"
+            assert state["active_draft"] is None and state["reviews"] == []
+            previous, _ = service.repo.load_state(state["id"])
+            pending_issue, = previous.issues.values()
+            assert pending_issue.status.value == "answered"
+            assert pending_issue.response_seq is not None
+            before = len(calls)
+            retry = client.post(f"{path}/actions", headers={"Idempotency-Key": str(uuid4())}, json={
+                "type": "run_agents", "expected_state_version": state["state_version"],
+            })
+            retry.raise_for_status()
+            assert retry.json()["decision"]["ok"]
+            state = client.get(path).json()
+            assert [request.kind for request in calls[before:]] == ["challenge", "integration", "draft", "review"]
+            assert len(rechecks) == 3 and all(request == rechecks[0][0] for request, _ in rechecks)
+            assert "format_instruction" in json.loads(rechecks[2][1][-1]["content"])
+            assert r"\u0000" in json.loads(rechecks[2][1][-1]["content"])["format_instruction"]
+            attempts = [row for row in service.repo.list_attempts(state["id"])
+                        if row["logical_task_id"] == task["task_id"]]
+            assert [row["status"] for row in attempts] == ["FAILED", "FAILED", "SUCCEEDED"]
+            restored, _ = service.repo.load_state(state["id"])
+            assert restored.messages[:len(previous.messages)] == previous.messages
+            assert restored.issues[pending_issue.issue_id].response_seq == pending_issue.response_seq
         assert state["status"] == "awaiting_confirmation", ([request.kind for request in calls], state)
         stages = [request.kind for request in calls if request.kind in {"challenge", "response", "draft", "review"}]
         expected = ["challenge", "response", "challenge", "draft", "review"]
+        if retry_challenger:
+            expected[3:3] = ["challenge", "challenge"]
         if missing_first_implementation:
             expected.extend(["response", "draft", "review"])
         assert stages == expected

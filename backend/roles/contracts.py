@@ -1221,6 +1221,30 @@ def _json_object(pairs):
     return result
 
 
+def _challenge_json(raw: str) -> Any:
+    """只恢复字符串里的裸换行、回车和制表符，然后重新严格解析。"""
+    try:
+        return json.loads(raw, object_pairs_hook=_json_object)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Invalid control character"):
+            raise
+
+    layout = {"\n": r"\n", "\r": r"\r", "\t": r"\t"}
+    quoted = escaped = False
+    chars = []
+    for char in raw:
+        if escaped:
+            escaped = False
+        elif char == '"':
+            quoted = not quoted
+        elif quoted:
+            escaped = char == "\\"
+            char = layout.get(char, char)
+        chars.append(char)
+    # 保留字符串的原值，疑似缺括号、错误转义和重复键仍由严格解析拒绝。
+    return json.loads("".join(chars), object_pairs_hook=_json_object)
+
+
 _MESSAGE_REFERENCE = re.compile(r"(?:消息\s*#?\s*|(?<![\w#])#)([1-9][0-9]{0,9})(?![0-9.])")
 
 
@@ -1380,7 +1404,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     context = None
     if request.role == "reviewer":
         context = {"prior_issues": {issue.issue_id: issue for issue in request.issues}}
-    payload = json.loads(raw, object_pairs_hook=_json_object)
+    payload = _challenge_json(raw) if request.kind == "challenge" else json.loads(raw, object_pairs_hook=_json_object)
     visible = {message.seq for message in request.messages}
     model = InitialDraftOutput if assembled_initial_draft and request.initial_task else output_model(request)
     if request.directed:

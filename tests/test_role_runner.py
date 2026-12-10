@@ -30,6 +30,49 @@ class Fake:
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_challenge_recovers_literal_layout_characters_without_an_extra_call(self):
+        text = '先检查“登记”字段。\r\n再核对 "保存" 与 \\ 原样。\t完成。'
+        task = request(role="critic", kind="challenge", messages=[
+            dict(seq=1, role="user", text="登记要去重", session_id="s", input_version=1),
+        ])
+        data = {"text": text, "source_seqs": [1], "no_new_issues": True, "objections": []}
+        raw = json.dumps(data, ensure_ascii=False).replace(r"\r\n", "\r\n").replace(r"\t", "\t")
+        provider = Fake(Completion(raw, {"total_tokens": 17}))
+
+        result = await RoleRunner("s", provider, mode="real").run(task)
+
+        self.assertIsNone(result.error)
+        self.assertEqual(result.output["text"], text)
+        self.assertEqual(result.output["source_seqs"], [1])
+        self.assertEqual(result.attempts[0].usage, {"total_tokens": 17})
+        self.assertEqual(provider.calls, 1)
+
+    async def test_challenge_json_recovery_preserves_contract_and_reference_checks(self):
+        task = request(role="critic", kind="challenge", messages=[
+            dict(seq=1, role="user", text="登记要去重", session_id="s", input_version=1),
+        ])
+        for raw, diagnostic in (
+            ('{"text":"核对\n已完成","no_new_issues":true,"source_seqs":[99]}', "source_seqs"),
+            ('{"text":"核对\n已完成","no_new_issues":true,"no_new_issues":false,"source_seqs":[1]}', "duplicate JSON key"),
+            ('{"text":"核对\n已完成","no_new_issues":true,"source_seqs":[1]', "invalid_json"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                provider = Fake(Completion(raw), Completion(raw))
+                result = await RoleRunner("s", provider, mode="real").run(task)
+                self.assertIsNone(result.output)
+                self.assertEqual(result.error, "invalid_output")
+                self.assertEqual(provider.calls, 2)
+                self.assertIn(diagnostic, result.attempts[-1].diagnostic)
+
+    async def test_statement_with_literal_newline_still_requires_valid_json(self):
+        raw = '{"text":"先核对\n再登记","source_seqs":[],"basis":"assumption"}'
+        provider = Fake(Completion(raw), Completion(raw))
+        result = await RoleRunner("s", provider, mode="real").run(request(kind="statement"))
+        self.assertIsNone(result.output)
+        self.assertEqual(result.error, "invalid_output")
+        self.assertEqual(provider.calls, 2)
+        self.assertIn("Invalid control character", result.attempts[-1].diagnostic)
+
     async def test_business_flow_step_citation_must_be_present_in_wire_evidence(self):
         source = dict(seq=1, role="user", text="先核对预约权限", session_id="s", input_version=1)
         task = request(role="host", kind="integration", messages=[source], working_review={

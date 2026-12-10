@@ -370,6 +370,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "重新生成一个完整的 JSON 对象。正文全部放进字符串字段，转义字符串内的双引号、反斜杠和换行。"
             "对象外不写 Markdown 代码围栏、说明或第二个 JSON 对象，不使用尾随逗号。"
         )
+        if "Invalid control character" in diagnostic:
+            feedback["format_instruction"] += (
+                r"请把字符串中的实际换行、回车和制表符写成 \n、\r、\t，或用单行文字表达。"
+                r"去掉不属于正文的控制字符，例如 \u0000。保留正文及已有引用。"
+            )
         if simple_outline:
             feedback["format_instruction"] += (
                 "用简短的自然中文填写初稿，省略重复摘要与可选的 discussion_targets，"
