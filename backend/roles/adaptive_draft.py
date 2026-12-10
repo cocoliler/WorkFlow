@@ -10,7 +10,8 @@ from pydantic import ValidationError
 
 from backend.initial_drafts.contracts import DraftItem, WorkingDraftContent
 from backend.initial_drafts.generation import (
-    InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes, restore_trusted_constraints,
+    InitialChangeSourceError, InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes,
+    restore_trusted_constraints, validate_initial_change_sources,
 )
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
@@ -83,6 +84,15 @@ def _diagnostic(error):
 
 
 def _unit_diagnostic(error):
+    if isinstance(error.__cause__, InitialChangeSourceError):
+        error = error.__cause__
+    if isinstance(error, InitialChangeSourceError):
+        repairs = []
+        if error.outside_snapshot:
+            repairs.append("keep only source IDs visible in the task snapshot")
+        if error.missing_fresh:
+            repairs.append("cite at least one source from initial_task.new_source_seqs that supports this change")
+        return f"changes/{error.index}/source_seqs: " + ". ".join(repairs)
     if isinstance(error, InitialRoutingError):
         return f"{error.field}: {error}"
     if isinstance(error, (FlowReferenceError, SectionShapeError)):
@@ -111,8 +121,6 @@ def _unit_diagnostic(error):
         "changes outside assigned section": "changes/section: use only the assigned sections",
         "invalid changes section": "changes: return only an array under the changes key",
         "UPDATE_OUTLINE item IDs must be unique": "changes/item_id: duplicate ID",
-        "UPDATE_OUTLINE changes require visible sources including new user evidence":
-            "changes/source_seqs: include a new visible user source in each change",
         "UPDATE_OUTLINE operation does not match the referenced item and section":
             "changes/operation: updates and deletes require an existing ID in the assigned section",
         "UPDATE_OUTLINE delete must omit item": "changes/item: delete must omit item",
@@ -136,6 +144,14 @@ def _known_schema_fields(value):
 
 
 DIAGNOSTIC_FIELDS = set(_known_schema_fields(InitialDraftOutput.model_json_schema()))
+
+
+def _change_evidence_instruction(fresh_sources):
+    return (
+        f"本次更新的用户证据序号为 {fresh_sources}。每条 changes[*].source_seqs 必须引用其中支持该变更的序号，"
+        "还可保留消息列表中相关的历史依据。答复明确确认且所有引用均为用户证据时，可将原稿提案更新为 confirmed。"
+        "省略仅由旧消息支持的变更和无需调整的条目。"
+    )
 
 
 def _affected_unit(state, field, path):
@@ -235,6 +251,10 @@ class AdaptiveDraftEngine:
         cap = min(OUTPUT_LIMIT, model_output, self.provider.max_tokens)
         task = request.initial_task
         confirmed_sources = set(task.evidence.confirmed_source_seqs)
+        fresh_sources = sorted(set(task.new_source_seqs))
+        if task.base_draft:
+            system = messages[0]["content"] + "\n" + _change_evidence_instruction(fresh_sources)
+            messages = [{**messages[0], "content": system}, *messages[1:]]
         budget = min(cap, task.policy.output_token_budget)
         phased = task.strategy == "staged" or _tokens(messages) + budget > context_limit
         initial = "incremental" if task.base_draft else "staged" if phased else "single"
@@ -442,6 +462,8 @@ class AdaptiveDraftEngine:
                     "previous_questions 为空时，resolved_questions 返回空数组。"
                     f"chapter_plan 是对象，按 {list(GROUPS)} 给出各章应覆盖的事实、流程及例外，用简短字符串数组表示。"
                 )
+                if mode == "changes":
+                    directive += "增量计划只列本次用户答复实际影响的内容。原稿已有内容无需重新安排。"
             elif unit.endswith("@index"):
                 directive = (
                     f"仅规划 {fields[0]} 的独立条目，返回 JSON 对象 "
@@ -451,7 +473,7 @@ class AdaptiveDraftEngine:
             elif mode == "changes":
                 directive = (
                     f"只输出 JSON 对象 {{\"changes\":[...]}}，仅生成 {fields} 中的变更。"
-                    "每条 source_seqs 至少包含一个 initial_task.new_source_seqs 中的序号。"
+                    f"{_change_evidence_instruction(fresh_sources)}"
                     "更新和删除使用原稿中对应章节的条目 ID。新增和更新的 item 是完整条目，保留未改字段、步骤和已有引用。"
                     "删除时省略 item。无变更返回空列表。"
                 )
@@ -523,6 +545,11 @@ class AdaptiveDraftEngine:
                 definitions = {}
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
+                if mode == "changes" and unit != "plan":
+                    visible_seqs = {message["seq"] for message in scoped["messages"]}
+                    sources = definitions["InitialDraftChange"]["properties"]["source_seqs"]
+                    sources["items"]["enum"] = sorted(visible_seqs.intersection(task.evidence.visible_source_seqs))
+                    sources["contains"] = {"enum": fresh_sources}
                 system += "\nJSON Schema: " + _json({"properties": properties, "$defs": definitions})
                 if mode == "changes" and unit != "plan":
                     chapter = WorkingDraftContent.model_json_schema()
@@ -591,6 +618,8 @@ class AdaptiveDraftEngine:
                     raise ValueError("changes outside assigned section")
                 # 先校验局部变更能应用到固定原稿，再把该章节写入检查点。
                 if FLOW_FIELDS.intersection(fields):
+                    # 用本章索引提示修复，避免上游变更使位置偏移。
+                    validate_initial_change_sources(task, parsed.changes)
                     effective = merge_initial_changes(task, incremental_output(
                         {"changes": [*dependency_changes(), *payload["changes"]]}))
                     for refs, available, path in flow_reference_checks(effective):

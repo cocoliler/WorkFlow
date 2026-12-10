@@ -36,6 +36,23 @@ GLOBAL_FIELDS = {key: value for key, value in SPEC_SCHEMA["properties"].items() 
 FOUNDATION_SCHEMA = _encoded_schema(GLOBAL_FIELDS, [key for key in SPEC_SCHEMA["required"] if key != "requirements"])
 REQUIREMENTS_SCHEMA = _encoded_schema({"requirements": SPEC_SCHEMA["properties"]["requirements"]}, ["requirements"])
 RECOVERABLE = {*CONTEXT_ERRORS, "output_truncated", "timeout", "invalid_output"}
+SEGMENTED_MODULE_COUNT = 4
+SEGMENTED_DRAFT_REQUIREMENT_COUNT = 24
+REQUIREMENT_PAGE_SIZE = 8
+
+
+def needs_segmented_review(module_count, requirement_count):
+    """判断冻结稿是否需要在全局评审之外逐模块评审。"""
+    return module_count >= SEGMENTED_MODULE_COUNT or (module_count > 0 and requirement_count > 36)
+
+
+def group_previous_requirements(module_ids, requirements, scopes):
+    """旧需求归入首个仍有效的所属模块，否则由全局需求段处理。"""
+    groups = {mid: [] for mid in (*module_ids, None)}
+    for item in requirements:
+        owner = next((mid for mid in scopes.get(item["id"], {}).get("module_ids", ()) if mid in groups), None)
+        groups[owner].append(item)
+    return groups
 
 
 class DesignStages:
@@ -49,9 +66,10 @@ class DesignStages:
         modules = ([entry.content for entry in request.working_review.entries if entry.section == "modules"]
                    if drafting and request.working_review else
                    (request.draft.design_context or {}).get("module_index", ()) if request.draft else ())
-        complex_design = len(modules) >= 4 or bool(request.working_review and request.working_review.from_staged_outline)
+        complex_design = len(modules) >= SEGMENTED_MODULE_COUNT or bool(
+            request.working_review and request.working_review.from_staged_outline)
         known_requirements = (len(request.draft.source_map) if request.draft else len(request.previous_requirement_ids))
-        split_candidate = complex_design or known_requirements > 24
+        split_candidate = complex_design or known_requirements > SEGMENTED_DRAFT_REQUIREMENT_COUNT
         key = sha256(_json(["design/v1", getattr(self.provider, "model", None), messages, modules]).encode()).hexdigest()
         sid, task = request.session_id, request.logical_task_id
         stage = "candidate" if drafting else "module_review"
@@ -258,22 +276,18 @@ class DesignStages:
         prior_scopes = (previous.design_context or {}).get("requirement_scopes", {}) if previous else {}
         previous_items = (previous.content["requirements"] if previous else [{"id": rid} for rid in request.previous_requirement_ids])
         existing = {item["id"] for item in previous_items}
-        by_module = {item["id"]: [] for item in modules}
-        by_module[None] = []
-        for item in previous_items:
-            owner = next((mid for mid in prior_scopes.get(item["id"], {}).get("module_ids", ()) if mid in by_module), None)
-            by_module[owner].append(item)
+        by_module = group_previous_requirements((item["id"] for item in modules), previous_items, prior_scopes)
 
         async def requirements(module, note):
             mid = module["id"] if module else None
             context = module_context(module) if module else global_context
             allowed = {item["id"] for item in by_module[mid]}
             result = []
-            for offset in range(0, max(1, len(allowed)), 8):
-                previous_page = by_module[mid][offset:offset + 8]
+            for index, offset in enumerate(range(0, max(1, len(allowed)), REQUIREMENT_PAGE_SIZE)):
+                previous_page = by_module[mid][offset:offset + REQUIREMENT_PAGE_SIZE]
                 page_ids = {item["id"] for item in previous_page}
                 for page in range(24):
-                    name = f"requirements:{mid or 'global'}:{offset // 8}:{page}"
+                    name = f"requirements:{mid or 'global'}:{index}:{page}"
                     prompt = ("仅撰写当前范围的需求。返回 requirements、source_map（每条需求对应消息序号数组）、"
                               "requirement_changes（删除或合并时填写 previous_id、replacement_ids、reason）和布尔 more。"
                               "可用 design_decisions 保留带依据的建议，包含 id、topic、conclusion、rationale、"

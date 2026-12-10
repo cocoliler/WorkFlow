@@ -173,11 +173,13 @@ def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch)
     assert counts[0] == counts[1] and counts[1]["review"] >= 1
 
 
-@pytest.mark.parametrize(("missing_first_implementation", "retry_challenger"), [
-    (False, False), (True, False), pytest.param(False, True, id="resume-failed-challenger"),
+@pytest.mark.parametrize(("missing_first_implementation", "challenger_failure"), [
+    (False, None), (True, None),
+    pytest.param(False, "resume", id="resume-failed-challenger"),
+    pytest.param(False, "malformed", id="recover-malformed-challenger"),
 ])
 def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeypatch, missing_first_implementation,
-                                                              retry_challenger):
+                                                              challenger_failure):
     monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
     monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
     monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "1")
@@ -199,11 +201,16 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
                     message.seq for message in request.messages if message.seq in issue.source_seqs
                     and message.role == "architect" and criterion in message.text
                 ])
-                if retry_challenger:
+                if challenger_failure == "resume":
                     rechecks.append((request, messages))
                     raw = json.dumps({**output, "text": "核对整改原文。\n验收已覆盖重复登记。"}, ensure_ascii=False)
                     # 先制造两次无法安全转义的返回，手动恢复后复现实际的裸换行问题。
                     return Completion(raw.replace(r"\n", "\x00" if len(rechecks) <= 2 else "\n"), result.usage)
+                if challenger_failure == "malformed":
+                    # 模拟质疑输出漏分隔逗号并重复同值字段，正文及复核结论保持原样。
+                    output["text"] = "验收已覆盖重复登记。"
+                    raw = json.dumps(output, ensure_ascii=False)
+                    return Completion(raw[:-1] + ' "text": "验收已覆盖重复登记。"}', result.usage)
             else:
                 output["objections"] = [{
                     "description": "重复登记缺少处理规则。", "owner_role": "architect",
@@ -236,7 +243,7 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         response.raise_for_status()
         path = f"/api/v1/discussions/{response.json()['id']}"
         state = client.get(path).json()
-        if retry_challenger:
+        if challenger_failure == "resume":
             assert state["waiting_for"] == "role_results"
             task, = state["pending_tasks"]
             assert task["kind"] == "challenge"
@@ -265,7 +272,7 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         assert state["status"] == "awaiting_confirmation", ([request.kind for request in calls], state)
         stages = [request.kind for request in calls if request.kind in {"challenge", "response", "draft", "review"}]
         expected = ["challenge", "response", "challenge", "draft", "review"]
-        if retry_challenger:
+        if challenger_failure == "resume":
             expected[3:3] = ["challenge", "challenge"]
         if missing_first_implementation:
             expected.extend(["response", "draft", "review"])

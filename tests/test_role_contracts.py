@@ -163,6 +163,18 @@ class RoleContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RoleRuleError, "draft_suggestions/0/severity"):
             self.check(req, dict(major_suggestion, objections=[dict(objection, severity="minor")]))
 
+    def test_working_statement_prompt_shows_the_paired_objection_contract(self):
+        req = task("product", kind="statement", working_review={
+            "draft_id": "draft-1", "revision": 1, "product_name": "预约", "goals": [], "topic_refs": ["module-1"],
+            "entries": [{"target_id": "module-1", "section": "modules", "content": {}}],
+            "constraints": [], "assumptions": [],
+        })
+        system = build_messages(req)[0]["content"]
+        self.assertIn("objections[].draft_refs", system)
+        self.assertIn("requires_user_confirmation=true", system)
+        self.assertIn("divergence=value", system)
+        self.assertNotIn("只记录解答或分析，不提交异议条目", system)
+
     def test_request_rejects_cross_session_future_or_ambiguous_sources(self):
         for messages in ([message(session_id="other")], [message(input_version=3)], [message(), message()]):
             with self.subTest(messages=messages), self.assertRaises(ValueError):
@@ -469,5 +481,7 @@ class RoleContractTests(unittest.TestCase):
     def test_rejects_duplicate_keys_and_manual_role_override(self):
         with self.assertRaises(ValueError):
             validate_output(task("product"), '{"text":"a","text":"b","basis":"assumption","source_seqs":[]}')
+        with self.assertRaisesRegex(RoleRuleError, "duplicate JSON key"):
+            validate_output(task("product"), '{"text":"a","text":"a","basis":"assumption","source_seqs":[]}')
         with self.assertRaises(ValueError):
             self.check(task("product"), dict(role="reviewer", text="通过", basis="assumption", source_seqs=[]))

@@ -7,9 +7,21 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v13"
+PROMPT_VERSION = "role-prompt/v14"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
+
+DRAFT_SUGGESTION_LINK_RULES = (
+    "先写有依据的顶层 objections，再填写关联的 draft_suggestions。"
+    "把建议的 target_id 原样复制到关联异议的 objections[].draft_refs 数组。"
+    "普通补充用 advisory。major 建议需要同目标的 major 或 blocking 异议，blocking 建议需要同目标的 blocking 异议。"
+    "requires_user_confirmation=true 需要同目标的 divergence=value 异议。异议写明 description、"
+    "verification 和 source_seqs。value 异议还要填写 user_question、user_decision_scope，"
+    "并从 allowed_roles 中选择 owner_role。"
+    '例如建议使用 {"target_id":"module.example","severity":"major","requires_user_confirmation":true} 时，'
+    '关联异议可使用 {"draft_refs":["module.example"],"severity":"major","divergence":"value"}，'
+    "补齐其余必填字段，并替换为当前任务中的实际条目与依据。"
+)
 
 
 class ContextProblem(ValueError):
@@ -335,9 +347,11 @@ def compact_integration_messages(request, messages):
     return None
 
 
-def retry_messages(messages, diagnostic, *, simple_outline=False):
+def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
+    duplicate_key = diagnostic == "output contains a duplicate JSON key"
+    invalid_json = diagnostic.startswith("invalid_json at ")
     if diagnostic == "output_truncated" and simple_outline:
         feedback["format_instruction"] = (
             "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
@@ -355,6 +369,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "只用 minor（轻微）、major（实质）、blocking（必须先解决才能成稿）。"
             "routine 和 tradeoff 不用 blocking。保留异议原意、来源和关闭条件。"
         )
+    elif re.match(r"draft_suggestions/\d+/(?:requires_user_confirmation|severity) requires a linked ", diagnostic):
+        feedback["format_instruction"] = (
+            "针对诊断所指建议核对关联，同时检查所有建议的严重度和用户确认条件，然后返回完整 JSON 对象。"
+            + DRAFT_SUGGESTION_LINK_RULES
+            + "保留实质异议和实际需要用户裁决的事项，不编造依据或通过降级规避校验。"
+        )
     elif diagnostic.startswith("a value objection needs ") or re.fullmatch(
         r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification)",
         diagnostic,
@@ -365,7 +385,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "其他类型省略这两个字段，将验证方法填入该条的 verification。"
             "保留有依据的风险；质疑任务确实无实质异议时，填写 no_new_issues=true 和 objections=[]。"
         )
-    elif diagnostic.startswith("invalid_json at "):
+    elif invalid_json:
         feedback["format_instruction"] = (
             "重新生成一个完整的 JSON 对象。正文全部放进字符串字段，转义字符串内的双引号、反斜杠和换行。"
             "对象外不写 Markdown 代码围栏、说明或第二个 JSON 对象，不使用尾随逗号。"
@@ -380,10 +400,33 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
                 "用简短的自然中文填写初稿，省略重复摘要与可选的 discussion_targets，"
                 "保留必填内容、用户约束、主要流程及必要的来源引用。"
             )
+    elif duplicate_key:
+        feedback["format_instruction"] = (
+            "重新返回完整 JSON 对象。每个对象内的字段键必须唯一。"
+            "依据当前消息和契约解决冲突值，保留实际证据，多个独立条目放在同一数组。"
+        )
     elif diagnostic.startswith("extra_forbidden at "):
         feedback["format_instruction"] = (
             "诊断中的路径指向包含非法键的对象。按当前任务 JSON Schema 核对该对象及其子对象，"
             "删除未声明的键，将有依据的有效内容放入契约允许的字段。保留合法的父字段与必填字段，"
             "并返回完整 JSON 对象。不要把未知字段移到另一层。"
         )
+    if kind == "challenge" and (invalid_json or duplicate_key):
+        feedback["format_instruction"] += (
+            "检查每个对象的键唯一，键值对及数组项间有逗号。按 output_example 的结构返回，"
+            "替换所有示例内容和序号，保留实质异议、实际引用和关闭条件。"
+            "已核对且确实没有新增异议时，才填写 no_new_issues=true 和 objections=[]。"
+        )
+        feedback["output_example"] = {
+            "text": "本轮主要风险",
+            "source_seqs": [1],
+            "no_new_issues": False,
+            "objections": [{
+                "description": "有依据且影响推进的风险",
+                "source_seqs": [1],
+                "verification": "可观察的关闭条件",
+                "divergence": "fact",
+                "severity": "major",
+            }],
+        }
     return [*messages, {"role": "user", "content": _encode(feedback)}]

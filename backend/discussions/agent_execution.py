@@ -5,8 +5,10 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 import logging
+from math import ceil
 import os
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -206,7 +208,7 @@ class AgentExecution:
         if len(self._prompt_meters) > 2 * self.MAX_ACTIVE_SESSIONS:
             self._prompt_meters.popitem(last=False)
         from backend.roles.adaptive_draft import AdaptiveDraftEngine, DiscussionBudgetProvider
-        from backend.roles.design_stages import DesignStages
+        from backend.roles.design_stages import DesignStages, SEGMENTED_MODULE_COUNT, needs_segmented_review
 
         adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS,
                                         token_limit=session.token_budget)
@@ -251,13 +253,13 @@ class AgentExecution:
             def staged(job):
                 if job.kind == "draft" and not job.request.revision_focus and (adaptive or job.request.working_review and (
                     job.request.working_review.from_staged_outline or
-                    sum(item.section == "modules" for item in job.request.working_review.entries) >= 4
+                    sum(item.section == "modules" for item in job.request.working_review.entries) >= SEGMENTED_MODULE_COUNT
                 )):
                     return design_stages
                 if job.kind == "review":
                     draft = job.request.draft
                     modules = (draft.design_context or {}).get("module_index", ())
-                    if len(modules) >= 4 or modules and len(draft.source_map) > 36:
+                    if needs_segmented_review(len(modules), len(draft.source_map)):
                         return design_stages
                 return adaptive if job.request.initial_task else None
 
@@ -333,6 +335,10 @@ class AgentExecution:
     @staticmethod
     def _can_review_optionally(service, session, job, provider):
         from backend.roles.contracts import build_messages
+        from backend.roles.design_stages import (
+            REQUIREMENT_PAGE_SIZE, SEGMENTED_DRAFT_REQUIREMENT_COUNT, SEGMENTED_MODULE_COUNT,
+            group_previous_requirements, needs_segmented_review,
+        )
         from backend.roles.prompt_builder import estimate_prompt_tokens
 
         unfinished = sum(item.topic_id not in session.closed_topics for item in session.agenda.items)
@@ -340,11 +346,34 @@ class AgentExecution:
         reserved_calls = 4 + sum(len(item.required_roles) + 2 for item in session.agenda.items
                                  if item.topic_id not in session.closed_topics and item.topic_id != session.topic_id)
         working = session.initial_draft
-        content = working.content if working and working.working_schema_version == 2 else {}
-        module_count = len(content.get("content", {}).get("modules", ()))
-        # 分段成稿包含模块预分析、全局及模块需求生成。复杂稿另有各模块独立评审。
-        extra_calls = 2 * module_count + 1 if module_count >= 4 or content.get("generation_strategy") == "staged" else 0
-        extra_calls += module_count if module_count >= 4 else 0
+        content = (working.content if working and working.working_schema_version == 2
+                   and working.input_version == session.input_version else {})
+        modules = (content.get("content") or {}).get("modules") or ()
+        module_ids = [item["id"] for item in modules if isinstance(item, Mapping) and isinstance(item.get("id"), str)]
+        module_count = len(module_ids)
+        previous = session.drafts[-1].content if session.drafts else {}
+        requirement_ids = set(DraftSpec.parse(previous).requirement_ids) if previous else set()
+        complex_draft = module_count >= SEGMENTED_MODULE_COUNT or content.get("generation_strategy") == "staged"
+        extra_calls = 0
+        if complex_draft or len(requirement_ids) > SEGMENTED_DRAFT_REQUIREMENT_COUNT:
+            scopes = {}
+            raw_requirements = previous.get("requirements")
+            for item in raw_requirements if isinstance(raw_requirements, (list, tuple)) else ():
+                identifier = item.get("id") if isinstance(item, Mapping) else None
+                if isinstance(identifier, str) and identifier in requirement_ids:
+                    try:
+                        scopes[identifier] = parse_scope(item).model_dump()
+                    except ValueError:
+                        # 旧稿无法解析的归属元数据按无模块归属估算，需求 ID 仍计入分页。
+                        scopes.pop(identifier, None)
+            groups = group_previous_requirements(module_ids, ({"id": rid} for rid in requirement_ids), scopes)
+            pages = sum(max(1, ceil(len(items) / REQUIREMENT_PAGE_SIZE)) for items in groups.values())
+            # 全局规格替代基础成稿调用。另估算必需需求页、一次续页和一次分段重试。
+            extra_calls += pages + 2
+            if complex_draft:
+                extra_calls += module_count  # 模块预分析
+        if needs_segmented_review(module_count, len(requirement_ids)):
+            extra_calls += module_count + 1  # 模块独立评审和一次分段重试
         if job.host_decision:
             # Host 可能拆分原有派发组，保留各组必要回应的调用和 token。
             groups = job.host_decision.assignments.values()

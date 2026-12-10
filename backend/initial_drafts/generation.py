@@ -131,23 +131,38 @@ def initial_strategy(user_texts, base_draft=None, *, prefer_single=False) -> Out
     return "staged" if complex_design else "single"
 
 
+class InitialChangeSourceError(ValueError):
+    def __init__(self, index: int, *, outside_snapshot: bool, missing_fresh: bool):
+        super().__init__("UPDATE_OUTLINE changes require visible sources including new user evidence")
+        self.index = index
+        self.outside_snapshot = outside_snapshot
+        self.missing_fresh = missing_fresh
+
+
+def validate_initial_change_sources(task: InitialDraftTask, changes: tuple[InitialDraftChange, ...]) -> None:
+    fresh_sources = set(task.new_source_seqs)
+    visible_sources = set(task.evidence.visible_source_seqs)
+    for index, change in enumerate(changes):
+        refs = set(change.source_seqs)
+        outside_snapshot = not refs <= visible_sources
+        missing_fresh = refs.isdisjoint(fresh_sources)
+        if outside_snapshot or missing_fresh:
+            raise InitialChangeSourceError(index, outside_snapshot=outside_snapshot, missing_fresh=missing_fresh)
+
+
 def merge_initial_changes(task: InitialDraftTask, output: InitialDraftOutput) -> WorkingDraftContent:
     if output.action != "UPDATE_OUTLINE":
         return output.content
     base = task.base_draft
     if not base or output.base_draft_id != base.draft_id or output.content is not None:
         raise ValueError("UPDATE_OUTLINE must reference the assigned base_draft_id and omit content")
+    validate_initial_change_sources(task, output.changes)
     content = base.content.model_dump(mode="json")
-    fresh_sources = set(task.new_source_seqs)
-    visible_sources = set(task.evidence.visible_source_seqs)
     touched = set()
     for change in output.changes:
         if change.item_id in touched:
             raise ValueError("UPDATE_OUTLINE item IDs must be unique")
         touched.add(change.item_id)
-        refs = set(change.source_seqs)
-        if not refs <= visible_sources or not refs & fresh_sources:
-            raise ValueError("UPDATE_OUTLINE changes require visible sources including new user evidence")
         scalar = change.section == "positioning"
         section = content[change.section]
         items = ([section] if section else []) if scalar else section

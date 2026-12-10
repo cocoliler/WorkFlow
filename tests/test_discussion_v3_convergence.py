@@ -215,21 +215,71 @@ def test_automatic_topic_switches_share_the_step_limit(tmp_path):
     assert saved.issues[dispute.issue_id].needs_user
 
 
-def test_optional_review_reserves_modules_drafting_and_review(tmp_path):
+def optional_review_fixture(tmp_path, module_count):
     topic = AgendaItem("payment", "支付", "如何恢复")
     _, session = discussion_with_topics(topic)
     service = build_service(tmp_path / "sections.sqlite3")
     execution = AgentExecution(ModelSettings("real", "deepseek-flash", "mock-key"))
     job = execution._job(session, session.messages, "保留退款依据", "architect", "statement", topic.topic_id)
-    modules = [{"id": f"module-{n}"} for n in range(4)]
+    modules = [{"id": f"module-{n}"} for n in range(module_count)]
     session.initial_draft = DraftRevision("working", 0, session.input_version, {"content": {"modules": modules}},
                                           current=False, working_schema_version=2)
     provider = DeepSeekProvider(api_key="mock-key", model="deepseek-flash")
-    session.call_budget = 17
+    return session, lambda: execution._can_review_optionally(service, session, job, provider)
 
-    assert not execution._can_review_optionally(service, session, job, provider)
+
+def test_optional_review_reserves_modules_drafting_and_review(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.call_budget = 17
+    assert not allowed()
     session.call_budget = 18
-    assert execution._can_review_optionally(service, session, job, provider)
+    assert not allowed()  # 17 mandatory calls and a continuation page.
+    session.call_budget = 20
+    assert not allowed()  # One recoverable retry in each segmented stage.
+    session.call_budget = 21
+    assert allowed()
+
+
+def test_optional_review_reserves_each_known_inherited_requirement_page(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.call_budget = 21
+    inherited = [{"id": f"REQ-{index}", "module_ids": ["module-0"]} for index in range(8)]
+    session.drafts.append(DraftRevision("candidate", 1, session.input_version, {"requirements": inherited}))
+    assert allowed()
+
+    inherited.append({"id": "REQ-8", "module_ids": ["module-0"]})
+    assert not allowed()  # The ninth inherited requirement needs its own page.
+    session.call_budget = 22
+    assert allowed()
+
+
+def test_optional_review_reserves_segmented_review_for_small_module_index(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 2)
+    session.call_budget = 16
+    inherited = [{"id": f"REQ-{index}"} for index in range(36)]
+    session.drafts.append(DraftRevision("candidate", 1, session.input_version, {"requirements": inherited}))
+    assert allowed()
+
+    inherited.append({"id": "REQ-36"})
+    assert not allowed()  # Same drafting page count, but two more module reviews and review retry headroom.
+    session.call_budget = 17
+    assert allowed()
+
+
+def test_optional_review_reserves_tokens_for_segmented_page_and_retry_headroom(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.token_budget = 210_000  # Above the old minimum and below the page/retry reserve.
+    assert not allowed()
+    session.token_budget = 300_000
+    assert allowed()
+
+
+@pytest.mark.parametrize("requirements", [None, [None, {}, {"id": "legacy", "module_ids": None}]])
+def test_optional_review_can_estimate_legacy_candidate_without_scope_metadata(tmp_path, requirements):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.call_budget = 21
+    session.drafts.append(DraftRevision("legacy", 1, session.input_version, {"requirements": requirements}))
+    assert allowed()
 
 
 def test_optional_review_retry_cannot_spend_required_calls(tmp_path, monkeypatch):

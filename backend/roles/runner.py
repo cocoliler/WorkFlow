@@ -163,7 +163,9 @@ class RoleRunner:
                         prompt = messages
                         if validation_diagnostic and not adaptive_draft:
                             # 反馈仅包含服务端校验诊断，原任务快照和冻结稿保持一致。
-                            prompt = retry_messages(messages, validation_diagnostic, simple_outline=simple_outline)
+                            prompt = retry_messages(
+                                messages, validation_diagnostic, simple_outline=simple_outline, kind=request.kind,
+                            )
                         provider_request = request
                         task = request.initial_task
                         if validation_diagnostic == "output_truncated" and task and task.policy.retry_output_token_budget:

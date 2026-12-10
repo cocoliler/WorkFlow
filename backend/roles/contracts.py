@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal, get_args
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 
-from .prompt_builder import PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, stable_system
+from .prompt_builder import DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, stable_system
 
 from backend.initial_drafts.generation import (
     InitialDraftModelOutput, InitialDraftOutput, InitialDraftTask, prepare_working_draft, restore_trusted_constraints,
@@ -859,14 +859,12 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "专业发言和质疑可通过 objections 提出实质遗漏、待核实事实和取舍，"
             "仅允许引用 _task_constraints.draft_target_ids，缺少 working_review 时省略 draft_refs。topic_refs 仅用于议题定位。"
         )
-        if request.kind == "statement":
+        if request.kind == "statement" and request.working_review and not request.focus and not request.peer_review_refs:
             instructions.append(
-                "仅当提供 working_review、没有 focus 且有具体改动时填写 draft_suggestions，包含 target_id、operation、proposed_change、rationale、"
+                "有具体改动时填写 draft_suggestions，包含 target_id、operation、proposed_change、rationale、"
                 "severity 和有依据的 source_seqs。update 给出该条目的替换文字，add 给出该条目的补充建议。"
-                "普通补充用 severity=advisory。major 或 blocking 只能在存在实质异议时使用，"
-                "同时提交关联的 objection，将同一个 target_id 放进该异议的 draft_refs。"
-                "blocking 建议对应 blocking 异议。没有具体改动可省略 draft_suggestions。"
-                "只有关联的异议需要用户裁决时，才设置 requires_user_confirmation=true。"
+                "没有具体改动可省略 draft_suggestions。"
+                + DRAFT_SUGGESTION_LINK_RULES
             )
         if request.kind == "integration":
             instructions.append(
@@ -890,12 +888,13 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "若消息中已有相关观点，引用对应 seq，说明哪个前提成立、哪处有反例、或怎样改进。"
                 "可行时提供一个替代做法和适用边界。仅同意、换说法或无新增依据时用 no_new_input。"
             )
-        instructions.append(
-            "若提供 focus，先直接回答这个问题，再解释具体依据或建议。focus_reference_seq 指向回复的发言，"
-            "用当前草稿、可见讨论与来源区分已经决定的内容和推测，引用旧版本时说明其适用范围。"
-            "依据不足时明确仍无法确定什么。"
-            "只记录解答或分析，不提交异议条目或自行改变候选稿。"
-        )
+        if request.focus:
+            instructions.append(
+                "先直接回答 focus 中的问题，再解释具体依据或建议。focus_reference_seq 指向回复的发言，"
+                "用当前草稿、可见讨论与来源区分已经决定的内容和推测，引用旧版本时说明其适用范围。"
+                "依据不足时明确仍无法确定什么。"
+                "只记录解答或分析，不提交异议条目或自行改变候选稿。"
+            )
         if request.directed:
             instructions.append(
                 "这是用户主动发起的只读专项任务。以 focus 为直接问题，以 directed 为范围和约束。"
@@ -1212,22 +1211,38 @@ def merge_review_report(report: ReviewReport, issues: list[PriorIssue]) -> Revie
     return ReviewOutput(**report.model_dump(exclude={"new_findings", "reassessments"}), findings=findings)
 
 
-def _json_object(pairs):
+def _same_json_value(left: Any, right: Any) -> bool:
+    """核对重复键的值和类型，避免 Python 把 true 与整数 1 视为相同。"""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json_value(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json_value(x, y) for x, y in zip(left, right))
+    # 解码后的浮点数可能已经损失精度，不能据此确认原值相同。
+    return not isinstance(left, float) and left == right
+
+
+def _json_object(pairs, *, allow_identical=False):
     result = {}
     for key, value in pairs:
         if key in result:
+            if allow_identical and _same_json_value(result[key], value):
+                continue
             raise RoleRuleError("output contains a duplicate JSON key")
         result[key] = value
     return result
 
 
 def _challenge_json(raw: str) -> Any:
-    """只恢复字符串里的裸换行、回车和制表符，然后重新严格解析。"""
+    """恢复质疑输出的格式缺陷，保持实质字段及冲突键校验。"""
+    decoder = json.JSONDecoder(object_pairs_hook=lambda pairs: _json_object(pairs, allow_identical=True))
     try:
-        return json.loads(raw, object_pairs_hook=_json_object)
+        return decoder.decode(raw)
     except json.JSONDecodeError as exc:
-        if not exc.msg.startswith("Invalid control character"):
+        if not (exc.msg.startswith("Invalid control character") or exc.msg == "Expecting ',' delimiter"):
             raise
+        error = exc
 
     layout = {"\n": r"\n", "\r": r"\r", "\t": r"\t"}
     quoted = escaped = False
@@ -1241,8 +1256,22 @@ def _challenge_json(raw: str) -> Any:
             escaped = char == "\\"
             char = layout.get(char, char)
         chars.append(char)
-    # 保留字符串的原值，疑似缺括号、错误转义和重复键仍由严格解析拒绝。
-    return json.loads("".join(chars), object_pairs_hook=_json_object)
+    normalized = "".join(chars)
+    if normalized != raw:
+        try:
+            return decoder.decode(normalized)
+        except json.JSONDecodeError as exc:
+            error = exc
+
+    # 只在解析器指定的位置给下一个对象键补一次逗号，并重新解析整个对象。
+    if error.msg == "Expecting ',' delimiter" and normalized[error.pos:error.pos + 1] == '"':
+        try:
+            _, key_end = decoder.raw_decode(normalized, error.pos)
+        except json.JSONDecodeError:
+            raise error from None
+        if normalized[key_end:].lstrip(" \t\r\n").startswith(":"):
+            return decoder.decode(normalized[:error.pos] + "," + normalized[error.pos:])
+    raise error
 
 
 _MESSAGE_REFERENCE = re.compile(r"(?:消息\s*#?\s*|(?<![\w#])#)([1-9][0-9]{0,9})(?![0-9.])")

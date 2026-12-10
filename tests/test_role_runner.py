@@ -20,9 +20,11 @@ class Fake:
     def __init__(self, *responses):
         self.responses = iter(responses)
         self.calls = 0
+        self.prompts = []
 
     async def complete(self, req, messages):
         self.calls += 1
+        self.prompts.append(messages)
         result = next(self.responses)
         if isinstance(result, Exception):
             raise result
@@ -47,6 +49,40 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.attempts[0].usage, {"total_tokens": 17})
         self.assertEqual(provider.calls, 1)
 
+    async def test_challenge_restores_one_missing_object_comma_without_losing_the_objection(self):
+        source = dict(seq=1, role="user", text="登记要去重", session_id="s", input_version=1)
+        task = request(role="critic", kind="challenge", messages=[source])
+        objection = dict(description="重复登记会产生两条记录。", source_seqs=[1], severity="major",
+                         verification='先提交登记。\n再次提交，核对原记录和 "重复登记" 提示。')
+        payload = dict(text="核对重复登记场景", source_seqs=[1], no_new_issues=False, objections=[objection])
+        raw = json.dumps(payload, ensure_ascii=False).replace(', "severity"', ' "severity"').replace(r"\n", "\n")
+        provider = Fake(Completion(raw), Completion(raw))
+
+        result = await RoleRunner("s", provider, mode="real").run(task)
+
+        self.assertIsNone(result.error)
+        self.assertEqual(result.output["objections"][0]["description"], objection["description"])
+        self.assertEqual(result.output["objections"][0]["verification"], objection["verification"])
+        self.assertEqual(result.output["objections"][0]["source_seqs"], [1])
+        self.assertEqual(provider.calls, 1)
+
+    async def test_challenge_accepts_only_identical_duplicate_json_values(self):
+        source = dict(seq=1, role="user", text="登记要去重", session_id="s", input_version=1)
+        task = request(role="critic", kind="challenge", messages=[source])
+        raw = (
+            '{"text":"核对登记","source_seqs":[1],"source_seqs":[1],'
+            '"objections":[{"description":"重复登记","source_seqs":[1],"verification":"核对记录数"}],'
+            '"objections":[{"verification":"核对记录数","source_seqs":[1],"description":"重复登记"}]}'
+        )
+        provider = Fake(Completion(raw), Completion(raw))
+
+        result = await RoleRunner("s", provider, mode="real").run(task)
+
+        self.assertIsNone(result.error)
+        self.assertEqual([item["description"] for item in result.output["objections"]], ["重复登记"])
+        self.assertEqual(result.output["source_seqs"], [1])
+        self.assertEqual(provider.calls, 1)
+
     async def test_challenge_json_recovery_preserves_contract_and_reference_checks(self):
         task = request(role="critic", kind="challenge", messages=[
             dict(seq=1, role="user", text="登记要去重", session_id="s", input_version=1),
@@ -54,6 +90,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         for raw, diagnostic in (
             ('{"text":"核对\n已完成","no_new_issues":true,"source_seqs":[99]}', "source_seqs"),
             ('{"text":"核对\n已完成","no_new_issues":true,"no_new_issues":false,"source_seqs":[1]}', "duplicate JSON key"),
+            ('{"text":"核对","no_new_issues":true,"source_seqs":[1],"source_seqs":[true]}', "duplicate JSON key"),
+            ('{"text":"核对","no_new_issues":true,"source_seqs":[1 1]}', "invalid_json"),
+            ('{"text":"核对" "no_new_issues":true "source_seqs":[1]}', "invalid_json"),
+            ('{"text":"核对" "no_new_issues":true,"source_seqs":[99]}', "source_seqs"),
             ('{"text":"核对\n已完成","no_new_issues":true,"source_seqs":[1]', "invalid_json"),
         ):
             with self.subTest(diagnostic=diagnostic):
@@ -246,6 +286,65 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         feedback = json.loads(prompts[1][-1]["content"])
         self.assertTrue(feedback["previous_validation_error"].startswith("invalid_json at "))
         self.assertIn("转义", feedback["format_instruction"])
+
+    async def test_malformed_challenge_retry_carries_a_structured_example(self):
+        source = dict(seq=1, role="user", text="登记要去重", session_id="s", input_version=1)
+        task = request(role="critic", kind="challenge", messages=[source])
+        good = {"text": "核对登记", "source_seqs": [1], "objections": [
+            {"description": "重复登记", "source_seqs": [1], "verification": "核对记录数"},
+        ]}
+        for malformed, diagnostic in (
+            ('{"text":"私有模型文本","text":"核对登记"}', "duplicate JSON key"),
+            ('{"text":"私有模型文本" "no_new_issues":true "source_seqs":[1]}', "Expecting ',' delimiter"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                provider = Fake(Completion(malformed), Completion(json.dumps(good)))
+                result = await RoleRunner("s", provider, mode="real").run(task)
+
+                self.assertIsNone(result.error)
+                self.assertIn(diagnostic, result.attempts[0].diagnostic)
+                self.assertEqual(provider.prompts[1][:-1], provider.prompts[0])
+                retry = provider.prompts[1][-1]["content"]
+                self.assertNotIn("私有模型文本", retry)
+                feedback = json.loads(retry)
+                self.assertIn("唯一", feedback["format_instruction"])
+                example = feedback["output_example"]
+                self.assertFalse(example["no_new_issues"])
+                self.assertIn("source_seqs", example)
+                self.assertIn("verification", example["objections"][0])
+                self.assertEqual(result.output["objections"][0]["description"], "重复登记")
+
+    async def test_working_statement_retry_explains_both_linked_objection_checks(self):
+        source = dict(seq=1, role="user", text="访客是否可以预约须确定", session_id="s", input_version=1)
+        task = request(role="product", kind="statement", messages=[source], working_review={
+            "draft_id": "draft-1", "revision": 1, "product_name": "预约工具",
+            "goals": [], "constraints": [], "assumptions": [], "topic_refs": ["booking"],
+            "entries": [{"target_id": target, "section": "modules", "content": {}} for target in ("booking", "lobby")],
+        })
+        suggestion = dict(target_id="booking", operation="update", proposed_change="确认访客可预约范围",
+                          rationale="取决于管理规则", severity="major", source_seqs=[1],
+                          requires_user_confirmation=True)
+        objection = dict(description="访客开放规则需要用户确定", owner_role="product", source_seqs=[1],
+                         verification="用户明确确认访客开放范围", severity="major", draft_refs=["booking"],
+                         divergence="value", user_question="访客可以预约吗？", user_decision_scope="business_policy")
+        good = dict(text="确认访客预约规则", basis="evidence", source_seqs=[1],
+                    draft_suggestions=[suggestion], objections=[objection])
+        for bad_objections, field in (
+            ([dict(objection, draft_refs=["lobby"])], "requires_user_confirmation"),
+            ([dict(objection, severity="minor")], "severity"),
+        ):
+            with self.subTest(field=field):
+                provider = Fake(Completion(json.dumps(dict(good, objections=bad_objections))), Completion(json.dumps(good)))
+                result = await RoleRunner("s", provider, mode="real").run(task)
+
+                self.assertIsNone(result.error)
+                self.assertEqual(result.output["disposition"], "needs_clarification")
+                self.assertEqual(provider.prompts[1][:-1], provider.prompts[0])
+                feedback = json.loads(provider.prompts[1][-1]["content"])
+                self.assertIn(f"draft_suggestions/0/{field}", feedback["previous_validation_error"])
+                for field_name in ("target_id", "draft_refs", "major", "blocking",
+                                   "divergence", "user_question", "user_decision_scope"):
+                    self.assertIn(field_name, feedback["format_instruction"])
 
     async def test_retry_reports_exact_nested_objection_field_without_echoing_model_value(self):
         source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
