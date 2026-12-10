@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import logging
 import os
@@ -21,13 +22,15 @@ from discussion_orchestration import (
     WaitingFor,
 )
 from discussion_orchestration.enums import NAMABLE_ROLES, RoundKind
-from discussion_orchestration.review_validation import answered_blockers, review_parent
-from discussion_orchestration.validation import blocking_issue_ids
+from discussion_orchestration.review_validation import (
+    answered_blockers, implemented_blocker_targets, provisional_blocker_target, review_parent,
+)
+from discussion_orchestration.validation import blocking_issue_ids, issue_fingerprint
 from spec_handoff.draft import DraftSpec
 
 from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
 from backend.initial_drafts.contracts import HardConstraint, WorkingDraft
-from backend.initial_drafts.delivery import conflicting_network_requirements, merge_delivery_constraints
+from backend.initial_drafts.delivery import NETWORK_CLARIFICATION, merge_delivery_constraints, network_requirements
 from backend.initial_drafts.collaboration import (
     agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions, plan_working_topics,
 )
@@ -56,6 +59,13 @@ ROLE_ALIASES = {"business": "market", "challenger": "critic", "recorder": "scrib
 ENGINE_ROLES = {alias: role for role, alias in ROLE_ALIASES.items()}
 RECENT_CONTEXT_LIMIT = 24
 OPTIONAL_CONTEXT_CHARS = 16000
+HOST_DECISION = "host_decision"
+
+
+@dataclass(frozen=True)
+class HostDecisionContext:
+    last_seq: int
+    assignments: dict[str, list[str]]
 
 
 @dataclass(frozen=True)
@@ -65,6 +75,7 @@ class Job:
     kind: str
     snapshot_ref: str
     task: object | None = None
+    host_decision: HostDecisionContext | None = None
 
 
 class AgentExecution:
@@ -159,7 +170,8 @@ class AgentExecution:
 
     async def _drive(self, service: "DiscussionService", session_id: str, owner: str) -> None:
         session, _ = service._load(session_id)
-        jobs = self._next_jobs(service, session, owner)
+        steps = iter(range(self.MAX_AUTO_BATCHES))
+        jobs = self._next_jobs(service, session, owner, steps=steps)
         if not jobs:
             return
         try:
@@ -186,23 +198,18 @@ class AgentExecution:
             provider = DiscussionBudgetProvider(provider, service.repo, owner, token_limit=session.token_budget)
         design_stages = DesignStages(provider, service.repo, owner)
         runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
-        batches = 0
         while jobs:
-            if batches >= self.MAX_AUTO_BATCHES:
-                self._pause_run(service, session_id, owner, jobs[0].request.input_version,
-                                "本次自动推进达到上限，请检查已有结果后恢复。")
-                return
-            batches += 1
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)
             first = jobs[0]
-            if first.request.peer_review_refs and self.mode == "real" and not self._can_review_optionally(
-                    service, session, first, provider):
-                if not self._commit(service, session_id, "skip_peer_review", {"task_id": first.task.task_id},
-                                    lambda current: current.tasks.get(first.task.task_id) == first.task,
-                                    owner=owner, allow_rejection=True):
+            optional = first.host_decision is not None or (bool(first.request.peer_review_refs) and self.mode == "real")
+            if optional and self.mode == "real" and not self._can_review_optionally(service, session, first, provider):
+                if first.host_decision:
+                    number, _ = self._start(service, first, owner)
+                    self._finish(service, first, owner, number, "IGNORED", error={"code": "OPTIONAL_BUDGET_RESERVE"})
+                elif not self._skip_peer_review(service, first, owner):
                     return
                 session, _ = service._load(session_id)
-                jobs = self._next_jobs(service, session, owner)
+                jobs = self._next_jobs(service, session, owner, steps=steps)
                 continue
             # Keep each task and its retry in one batch. Recompute pending jobs from
             # committed state so rolling over cannot replay successful tasks.
@@ -240,10 +247,12 @@ class AgentExecution:
             results = await asyncio.gather(*(runner.run(job.request, validation_diagnostic=diagnostic,
                                                        adaptive_draft=staged(job),
                                                        observation=lambda count, job=job, number=number: observe(job, number, count),
+                                                       max_attempts=1 if optional else runner.MAX_ATTEMPTS,
                                                        **self._directed_run_options(service, job))
                                              for job, (number, diagnostic) in zip(jobs, starts)), return_exceptions=True)
             failed = False
             exhausted = None
+            optional_applied = False
             for job, (number, _), result in zip(jobs, starts, results):
                 if isinstance(result, BaseException):
                     self._finish(service, job, owner, number, "FAILED", error={"code": "AGENT_EXECUTION_FAILED"})
@@ -269,19 +278,25 @@ class AgentExecution:
                                  call_metrics=self._call_metrics(result, attempt))
                 if not result.attempts:
                     self._finish(service, job, owner, number, "FAILED", error={"code": error or "NO_OUTPUT"})
+                if optional:
+                    optional_applied = applied
                 failed |= bool(error) and job.request.directed is None
                 if error in {"discussion_budget_exhausted", "discussion_call_budget_exhausted"}:
                     exhausted = "calls" if error == "discussion_call_budget_exhausted" else "tokens"
-            if exhausted:
+            if optional and not optional_applied:
+                if not first.host_decision and not self._skip_peer_review(service, first, owner):
+                    return
+            elif exhausted:
                 reason = "会话模型调用额度已耗尽。" if exhausted == "calls" else "会话 token 额度不足。"
                 self._pause_run(service, session_id, owner, first.request.input_version, reason, exhausted)
                 return
-            if failed:
+            elif failed:
                 return
             session, _ = service._load(session_id)
             if session.input_version != jobs[0].request.input_version:
                 return  # A substantive message schedules execution for the new input.
-            next_jobs = self._next_jobs(service, session, owner, after_directed=jobs[0].request.directed is not None)
+            next_jobs = self._next_jobs(service, session, owner, steps=steps,
+                                       after_directed=jobs[0].request.directed is not None)
             still_pending = {job.request.logical_task_id for job in next_jobs}
             repeated = [
                 (job, number, result) for job, (number, _), result in zip(jobs, starts, results)
@@ -305,13 +320,28 @@ class AgentExecution:
 
         unfinished = sum(item.topic_id not in session.closed_topics for item in session.agenda.items)
         # 用必要议题的首批意见、质疑和整合估算保留调用，另保留冻结稿与独立评审。
-        reserved_calls = 2 + sum(len(item.required_roles) + 2 for item in session.agenda.items
+        reserved_calls = 4 + sum(len(item.required_roles) + 2 for item in session.agenda.items
                                  if item.topic_id not in session.closed_topics and item.topic_id != session.topic_id)
-        reserved_calls += 2
+        working = session.initial_draft
+        content = working.content if working and working.working_schema_version == 2 else {}
+        module_count = len(content.get("content", {}).get("modules", ()))
+        # 分段成稿包含模块预分析、全局及模块需求生成。复杂稿另有各模块独立评审。
+        extra_calls = 2 * module_count + 1 if module_count >= 4 or content.get("generation_strategy") == "staged" else 0
+        extra_calls += module_count if module_count >= 4 else 0
+        if job.host_decision:
+            # Host 可能拆分原有派发组，保留各组必要回应的调用和 token。
+            groups = job.host_decision.assignments.values()
+            extra_calls += min(len(groups) + any(len(ids) > 1 for ids in groups), len(job.request.allowed_roles))
         quote = estimate_prompt_tokens(build_messages(job.request)) + provider.output_budget(job.request)
         available_calls = session.call_budget - service.repo.charged_model_calls(session.session_id)
         available_tokens = session.token_budget - service.repo.adaptive_session_reservations(session.session_id)
-        return available_calls > reserved_calls and available_tokens >= quote + 12_000 * (unfinished + 2)
+        return (available_calls > reserved_calls + extra_calls
+                and available_tokens >= quote + 12_000 * (unfinished + 2 + extra_calls))
+
+    def _skip_peer_review(self, service, job, owner):
+        return self._commit(service, job.request.session_id, "skip_peer_review", {"task_id": job.task.task_id},
+                            lambda current: current.tasks.get(job.task.task_id) == job.task,
+                            owner=owner, allow_rejection=True)
 
     def _pause_run(self, service, session_id, owner, input_version, reason, budget_kind=None):
         self._commit(service, session_id, "pause", {"reason": reason, "budget_kind": budget_kind},
@@ -320,7 +350,17 @@ class AgentExecution:
                                             SessionStatus.REVIEWING, SessionStatus.AWAITING_CONFIRMATION},
                      owner=owner, allow_rejection=True)
 
-    def _next_jobs(self, service, session, owner, *, after_directed=False) -> list[Job]:
+    def _next_jobs(self, service, session, owner, *, after_directed=False, steps=None) -> list[Job]:
+        if steps is None:
+            steps = iter(range(self.MAX_AUTO_BATCHES))
+        if next(steps, None) is None:
+            pending = (session.status in {SessionStatus.DISCUSSING, SessionStatus.REVIEWING}
+                       and not session.awaiting_draft_direction
+                       or session.status == SessionStatus.CLARIFYING and session.waiting_for == WaitingFor.HOST_AGENDA)
+            if pending:
+                self._pause_run(service, session.session_id, owner, session.input_version,
+                                "本次自动推进达到上限，请检查已有结果后恢复。")
+            return []
         if session.status not in {SessionStatus.PAUSED, SessionStatus.CANCELED, SessionStatus.COMPLETED}:
             for entry in sorted(session.directed_tasks.values(), key=lambda item: item.task.focus_seq):
                 if not directed.current(session, entry) or entry.canceled or entry.result_message_seq is not None:
@@ -332,13 +372,10 @@ class AgentExecution:
             return []
         if (session.adaptive_convergence and session.status == SessionStatus.CLARIFYING
                 and session.waiting_for == WaitingFor.HOST_AGENDA):
-            latest = next((message for message in reversed(session.messages)
-                           if message.role == Role.USER and message.kind == MessageKind.USER_INPUT
-                           and message.input_version == session.input_version and message.substantive), None)
-            if latest and conflicting_network_requirements(latest.text):
+            if network_requirements(session.messages)[0]:
                 self._commit(service, session.session_id, "submit_agenda", {
                     "summary": "用户的离线和联网硬约束存在冲突。",
-                    "missing_facts": ["首版运行应强制离线，还是必须联网？"],
+                    "missing_facts": [NETWORK_CLARIFICATION],
                     "items": [{"topic_id": "T1", "title": "运行环境", "question": "确认首版联网要求"}],
                 }, lambda current: current.input_version == session.input_version and current.last_seq == session.last_seq,
                     owner=owner, allow_rejection=True)
@@ -363,7 +400,8 @@ class AgentExecution:
                                          and current.input_version == session.input_version,
                                          owner=owner, allow_rejection=True)):
                     advanced, _ = service._load(session.session_id)
-                    return self._jobs(advanced) if advanced.tasks else self._next_jobs(service, advanced, owner)
+                    return self._jobs(advanced) if advanced.tasks else self._next_jobs(
+                        service, advanced, owner, steps=steps)
                 questions_by_id = {
                     issue.issue_id: f"「{issue.summary}」经过两次核对仍缺少依据。请提供能验证「{issue.closure_condition or issue.summary}」的业务事实或限制。"
                     for issue in stalled_blockers
@@ -407,6 +445,22 @@ class AgentExecution:
                     )
                     proposal = {"action": "name_responses", "assignments": assignments, "reason": reason,
                                 "routing": {"mode": self.routing_mode, "comparison": comparison}}
+                    if session.focused_collaboration and self.routing_mode == "active":
+                        ambiguous = next((issue for issue, route in zip(assignable, comparison)
+                                          if issue.severity != Severity.MINOR and route["reason"] == "topic_scope"), None)
+                        if ambiguous:
+                            job = self._host_decision_job(session, item, ambiguous, assignments)
+                            attempt = service.repo.latest_attempt(session.session_id, job.request.logical_task_id)
+                            if not attempt:
+                                return [job]
+                            if attempt["status"] == "RUNNING":
+                                self._finish(service, job, owner, attempt["attempt_no"], "FAILED",
+                                             error={"code": "PROCESS_INTERRUPTED"})
+                                attempt.update(status="FAILED", error={"code": "PROCESS_INTERRUPTED"})
+                            proposal["routing"][HOST_DECISION] = {
+                                "issue_id": ambiguous.issue_id, "status": attempt["status"],
+                                "code": (attempt["error"] or {}).get("code"),
+                            }
             else:
                 items = session.agenda.items
                 proposal = {"action": self._finish_action(session, item, items)}
@@ -416,10 +470,10 @@ class AgentExecution:
                             owner=owner, allow_rejection=True):
                 session, _ = service._load(session.session_id)
                 if proposal["action"] in ("decide_routine", "defer_issues"):
-                    return self._next_jobs(service, session, owner)
+                    return self._next_jobs(service, session, owner, steps=steps)
                 if (proposal["action"] == "next_topic" and not session.tasks
                         and session.waiting_for == WaitingFor.HOST_DECISION):
-                    return self._next_jobs(service, session, owner)
+                    return self._next_jobs(service, session, owner, steps=steps)
         jobs = self._jobs(session)
         if after_directed and any(
             (attempt := service.repo.latest_attempt(session.session_id, job.request.logical_task_id))
@@ -435,6 +489,29 @@ class AgentExecution:
         remaining = any(topic.topic_id not in session.closed_topics and topic != item for topic in items)
         advance = remaining if session.adaptive_convergence else item != items[-1]
         return "next_topic" if advance else "submit_draft"
+
+    @staticmethod
+    def _host_decision_job(session, item, issue, assignments):
+        """仅提供该事实问题的来源。相同输入和证据沿用持久化调用记录。"""
+        visible = {message.seq: message for message in session.messages if message.seq in issue.source_seqs}
+        # 问题登记消息由引擎自动附加，同一问题重新登记本身不构成新证据。
+        evidence = tuple(seq for seq, message in visible.items() if issue.issue_id not in message.issue_ids)
+        key = (issue_fingerprint(issue), issue.severity, evidence, item.role_scope)
+        digest = sha256(repr(key).encode("utf-8")).hexdigest()
+        issue_snapshot = AgentExecution._prior_issue(visible, issue, None).model_copy(
+            update={"source_seqs": sorted(visible)})
+        request = RoleRequest(
+            role="host", kind=HOST_DECISION,
+            logical_task_id=f"{session.session_id}:host-decision:v{session.input_version}:{digest}",
+            session_id=session.session_id, input_version=session.input_version, topic_id=item.topic_id,
+            topic=f"{item.title}｜{item.question}", user_input=item.question, round=session.round_no,
+            issues=[issue_snapshot], allowed_roles=[ROLE_ALIASES.get(role.value, role.value) for role in item.role_scope],
+            messages=[SourceMessage(session_id=session.session_id, input_version=message.input_version,
+                                    seq=message.seq, role=ROLE_ALIASES.get(message.role.value, message.role.value),
+                                    text=message.text) for message in visible.values()],
+        )
+        return Job(request, "host", HOST_DECISION, session.snapshot_ref,
+                   host_decision=HostDecisionContext(session.last_seq, assignments))
 
     def _directed_job(self, session, entry):
         task = entry.task
@@ -530,6 +607,7 @@ class AgentExecution:
                 )
                 canonical = {item.id: item for item in (base.content.constraints if base else ())}
                 canonical.update((item.id, item) for item in (*self.initial_constraints, *explicit_user_constraints(user_messages)))
+                correction_seq = network_requirements(session.messages)[1] if session.adaptive_convergence else None
                 task = InitialDraftTask(
                     snapshot_ref=session.snapshot_ref, template=MINIMAL_SOFTWARE_TEMPLATE,
                     policy=MINIMAL_DRAFT_POLICY,
@@ -539,7 +617,7 @@ class AgentExecution:
                                              visible_source_seqs=visible_seqs, confirmed_source_seqs=seqs,
                                              required_constraints=merge_delivery_constraints(
                                                  (message for message in user_messages if not base or message.seq in new_seqs),
-                                                 canonical.values())),
+                                                 canonical.values(), network_correction_seq=correction_seq)),
                     asked_ids=session.initial_question_ids,
                     previous_questions=previous_questions,
                     clarification_seq=next((message.seq for message in reversed(session.messages)
@@ -596,14 +674,17 @@ class AgentExecution:
                 answered = [issue for issue in session.issues.values()
                             if issue.input_version == session.input_version and issue.assignee
                             and issue.response and issue.response_seq in visible and issue.issue_id not in known]
-                peer_answers = [issue for issue in answered if issue.raised_by != Role.USER
-                                and issue.topic_id == task.topic_id]
+                peer_answers = [issue for issue in answered if issue.raised_by != Role.USER and (
+                    issue.topic_id == task.topic_id
+                    or task.kind == TaskKind.DRAFT and issue.severity == Severity.BLOCKING)]
                 decisions = [issue for issue in session.issues.values() if issue.kind == DivergenceKind.ROUTINE
                              and issue.input_version == session.input_version and issue.topic_id == task.topic_id
                              and issue.closed_by_seq in visible and issue.issue_id not in known]
                 issues.extend(
                     self._prior_issue(visible, issue, issue.assignee.value)
-                    for issue in [*(item for item in answered if item.raised_by == Role.USER), *peer_answers[-8:]]
+                    for issue in [*(item for item in answered if item.raised_by == Role.USER),
+                                  *(item for item in peer_answers if item.severity == Severity.BLOCKING),
+                                  *[item for item in peer_answers if item.severity != Severity.BLOCKING][-8:]]
                 )
                 issues.extend(self._prior_issue(visible, issue, "recorder") for issue in decisions[-8:])
                 issues.extend(self._prior_issue(visible, issue, "recorder") for issue in session.issues.values()
@@ -627,8 +708,10 @@ class AgentExecution:
                                   if issue.topic_id == task.topic_id and issue.status == IssueStatus.ANSWERED
                                   and issue.input_version == task.input_version and issue.response_seq in visible
                                   and visible[issue.response_seq].round_no == task.round_no]
+                blocking_answers = [issue for issue in recent_answers if issue.severity == Severity.BLOCKING]
+                advisory_answers = [issue for issue in recent_answers if issue.severity != Severity.BLOCKING]
                 issues = [self._prior_issue(visible, issue, issue.assignee.value if issue.assignee in NAMABLE_ROLES else "recorder")
-                          for issue in (*current_issues, *recent_answers[-4:])]
+                          for issue in (*current_issues, *blocking_answers, *advisory_answers[-4:])]
             if task.kind in (TaskKind.SCORING, TaskKind.STANCE):
                 # Older snapshots did not store the tradeoff IDs on scoring tasks.
                 issue_ids = task.issue_ids or tuple(
@@ -708,11 +791,23 @@ class AgentExecution:
 
     def _pending_review_issues(self, session, parent_id, history) -> list[PriorIssue]:
         issues = self._review_issues(session, parent_id, history)
-        known = {issue.issue_id for issue in issues}
+        positions = {issue.issue_id: index for index, issue in enumerate(issues)}
         visible = {m.seq: m for m in history}
         for issue in answered_blockers(session).values():
-            if issue.issue_id not in known:
-                issues.append(self._prior_issue(visible, issue, issue.assignee.value if issue.assignee else "recorder"))
+            index = positions.get(issue.issue_id)
+            if index is None:
+                prior = self._prior_issue(visible, issue, issue.assignee.value if issue.assignee else "recorder")
+            else:
+                prior = issues[index]
+                if not provisional_blocker_target(issue, prior.target_item):
+                    continue
+            targets = implemented_blocker_targets(session.current_draft, issue)
+            target = next((ref for ref in issue.draft_refs if ref in targets), next(iter(targets), prior.target_item))
+            mapped = prior.model_copy(update={"target_item": target})
+            if index is None:
+                issues.append(mapped)
+            else:
+                issues[index] = mapped
         return issues
 
     def _review_issues(self, session, draft_id, history) -> list[PriorIssue]:
@@ -844,6 +939,7 @@ class AgentExecution:
             host_feedback=feedback,
             peer_review_refs=list(task.peer_review_refs) if task else [],
             adaptive_convergence=session.adaptive_convergence,
+            focused_collaboration=session.focused_collaboration and kind in {"statement", "challenge"},
             draft_excerpt=list(draft_excerpt),
             issues=[issue.model_copy(update={"source_seqs": [seq for seq in issue.source_seqs if seq in visible]}) for issue in issues],
             **({"allowed_roles": [ROLE_ALIASES.get(r.value, r.value) for r in allowed_roles]}
@@ -907,9 +1003,41 @@ class AgentExecution:
         return notes or None
 
     @staticmethod
+    def _apply_host_decision(service, job, output, owner):
+        """仅转换合法建议，仍由引擎核验议题、状态和问题归属。"""
+        action = output["action"]
+        if action == "use_default":
+            return False
+        request = job.request
+        issue_id = output["issue_id"]
+        payload = {"action": action, "topic_id": request.topic_id, "reason": output["text"],
+                   HOST_DECISION: {"issue_id": issue_id, "source_seqs": output["source_seqs"]}}
+        if action == "ask_user":
+            payload.update(questions=[output["question"]], issue_ids=[issue_id])
+        else:
+            role = ENGINE_ROLES.get(output["target_role"], output["target_role"])
+            assignments = {key: [identifier for identifier in ids if identifier != issue_id]
+                           for key, ids in job.host_decision.assignments.items()}
+            assignments.setdefault(role, []).append(issue_id)
+            payload["assignments"] = {key: ids for key, ids in assignments.items() if ids}
+            payload["reason"] = f"{issue_id} 由 {role} 核对。{output['text']}"
+
+        return AgentExecution._commit(
+            service, request.session_id, "propose", payload,
+            lambda current: current.focused_collaboration and current.status == SessionStatus.DISCUSSING
+            and current.waiting_for == WaitingFor.HOST_DECISION and not current.tasks
+            and current.topic_id == request.topic_id and current.input_version == request.input_version
+            and current.last_seq == job.host_decision.last_seq and current.snapshot_ref == job.snapshot_ref
+            and any(issue.issue_id == issue_id for issue in current.open_issues(request.topic_id)),
+            owner=owner,
+        )
+
+    @staticmethod
     def _apply(service, job: Job, output: dict, owner: str) -> bool:
         request = job.request
         task = job.task
+        if job.host_decision:
+            return AgentExecution._apply_host_decision(service, job, output, owner)
         if request.directed:
             interaction_id = task.task_id.rsplit(":", 1)[-1]
 
@@ -1044,7 +1172,7 @@ class AgentExecution:
                      "topic_id": task.topic_id, "raised_by": job.role, "severity": item.get("severity", "major"),
                      "kind": item["divergence"], "user_question": item.get("user_question"),
                      "summary": item["description"], "source_seqs": item["source_seqs"],
-                     "assignee": ENGINE_ROLES.get(item["owner_role"], item["owner_role"]),
+                     "assignee": ENGINE_ROLES.get(item.get("owner_role"), item.get("owner_role")),
                      "closure_condition": item["verification"], "proposed_resolution": item.get("proposed_resolution"),
                      "reopen_if": item.get("reopen_if"), "draft_refs": item.get("draft_refs", [])}
                     for index, item in enumerate(objections, 1)

@@ -665,6 +665,34 @@ def test_real_provider_call_budget_survives_restart_and_counts_physical_requests
     assert restarted.repo.charged_model_calls(sid) == len(sent) == 2
 
 
+def test_denied_call_does_not_use_the_last_local_draft_attempt(draft_setup, monkeypatch):
+    service, job, owner, generation, database = draft_setup()
+    monkeypatch.setattr(adaptive, "LIFETIME_CALLS", 1)
+    request = job.request
+    sid = request.session_id
+    completion = asyncio.run(SimulationProvider().complete(request, build_messages(request)))
+    sent = []
+
+    def respond(http_request):
+        sent.append(http_request)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+                                                      "message": {"content": completion.content}}]})
+
+    provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash", transport=httpx.MockTransport(respond))
+    with provider_context(service.repo, sid, admit=lambda: service.repo.reserve_model_call(sid, owner, 0)):
+        with pytest.raises(ProviderError, match="discussion_call_budget_exhausted"):
+            run(provider, service, request, owner)
+    assert not sent
+    service.repo.release_run(sid, owner, generation, finished=False)
+
+    restarted = build_service(database)
+    assert restarted.repo.claim_run(sid, "real", "new-owner", 120) == generation
+    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner", 1)):
+        result = run(provider, restarted, request, "new-owner")
+    assert validate_output(request, result.content).action == "CREATE_OUTLINE"
+    assert progress(restarted, request)["calls"] == restarted.repo.charged_model_calls(sid) == len(sent) == 1
+
+
 def test_optional_peer_review_leaves_budget_for_candidate_and_reviewer(draft_setup):
     service, job, _, _, _ = draft_setup()
     state, _ = service.repo.load_state(job.request.session_id)

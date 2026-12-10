@@ -29,6 +29,11 @@ def required_context_seqs(request):
         required.add(request.focus_reference_seq)
     if request.draft:
         required.update(seq for group in request.draft.source_map.values() for seq in group)
+    if request.initial_task:
+        evidence = request.initial_task.evidence
+        required.update(evidence.confirmed_source_seqs)
+        required.update(seq for item in (*evidence.required_constraints, *evidence.pending_questions)
+                        for seq in item.source_seqs)
     if request.working_review:
         review = request.working_review
         required.update(seq for entry in (*review.constraints, *review.goals, *review.entries, *review.assumptions)
@@ -41,6 +46,9 @@ def required_context_seqs(request):
 def fit_role_prompt(request, messages, limit=None, reserved_output=0):
     """核对实际序列化请求的快照与证据，只有可选历史允许从请求中移除。"""
     data = json.loads(messages[1]["content"])
+    envelope = data if request.initial_task and "task" in data else None
+    if envelope is not None:
+        data = envelope["task"]
     expected = {message.seq: message for message in request.messages}
     rows = data.get("messages", ())
     included = {row["seq"]: row for row in rows}
@@ -56,7 +64,8 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
             raise ContextProblem("context_evidence_missing", f"必需原文缺失：消息 #{seq}")
     for seq, row in included.items():
         source = expected[seq]
-        if any(row.get(field) != getattr(source, field) for field in ("session_id", "input_version", "role")):
+        if (not row.get("text")
+                or any(row.get(field) != getattr(source, field) for field in ("session_id", "input_version", "role"))):
             raise ContextProblem("context_evidence_missing", f"请求消息范围不一致：#{seq}")
     if data.get("issues", []) != [issue.model_dump(mode="json", exclude_none=True) for issue in request.issues]:
         raise ContextProblem("context_evidence_missing", "请求缺少指定问题或处理依据")
@@ -71,6 +80,10 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
         for field in ("draft_id", "revision", "goals", "constraints", "entries"):
             if view.get(field) != expected_view[field]:
                 raise ContextProblem("context_evidence_missing", f"请求缺少工作稿数据：{field}")
+    if request.initial_task:
+        initial = data.get("initial_task", {})
+        if initial.get("evidence") != request.initial_task.evidence.model_dump(mode="json", exclude_none=True):
+            raise ContextProblem("context_evidence_missing", "请求缺少初稿约束或澄清依据")
 
     estimated = estimate_prompt_tokens(messages)
     if limit and estimated + reserved_output + CONTEXT_MARGIN > limit:
@@ -81,7 +94,7 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
                 continue
             included.pop(row["seq"])
             data["messages"] = list(included.values())
-            messages = [messages[0], {**messages[1], "content": _encode(data)}, *messages[2:]]
+            messages = [messages[0], {**messages[1], "content": _encode(envelope or data)}, *messages[2:]]
             estimated = estimate_prompt_tokens(messages)
         if estimated + reserved_output + CONTEXT_MARGIN > limit:
             raise ContextProblem("context_exhausted", "必需上下文和预留输出超过模型容量")
@@ -164,7 +177,7 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
 
 def encode_task(request, *, review_targets=None):
     data = request.model_dump(mode="json", exclude_none=True)
-    for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence"):
+    for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence", "focused_collaboration"):
         if not data[field]:
             del data[field]
     if request.draft and request.draft.design_context:

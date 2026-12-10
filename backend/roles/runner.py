@@ -105,7 +105,8 @@ class RoleRunner:
         self.call_limit += extra_calls
 
     async def run(self, request: RoleRequest, *, validation_diagnostic: str | None = None,
-                  may_start: Callable[[], bool] | None = None, adaptive_draft=None, observation=None) -> RoleResult:
+                  may_start: Callable[[], bool] | None = None, adaptive_draft=None, observation=None,
+                  max_attempts: int = MAX_ATTEMPTS) -> RoleResult:
         if request.session_id != self.session_id:
             raise ValueError("request belongs to a different discussion")
         request = request.model_copy(deep=True)
@@ -142,7 +143,7 @@ class RoleRunner:
             validation_diagnostic = None
         self._active.add(task_id)
         try:
-            for number in range(len(result.attempts) + 1, self.MAX_ATTEMPTS + 1):
+            for number in range(len(result.attempts) + 1, max_attempts + 1):
                 if may_start is not None and not may_start():
                     result.error = "directed_inactive"
                     break

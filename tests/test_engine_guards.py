@@ -148,7 +148,7 @@ class RoundLimitTest(unittest.TestCase):
         session.issues = {cloned.issue_id: cloned}
         stopped = self.engine.name_responses(session, {Role.ARCHITECT: (cloned.issue_id,)})
         self.assertTrue(stopped.ok)
-        self.assertEqual(session.status, SessionStatus.PAUSED)
+        self.assertEqual(session.status, SessionStatus.CLARIFYING)
         self.assertFalse(stopped.tasks)
 
     def test_legacy_answer_without_verification_cannot_freeze_or_sign(self):
@@ -193,7 +193,7 @@ class RoundLimitTest(unittest.TestCase):
     def test_repeated_objection_is_only_reopened_with_new_evidence(self) -> None:
         session = build_session(self.engine)
         original = Issue("old", "T1", Role.CHALLENGER, "重复预约？", Severity.MAJOR,
-                         closure_condition="只保留一条记录。", source_seqs=(1,))
+                         closure_condition="只保留一条记录。", source_seqs=(1,), draft_refs=("module-a",))
         session.issues[original.issue_id] = original
         same = replace(original, issue_id="same", summary="重复预约", closure_condition="只保留一条记录")
         new_evidence = replace(same, issue_id="new", source_seqs=(1, 2))
@@ -206,12 +206,25 @@ class RoundLimitTest(unittest.TestCase):
         escalation = replace(same, severity=Severity.BLOCKING)
         filtered = self.engine._remove_repeated_objections(session, replace(output, raised_issues=(escalation,)))
         self.assertEqual(filtered.raised_issues, (replace(original, severity=Severity.BLOCKING),))
-        session.issues[original.issue_id] = replace(original, status=IssueStatus.CLOSED, closed_by_seq=3)
-        post_closure = replace(new_evidence, issue_id="later", source_seqs=(1, 4))
+        decision = self.engine._append(session, Role.HOST, MessageKind.DECISION, "采用防重复方案")
+        session.issues[original.issue_id] = replace(original, status=IssueStatus.CLOSED, closed_by_seq=decision.seq)
+        echo = self.engine._append(session, Role.HOST, MessageKind.INTEGRATION, "继续核对重复预约",
+                                   source_seqs=(decision.seq,))
+        evidence = self.engine._append(session, Role.USER, MessageKind.USER_INPUT, "实测两次预约均成功")
+        restated = replace(new_evidence, issue_id="echo", source_seqs=(echo.seq,))
+        paraphrased = replace(restated, issue_id="restated", summary="预约出现了多条同样的记录")
+        post_closure = replace(new_evidence, issue_id="later", source_seqs=(evidence.seq,))
         filtered = self.engine._remove_repeated_objections(
-            session, replace(output, raised_issues=(same, new_evidence, post_closure)),
+            session, replace(output, raised_issues=(same, new_evidence, restated, paraphrased, post_closure)),
         )
         self.assertEqual(filtered.raised_issues, (post_closure,))
+
+        change = self.engine._append(session, Role.HOST, MessageKind.INTEGRATION, "发布模块的新方案")
+        session.initial_draft = DraftRevision("updated", 1, session.input_version, {}, publication_seq=change.seq,
+                                              working_changes={"touched_target_ids": ["module-a"]})
+        changed = replace(same, issue_id="draft-change", source_seqs=(change.seq,))
+        filtered = self.engine._remove_repeated_objections(session, replace(output, raised_issues=(changed,)))
+        self.assertEqual(filtered.raised_issues, (changed,))
 
     def test_deferred_issue_does_not_reopen_from_reworded_agent_claim(self) -> None:
         session = build_session(self.engine)
@@ -358,6 +371,34 @@ class RoundLimitTest(unittest.TestCase):
         self.assertFalse(self.engine.submit_review(session, replace(review, verified_findings=(lowered,))).ok)
         self.assertEqual(draft.review_id, None)
         self.assertTrue(self.engine.submit_review(session, replace(review, verified_findings=(finding,))).ok)
+
+    def test_answered_blocker_requires_a_frozen_requirement_with_treatment_evidence(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        session.status = SessionStatus.REVIEWING
+        session.waiting_for = WaitingFor.REVIEW
+        reply = self.engine._append(session, Role.ARCHITECT, MessageKind.RESPONSE, "第二个请求收到冲突提示。")
+        issue = Issue("BLOCK-1", "T1", Role.CHALLENGER, "需要避免重复预约", Severity.BLOCKING,
+                      status=IssueStatus.ANSWERED, source_seqs=(1,), response_seq=reply.seq,
+                      response=IssueResponse("BLOCK-1", reply.text, "同时提交两个请求", (1,)),
+                      closure_condition="第二个请求收到冲突提示。")
+        session.issues[issue.issue_id] = issue
+        draft = DraftRevision("frozen", 1, session.input_version, {"schema_version": "1.0", "requirements": [
+            {"id": "FR-old", "text": "显示预约记录", "acceptance_criteria": ["显示名称"], "source_seqs": [1]},
+            {"id": "FR-fixed", "text": "避免重复预约", "acceptance_criteria": [issue.closure_condition],
+             "source_seqs": [1, reply.seq]},
+        ]})
+        session.drafts.append(draft)
+        finding = ReviewFinding(issue.issue_id, Severity.BLOCKING, "FR-fixed", "已核对冻结规格",
+                                issue.closure_condition, issue_id=issue.issue_id, source_seqs=(reply.seq,))
+        review = ReviewResult("r-frozen", session.session_id, draft.draft_id, session.input_version, Verdict.PASS)
+        for invalid in (replace(finding, target_item="schema_version"), replace(finding, target_item="FR-old"),
+                        replace(finding, source_seqs=(1,))):
+            result = self.engine.submit_review(session, replace(review, verified_findings=(invalid,)))
+            self.assertFalse(result.ok)
+            self.assertEqual(issue.status, IssueStatus.ANSWERED)
+        self.assertTrue(self.engine.submit_review(session, replace(review, verified_findings=(finding,))).ok)
+        self.assertEqual(issue.status, IssueStatus.CLOSED)
 
 
     def test_returning_a_passed_draft_creates_a_targeted_user_revision(self):

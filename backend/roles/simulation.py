@@ -50,6 +50,10 @@ def _host(req):
         return _scribe(req)
     if req.kind == "scoring":
         return _scoring(req)
+    if req.kind == "host_decision":
+        issue, = req.issues
+        return dict(text="模拟模式沿用既有分流。", action="use_default",
+                    issue_id=issue.issue_id, source_seqs=issue.source_seqs)
     goal = _goal(req)
     blocking = [i for i in req.issues if i.severity == "blocking" and not i.treatment]
     owners = [r for r in req.allowed_roles if any(i.owner_role == r for i in blocking)]
@@ -228,6 +232,12 @@ def _critic(req):
     message = _latest(req, req.allowed_roles) or _latest(req, {"user"})
     if not message or not req.allowed_roles:
         raise ProviderError("insufficient_context")
+    verified_sources = list(dict.fromkeys(
+        seq for issue in req.issues if issue.severity == "blocking" and issue.treatment
+        for seq in _treatment_refs(req, issue)
+    ))
+    if verified_sources:
+        return dict(text="已核对阻断项的处理办法与验收条件。", source_seqs=verified_sources, no_new_issues=True)
     earlier = _latest(req, {"critic"})
     if req.round > 1 and earlier and message.seq > earlier.seq and (message.analysis or {}).get("verification"):
         return dict(text="已核对本轮补充的处理方式，无新增异议。", source_seqs=[message.seq], no_new_issues=True)

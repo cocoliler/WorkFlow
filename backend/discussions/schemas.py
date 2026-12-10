@@ -188,6 +188,7 @@ class OptionStanceView(_Strict):
     reason: str
     source_seqs: list[int] = Field(default_factory=list)
     score_dimension: str | None = None
+    constraint_source_seqs: list[int] = Field(default_factory=list)
 
 
 class ScorecardView(_Strict):

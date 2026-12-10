@@ -100,3 +100,118 @@ def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch)
             assert view["status"] == "awaiting_confirmation", view
             counts.append({kind: data["calls"] for kind, data in view["usage"]["by_task"].items()})
     assert counts[0] == counts[1] and counts[1]["review"] >= 1
+
+
+@pytest.mark.parametrize("missing_first_implementation", [False, True])
+def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeypatch, missing_first_implementation):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "1")
+    complete = SimulationProvider.complete
+    criterion = "当第二次提交同一条登记时，显示重复提示并保留一条记录。"
+    calls = []
+
+    async def fixture(provider, request, messages):
+        calls.append(request)
+        result = await complete(provider, request, messages)
+        if request.kind == "challenge":
+            source_seqs = [message.seq for message in request.messages if message.role == "user"]
+            output = {"text": "核对登记时的重复处理。", "source_seqs": source_seqs}
+            if request.issues:
+                issue = request.issues[0]
+                assert issue.treatment == criterion
+                output.update(no_new_issues=True, source_seqs=[
+                    message.seq for message in request.messages if message.seq in issue.source_seqs
+                    and message.role == "architect" and criterion in message.text
+                ])
+            else:
+                output["objections"] = [{
+                    "description": "重复登记缺少处理规则。", "owner_role": "architect",
+                    "severity": "blocking", "source_seqs": source_seqs, "verification": criterion,
+                }]
+            return Completion(json.dumps(output), result.usage)
+        if request.kind == "draft":
+            output = json.loads(result.content)
+            requirement = output["content"]["requirements"][0]
+            if missing_first_implementation and sum(call.kind == "draft" for call in calls) == 1:
+                requirement["acceptance_criteria"].append("当用户提交有效登记时，显示登记成功。")
+                return Completion(json.dumps(output), result.usage)
+            issue = next(issue for issue in request.issues if issue.severity == "blocking")
+            requirement["acceptance_criteria"].append(criterion)
+            response_seqs = [message.seq for message in request.messages
+                             if message.seq in issue.source_seqs and criterion in message.text
+                             and message.role == "architect"]
+            assert response_seqs
+            refs = output["source_map"][requirement["id"]]
+            output["source_map"][requirement["id"]] = list(dict.fromkeys([*refs, *response_seqs]))
+            output["source_seqs"] = list(dict.fromkeys([*output["source_seqs"], *response_seqs]))
+            return Completion(json.dumps(output), result.usage)
+        return result
+
+    monkeypatch.setattr(SimulationProvider, "complete", fixture)
+    service = build_service(tmp_path / "answered-blocker.sqlite3")
+    with TestClient(create_app(service, with_agents=True)) as client:
+        response = client.post(f"/api/v1/projects/{uuid4()}/discussions", headers={"Idempotency-Key": str(uuid4())},
+                               json={"idea": "名称：访客记录。用户：前台。目标：登记来访信息并显示成功。"})
+        response.raise_for_status()
+        path = f"/api/v1/discussions/{response.json()['id']}"
+        state = client.get(path).json()
+        assert state["status"] == "awaiting_confirmation", ([request.kind for request in calls], state)
+        stages = [request.kind for request in calls if request.kind in {"challenge", "response", "draft", "review"}]
+        expected = ["challenge", "response", "challenge", "draft", "review"]
+        if missing_first_implementation:
+            expected.extend(["response", "draft", "review"])
+        assert stages == expected
+        session, _ = service.repo.load_state(state["id"])
+        if missing_first_implementation:
+            assert session.reviews[0].findings[0].severity.value == "blocking"
+            assert session.current_draft.parent_id == session.reviews[0].draft_id
+        issue, = session.issues.values()
+        assert issue.status.value == "closed"
+        finding, = session.reviews[-1].verified_findings
+        assert issue.response_seq in finding.source_seqs
+        assert any(item["id"] == finding.target_item for item in session.current_draft.content["requirements"])
+        signed = client.post(f"{path}/confirm", headers={"Idempotency-Key": str(uuid4())}, json={
+            "draft_id": session.current_draft.draft_id, "input_version": state["input_version"],
+            "expected_state_version": state["state_version"],
+        })
+        signed.raise_for_status()
+        assert signed.json()["decision"]["ok"], signed.text
+
+
+def test_conflicting_updates_need_user_choice_and_resume_after_explicit_correction(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "1")
+    monkeypatch.setenv("DISCUSSION_ADAPTIVE_CONVERGENCE", "1")
+    service = build_service(tmp_path / "conflict.sqlite3")
+    with TestClient(create_app(service, with_agents=True)) as client:
+        def headers():
+            return {"Idempotency-Key": str(uuid4())}
+
+        response = client.post(f"/api/v1/projects/{uuid4()}/discussions", headers=headers(), json={
+            "idea": "名称：访客记录。用户：前台。目标：登记来访信息并显示成功。约束：必须离线运行。",
+        })
+        response.raise_for_status()
+        path = f"/api/v1/discussions/{response.json()['id']}"
+        state = client.get(path).json()
+
+        def update(text, state, reply_to_seq=None):
+            response = client.post(f"{path}/messages", headers=headers(), json={
+                "text": text, "substantive": True, "reply_to_seq": reply_to_seq,
+                "input_version": state["input_version"], "expected_state_version": state["state_version"],
+            })
+            response.raise_for_status()
+            return client.get(path).json()
+
+        calls = state["usage"]["calls"]
+        waiting = update("约束：必须联网。", state)
+        assert waiting["waiting_for"] == "user_input"
+        assert waiting["usage"]["calls"] == calls
+        assert waiting["active_draft"] is None
+        session, _ = service.repo.load_state(waiting["id"])
+        repaired = update("运行环境改为必须离线。", waiting, session.last_seq)
+        assert repaired["status"] == "awaiting_confirmation"
+        assert repaired["active_draft"]["review_verdict"] in {"pass", "revise"}
+        current, _ = service.repo.load_state(repaired["id"])
+        assert not any("必须联网" in item["text"] for item in current.initial_draft.content["content"]["constraints"])

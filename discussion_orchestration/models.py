@@ -192,6 +192,7 @@ class OptionStance:
     reason: str
     source_seqs: tuple[int, ...] = ()
     score_dimension: ScoreDimension | None = None
+    constraint_source_seqs: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

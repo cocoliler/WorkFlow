@@ -148,6 +148,8 @@ class DeepSeekProvider:
         budget = self.max_tokens
         if initial_task:
             budget = min(budget, initial_task.policy.output_token_budget)
+        if getattr(request, "kind", None) == "host_decision":
+            budget = min(budget, 768)
         if directed:
             budget = min(budget, 768 if directed.kind == "ask_agent" else 2048)
         return min(budget, self.draft_capabilities[1])

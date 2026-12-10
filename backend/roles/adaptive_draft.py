@@ -16,7 +16,7 @@ from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_PO
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
 from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
-from .prompt_builder import _draft_context, retry_messages
+from .prompt_builder import CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, required_context_seqs, retry_messages
 from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
@@ -276,6 +276,14 @@ class AdaptiveDraftEngine:
         async def call(unit, prompt, budget):
             had_attempt = bool(state["attempts"].get(unit))
             reserve = _tokens(prompt) + budget
+            try:
+                fit_role_prompt(request, prompt)
+            except ContextProblem as exc:
+                pause(exc.code, str(exc))
+            if reserve + CONTEXT_MARGIN > context_limit:
+                if unit not in state["compact"]:
+                    state["compact"].append(unit)
+                raise ProviderError("context_exhausted", diagnostic="必需上下文和预留输出超过模型容量")
             if (state["calls"] >= LIFETIME_CALLS or state["charged_tokens"] + reserve > DRAFT_TOKENS
                     or (had_attempt and state["recoveries"] >= RECOVERY_CALLS)):
                 pause("draft_budget_exhausted")
@@ -299,6 +307,15 @@ class AdaptiveDraftEngine:
                 return result.content
             except ProviderError as exc:
                 usage = exc.usage
+                if exc.code == "discussion_call_budget_exhausted":
+                    # Provider 在发送前拒绝准入，退回本任务的次数和在途额度。
+                    state["calls"] -= 1
+                    state["recoveries"] -= int(had_attempt)
+                    if had_attempt:
+                        state["attempts"][unit] -= 1
+                    else:
+                        state["attempts"].pop(unit)
+                    usage = {"total_tokens": 0}
                 if exc.code in CONTEXT_ERRORS and unit not in state["compact"]:
                     state["compact"].append(unit)
                 raise
@@ -381,12 +398,11 @@ class AdaptiveDraftEngine:
                 for name in ("draft_excerpt", "latest_specification", "initial_outline", "draft", "integration_summary",
                              "staged_outline", "discussion_state"):
                     scoped.pop(name, None)
-                evidence = scoped.get("initial_task", {}).get("evidence", {})
-                trusted = set(evidence.get("confirmed_source_seqs", ()))
+                trusted = required_context_seqs(request)
                 for message in scoped.get("messages", ()):
                     message.pop("analysis", None)
-                    if message["role"] != "user" and message["seq"] not in trusted:
-                        message.pop("text", None)
+                    if message["seq"] not in trusted and len(message["text"]) > 240:
+                        message["text"] = message["text"][:240] + "\n[历史发言节选]"
                 base = scoped["initial_task"].get("base_draft")
                 if base:
                     base.pop("related_items", None)
@@ -420,6 +436,7 @@ class AdaptiveDraftEngine:
                     f"规划任务与路由，只返回 JSON 对象，字段限于 {sorted(ENVELOPE_FIELDS | {'chapter_plan'})}。"
                     f"可选 ASK_USER（仅限真正阻断）或 {action}。不要生成 content、changes 或 plain_summary。"
                     "在 discussion_focus 说明已确定的边界、主题及需要覆盖的关键流程。保留来源和已有澄清决议。"
+                    "同一场景下仍有效的用户硬约束互相排斥时返回 ASK_USER，写明冲突及需要用户裁决的选项。"
                     f"生成草稿时，target_roles 只选择 {request.allowed_roles} 中的角色，每个最多一次，questions 返回空数组。"
                     "只有 initial_task.previous_questions 中存在的问题才能写入 resolved_questions，须引用较新的用户答复。"
                     "previous_questions 为空时，resolved_questions 返回空数组。"

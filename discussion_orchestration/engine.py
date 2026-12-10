@@ -49,7 +49,7 @@ from .models import (
     SpeakerOutput,
     SpeakerTask,
 )
-from .review_validation import finding_key, review_problem
+from .review_validation import answered_blockers, finding_key, review_problem
 from .scoring import normalize_weights, rank_options
 from .scoring import validate as scorecard_problem
 from .state_machine import assert_transition, can_pause, can_resume, is_terminal
@@ -61,6 +61,7 @@ from .validation import (
     draft_blockers,
     known_seqs,
     missing_statements,
+    normalize_issue_text,
     validate_agenda,
     validate_assignments,
 )
@@ -316,8 +317,14 @@ class DiscussionEngine:
             completed = set(session.closed_topics)
             if not open_issues:
                 completed.add(item.topic_id)
+            # 已确认只能等用户的议题没有可并行推进的工作。当前议题收敛后仍可返回这些议题发澄清卡。
+            waiting = {
+                topic.topic_id for topic in items
+                if (pending := session.open_issues(topic.topic_id)) and all(issue.needs_user for issue in pending)
+            } if open_issues else set()
+            unavailable = completed | waiting
             remaining = (*items[index + 1:], *items[:index])
-            next_item = next((candidate for candidate in remaining if candidate.topic_id not in completed and (
+            next_item = next((candidate for candidate in remaining if candidate.topic_id not in unavailable and (
                 candidate.depends_on is not None and set(candidate.depends_on) <= completed
                 or candidate.depends_on is None and not open_issues)), None)
         else:
@@ -480,14 +487,14 @@ class DiscussionEngine:
         if problem:
             return self._reject(session, problem[0], problem[1])
         if session.adaptive_convergence:
-            evidence = tuple(sorted(
-                (role.value, tuple(sorted((repr(issue_fingerprint(session.issues[key])),
-                                          tuple(sorted(session.issues[key].source_seqs))) for key in keys)))
-                for role, keys in assignments.items()
-            ))
+            evidence = self._response_evidence(session, assignments)
             fingerprint = hashlib.sha256(repr((session.input_version, session.topic_id, evidence)).encode()).hexdigest()
             if fingerprint in session.response_dispatches:
-                return self.pause(session, "当前问题和证据未变化，请补充依据后再继续")
+                issue_ids = tuple(dict.fromkeys(key for keys in assignments.values() for key in keys))
+                questions = tuple(dict.fromkeys(
+                    f"「{session.issues[key].summary[:120]}」需要补充哪项新事实或验收依据？" for key in issue_ids
+                ))
+                return self.ask_user(session, questions, issue_ids)
             session.response_dispatches.add(fingerprint)
 
         for role, issue_ids in assignments.items():
@@ -502,6 +509,46 @@ class DiscussionEngine:
             issue_ids=tuple(iid for ids in assignments.values() for iid in ids),
         )
         return self._enter_phase(session, Phase.RESPONSES)
+
+    @staticmethod
+    def _response_evidence(session, assignments):
+        messages = {message.seq: message for message in session.messages if message.substantive}
+        replaced = {message.replaces_answer_seq for message in session.messages}
+        working = session.initial_draft
+        content = working.content.get("content", {}) if working and working.working_schema_version == 2 else {}
+        checks = {
+            entry["id"]: tuple(sorted({normalize_issue_text(value) for value in entry["acceptance_criteria"]}))
+            for section in content.values() if isinstance(section, (list, tuple))
+            for entry in section if isinstance(entry, Mapping) and "id" in entry and entry.get("acceptance_criteria")
+        }
+        evidence = set()
+        for key in {key for keys in assignments.values() for key in keys}:
+            issue = session.issues[key]
+            topic, kind, summary, verification, targets = issue_fingerprint(issue)
+            # 锚定同一设计对象与验收条件。引用链中的 Agent 转述沿用原始用户依据。
+            identity = (topic, kind.value, "" if targets and verification else summary, verification, targets)
+            sources, reviewed, seen, pending = set(), set(), set(), list(issue.source_seqs)
+            while pending:
+                seq = pending.pop()
+                message = messages.get(seq)
+                if seq in seen or seq in replaced or not message:
+                    continue
+                seen.add(seq)
+                if message.role == Role.USER:
+                    sources.add(seq)
+                else:
+                    if message.role == Role.REVIEWER and message.kind == MessageKind.REVIEW:
+                        reviewed.update(message.item_refs)
+                    pending.extend(message.source_seqs)
+            findings = {
+                (finding.target_item, finding.severity.value, normalize_issue_text(finding.close_condition))
+                for review in session.reviews if review.input_version == session.input_version
+                for finding in (*review.findings, *review.verified_findings)
+                if finding.target_item in reviewed and (not targets or finding.target_item in targets)
+            }
+            current_checks = tuple((target, checks[target]) for target in targets if target in checks)
+            evidence.add((identity, tuple(sorted(sources)), current_checks, tuple(sorted(findings))))
+        return tuple(sorted(evidence))
 
     def start_directed_round(
         self,
@@ -769,19 +816,25 @@ class DiscussionEngine:
     def _remove_repeated_objections(session: DiscussionSession, output: SpeakerOutput) -> SpeakerOutput:
         earlier: dict[tuple, set[int]] = {}
         closed_at: dict[tuple, int] = {}
-        deferred_at: dict[tuple, int] = {}
+        resolved_by_seq: dict[int, list[Issue]] = {}
         open_by_fingerprint: dict[tuple, Issue] = {}
         for issue in session.issues.values():
             if issue.input_version == session.input_version:
                 key = issue_fingerprint(issue)
                 earlier.setdefault(key, set()).update(issue.source_seqs)
                 if issue.status != IssueStatus.OPEN:
-                    closed_at[key] = max(closed_at.get(key, 0), issue.closed_by_seq or issue.response_seq or 0)
-                    if issue.status == IssueStatus.DEFERRED:
-                        deferred_at[key] = max(deferred_at.get(key, 0), issue.closed_by_seq or 0)
+                    resolved = issue.closed_by_seq or issue.response_seq or 0
+                    closed_at[key] = max(closed_at.get(key, 0), resolved)
+                    if resolved:
+                        resolved_by_seq.setdefault(resolved, []).append(issue)
                 elif key not in open_by_fingerprint or issue.severity == Severity.BLOCKING:
                     open_by_fingerprint[key] = issue
-        messages = {message.seq: message for message in session.messages} if deferred_at else {}
+        messages = {message.seq: message for message in session.messages}
+        draft_changes = {
+            draft.publication_seq: set(draft.working_changes.get("touched_target_ids", ()))
+            for draft in (*session.previous_outlines, session.initial_draft)
+            if draft and draft.input_version == session.input_version and draft.working_changes
+        } if closed_at else {}
         accepted = []
         accepted_positions = {}
         for issue in output.raised_issues:
@@ -803,8 +856,18 @@ class DiscussionEngine:
                 accepted_positions[key] = len(accepted)
                 accepted.append(issue)
                 continue
-            novel = {seq for seq in issue.source_seqs if seq > closed_at.get(key, 0)} - earlier.get(key, set())
-            if novel and (key not in deferred_at or has_new_user_evidence(messages, novel, deferred_at[key])):
+            cutoff = closed_at.get(key, 0)
+            # 引用既有处理决定不能凭换一种描述再次派发。有新来源时另行登记，保留原决定。
+            for seq in issue.source_seqs:
+                source = messages.get(seq)
+                for reference in (seq, *(source.source_seqs if source else ())):
+                    if any(prior.topic_id == issue.topic_id and prior.kind == issue.kind
+                           and set(prior.draft_refs) & set(issue.draft_refs)
+                           for prior in resolved_by_seq.get(reference, ())):
+                        cutoff = max(cutoff, reference)
+            novel = {seq for seq in issue.source_seqs if seq > cutoff} - earlier.get(key, set())
+            changed = any(draft_changes.get(seq, set()).intersection(issue.draft_refs) for seq in novel)
+            if novel and (not cutoff or changed or has_new_user_evidence(messages, novel, cutoff)):
                 accepted_positions[key] = len(accepted)
                 accepted.append(issue)
         repeated = len(output.raised_issues) - len(accepted)
@@ -1101,7 +1164,7 @@ class DiscussionEngine:
                 or task.input_version != session.input_version or task.snapshot_ref != session.snapshot_ref):
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前没有可略过的额外核对")
         session.tasks.pop(task_id)
-        self._append(session, Role.HOST, MessageKind.DECISION, "额外核对的额度留给成稿及独立评审。",
+        self._append(session, Role.HOST, MessageKind.DECISION, "略过额外核对，继续必要的讨论、成稿及评审。",
                      item_refs=task.peer_review_refs)
         return self._enter_phase(session, Phase.CHALLENGE)
 
@@ -1243,6 +1306,14 @@ class DiscussionEngine:
                 return self._enter_phase(session, Phase.CHALLENGE)
             if session.open_issues(session.topic_id):
                 return self._await_host(session)
+            last_challenge = next((message.seq for message in reversed(session.messages)
+                                   if message.role == Role.CHALLENGER and message.kind == MessageKind.CHALLENGE
+                                   and message.topic_id == session.topic_id and message.round_no == session.round_no), 0)
+            if session.round_kind != RoundKind.REVISION and any(
+                issue.topic_id == session.topic_id and (issue.response_seq or 0) > last_challenge
+                for issue in answered_blockers(session).values()
+            ):
+                return self._enter_phase(session, Phase.CHALLENGE)
             return self._enter_phase(session, Phase.INTEGRATION)
         if phase == Phase.CHALLENGE:
             if session.open_issues(session.topic_id):
@@ -1369,6 +1440,10 @@ class DiscussionEngine:
                 if task.kind != TaskKind.CHALLENGE and (issue.raised_by != task.role
                         or max(issue.source_seqs, default=0) > max(task.message_seqs, default=0)):
                     return (ReasonCode.CONTRACT_MISMATCH, "专业异议必须归属当前角色且引用派发快照")
+                if task.peer_review_refs and (
+                    not issue.draft_refs or not set(issue.draft_refs) <= set(task.peer_review_refs)
+                ):
+                    return (ReasonCode.INVALID_ISSUE, "交叉核对只能登记所派发对象的异议")
                 if issue.kind == DivergenceKind.TRADEOFF and issue.severity == Severity.BLOCKING:
                     return (ReasonCode.INVALID_ISSUE, "需要评分的取舍应标为重大，评分完成前不能成稿")
                 if not issue.summary.strip():
@@ -1434,6 +1509,7 @@ class DiscussionEngine:
             if (not card or len(option_ids) != len(set(option_ids))
                     or set(option_ids) != {option.option_id for option in card.options}):
                 return (ReasonCode.INVALID_SCORECARD, "必须逐项提交本次备选方案的立场")
+            visible_user = self._visible_user_sources(session, task)
             for stance in output.stances:
                 if stance.position not in {"support", "oppose", "conditional"} or not stance.reason.strip():
                     return (ReasonCode.INVALID_SCORECARD, "每项立场必须包含明确的选择及理由")
@@ -1444,6 +1520,11 @@ class DiscussionEngine:
                     not isinstance(stance.score_dimension, ScoreDimension) or stance.position == "support" or not stance.source_seqs
                 ):
                     return (ReasonCode.INVALID_SCORECARD, "评分调整需要有引用依据的反对或有条件赞同")
+                if stance.constraint_source_seqs and (
+                    stance.position == "support"
+                    or not set(stance.constraint_source_seqs) <= visible_user.intersection(stance.source_seqs)
+                ):
+                    return (ReasonCode.INVALID_SCORECARD, "硬约束冲突必须由异议引用快照内仍有效的用户依据")
             return None
 
         if task.kind == TaskKind.INTEGRATION:
@@ -1475,11 +1556,7 @@ class DiscussionEngine:
                 return problem
             if output.scorecard.topic_id and output.scorecard.topic_id != session.topic_id:
                 return (ReasonCode.INVALID_SCORECARD, "评分卡议题与当前议题不一致")
-            # 早期仍生效的用户约束由请求构建器完整保留；轮内消息列表只负责冻结派发时间点。
-            cutoff = max(task.message_seqs, default=0)
-            visible_user = {message.seq for message in session.messages
-                            if message.role == Role.USER and message.substantive and message.seq <= cutoff}
-            visible_user.difference_update(message.replaces_answer_seq for message in session.messages)
+            visible_user = self._visible_user_sources(session, task)
             for option in output.scorecard.options:
                 if not set(option.covered_issue_ids) <= set(task.issue_ids):
                     return (ReasonCode.INVALID_SCORECARD, "备选方案只能声明覆盖已派发的权衡问题")
@@ -1487,6 +1564,15 @@ class DiscussionEngine:
                     return (ReasonCode.INVALID_SCORECARD, "硬约束冲突必须引用快照内仍有效的用户依据")
             return None
         return None
+
+    @staticmethod
+    def _visible_user_sources(session: DiscussionSession, task: SpeakerTask) -> set[int]:
+        # 仍有效的早期约束可供评分读取，派发时间点之后的用户消息不属于本次快照。
+        cutoff = max(task.message_seqs, default=0)
+        return {message.seq for message in session.messages
+                if message.role == Role.USER and message.substantive and message.seq <= cutoff} - {
+                    message.replaces_answer_seq for message in session.messages
+                }
 
     def _bookkeep(
         self,
@@ -1636,8 +1722,11 @@ class DiscussionEngine:
         if card is None:
             return self._reject(session, ReasonCode.INVALID_SCORECARD, "当前议题缺少评分卡")
         objections: dict[str, dict[ScoreDimension, set[int]]] = {}
+        conflicts: dict[str, set[int]] = {}
         for stances in card.stances.values():
             for stance in stances:
+                if stance.constraint_source_seqs:
+                    conflicts.setdefault(stance.option_id, set()).update(stance.constraint_source_seqs)
                 if stance.score_dimension is not None:
                     dimensions = objections.setdefault(stance.option_id, {})
                     dimensions.setdefault(stance.score_dimension, set()).update(stance.source_seqs)
@@ -1652,7 +1741,8 @@ class DiscussionEngine:
                     scores[dimension] -= 1
                     changes.append(f"{option.option_id} {labels[dimension]} {option.scores[dimension]}→{scores[dimension]}")
                     sources.update(refs)
-            options.append(replace(option, scores=scores))
+            constraint_sources = set(option.constraint_source_seqs) | conflicts.get(option.option_id, set())
+            options.append(replace(option, scores=scores, constraint_source_seqs=tuple(sorted(constraint_sources))))
         rationale = card.rationale
         if changes:
             rationale = " ".join(filter(None, (rationale, f"根据有依据的角色异议复核评分：{'、'.join(changes)}。")))

@@ -2,8 +2,8 @@
 
 from collections.abc import Mapping
 
-from .enums import IssueStatus, ReasonCode, Severity, Verdict
-from .validation import blocking_issue_ids, citation_problem
+from .enums import IssueStatus, ReasonCode, Role, Severity, Verdict
+from .validation import blocking_issue_ids, citation_problem, normalize_issue_text
 
 
 def review_parent(session, draft):
@@ -24,6 +24,40 @@ def answered_blockers(session):
         if issue.input_version == session.input_version and issue.status == IssueStatus.ANSWERED
         and issue.response is not None and issue.severity == Severity.BLOCKING
     }
+
+
+def implemented_blocker_targets(draft, issue):
+    """为本次回应寻找冻结规格中既有落实内容又可追溯的复核目标。"""
+    if not issue.response or issue.response_seq is None:
+        return {}
+    treatment = {issue.response_seq} | (set(issue.response.source_seqs) - set(issue.source_seqs))
+    targets = {}
+    for entry in draft.content.get("requirements", ()):
+        if not isinstance(entry, Mapping) or not entry.get("id") or not entry.get("acceptance_criteria"):
+            continue
+        if proofs := treatment.intersection(entry.get("source_seqs", ())):
+            targets.setdefault(entry["id"], set()).update(proofs)
+            for module in entry.get("module_ids", ()):
+                targets.setdefault(module, set()).update(proofs)
+    for decision in draft.content.get("design_decisions", ()):
+        if (isinstance(decision, Mapping) and decision.get("status") == "accepted"
+                and (proofs := treatment.intersection(decision.get("source_seqs", ())))):
+            targets.setdefault(decision["id"], set()).update(proofs)
+    conditions = tuple(filter(None, map(normalize_issue_text,
+                                        (issue.closure_condition, issue.response.treatment, issue.response.verification))))
+    for section in ("background", "goals", "target_users", "technical_constraints", "development_constraints",
+                    "delivery_requirements", "acceptance_criteria", "supplemental_text", "confirmed_assumptions"):
+        entries = draft.content.get(section, ())
+        entries = (entries,) if isinstance(entries, str) else entries
+        if any(condition in normalize_issue_text(entry)
+               for entry in entries if isinstance(entry, str) for condition in conditions):
+            targets[section] = treatment
+    return targets
+
+
+def provisional_blocker_target(issue, target):
+    """旧的讨论问题在找不到具体规格条目时沿用背景占位，独立评审项始终保留原目标。"""
+    return issue.raised_by != Role.REVIEWER and target == "background"
 
 
 def review_problem(session, draft, review):
@@ -85,10 +119,13 @@ def review_problem(session, draft, review):
             item.target_item not in targets or not item.source_seqs
         ):
             return mismatch, "新评审发现必须引用冻结稿中的条目与可追溯依据"
-        if original and (item.severity, item.target_item, item.close_condition) != (
-            original.severity, original.target_item, original.close_condition
-        ):
-            return mismatch, "复核必须沿用上一版评审的目标、严重程度和关闭条件"
+        if original:
+            matches_target = item.target_item == original.target_item or (
+                issue and provisional_blocker_target(issue, original.target_item)
+                and item.target_item in implemented_blocker_targets(draft, issue)
+            )
+            if not matches_target or (item.severity, item.close_condition) != (original.severity, original.close_condition):
+                return mismatch, "复核必须沿用上一版评审的目标、严重程度和关闭条件"
         if issue and item.severity != issue.severity:
             return mismatch, "复核不能改变待验证问题的严重程度"
         if issue and not original and issue.closure_condition and item.close_condition != issue.closure_condition:
@@ -100,8 +137,11 @@ def review_problem(session, draft, review):
             return mismatch, "通过的复核必须关联已跟踪的问题和证据"
         issue = answered.get(key)
         original = historical.get(key)
-        if issue and draft.content.get("schema_version") and item.target_item not in targets:
-            return mismatch, "阻断问题的关闭必须关联当前冻结规格中的实际条目"
+        if issue and draft.content.get("schema_version"):
+            implemented = implemented_blocker_targets(draft, issue)
+            proofs = implemented.get(item.target_item, set()) - superseded
+            if not proofs.intersection(item.source_seqs):
+                return mismatch, "阻断问题的关闭必须引用回应证据及有落实记录的冻结规格条目"
         relevant = set(original.source_seqs if original else ()) - superseded
         if issue:
             relevant.update((*issue.source_seqs, *issue.response.source_seqs))

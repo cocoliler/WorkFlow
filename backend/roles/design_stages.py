@@ -11,7 +11,7 @@ from .contracts import (
     SPEC_SCHEMA, DirectedAnswer, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
     check_source_map, check_sources, normalize_scribe, validate_output, _json_object,
 )
-from .prompt_builder import retry_messages
+from .prompt_builder import ContextProblem, fit_role_prompt, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .runner import _validation_diagnostic
 
@@ -59,10 +59,9 @@ class DesignStages:
         }
         units = state["units"]
         budgeted = hasattr(self.provider, "complete_section")
-        visible = {message.seq for message in request.messages}
         gate = asyncio.Semaphore(3)
         usage = {}
-        if "final" in units:
+        if "final" in units and drafting and not split_candidate and not state.get("segmented"):
             return Completion(_json(units["final"]), module_topics=state.get("module_topics"))
         state["status"] = "running"
 
@@ -77,7 +76,11 @@ class DesignStages:
 
         async def run_unit(name, call, validate):
             if name in units:
-                return units[name]
+                try:
+                    return validate(_json(units[name]))
+                except (ValueError, TypeError, KeyError):
+                    # 旧检查点也必须通过当前分片的来源校验。
+                    units.pop(name)
             async with gate:
                 for retry in range(2):
                     state["attempts"][name] = state["attempts"].get(name, 0) + 1
@@ -94,6 +97,8 @@ class DesignStages:
                             if isinstance(amount, int):
                                 usage[field] = usage.get(field, 0) + amount
                         code, retry_diagnostic = exc.code, exc.diagnostic or exc.code
+                    except ContextProblem as exc:
+                        code, retry_diagnostic = exc.code, str(exc)
                     except (ValueError, TypeError, KeyError) as exc:
                         code = "invalid_output"
                         retry_diagnostic = (str(exc) if isinstance(exc, RoleRuleError) else
@@ -120,11 +125,22 @@ class DesignStages:
             return await self.provider.complete_section(request, prompt, budget)
 
         def evidence(seqs):
-            return [{"seq": message.seq, "role": message.role, "text": message.text[:1800]}
-                    for message in request.messages if message.seq in seqs]
+            entries = [{"seq": message.seq, "role": message.role, "text": message.text}
+                       for message in request.messages if message.seq in seqs]
+            if set(seqs) - {row["seq"] for row in entries}:
+                raise ProviderError("context_evidence_missing", diagnostic="分段需要的证据不在当前快照中")
+            return entries
+
+        async def send_role(scoped, prompt):
+            final_prompt, valid_request, _ = fit_role_prompt(scoped, prompt)
+            if len(valid_request.messages) != len(scoped.messages):
+                raise ContextProblem("context_evidence_missing", "角色分段遗漏任务快照中的消息")
+            return await self.provider.complete(valid_request, final_prompt)
 
         working = request.working_review
         globals_seqs = {m.seq for m in request.messages if m.role == "user"}
+        globals_seqs.update(seq for issue in request.issues for seq in issue.source_seqs)
+        globals_seqs.update(request.protected_source_seqs)
         if working:
             globals_seqs.update(seq for entry in (*working.goals, *working.constraints)
                                 for seq in entry.content.get("source_seqs", ()))
@@ -150,12 +166,13 @@ class DesignStages:
                 "focus": "检查这个模块的职责、接口、风险和可观察验收条件，给出供成稿参考的建议。",
                 "draft_excerpt": [_json(context)],
                 "consensus": [], "user_input": "用户目标和业务约束见给定依据。",
+                "protected_source_seqs": sorted(row["seq"] for row in context["evidence"]),
                 "messages": [m for m in request.messages if m.seq in {row["seq"] for row in context["evidence"]}],
             })
             def validate(raw):
                 return validate_output(sub, raw).model_dump(mode="json")
             prompt = build_messages(sub)
-            return await run_unit(f"topic:{mid}", lambda feedback: self.provider.complete(
+            return await run_unit(f"topic:{mid}", lambda feedback: send_role(
                 sub, retry_messages(prompt, feedback) if feedback else prompt), validate)
 
         def complete_result(value):
@@ -176,7 +193,7 @@ class DesignStages:
                                 *[f"{module['name']}：{note['text']}" for module, note in zip(modules, topics, strict=True)]]})
                             messages = build_messages(request)
                         async with asyncio.timeout(45):
-                            response = await self.provider.complete(request, messages)
+                            response = await send_role(request, messages)
                         charge(response)
                         return complete_result(validate_output(request, response.content).model_dump(mode="json"))
                     except (ProviderError, ValueError, TimeoutError) as exc:
@@ -185,8 +202,12 @@ class DesignStages:
                         state["segmented"] = True
                         save()
                 return complete_result(await self._compose(request, modules, topics, module_context, globals_seqs,
-                                                           evidence, visible, run_unit, section, parallel))
-            return complete_result(await self._review(request, messages, modules, run_unit, parallel))
+                                                           evidence, run_unit, section, parallel))
+            return complete_result(await self._review(request, messages, modules, run_unit, parallel, send_role))
+        except ContextProblem as exc:
+            state["status"] = "paused"
+            save()
+            raise ProviderError(exc.code, diagnostic=str(exc), usage=usage) from None
         except (ValueError, TypeError, KeyError) as exc:
             state["status"] = "paused"
             save()
@@ -197,7 +218,7 @@ class DesignStages:
             save()
             raise
 
-    async def _compose(self, request, modules, topics, module_context, global_seqs, evidence, visible,
+    async def _compose(self, request, modules, topics, module_context, global_seqs, evidence,
                        run_unit, section, parallel):
         global_context = {"evidence": evidence(global_seqs), "consensus": request.consensus,
                           "module_index": [{"id": item["id"], "name": item["name"]} for item in modules],
@@ -217,7 +238,7 @@ class DesignStages:
                 raise RoleRuleError(f"全局段 {list(error.absolute_path)}: {error.validator}")
             value.update(DirectedAnswer.model_validate({key: value[key] for key in ("text", "source_seqs", "plain_summary")
                                                          if key in value}).model_dump(exclude_none=True))
-            check_sources(value["source_seqs"], visible)
+            check_sources(value["source_seqs"], global_seqs)
             return value
         base = await run_unit("global-spec", lambda diagnostic: section(foundation_prompt, global_context, diagnostic), foundation)
         global_specification = {key: base["content"][key] for key in (
@@ -257,6 +278,11 @@ class DesignStages:
                             "global_specification": global_specification,
                             "previous": previous_page if page == 0 else [],
                             "covered": [item["text"][:140] for part in result for item in part["requirements"]]}
+                    page_sources = {row["seq"] for row in context["evidence"]}
+                    if previous:
+                        page_sources.update(seq for rid in page_ids for seq in previous.source_map.get(rid, ()))
+                    page_sources.update((note or {}).get("source_seqs", ()))
+                    data["evidence"] = evidence(page_sources)
                     def parse(raw):
                         candidate = _decode(raw)
                         items = candidate.get("requirements")
@@ -266,7 +292,7 @@ class DesignStages:
                                 or (not items and candidate.get("more"))):
                             raise RoleRuleError("需求段数量、来源映射或分页状态无效")
                         if items:
-                            check_source_map({**base["content"], "requirements": items}, mapping, visible)
+                            check_source_map({**base["content"], "requirements": items}, mapping, page_sources)
                         elif mapping:
                             raise RoleRuleError("空需求段不可引用需求来源")
                         changes = [RequirementChange.model_validate(item) for item in candidate.get("requirement_changes", ())]
@@ -282,7 +308,7 @@ class DesignStages:
                                 raise RoleRuleError("变更记录引用了未知需求")
                         for item in candidate.get("design_decisions", ()):
                             decision = DesignDecision.model_validate(item)
-                            check_sources(decision.source_seqs, visible)
+                            check_sources(decision.source_seqs, page_sources)
                             if (decision.status not in {"proposed", "deferred"}
                                     or set(decision.module_ids) - (by_module.keys() - {None})
                                     or set(decision.requirement_ids) - (mapping.keys() | existing)):
@@ -323,7 +349,7 @@ class DesignStages:
                      "source_seqs": list(dict.fromkeys([*base["source_seqs"], *(seq for seqs in source_map.values() for seq in seqs)]))}
         return validate_output(request, _json(candidate)).model_dump(mode="json")
 
-    async def _review(self, request, messages, modules, run_unit, parallel):
+    async def _review(self, request, messages, modules, run_unit, parallel, send_role):
         design = request.draft.design_context
         scopes = design.get("requirement_scopes", {})
         detail = {item["id"]: item for item in design.get("module_details", ())}
@@ -336,8 +362,10 @@ class DesignStages:
                 "content": {**request.draft.content, "requirements": [item for item in request.draft.content["requirements"]
                                                                     if item["id"] in source_map]}})
             seqs = {seq for group in source_map.values() for seq in group} | set(detail.get(mid, {}).get("source_seqs", ()))
+            seqs.update(seq for item in context["design_decisions"] for seq in item.get("source_seqs", ()))
             sub = request.model_copy(update={"draft": draft, "issues": [], "logical_task_id": f"{request.logical_task_id}:module:{mid}",
                 "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
+                "protected_source_seqs": sorted(seqs),
                 "messages": [m for m in request.messages if m.seq in seqs or m.role == "user"]})
             def validate(raw):
                 output = validate_output(sub, raw)
@@ -348,7 +376,7 @@ class DesignStages:
                         item["target_item"] = mid
                 return report
             prompt = build_messages(sub)
-            return mid, await run_unit(f"review:{mid}", lambda feedback: self.provider.complete(
+            return mid, await run_unit(f"review:{mid}", lambda feedback: send_role(
                 sub, retry_messages(prompt, feedback) if feedback else prompt), validate)
 
         local = await parallel(module_review(module) for module in modules)
@@ -357,17 +385,8 @@ class DesignStages:
         overview = [{"module_id": mid, "verdict": review["verdict"],
                      "findings": [item["description"][:160] for item in review["findings"][:3]]}
                     for mid, review in local]
-        data = json.loads(messages[1]["content"])
-        if len(data["draft"]["content"]["requirements"]) > 30:
-            for item in data["draft"]["content"]["requirements"]:
-                item["text"] = item["text"][:240]
-                item["acceptance_criteria"] = [value[:180] for value in item["acceptance_criteria"][:3]]
-            for message in data["messages"]:
-                if message["role"] != "user":
-                    message["text"] = message["text"][:280]
-        global_prompt = [messages[0], {**messages[1], "content": _json(data)},
-                         {"role": "user", "content": _json({"独立模块评审摘要": overview})}]
-        global_result = await run_unit("review:global", lambda feedback: self.provider.complete(
+        global_prompt = [*messages, {"role": "user", "content": _json({"独立模块评审摘要": overview})}]
+        global_result = await run_unit("review:global", lambda feedback: send_role(
             request, retry_messages(global_prompt, feedback) if feedback else global_prompt), global_review)
         combined = {**global_result, "findings": list(global_result["findings"]), "module_reviews": {}}
         tracked = {item["issue_id"]: index for index, item in enumerate(combined["findings"])}
