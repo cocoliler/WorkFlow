@@ -102,6 +102,8 @@ def validate_agenda(agenda: Agenda) -> tuple[str, ...]:
             problems.append("议题 ID 不能为空")
         elif item.topic_id in seen:
             problems.append(f"{prefix}：议题 ID 重复")
+        if item.depends_on is not None and not set(item.depends_on) <= seen:
+            problems.append(f"{prefix}：依赖必须是先前出现的议题")
         seen.add(item.topic_id)
         if not item.title.strip():
             problems.append(f"{prefix}：缺少议题标题")
@@ -226,7 +228,7 @@ def unchallenged_topics(session: DiscussionSession) -> tuple[str, ...]:
     )
 
 
-def draft_blockers(session: DiscussionSession) -> tuple[ReasonCode, ...]:
+def draft_blockers(session: DiscussionSession, *, signing: bool = False) -> tuple[ReasonCode, ...]:
     """候选稿成稿门禁：必需发言、质疑、阻断问题、价值分歧四者齐备。"""
 
     blockers: list[ReasonCode] = []
@@ -234,15 +236,10 @@ def draft_blockers(session: DiscussionSession) -> tuple[ReasonCode, ...]:
         blockers.append(ReasonCode.MISSING_REQUIRED_SPEAKERS)
     if unchallenged_topics(session):
         blockers.append(ReasonCode.CHALLENGE_MISSING)
-    if any(
-        issue.status == IssueStatus.OPEN
-        and issue.severity == Severity.BLOCKING
-        and issue.input_version == session.input_version
-        for issue in session.issues.values()
-    ):
+    if blocking_issue_ids(session, signing=signing):
         blockers.append(ReasonCode.OPEN_BLOCKING_ISSUES)
     if any(
-        issue.status == IssueStatus.OPEN
+        issue.status in {IssueStatus.OPEN, IssueStatus.ANSWERED}
         and issue.kind == DivergenceKind.VALUE
         and issue.input_version == session.input_version
         for issue in session.issues.values()
@@ -251,13 +248,17 @@ def draft_blockers(session: DiscussionSession) -> tuple[ReasonCode, ...]:
     return tuple(blockers)
 
 
-def blocking_issue_ids(session: DiscussionSession) -> tuple[str, ...]:
+def blocking_issue_ids(session: DiscussionSession, *, signing: bool = False) -> tuple[str, ...]:
+    # 备有处理方案和验收方法的问题可以冻结送审，直到独立复核关闭才可签收。
     return tuple(
         issue.issue_id
         for issue in session.issues.values()
-        if issue.status == IssueStatus.OPEN
-        and issue.severity == Severity.BLOCKING
+        if issue.severity == Severity.BLOCKING
         and issue.input_version == session.input_version
+        and (issue.status == IssueStatus.OPEN
+             or issue.status == IssueStatus.ANSWERED and (
+                 signing or not issue.response or not issue.response.treatment.strip()
+                 or not issue.response.verification.strip() or issue.response_seq is None))
     )
 
 

@@ -16,7 +16,8 @@ from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_PO
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
 from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
-from .prompt_builder import _draft_context, retry_messages
+from .prompt_builder import CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, required_context_seqs, retry_messages
+from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
 
@@ -59,11 +60,6 @@ def _json(value):
 
 def _validated(request, payload, *, assembled=False):
     return validate_output(request, _json(payload), assembled_initial_draft=assembled).model_dump(mode="json")
-
-
-def _tokens(messages):
-    # Conservative reservation for unknown tokenizers. Returned usage settles it.
-    return sum(len(message["content"].encode("utf-8")) + 8 for message in messages) + 16
 
 
 def reported_total(usage):
@@ -171,15 +167,23 @@ def _replace_units(plan, unit, replacements, *, keep=False):
 class DiscussionBudgetProvider:
     """Reserve all other real role calls under the same session token ceiling."""
 
-    def __init__(self, provider, repository, owner):
+    def __init__(self, provider, repository, owner, *, token_limit=None):
         self.provider = provider
         self.repo = repository
         self.owner = owner
         self.model = provider.model
+        self.token_limit = token_limit
 
     async def complete(self, request, messages):
         return await self._complete(request, messages, self.provider.output_budget(request),
                                     lambda: self.provider.complete(request, messages))
+
+    @property
+    def draft_capabilities(self):
+        return self.provider.draft_capabilities
+
+    def output_budget(self, request):
+        return self.provider.output_budget(request)
 
     async def complete_section(self, request, messages, budget):
         budget = min(budget, self.provider.max_tokens, self.provider.draft_capabilities[1])
@@ -188,7 +192,7 @@ class DiscussionBudgetProvider:
     async def _complete(self, request, messages, budget, call):
         reservation = _tokens(messages) + budget
         session_id = request.session_id
-        if not self.repo.reserve_role_tokens(session_id, self.owner, reservation, SESSION_TOKENS):
+        if not self.repo.reserve_role_tokens(session_id, self.owner, reservation, self.token_limit or SESSION_TOKENS):
             raise ProviderError("discussion_budget_exhausted")
         usage = None
         try:
@@ -207,16 +211,20 @@ class DiscussionBudgetProvider:
 class AdaptiveDraftEngine:
     """Checkpoint one immutable request; resume its saved plan under the discussion lease."""
 
-    def __init__(self, provider, repository, owner, lease_seconds, *, timeout=45):
+    def __init__(self, provider, repository, owner, lease_seconds, *, timeout=45, token_limit=None):
         self.provider = provider
         self.repo = repository
         self.owner = owner
         self.lease_seconds = lease_seconds
         self.timeout = timeout
+        self.token_limit = token_limit
 
     async def complete(self, request, messages):
         def snapshot_key(task_request):
             identity = task_request.model_dump(mode="json")
+            for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence"):
+                if not identity[field]:
+                    del identity[field]
             identity["allowed_roles"] = sorted(task_request.allowed_roles)
             return hashlib.sha256(_json([ENGINE_VERSION, self.provider.model, identity]).encode()).hexdigest()
 
@@ -268,10 +276,18 @@ class AdaptiveDraftEngine:
         async def call(unit, prompt, budget):
             had_attempt = bool(state["attempts"].get(unit))
             reserve = _tokens(prompt) + budget
+            try:
+                fit_role_prompt(request, prompt)
+            except ContextProblem as exc:
+                pause(exc.code, str(exc))
+            if reserve + CONTEXT_MARGIN > context_limit:
+                if unit not in state["compact"]:
+                    state["compact"].append(unit)
+                raise ProviderError("context_exhausted", diagnostic="必需上下文和预留输出超过模型容量")
             if (state["calls"] >= LIFETIME_CALLS or state["charged_tokens"] + reserve > DRAFT_TOKENS
                     or (had_attempt and state["recoveries"] >= RECOVERY_CALLS)):
                 pause("draft_budget_exhausted")
-            if session_charge + state["charged_tokens"] + reserve > SESSION_TOKENS:
+            if session_charge + state["charged_tokens"] + reserve > (self.token_limit or SESSION_TOKENS):
                 pause("discussion_budget_exhausted")
             if (state["calls"] - starting_calls >= CALLS_PER_RUN
                     or (had_attempt and state["recoveries"] - starting_recoveries >= RECOVERIES_PER_RUN)):
@@ -291,6 +307,15 @@ class AdaptiveDraftEngine:
                 return result.content
             except ProviderError as exc:
                 usage = exc.usage
+                if exc.code == "discussion_call_budget_exhausted":
+                    # Provider 在发送前拒绝准入，退回本任务的次数和在途额度。
+                    state["calls"] -= 1
+                    state["recoveries"] -= int(had_attempt)
+                    if had_attempt:
+                        state["attempts"][unit] -= 1
+                    else:
+                        state["attempts"].pop(unit)
+                    usage = {"total_tokens": 0}
                 if exc.code in CONTEXT_ERRORS and unit not in state["compact"]:
                     state["compact"].append(unit)
                 raise
@@ -373,12 +398,11 @@ class AdaptiveDraftEngine:
                 for name in ("draft_excerpt", "latest_specification", "initial_outline", "draft", "integration_summary",
                              "staged_outline", "discussion_state"):
                     scoped.pop(name, None)
-                evidence = scoped.get("initial_task", {}).get("evidence", {})
-                trusted = set(evidence.get("confirmed_source_seqs", ()))
+                trusted = required_context_seqs(request)
                 for message in scoped.get("messages", ()):
                     message.pop("analysis", None)
-                    if message["role"] != "user" and message["seq"] not in trusted:
-                        message.pop("text", None)
+                    if message["seq"] not in trusted and len(message["text"]) > 240:
+                        message["text"] = message["text"][:240] + "\n[历史发言节选]"
                 base = scoped["initial_task"].get("base_draft")
                 if base:
                     base.pop("related_items", None)
@@ -412,6 +436,7 @@ class AdaptiveDraftEngine:
                     f"规划任务与路由，只返回 JSON 对象，字段限于 {sorted(ENVELOPE_FIELDS | {'chapter_plan'})}。"
                     f"可选 ASK_USER（仅限真正阻断）或 {action}。不要生成 content、changes 或 plain_summary。"
                     "在 discussion_focus 说明已确定的边界、主题及需要覆盖的关键流程。保留来源和已有澄清决议。"
+                    "同一场景下仍有效的用户硬约束互相排斥时返回 ASK_USER，写明冲突及需要用户裁决的选项。"
                     f"生成草稿时，target_roles 只选择 {request.allowed_roles} 中的角色，每个最多一次，questions 返回空数组。"
                     "只有 initial_task.previous_questions 中存在的问题才能写入 resolved_questions，须引用较新的用户答复。"
                     "previous_questions 为空时，resolved_questions 返回空数组。"

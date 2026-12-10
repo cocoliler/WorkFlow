@@ -53,6 +53,125 @@ class RoundLimitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.engine = DiscussionEngine()
 
+    def test_conflicting_peer_suggestions_dispatch_one_new_snapshot_before_challenge(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        session.focused_collaboration = True
+        session.initial_draft = DraftRevision("working", 1, 1, {}, working_schema_version=2)
+        roles = session.current_item().required_roles
+        sources = []
+        for index, role in enumerate(roles[:2]):
+            msg = self.engine._append(session, role, MessageKind.STATEMENT, f"专业观点 {index}")
+            session.messages[-1] = replace(msg, draft_suggestions=({
+                "target_id": "module", "operation": "update", "proposed_change": f"方案 {index}", "draft_id": "working",
+            },))
+            sources.append(msg.seq)
+        result = self.engine._advance(session, Phase.STATEMENTS)
+        peer, = result.tasks
+        self.assertEqual(peer.kind, TaskKind.STATEMENT)
+        self.assertEqual(peer.role, roles[2])
+        self.assertEqual(peer.peer_review_refs, ("module",))
+        self.assertTrue(set(sources) <= set(peer.message_seqs))
+
+        output = SpeakerOutput(peer.task_id, session.session_id, peer.role, peer.kind, peer.input_version,
+                               peer.snapshot_ref, peer.round_no, peer.topic_id, text="两方均已核对",
+                               disposition="no_new_input")
+        checked = self.engine.submit_output(session, output)
+        self.assertTrue(checked.ok, checked.code)
+        self.assertEqual([task.kind for task in checked.tasks], [TaskKind.CHALLENGE])
+
+    def test_host_integration_records_grounded_gap_before_drafting(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        task, = self.engine._enter_phase(session, Phase.INTEGRATION).tasks
+        issue = Issue("host-gap", task.topic_id, task.role, "缺少并发失败恢复",
+                      Severity.BLOCKING, source_seqs=(1,), assignee=Role.ARCHITECT,
+                      closure_condition="第二个请求看到冲突提示")
+        output = SpeakerOutput(task.task_id, session.session_id, task.role, task.kind, task.input_version,
+                               task.snapshot_ref, task.round_no, task.topic_id, text="发现覆盖缺口",
+                               source_seqs=(1,), raised_issues=(issue,))
+        self.assertTrue(self.engine.submit_output(session, output).ok)
+        self.assertEqual(session.issues["host-gap"].status, IssueStatus.OPEN)
+        self.assertFalse(self.engine.submit_candidate_draft(session).ok)
+
+    def test_budget_pause_requires_explicit_extension_and_preserves_tasks(self):
+        session = build_session(self.engine)
+        outstanding = dict(session.tasks)
+        self.assertTrue(self.engine.pause(session, "本会话模型调用额度已耗尽", budget_kind="calls").ok)
+        self.assertFalse(self.engine.resume(session).ok)
+        self.assertFalse(self.engine.resume(session, extra_tokens=1000).ok)
+        before = session.call_budget
+        self.assertTrue(self.engine.resume(session, extra_calls=16).ok)
+        self.assertEqual(session.call_budget, before + 16)
+        self.assertEqual(session.tasks, outstanding)
+        self.assertIsNone(session.budget_pause)
+
+    def test_unresolved_topic_only_yields_to_a_declared_independent_topic(self):
+        session = self.engine.create_session(session_id="yield", project_id="p", idea=IDEA)
+        session.adaptive_convergence = True
+        agenda = Agenda(summary="预约、审批、交付", items=(
+            AgendaItem("T1", "权限", "谁能审批"),
+            AgendaItem("T2", "审批", "何时生效", depends_on=("T1",)),
+            AgendaItem("T3", "部署", "如何离线安装", depends_on=()),
+        ))
+        self.assertTrue(self.engine.submit_agenda(session, agenda).ok)
+        session.tasks.clear()
+        session.waiting_for = WaitingFor.HOST_DECISION
+        session.covered_statements["T1"] = set(agenda.items[0].required_roles)
+        session.challenged_topics.add("T1")
+        issue = Issue("user-choice", "T1", Role.CHALLENGER, "谁能审批", Severity.BLOCKING,
+                      kind=DivergenceKind.VALUE, needs_user=True, source_seqs=(1,))
+        session.issues[issue.issue_id] = issue
+        moved = self.engine.move_to_next_topic(session)
+        self.assertTrue(moved.ok, moved.code)
+        self.assertEqual(session.topic_id, "T3")
+        self.assertNotIn("T1", session.closed_topics)
+        self.assertEqual(issue.status, IssueStatus.OPEN)
+        self.assertIn(ReasonCode.OPEN_BLOCKING_ISSUES, draft_blockers(session, signing=True))
+
+    def test_new_evidence_allows_fourth_response_but_same_issue_and_evidence_cannot_repeat(self):
+        session = build_session(self.engine)
+        session.adaptive_convergence = True
+        session.tasks.clear()
+        for index in range(4):
+            session.waiting_for = WaitingFor.HOST_DECISION
+            evidence = self.engine._append(session, Role.USER, MessageKind.USER_INPUT, f"验收前提更新 {index}")
+            issue = Issue(f"issue-{index}", session.topic_id, Role.ARCHITECT, "确认失败恢复",
+                          Severity.MAJOR, source_seqs=(evidence.seq,), closure_condition="能恢复到一致状态")
+            session.issues = {issue.issue_id: issue}
+            decision = self.engine.name_responses(session, {Role.ARCHITECT: (issue.issue_id,)})
+            self.assertTrue(decision.ok, decision.code)
+            self.assertEqual(len(decision.tasks), 1)
+            session.tasks.clear()
+        session.waiting_for = WaitingFor.HOST_DECISION
+        cloned = replace(issue, issue_id="different-id", summary="确认失败恢复。")
+        session.issues = {cloned.issue_id: cloned}
+        stopped = self.engine.name_responses(session, {Role.ARCHITECT: (cloned.issue_id,)})
+        self.assertTrue(stopped.ok)
+        self.assertEqual(session.status, SessionStatus.CLARIFYING)
+        self.assertFalse(stopped.tasks)
+
+    def test_legacy_answer_without_verification_cannot_freeze_or_sign(self):
+        session = build_session(self.engine)
+        item = session.current_item()
+        session.tasks.clear()
+        session.covered_statements[item.topic_id] = set(item.required_roles)
+        session.challenged_topics.add(item.topic_id)
+        session.waiting_for = WaitingFor.HOST_DECISION
+        issue = Issue("legacy-answered", item.topic_id, Role.REVIEWER, "需要验证并发",
+                      Severity.BLOCKING, status=IssueStatus.ANSWERED, source_seqs=(1,))
+        session.issues[issue.issue_id] = issue
+        self.assertFalse(self.engine.submit_candidate_draft(session).ok)
+
+        draft = DraftRevision("legacy-draft", 1, session.input_version, {}, review_id="legacy-review")
+        session.drafts.append(draft)
+        session.reviews.append(ReviewResult(draft.review_id, session.session_id, draft.draft_id,
+                                            session.input_version, Verdict.PASS))
+        session.status = SessionStatus.AWAITING_CONFIRMATION
+        session.waiting_for = WaitingFor.USER_INPUT
+        self.assertFalse(self.engine.confirm(session, draft_id=draft.draft_id, input_version=session.input_version).ok)
+        self.assertEqual(issue.status, IssueStatus.ANSWERED)
+
     def test_host_decides_only_reversible_issues_and_records_when_to_reopen(self) -> None:
         session = build_session(self.engine)
         session.tasks.clear()
@@ -74,7 +193,7 @@ class RoundLimitTest(unittest.TestCase):
     def test_repeated_objection_is_only_reopened_with_new_evidence(self) -> None:
         session = build_session(self.engine)
         original = Issue("old", "T1", Role.CHALLENGER, "重复预约？", Severity.MAJOR,
-                         closure_condition="只保留一条记录。", source_seqs=(1,))
+                         closure_condition="只保留一条记录。", source_seqs=(1,), draft_refs=("module-a",))
         session.issues[original.issue_id] = original
         same = replace(original, issue_id="same", summary="重复预约", closure_condition="只保留一条记录")
         new_evidence = replace(same, issue_id="new", source_seqs=(1, 2))
@@ -87,12 +206,25 @@ class RoundLimitTest(unittest.TestCase):
         escalation = replace(same, severity=Severity.BLOCKING)
         filtered = self.engine._remove_repeated_objections(session, replace(output, raised_issues=(escalation,)))
         self.assertEqual(filtered.raised_issues, (replace(original, severity=Severity.BLOCKING),))
-        session.issues[original.issue_id] = replace(original, status=IssueStatus.CLOSED, closed_by_seq=3)
-        post_closure = replace(new_evidence, issue_id="later", source_seqs=(1, 4))
+        decision = self.engine._append(session, Role.HOST, MessageKind.DECISION, "采用防重复方案")
+        session.issues[original.issue_id] = replace(original, status=IssueStatus.CLOSED, closed_by_seq=decision.seq)
+        echo = self.engine._append(session, Role.HOST, MessageKind.INTEGRATION, "继续核对重复预约",
+                                   source_seqs=(decision.seq,))
+        evidence = self.engine._append(session, Role.USER, MessageKind.USER_INPUT, "实测两次预约均成功")
+        restated = replace(new_evidence, issue_id="echo", source_seqs=(echo.seq,))
+        paraphrased = replace(restated, issue_id="restated", summary="预约出现了多条同样的记录")
+        post_closure = replace(new_evidence, issue_id="later", source_seqs=(evidence.seq,))
         filtered = self.engine._remove_repeated_objections(
-            session, replace(output, raised_issues=(same, new_evidence, post_closure)),
+            session, replace(output, raised_issues=(same, new_evidence, restated, paraphrased, post_closure)),
         )
         self.assertEqual(filtered.raised_issues, (post_closure,))
+
+        change = self.engine._append(session, Role.HOST, MessageKind.INTEGRATION, "发布模块的新方案")
+        session.initial_draft = DraftRevision("updated", 1, session.input_version, {}, publication_seq=change.seq,
+                                              working_changes={"touched_target_ids": ["module-a"]})
+        changed = replace(same, issue_id="draft-change", source_seqs=(change.seq,))
+        filtered = self.engine._remove_repeated_objections(session, replace(output, raised_issues=(changed,)))
+        self.assertEqual(filtered.raised_issues, (changed,))
 
     def test_deferred_issue_does_not_reopen_from_reworded_agent_claim(self) -> None:
         session = build_session(self.engine)
@@ -239,6 +371,34 @@ class RoundLimitTest(unittest.TestCase):
         self.assertFalse(self.engine.submit_review(session, replace(review, verified_findings=(lowered,))).ok)
         self.assertEqual(draft.review_id, None)
         self.assertTrue(self.engine.submit_review(session, replace(review, verified_findings=(finding,))).ok)
+
+    def test_answered_blocker_requires_a_frozen_requirement_with_treatment_evidence(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        session.status = SessionStatus.REVIEWING
+        session.waiting_for = WaitingFor.REVIEW
+        reply = self.engine._append(session, Role.ARCHITECT, MessageKind.RESPONSE, "第二个请求收到冲突提示。")
+        issue = Issue("BLOCK-1", "T1", Role.CHALLENGER, "需要避免重复预约", Severity.BLOCKING,
+                      status=IssueStatus.ANSWERED, source_seqs=(1,), response_seq=reply.seq,
+                      response=IssueResponse("BLOCK-1", reply.text, "同时提交两个请求", (1,)),
+                      closure_condition="第二个请求收到冲突提示。")
+        session.issues[issue.issue_id] = issue
+        draft = DraftRevision("frozen", 1, session.input_version, {"schema_version": "1.0", "requirements": [
+            {"id": "FR-old", "text": "显示预约记录", "acceptance_criteria": ["显示名称"], "source_seqs": [1]},
+            {"id": "FR-fixed", "text": "避免重复预约", "acceptance_criteria": [issue.closure_condition],
+             "source_seqs": [1, reply.seq]},
+        ]})
+        session.drafts.append(draft)
+        finding = ReviewFinding(issue.issue_id, Severity.BLOCKING, "FR-fixed", "已核对冻结规格",
+                                issue.closure_condition, issue_id=issue.issue_id, source_seqs=(reply.seq,))
+        review = ReviewResult("r-frozen", session.session_id, draft.draft_id, session.input_version, Verdict.PASS)
+        for invalid in (replace(finding, target_item="schema_version"), replace(finding, target_item="FR-old"),
+                        replace(finding, source_seqs=(1,))):
+            result = self.engine.submit_review(session, replace(review, verified_findings=(invalid,)))
+            self.assertFalse(result.ok)
+            self.assertEqual(issue.status, IssueStatus.ANSWERED)
+        self.assertTrue(self.engine.submit_review(session, replace(review, verified_findings=(finding,))).ok)
+        self.assertEqual(issue.status, IssueStatus.CLOSED)
 
 
     def test_returning_a_passed_draft_creates_a_targeted_user_revision(self):

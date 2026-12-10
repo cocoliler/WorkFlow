@@ -34,6 +34,7 @@ def _scoring(req):
     topic = (req.topic or "").strip() or _goal(req)
     options = [
         {"option_id": "A", "title": f"方案 A：{topic[:60]}",
+         "covered_issue_ids": [issue.issue_id for issue in req.issues if issue.kind == "tradeoff"],
          "scores": {"user_value": 5, "feasibility": 4, "cost": 3, "differentiation": 3, "risk": 3}},
         {"option_id": "B", "title": "方案 B：延后到下一版本，先交付最小可用范围",
          "scores": {"user_value": 3, "feasibility": 5, "cost": 5, "differentiation": 2, "risk": 4}},
@@ -49,6 +50,10 @@ def _host(req):
         return _scribe(req)
     if req.kind == "scoring":
         return _scoring(req)
+    if req.kind == "host_decision":
+        issue, = req.issues
+        return dict(text="模拟模式沿用既有分流。", action="use_default",
+                    issue_id=issue.issue_id, source_seqs=issue.source_seqs)
     goal = _goal(req)
     blocking = [i for i in req.issues if i.severity == "blocking" and not i.treatment]
     owners = [r for r in req.allowed_roles if any(i.owner_role == r for i in blocking)]
@@ -227,6 +232,12 @@ def _critic(req):
     message = _latest(req, req.allowed_roles) or _latest(req, {"user"})
     if not message or not req.allowed_roles:
         raise ProviderError("insufficient_context")
+    verified_sources = list(dict.fromkeys(
+        seq for issue in req.issues if issue.severity == "blocking" and issue.treatment
+        for seq in _treatment_refs(req, issue)
+    ))
+    if verified_sources:
+        return dict(text="已核对阻断项的处理办法与验收条件。", source_seqs=verified_sources, no_new_issues=True)
     earlier = _latest(req, {"critic"})
     if req.round > 1 and earlier and message.seq > earlier.seq and (message.analysis or {}).get("verification"):
         return dict(text="已核对本轮补充的处理方式，无新增异议。", source_seqs=[message.seq], no_new_issues=True)
@@ -445,6 +456,9 @@ def _review(req):
 
 class SimulationProvider:
     async def complete(self, request: RoleRequest, messages: list[dict]) -> Completion:
+        if request.peer_review_refs:
+            return Completion(json.dumps({"text": "已核对冲突方案，暂无新增异议。", "basis": "assumption",
+                                          "source_seqs": [], "disposition": "no_new_input"}), usage={"total_tokens": 0})
         if request.directed:
             reference = next((message for message in request.messages if message.seq == request.focus_reference_seq), None)
             evidence = reference or next((message for message in request.messages if message.role == "user"), None)

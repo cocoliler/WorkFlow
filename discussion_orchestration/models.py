@@ -50,6 +50,7 @@ class AgendaItem:
     role_scope: tuple[Role, ...] = PROFESSIONAL_ROLES
     assumptions: tuple[Assumption, ...] = ()
     draft_refs: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +181,8 @@ class OptionScore:
     option_id: str
     title: str
     scores: Mapping[ScoreDimension, int]
+    covered_issue_ids: tuple[str, ...] = ()
+    constraint_source_seqs: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -189,6 +192,7 @@ class OptionStance:
     reason: str
     source_seqs: tuple[int, ...] = ()
     score_dimension: ScoreDimension | None = None
+    constraint_source_seqs: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -225,6 +229,7 @@ class SpeakerTask:
     focus_seq: int | None = None
     working_draft_id: str | None = None
     focus_draft_id: str | None = None
+    peer_review_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -450,6 +455,12 @@ class DiscussionSession:
     #: 可选的单个输入版本内的轮次保护。
     max_directed_rounds: int | None = None
     max_revision_rounds: int | None = None
+    focused_collaboration: bool = False
+    adaptive_convergence: bool = False
+    call_budget: int = 96
+    token_budget: int = 600_000
+    budget_pause: str | None = None
+    response_dispatches: set[str] = field(default_factory=set)
     dispatch_units: int = 0
     round_challenged: bool = False
     paused_from: SessionStatus | None = None

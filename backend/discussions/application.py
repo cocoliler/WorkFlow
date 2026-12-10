@@ -18,6 +18,7 @@ from typing import Any, Mapping
 from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, MessageKind, Role, RoundKind, SessionStatus, WaitingFor
 from discussion_orchestration.models import ClarificationAnswer
 from discussion_orchestration.scoring import rank_options
+from discussion_orchestration.validation import blocking_issue_ids
 from spec_handoff import DraftSpec, content_hash as signed_content_hash
 from spec_handoff.validation import build_report, parent_draft
 from backend.initial_drafts.contracts import WorkingDraft
@@ -121,6 +122,8 @@ class DiscussionService:
         session.max_revision_rounds = _configured_limit(
             "DISCUSSION_MAX_REVISION_ROUNDS", getattr(session, "max_revision_rounds", None)
         )
+        session.focused_collaboration = os.getenv("DISCUSSION_FOCUSED_COLLABORATION") == "1"
+        session.adaptive_convergence = os.getenv("DISCUSSION_ADAPTIVE_CONVERGENCE") == "1"
         body = self._render(session, {"state_version": 1})
         try:
             self.repo.create_session(
@@ -593,6 +596,8 @@ class DiscussionService:
             raise ApiError("VALIDATION_FAILED", "草稿修改建议与处理结论必须来自当前 Agent 任务", status=422)
         if action == "complete_directed" and lease_owner is None:
             raise ApiError("VALIDATION_FAILED", "专项结果只能由执行器提交", status=422)
+        if (action == "skip_peer_review" or action == "pause" and payload.get("budget_kind")) and lease_owner is None:
+            raise ApiError("VALIDATION_FAILED", "该调度动作只能由执行器提交", status=422)
         if action in {"enqueue_directed", "retry_directed"} and self.agent_mode == "off":
             raise ApiError("INVALID_STATUS", "当前会话未启用自动 Agent", status=409)
         typed_interaction = action == "request_analysis" and expected_input_version is not None
@@ -906,7 +911,7 @@ class DiscussionService:
                                             "content_hash": patch_content_hash(candidate.content),
                                             "working_mapping": "unmapped"}
             if (result.ok and output.kind.value == "integration" and task.working_draft_id
-                    and session.messages[-1].task_id == task.task_id):
+                    and session.messages[-1].task_id == task.task_id and not session.messages[-1].issue_ids):
                 rejected = revise_working_draft(session, output, task, session.last_seq)
                 if rejected:
                     message = session.messages[-1]
@@ -952,8 +957,11 @@ class DiscussionService:
 
         handler = {
             "request_analysis": request_analysis,
-            "pause": lambda: engine.pause(session, payload.get("reason", "")),
-            "resume": lambda: engine.resume(session),
+            "pause": lambda: engine.pause(session, payload.get("reason", ""), **(
+                {"budget_kind": payload["budget_kind"]} if payload.get("budget_kind") else {})),
+            "resume": lambda: engine.resume(session, **{
+                field: payload[field] for field in ("extra_calls", "extra_tokens") if field in payload}),
+            "skip_peer_review": lambda: engine.skip_peer_review(session, payload.get("task_id", "")),
             "cancel": lambda: engine.cancel(session, payload.get("reason", "")),
             "require_changes": lambda: engine.require_changes(session, payload.get("reason", ""), draft_id=payload.get("draft_id")),
             "abandon_task": lambda: engine.abandon_task(
@@ -1237,6 +1245,7 @@ class DiscussionService:
                 "modules": [item["name"] for item in preview["modules"]],
             } if checkpoint else None,
             "has_working_draft_history": bool(previous_outlines),
+            "budget_pause": getattr(session, "budget_pause", None),
             "scorecard": self._scorecard_view(session),
             # §6 要求返回"草稿、评审"：历史以版本摘要呈现，正文在 active_draft
             "drafts": [
@@ -1277,6 +1286,9 @@ class DiscussionService:
         elif review:
             blocked = verdict == "needs_input" or any(getattr(finding.severity, "value", finding.severity) == "blocking"
                                                      for finding in review.findings)
+            if (draft.current and session.status != SessionStatus.COMPLETED
+                    and draft.draft_id not in self.repo.signed_draft_ids(session.session_id)):
+                blocked = blocked or bool(blocking_issue_ids(session, signing=True))
             if draft.patch_metadata:
                 blocked = blocked or review.reviewed_content_hash != draft.patch_metadata["content_hash"]
             delivery_status = "blocked_review" if blocked else "ready"
@@ -1309,7 +1321,10 @@ class DiscussionService:
         ), None)
         if card is None:
             return None
-        ranked = rank_options(card.options, card.weights)
+        eligible = tuple(option for option in card.options if not option.constraint_source_seqs)
+        excluded = tuple(option for option in card.options if option.constraint_source_seqs)
+        ranked = (*rank_options(eligible, card.weights), *rank_options(excluded, card.weights))
+        conflicts = {option.option_id: option.constraint_source_seqs for option in excluded}
         return {
             "scorecard_id": card.scorecard_id,
             "topic_id": card.topic_id,
@@ -1324,7 +1339,8 @@ class DiscussionService:
                     "title": option.title,
                     "scores": {dimension.value: value for dimension, value in option.scores.items()},
                     "total": option.total,
-                    "rank": option.rank,
+                    "rank": 0 if option.option_id in conflicts else option.rank,
+                    "constraint_source_seqs": list(conflicts.get(option.option_id, ())),
                 }
                 for option in ranked
             ],

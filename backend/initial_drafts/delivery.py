@@ -26,12 +26,19 @@ _LABELS = {
 }
 _UNDECIDED = re.compile(r"暂未确定|尚未确定|待确认|待定|先讨论|由\s*Agent\s*推荐|\bTBD\b", re.I)
 _EXPLORATORY = re.compile(r"比较|还是|或者|二选一|可否|是否|能否|考虑|例如|比如|推荐|建议|也许|不确定|不需要|不要|不想|\b(?:or|compare|maybe)\b|[？?]", re.I)
+NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
+_REVISION = re.compile(r"替换为|修改为|调整为|改为|改成")
+_COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
+_NETWORK = {
+    "offline": re.compile(r"必须离线|仅(?:可|能)?离线|不得联网|禁止联网|\b(?:must be offline|offline only|must not (?:go online|connect to the internet))\b", re.I),
+    "online": re.compile(r"必须联网|禁止离线|不得离线|\b(?:must be online|online only|must connect to the internet)\b", re.I),
+}
 _NATURAL = {
     "platform": re.compile(
         rf"{_PLATFORM}(?:\s*(?:[/、+]|和|及|与)\s*{_PLATFORM})*(?=\s*(?:桌面|手机|端|上|平台|版|[\u3400-\u9fff]{{0,12}}(?:应用|程序|软件)))"
         rf"|(?<=改为){_PLATFORM}(?:应用|软件)?|(?<=改成){_PLATFORM}(?:应用|软件)?", re.I),
     "artifact": re.compile(rf"(?:希望得到|交付|打包(?:成|为)?|输出|生成|提供|得到|最终要)\s*(?:一个\s*)?({_ARTIFACT})", re.I),
-    "environment": re.compile(r"离线运行|离线使用|无需联网|断网可用|必须联网|仅(?:限)?内网运行"),
+    "environment": re.compile(r"必须离线|仅(?:可|能)?离线|离线运行|离线使用|无需联网|断网可用|不得联网|禁止联网|必须联网|仅(?:限)?内网运行"),
     "stack": re.compile(r"^(?:首版)?(?:必须|指定|要求)?\s*(?:使用|采用|用)\s*([A-Za-z][A-Za-z0-9+#./ \-]{0,79}?)\s*(?:开发|实现|编写)$", re.I),
 }
 
@@ -39,6 +46,32 @@ _NATURAL = {
 def delivery_kind(identifier: str) -> str | None:
     kind = identifier.removeprefix(_PREFIX)
     return kind if identifier.startswith(_PREFIX) and kind in DELIVERY_LABELS else None
+
+
+def network_requirements(messages) -> tuple[bool, int | None]:
+    """识别明确的全局联网冲突与用户裁决，具体场景由讨论与复核判断。"""
+    replaced = {message.replaces_answer_seq for message in messages}
+    network_questions = {message.seq for message in messages if NETWORK_CLARIFICATION in message.clarification_questions}
+    active_modes = set()
+    correction_seq = None
+    for message in messages:
+        if message.kind.value != "user_input" or not message.substantive or message.seq in replaced:
+            continue
+        modes = set()
+        correction = False
+        for clause in re.split(r"[。；;！!，,\n]", message.text):
+            if _EXPLORATORY.search(clause) or _COMPONENT_NETWORK.search(clause):
+                continue
+            parts = _REVISION.split(clause)
+            choices = {mode for mode, pattern in _NETWORK.items() if pattern.search(parts[-1])}
+            modes.update(choices)
+            correction |= bool(choices and len(parts) > 1)
+        if len(modes) == 1 and (correction or message.reply_to_seq in network_questions):
+            active_modes = modes
+            correction_seq = message.seq
+        else:
+            active_modes.update(modes)
+    return len(active_modes) > 1, correction_seq
 
 
 def delivery_values(text: str) -> dict[str, str | None]:
@@ -60,7 +93,7 @@ def delivery_values(text: str) -> dict[str, str | None]:
         else:
             if _EXPLORATORY.search(clause):
                 continue
-            clause = re.split(r"替换为|修改为|调整为|改为|改成", clause)[-1].strip()
+            clause = _REVISION.split(clause)[-1].strip()
             for kind, pattern in _NATURAL.items():
                 match = pattern.search(clause)
                 if match:
@@ -68,8 +101,14 @@ def delivery_values(text: str) -> dict[str, str | None]:
     return values
 
 
-def merge_delivery_constraints(messages, constraints) -> tuple[HardConstraint, ...]:
-    merged = {item.id: item for item in constraints}
+def merge_delivery_constraints(messages, constraints, *, network_correction_seq=None) -> tuple[HardConstraint, ...]:
+    def still_active(item):
+        if not network_correction_seq or item.origin != "user" or max(item.source_seqs) >= network_correction_seq:
+            return True
+        text = item.text.removesuffix("运行").strip()
+        return not any(pattern.fullmatch(text) for pattern in _NETWORK.values())
+
+    merged = {item.id: item for item in constraints if still_active(item)}
     for message in messages:
         for kind, value in delivery_values(message.text).items():
             key = f"{_PREFIX}{kind}"

@@ -521,13 +521,18 @@ class HostWorkingDraftTests(unittest.TestCase):
 
     def test_competing_updates_score_and_do_not_overwrite_the_working_draft(self):
         original = SimulationProvider.complete
+        checked = []
 
         async def simulate(provider, request, messages):
             result = await original(provider, request, messages)
             output = json.loads(result.content)
             if request.kind == "initial_outline":
-                output["target_roles"] = ["product", "architect"]
+                output["target_roles"] = ["product", "architect", "designer"]
                 output["discussion_targets"] = [output["content"]["modules"][0]["id"]]
+            elif request.peer_review_refs:
+                checked.append(request)
+            elif request.kind == "statement" and request.role == "designer":
+                output["disposition"] = "no_new_input"
             elif request.kind == "statement":
                 output["draft_suggestions"] = [{
                     "target_id": request.working_review.topic_refs[0], "operation": "update",
@@ -543,10 +548,16 @@ class HostWorkingDraftTests(unittest.TestCase):
                 ]
             return Completion(json.dumps(output), result.usage)
 
-        with patch.object(SimulationProvider, "complete", simulate):
+        with patch.dict(os.environ, {"DISCUSSION_FOCUSED_COLLABORATION": "1"}), \
+                patch.object(SimulationProvider, "complete", simulate):
             sid, path = self.create()
         state = self.client.get(path).json()
         self.assertEqual(state["status"], "awaiting_confirmation", state)
+        peer, = checked
+        self.assertEqual(peer.role, "designer")
+        self.assertEqual({item.agent_role for item in peer.working_review.suggestions}, {"product", "architect"})
+        self.assertLessEqual(set(peer.working_review.suggestion_message_seqs.values()),
+                             {message.seq for message in peer.messages})
         self.assertIsNotNone(state["scorecard"])
         current = state["initial_draft"]
         audit = current["working_changes"]

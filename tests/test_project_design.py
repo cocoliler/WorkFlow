@@ -539,10 +539,12 @@ def test_counter_design_review_converges_and_preserves_handoff(database, monkeyp
         if request.kind == "draft" and request.draft:
             focused.append(request.revision_focus)
             target = request.revision_focus[0]
+            issue = next(item for item in request.issues if item.issue_id == "COUNTER-ACCEPTANCE")
+            response_seq = max(issue.source_seqs)
             body["content"] = {"requirements": [{"id": target, "acceptance_criteria": [
-                criterion, "连续点击两次加一后显示 2。" if request.draft.revision == 1 else "重置后点击加一显示 1。",
+                criterion, "连续点击两次加一后重置，显示 0。" if request.draft.revision == 1 else "重置后点击加一显示 1。",
             ]}]}
-            body["source_map"] = {}
+            body["source_map"] = {target: sorted({*request.draft.source_map[target], response_seq})}
         if request.kind == "review":
             target = next(iter(request.draft.source_map))
             assert request.draft.content["requirements"][0]["acceptance_criteria"][0] == criterion
@@ -554,7 +556,9 @@ def test_counter_design_review_converges_and_preserves_handoff(database, monkeyp
                 body.update(verdict="NEEDS_INPUT", questions=[question],
                             question_options={question: ["只清零当前计数", "清零并移除历史计数"]})
             if outcome == "resolved" and request.draft.revision > 1:
-                body["findings"] = [{**finding, "status": "closed"},
+                proof = max(request.draft.source_map[target])
+                assert proof > 1
+                body["findings"] = [{**finding, "status": "closed", "source_seqs": [proof]},
                                     {**finding, "issue_id": "COUNTER-COPY", "severity": "advisory",
                                      "description": "可简化重置按钮文案。"}]
         return Completion(json.dumps(body, ensure_ascii=False), result.usage)

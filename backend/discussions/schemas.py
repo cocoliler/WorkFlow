@@ -179,6 +179,7 @@ class ScoredOptionView(_Strict):
     scores: dict[str, int] = Field(default_factory=dict)
     total: float
     rank: int
+    constraint_source_seqs: list[int] = Field(default_factory=list)
 
 
 class OptionStanceView(_Strict):
@@ -187,6 +188,7 @@ class OptionStanceView(_Strict):
     reason: str
     source_seqs: list[int] = Field(default_factory=list)
     score_dimension: str | None = None
+    constraint_source_seqs: list[int] = Field(default_factory=list)
 
 
 class ScorecardView(_Strict):
@@ -387,6 +389,7 @@ class SessionView(_Strict):
     adaptive_draft: AdaptiveDraftProgress | None = None
     design_progress: DesignStageProgress | None = None
     has_working_draft_history: bool = False
+    budget_pause: Literal["calls", "tokens"] | None = None
     scorecard: ScorecardView | None = None
     drafts: list[DraftHistoryItem] = Field(default_factory=list)
     reviews: list[ReviewSummary] = Field(default_factory=list)

@@ -11,6 +11,7 @@ from discussion_orchestration import (
     DivergenceKind,
     DiscussionEngine,
     Issue,
+    MessageKind,
     OptionScore,
     Phase,
     ReasonCode,
@@ -64,7 +65,7 @@ def tradeoff_issue(session) -> Issue:
 def scorecard(rationale: str = "优先用户价值") -> Scorecard:
     return Scorecard(
         options=(
-            OptionScore(option_id="A", title="全量开放", scores={
+            OptionScore(option_id="A", title="全量开放", covered_issue_ids=("I-T",), scores={
                 ScoreDimension.USER_VALUE: 5, ScoreDimension.FEASIBILITY: 4,
                 ScoreDimension.COST: 3, ScoreDimension.DIFFERENTIATION: 3, ScoreDimension.RISK: 3,
             }),
@@ -194,6 +195,62 @@ class TradeoffScoringFlowTest(unittest.TestCase):
         self.assertEqual(rejected.code, ReasonCode.INVALID_SCORECARD)
         self.assertEqual(self.session.scorecards, [])
         self.assertIsNone(self.session.chosen_option_id)
+
+    def test_scoring_excludes_conflicted_option_and_keeps_uncovered_tradeoff(self):
+        session = self.session
+        other = replace(session.issues["I-T"], issue_id="I-other", summary="保留多长审计历史")
+        session.issues[other.issue_id] = other
+        base = scorecard()
+        high, low = base.options
+        high = replace(high, constraint_source_seqs=(1,), covered_issue_ids=("I-T", "I-other"))
+        low = replace(low, covered_issue_ids=("I-T",))
+        session.scorecards.append(replace(base, topic_id=session.topic_id, options=(high, low)))
+        result = self.engine._complete_scoring(session)
+        self.assertTrue(result.ok, result.code)
+        self.assertEqual(session.chosen_option_id, "B")
+        self.assertEqual(session.issues["I-T"].status.value, "closed")
+        self.assertEqual(other.status.value, "open")
+
+    def test_scoring_can_cite_still_effective_user_constraint_after_user_supplement(self):
+        session = self.session
+        session.input_version = 2
+        session.issues["I-T"].input_version = 2
+        self.engine._append(session, Role.USER, MessageKind.USER_INPUT, "补充时段规则，沿用首版边界")
+        task, = self.engine.submit_candidate_draft(session).tasks
+        self.assertNotIn(1, task.message_seqs)
+        card = scorecard()
+        high, low = card.options
+        output = SpeakerOutput(
+            task.task_id, session.session_id, task.role, task.kind, task.input_version,
+            task.snapshot_ref, task.round_no, task.topic_id, text="旧边界仍然有效",
+            source_seqs=(1,), scorecard=replace(card, options=(replace(high, constraint_source_seqs=(1,)), low)),
+        )
+        decision = self.engine.submit_output(session, output)
+        self.assertTrue(decision.ok, decision.message)
+
+    def test_specialist_can_exclude_an_option_with_a_user_hard_constraint(self):
+        session = self.session
+        user_rule = self.engine._append(session, Role.USER, MessageKind.USER_INPUT, "必须按楼层限制访问权限。")
+        task, = self.engine.submit_candidate_draft(session).tasks
+        high, low = scorecard().options
+        low = replace(low, covered_issue_ids=("I-T",))
+        high = replace(high, scores={dimension: 5 for dimension in ScoreDimension})
+        output = SpeakerOutput(task.task_id, session.session_id, task.role, task.kind, task.input_version,
+                               task.snapshot_ref, task.round_no, task.topic_id, text="评分",
+                               scorecard=replace(scorecard(), options=(high, low)), source_seqs=(user_rule.seq,))
+        decision = self.engine.submit_output(session, output)
+        self.assertTrue(decision.ok, decision.message)
+        for index, stance_task in enumerate(decision.tasks):
+            # 通过公开提交流程验证高分不会抵消有用户依据的冲突。
+            conflict = OptionStance("A", "oppose", "全量开放违反楼层限制", source_seqs=(user_rule.seq,),
+                                    score_dimension=ScoreDimension.RISK,
+                                    constraint_source_seqs=(user_rule.seq,) if index == 0 else ())
+            other = OptionStance("B", "support", "保留楼层权限", source_seqs=(user_rule.seq,))
+            submitted = replace(output, task_id=stance_task.task_id, role=stance_task.role, kind=TaskKind.STANCE,
+                                scorecard=None, stances=(conflict, other))
+            self.assertTrue(self.engine.submit_output(session, submitted).ok)
+        self.assertEqual(session.chosen_option_id, "B")
+        self.assertEqual(session.scorecards[-1].options[0].constraint_source_seqs, (user_rule.seq,))
 
 
 if __name__ == "__main__":

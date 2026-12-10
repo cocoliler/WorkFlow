@@ -67,10 +67,10 @@ stateDiagram-v2
 | 阶段 | 进入与结束条件 |
 | --- | --- |
 | 专业分析 | 议程通过后派发。所选角色全部交付才进质疑。无新增意见只登记完成，普通建议随发言送整合，重大异议附来源和关闭条件。 |
-| 质疑 | 使用派发时的证据和既有问题复核。没有待处理问题则进整合，已有结论的异议要求新证据。 |
+| 质疑 | 使用派发时的证据和既有问题复核。已有结论的异议需要补充用户证据或引用发布后变更的相关设计对象。 |
 | 分流与回应 | 可逆细节由 Host 拍板。关键事实和风险点名有能力的专业角色。重大取舍进方案评分。需要用户裁决的问题进入澄清。 |
 | 评分与整合 | 评分收集独立立场后选取方案。整合吸收已有建议、回应及证据，保留未验证项。 |
-| 冻结与评审 | 成稿仍检查必需覆盖、质疑和未关闭阻断项。Reviewer 基于冻结稿独立评审，签收与退回沿用现有流程。 |
+| 冻结与评审 | 初轮阻断项获得明确回应后，由 Challenger 集中复核再整合。Reviewer 核对冻结稿中有落实记录的条目和处理依据，关闭阻断项后方可签收。 |
 
 用户可用 `request_analysis` 给指定专业角色发出带问题和可选消息引用的分析请求。请求在待主持人决定或待人工签收时派发，结果回复原问题，当前输入、冻结稿和已有评审继续保留。要采纳建议，可将结论补充到需求或退回修订。
 
@@ -90,12 +90,12 @@ stateDiagram-v2
 | 结果归属 | `task_id + role + kind + round_no + topic_id + input_version + snapshot_ref` 全部匹配才合并 | 不匹配返回 `CROSS_SESSION_RESULT` / `CONTRACT_MISMATCH` / `STALE_ROUND` |
 | 引用 | 来源与回复只能指向本会话已提交消息 | 跨会话引用返回 `CROSS_SESSION_REFERENCE` |
 | 点名 | 目标角色必须落在当前议题 `role_scope` 内，主持人与评审不可被点名 | 越界返回 `INVALID_TARGET_ROLE` |
-| 问题关闭 | 阻断问题必须带 `evidence` 才能由回应关闭 | 缺少证据返回 `MISSING_EVIDENCE` |
+| 问题关闭 | 阻断回应须提供处理方式和验证方法。Reviewer 引用处理依据及已落实的冻结规格条目后关闭 | 缺少回应证据返回 `MISSING_EVIDENCE`，缺少冻结稿落实证据时保留问题 |
 | 评审 | PASS 结论不得附带阻断发现。当前冻结稿的同版本 PASS 或 REVISE 评审均可进入签收门禁 | `REVIEW_PASS_WITH_BLOCKING` / `REVIEW_NOT_PASSED` |
 | 修订收敛 | 同一输入版本再次出现相同规格正文和同一组未解决评审项时，生成澄清问题 | `AWAITING_USER_INPUT` |
 | 轮次上限 | 启用轮次保护后，超限时定向轮返回 `ROUND_LIMIT`，修订轮转人工澄清 | `detail.remaining_*_rounds` 给出余量；修订超限时 `detail.escalated="revision_limit"` |
 | 价值分歧 | `Issue.kind=value` 的问题标记为待用户裁决，不允许点名角色回应，也不能成稿 | `ISSUE_NEEDS_USER` / `VALUE_DIVERGENCE_UNRESOLVED` |
-| 权衡打分 | `Issue.kind=tradeoff` 的问题不能点名；成稿或切议题前必须由主持人提交评分卡，按用户价值/可行性/成本/差异化/风险加权，最高分方案被采纳，相关分歧自动关闭 | 缺评分卡时 `submit_candidate_draft` / `move_to_next_topic` 改为派发 `SCORING` 任务；`detail.ranking` 返回排名，不合格返回 `INVALID_SCORECARD` |
+| 权衡打分 | `Issue.kind=tradeoff` 的问题在成稿或切议题前交评分。主持人或专业角色引用有效用户硬约束指出冲突时，先排除该方案再按五维加权。所选方案只关闭明确覆盖的问题 | 缺评分卡时派发 `SCORING`。排名展示合格方案，未覆盖问题保留并请求补充 |
 
 人工澄清与多议题调度的行为约定：
 

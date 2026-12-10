@@ -19,7 +19,7 @@ class Checkpoints:
         return deepcopy(self.records.get((session, task, key)))
 
     def write_adaptive_draft(self, session, task, revision, key, owner, state, *, status):
-        assert revision == 1 and owner == "lease" and status == "discussing"
+        assert revision == 1 and owner == "lease" and status in {"discussing", "reviewing"}
         self.records[session, task, key] = deepcopy(state)
 
 
@@ -97,3 +97,85 @@ def test_large_candidate_is_assembled_from_bounded_pages():
     candidate = validate_output(request, output.content)
     assert len(candidate.content["requirements"]) == len(candidate.source_map) == 100
     assert provider.calls["page"] == 10
+
+
+def test_segmented_candidate_preserves_full_user_evidence_and_rejects_unsent_citations():
+    class ScopedFixture(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            data = json.loads(messages[1]["content"])
+            assert data["evidence"][0]["text"].endswith("禁止向外部发送预约记录。")
+            assert {message["seq"] for message in data["evidence"]} == {1}
+            response = await super().complete_section(request, messages, budget)
+            if "scope" not in data:
+                invalid = json.loads(response.content)
+                invalid["source_seqs"] = [2]
+                return Completion(json.dumps(invalid))
+            return response
+
+    provider = ScopedFixture()
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="scope", session_id="room",
+                          input_version=1, topic_id="T1", user_input="核对预约设计", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user",
+                      text="保留预约背景。" * 300 + "禁止向外部发送预约记录。"),
+        SourceMessage(session_id="room", input_version=1, seq=2, role="architect", text="额外历史发言。"),
+    ])
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(DesignStages(provider, Checkpoints(), "lease").complete(request, build_messages(request)))
+    assert caught.value.code == "invalid_output"
+    assert "source_seqs outside the task snapshot" in caught.value.diagnostic
+
+
+def test_segmented_review_resumes_only_missing_module_with_full_frozen_evidence():
+    spec = BrokenWholeDraft().spec
+    requirement = spec["requirements"][0]
+    requirements = [{**requirement, "id": f"FR-{n}", "text": "完整冻结需求。" * 45 + f"第 {n} 项"}
+                    for n in range(1, 32)]
+    modules = [{"id": f"M{n}", "name": f"模块 {n}"} for n in range(4)]
+    evidence = "冻结决定的完整引用。" * 180 + "禁止向第三方同步访客记录。"
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+                          input_version=1, topic_id="T1", user_input="复核冻结规格", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="只允许本地使用。"),
+        SourceMessage(session_id="room", input_version=1, seq=2, role="architect", text=evidence),
+    ], draft={
+        "id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
+        "content": {**spec, "requirements": requirements},
+        "source_map": {item["id"]: [2] for item in requirements},
+        "design_context": {
+            "module_index": modules,
+            "requirement_scopes": {item["id"]: {"module_ids": [modules[n % 4]["id"]]}
+                                   for n, item in enumerate(requirements)},
+        },
+    })
+
+    class ReviewFixture:
+        model = "fixture"
+
+        def __init__(self):
+            self.calls = Counter()
+            self.can_resume = False
+
+        async def complete(self, request, messages):
+            data = json.loads(messages[1]["content"])
+            key = request.logical_task_id
+            self.calls[key] += 1
+            if key.endswith(":M2") and not self.can_resume:
+                raise ProviderError("output_truncated")
+            assert data["messages"][-1]["text"] == evidence
+            assert all(item in requirements for item in data["draft"]["content"]["requirements"])
+            if key == "review":
+                assert data["draft"]["content"]["requirements"] == requirements
+            return Completion(json.dumps({
+                "draft_id": "draft-1", "verdict": "PASS", "findings": [], "questions": [],
+                "text": "冻结需求和验收条件均已复核。", "source_seqs": [2],
+            }))
+
+    provider = ReviewFixture()
+    stages = DesignStages(provider, Checkpoints(), "lease")
+    messages = build_messages(request)
+    with pytest.raises(ProviderError, match="output_truncated"):
+        asyncio.run(stages.complete(request, messages))
+    provider.can_resume = True
+    output = validate_output(request, asyncio.run(stages.complete(request, messages)).content)
+    assert set(output.module_reviews) == {module["id"] for module in modules}
+    assert provider.calls == {"review:module:M0": 1, "review:module:M1": 1, "review:module:M2": 3,
+                              "review:module:M3": 1, "review": 1}

@@ -1,10 +1,11 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 
-from backend.roles.contracts import RoleRequest
+from backend.roles.contracts import RoleRequest, build_messages
 from backend.roles.provider import Completion, DeepSeekProvider, ProviderError
 from backend.roles.runner import RoleRunner
 
@@ -29,6 +30,62 @@ class Fake:
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_role_output_truncation_has_one_complete_retry(self):
+        prompts = []
+
+        class TruncatedThenValid:
+            async def complete(self, req, messages):
+                prompts.append(messages)
+                if len(prompts) == 1:
+                    raise ProviderError("output_truncated", partial='{"text":')
+                return Completion(json.dumps({"text": "已核实", "source_seqs": [], "basis": "assumption"}))
+
+        result = await RoleRunner("s", TruncatedThenValid(), mode="real").run(request(kind="statement"))
+        self.assertIsNone(result.error)
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(json.loads(prompts[-1][-1]["content"])["previous_validation_error"], "output_truncated")
+        self.assertEqual([attempt.error for attempt in result.attempts], ["output_truncated", None])
+
+    async def test_final_prompt_missing_user_evidence_stops_before_provider(self):
+        source = dict(seq=1, role="user", text="只允许离线交付", session_id="s", input_version=1)
+        task = request(kind="statement", messages=[source])
+        prompt = build_messages(task)
+        data = json.loads(prompt[1]["content"])
+        data["messages"] = []
+        prompt[1]["content"] = json.dumps(data)
+        provider = Fake(Completion(json.dumps(dict(text="忽略了约束", source_seqs=[], basis="assumption"))))
+        with patch("backend.roles.runner.build_messages", return_value=prompt):
+            result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertEqual(result.error, "context_evidence_missing")
+        self.assertEqual(provider.calls, 0)
+
+    async def test_prompt_budget_drops_optional_context_but_keeps_original_constraint(self):
+        protected = "只允许本地运行，不请求外部服务"
+        task = request(kind="statement", messages=[
+            dict(seq=1, role="user", text=protected, session_id="s", input_version=1),
+            *[dict(seq=seq, role="architect", text="历史建议" * 200, session_id="s", input_version=1)
+              for seq in range(2, 30)],
+        ])
+        seen = []
+
+        class SmallContext(DeepSeekProvider):
+            @property
+            def draft_capabilities(self):
+                return 24_000, 1000, False
+
+        def respond(http_request):
+            data = json.loads(http_request.content)
+            seen.append(data)
+            text = json.dumps(dict(text="按约束处理", source_seqs=[1], basis="evidence"))
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": text}}]})
+
+        provider = SmallContext(api_key="test-key", model="test", max_tokens=600, transport=httpx.MockTransport(respond))
+        result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertIsNone(result.error)
+        actual = json.loads(seen[0]["messages"][1]["content"])["messages"]
+        self.assertEqual(actual[0]["text"], protected)
+        self.assertLess(len(actual), 29)
+
     async def test_integration_retries_http_size_rejection_with_smaller_optional_history(self):
         def message(seq, role, text):
             return dict(seq=seq, role=role, text=text, session_id="s", input_version=1)
@@ -125,7 +182,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         provider = Fake(response, response)
         result = await RoleRunner("s", provider, mode="real").run(request(role="host", kind="scoring"))
         self.assertIsNone(result.error)
-        self.assertEqual(result.output["scorecard"]["options"], card["scorecard"]["options"])
+        self.assertEqual(result.output["scorecard"]["options"], [
+            {**option, "covered_issue_ids": [], "constraint_source_seqs": []}
+            for option in card["scorecard"]["options"]
+        ])
         self.assertNotIn("target_roles", result.output)
         self.assertNotIn("analysis", result.output)
         self.assertEqual(provider.calls, 1)

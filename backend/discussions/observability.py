@@ -46,7 +46,7 @@ _ENUMS = {
         routed_to_planning routed_to_execution""".split()),
     "execution_mode": {"real", "simulation", "off"},
     "role": set("host user product architect designer challenger critic reviewer recorder scribe research market business".split()),
-    "task_kind": set("""agenda initial_outline statement challenge response integration scoring stance draft review
+    "task_kind": set("""agenda initial_outline statement challenge response integration scoring stance draft review host_decision
         ask_agent focused_analysis team_delegation compare_options request_second_opinion design_analysis
         impact_analysis semantic_gap patch_generation""".split()),
     "severity": {"blocking", "major", "minor", "advisory", "important", "optional"},

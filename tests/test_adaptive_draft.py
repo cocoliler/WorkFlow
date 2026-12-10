@@ -10,12 +10,14 @@ from pydantic import ValidationError
 
 from backend.discussions.agent_execution import AgentExecution
 from backend.discussions.repository import LeaseLost
+from backend.discussions.observation_store import provider_context
 from backend.discussions.routes import build_service
 from backend.roles import adaptive_draft as adaptive
 from backend.roles.contracts import build_messages, validate_output
 from backend.roles.provider import Completion, DeepSeekProvider, ProviderError
 from backend.roles.runner import RoleRunner
 from backend.roles.simulation import SimulationProvider
+from discussion_orchestration import Agenda, AgendaItem
 
 
 IDEA = "名称：预约系统。用户：行政人员。目标：预约不冲突。约束：首版只覆盖总部。"
@@ -636,6 +638,73 @@ def test_role_reservations_and_draft_share_one_discussion_limit(draft_setup, mon
     service.repo.settle_role_tokens(sid, owner, 29_999, 100)
     validate_output(request, run(model, service, request, owner).content)
     assert service.repo.adaptive_session_reservations(sid) == 300
+
+
+def test_real_provider_call_budget_survives_restart_and_counts_physical_requests(draft_setup):
+    service, job, owner, generation, database = draft_setup()
+    sid = job.request.session_id
+    sent = []
+
+    def respond(request):
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]})
+
+    provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash", transport=httpx.MockTransport(respond))
+    messages = [{"role": "user", "content": "{}"}]
+    with provider_context(service.repo, sid, admit=lambda: service.repo.reserve_model_call(sid, owner, 1)):
+        asyncio.run(provider.complete(job.request, messages))
+        with pytest.raises(ProviderError, match="discussion_call_budget_exhausted"):
+            asyncio.run(provider.complete_draft(messages, 32))
+    assert len(sent) == 1
+    service.repo.release_run(sid, owner, generation, finished=False)
+    restarted = build_service(database)
+    assert restarted.repo.claim_run(sid, "real", "new-owner", 120) is not None
+    assert restarted.repo.charged_model_calls(sid) == 1
+    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner", 2)):
+        asyncio.run(provider.complete_draft(messages, 32))
+    assert restarted.repo.charged_model_calls(sid) == len(sent) == 2
+
+
+def test_denied_call_does_not_use_the_last_local_draft_attempt(draft_setup, monkeypatch):
+    service, job, owner, generation, database = draft_setup()
+    monkeypatch.setattr(adaptive, "LIFETIME_CALLS", 1)
+    request = job.request
+    sid = request.session_id
+    completion = asyncio.run(SimulationProvider().complete(request, build_messages(request)))
+    sent = []
+
+    def respond(http_request):
+        sent.append(http_request)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+                                                      "message": {"content": completion.content}}]})
+
+    provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash", transport=httpx.MockTransport(respond))
+    with provider_context(service.repo, sid, admit=lambda: service.repo.reserve_model_call(sid, owner, 0)):
+        with pytest.raises(ProviderError, match="discussion_call_budget_exhausted"):
+            run(provider, service, request, owner)
+    assert not sent
+    service.repo.release_run(sid, owner, generation, finished=False)
+
+    restarted = build_service(database)
+    assert restarted.repo.claim_run(sid, "real", "new-owner", 120) == generation
+    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner", 1)):
+        result = run(provider, restarted, request, "new-owner")
+    assert validate_output(request, result.content).action == "CREATE_OUTLINE"
+    assert progress(restarted, request)["calls"] == restarted.repo.charged_model_calls(sid) == len(sent) == 1
+
+
+def test_optional_peer_review_leaves_budget_for_candidate_and_reviewer(draft_setup):
+    service, job, _, _, _ = draft_setup()
+    state, _ = service.repo.load_state(job.request.session_id)
+    state.topic_id = "T1"
+    state.agenda = Agenda(summary="必要的讨论范围", items=(AgendaItem("T1", "运行环境", "确认目标平台"),))
+    provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash")
+    assert AgentExecution._can_review_optionally(service, state, job, provider)
+    state.call_budget = 4
+    assert not AgentExecution._can_review_optionally(service, state, job, provider)
+    state.call_budget = 96
+    state.token_budget = 1000
+    assert not AgentExecution._can_review_optionally(service, state, job, provider)
 
 
 def test_cancelled_session_revokes_inflight_checkpoint_writer(draft_setup):

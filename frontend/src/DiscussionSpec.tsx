@@ -308,6 +308,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
         <ol>{scorecard.options.map((option) => <li key={option.option_id}
           className={option.option_id === scorecard.chosen_option_id ? 'chosen' : ''}>
           <strong>{option.option_id}</strong> {option.title} · {option.total.toFixed(2)} 分
+          {!!option.constraint_source_seqs?.length && <span className="tag">违反硬约束，已排除</span>}
           {option.option_id === scorecard.chosen_option_id && <span className="tag">已采纳</span>}
         </li>)}</ol>
         {scorecard.rationale && <p className="scorecard-note">{scorecard.rationale}</p>}

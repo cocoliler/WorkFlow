@@ -109,6 +109,7 @@ class DiscussionRepository(SQLiteStore):
     COLUMN_ADDITIONS: dict[str, dict[str, str]] = {
         "discussion_sessions": {"deleted_at": "TEXT"},
         "role_attempts": {"elapsed_seconds": "REAL", "call_metrics": "TEXT"},
+        "discussion_role_token_budget": {"charged_calls": "INTEGER CHECK (charged_calls >= 0)"},
         "discussion_messages": {"analysis": "TEXT NOT NULL DEFAULT '{}'"},
         "review_results": {
             "verified_findings": "TEXT NOT NULL DEFAULT '[]'",
@@ -283,8 +284,39 @@ class DiscussionRepository(SQLiteStore):
             if self._session_token_charge(conn, session_id) + tokens > limit:
                 return False
             conn.execute(
-                "INSERT INTO discussion_role_token_budget VALUES (?,?) ON CONFLICT(session_id)"
+                "INSERT INTO discussion_role_token_budget(session_id, charged_tokens) VALUES (?,?) ON CONFLICT(session_id)"
                 " DO UPDATE SET charged_tokens=charged_tokens+excluded.charged_tokens", (session_id, tokens),
+            )
+            return True
+
+    @staticmethod
+    def _charged_model_calls(conn, session_id):
+        row = conn.execute("SELECT charged_calls FROM discussion_role_token_budget WHERE session_id=?",
+                           (session_id,)).fetchone()
+        if row and row[0] is not None:
+            return row[0]
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observation_events'").fetchone():
+            return conn.execute(
+                "SELECT COUNT(*) FROM observation_events WHERE discussion_id=? AND event_type='model.call_started'",
+                (session_id,),
+            ).fetchone()[0]
+        return 0
+
+    def charged_model_calls(self, session_id) -> int:
+        with self.connect() as conn:
+            return self._charged_model_calls(conn, session_id)
+
+    def reserve_model_call(self, session_id, owner, limit) -> bool:
+        """每次真实请求在发出前持久化占用一次额度。重启后沿用同一计数。"""
+        with self._write() as conn:
+            self._check_lease(conn, session_id, owner)
+            used = self._charged_model_calls(conn, session_id)
+            if used >= limit:
+                return False
+            conn.execute(
+                "INSERT INTO discussion_role_token_budget(session_id, charged_tokens, charged_calls) VALUES (?,0,?)"
+                " ON CONFLICT(session_id) DO UPDATE SET charged_calls=excluded.charged_calls",
+                (session_id, used + 1),
             )
             return True
 

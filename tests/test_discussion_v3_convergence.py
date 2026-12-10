@@ -1,0 +1,218 @@
+"""Regression checks for automatic discussion convergence and the shared budget."""
+
+import asyncio
+from dataclasses import replace
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from backend.discussions.agent_execution import AgentExecution
+from backend.discussions.routes import build_service
+from backend.initial_drafts.collaboration import DraftEntry, WorkingDraftReview
+from backend.platform.config import ModelSettings
+from backend.roles.provider import DeepSeekProvider
+from discussion_orchestration import (
+    Agenda, AgendaItem, DiscussionEngine, Issue, IssueStatus, MessageKind, Role, SessionStatus,
+    Severity, WaitingFor,
+)
+from discussion_orchestration.enums import DivergenceKind, Phase, Verdict
+from discussion_orchestration.models import DraftRevision, ReviewFinding, ReviewResult
+
+
+def discussion_with_topics(*topics):
+    engine = DiscussionEngine()
+    session = engine.create_session(session_id=str(uuid4()), project_id=str(uuid4()), idea="保留退款依据")
+    session.adaptive_convergence = True
+    assert engine.submit_agenda(session, Agenda(summary="支付与退款", items=topics)).ok
+    session.tasks.clear()
+    session.waiting_for = WaitingFor.HOST_DECISION
+    return engine, session
+
+
+def completed_checks(session, topic):
+    session.covered_statements[topic.topic_id] = set(topic.required_roles)
+    session.challenged_topics.add(topic.topic_id)
+
+
+def test_waiting_topics_do_not_move_back_and_forth(tmp_path):
+    payment = AgendaItem("payment", "支付", "谁能付款", depends_on=())
+    refund = AgendaItem("refund", "退款", "谁能退款", depends_on=())
+    engine, session = discussion_with_topics(payment, refund)
+    for topic in (payment, refund):
+        completed_checks(session, topic)
+        issue = Issue(topic.topic_id, topic.topic_id, Role.CHALLENGER, topic.question, Severity.BLOCKING,
+                      kind=DivergenceKind.VALUE, needs_user=True, source_seqs=(1,))
+        session.issues[issue.issue_id] = issue
+
+    decision = engine.move_to_next_topic(session)
+
+    assert not decision.ok and session.topic_id == payment.topic_id
+    assert {i.issue_id for i in session.open_issues()} == {"payment", "refund"}
+    service = build_service(tmp_path / "wait.sqlite3")
+    service.repo.create_session(session, agent_mode="simulation")
+    asyncio.run(AgentExecution(ModelSettings("simulation", "fixture", "")).run(service, session.session_id))
+    saved, _ = service.repo.load_state(session.session_id)
+    assert saved.status == SessionStatus.CLARIFYING
+    assert saved.waiting_for == WaitingFor.USER_INPUT
+    assert {i.issue_id for i in saved.open_issues()} == {"payment", "refund"}
+
+
+@pytest.mark.parametrize(("new_summary", "refs"), [
+    ("恢复后应核对支付状态。", ()),
+    ("系统重启后检查款项是否到账", ("module-payment",)),
+])
+def test_echoed_role_evidence_does_not_dispatch_the_same_response_again(new_summary, refs):
+    engine, session = discussion_with_topics(AgendaItem("payment", "支付", "如何恢复"))
+    first = Issue("first", "payment", Role.CHALLENGER, "恢复后应核对支付状态", Severity.MAJOR,
+                  source_seqs=(1,), closure_condition="通过断点注入验证", draft_refs=refs)
+    session.issues[first.issue_id] = first
+    assert engine.name_responses(session, {Role.ARCHITECT: ("first",)}).tasks
+
+    # The model gives the same advice with a new message and issue ID, still citing the original fact.
+    echo = engine._append(session, Role.ARCHITECT, MessageKind.RESPONSE, first.summary, source_seqs=(1,))
+    session.issues["first"] = replace(first, status=IssueStatus.ANSWERED, response_seq=echo.seq)
+    repeated = replace(first, issue_id="repeated", summary=new_summary, source_seqs=(echo.seq,))
+    session.issues[repeated.issue_id] = repeated
+    session.tasks.clear()
+    session.waiting_for = WaitingFor.HOST_DECISION
+    decision = engine.name_responses(session, {Role.ARCHITECT: ("repeated",)})
+
+    assert not decision.tasks
+    assert session.status == SessionStatus.CLARIFYING
+    assert session.messages[-1].issue_ids == ("repeated",)
+    assert engine.note_user_input(session, "恢复演练出现了重复扣款", substantive=True).ok
+
+
+def test_changed_working_acceptance_allows_a_focused_response_with_the_same_user_source():
+    target = "module-payment"
+    engine, session = discussion_with_topics(AgendaItem("payment", "支付", "如何恢复"))
+    first = Issue("first", "payment", Role.CHALLENGER, "恢复后应核对支付状态", Severity.MAJOR,
+                  source_seqs=(1,), closure_condition="通过断点注入验证", draft_refs=(target,))
+    session.issues[first.issue_id] = first
+    content = {"content": {"modules": [{"id": target, "acceptance_criteria": ["状态一致"]}]}}
+    session.initial_draft = DraftRevision("working", 0, session.input_version, content,
+                                          current=False, working_schema_version=2)
+    assert engine.name_responses(session, {Role.ARCHITECT: ("first",)}).tasks
+
+    session.tasks.clear()
+    session.waiting_for = WaitingFor.HOST_DECISION
+    revised = {"content": {"modules": [{"id": target, "acceptance_criteria": ["恢复后没有重复扣款"]}]}}
+    session.initial_draft = replace(session.initial_draft, content=revised,
+                                    working_changes={"touched_target_ids": [target]})
+    session.issues["first"] = replace(first, status=IssueStatus.ANSWERED)
+    session.issues["next"] = replace(first, issue_id="next")
+
+    decision = engine.name_responses(session, {Role.ARCHITECT: ("next",)})
+
+    assert decision.ok and len(decision.tasks) == 1
+    assert decision.tasks[0].issue_ids == ("next",)
+
+
+def test_independent_finding_allows_one_focused_response_with_the_same_user_source():
+    target = "module-payment"
+    engine, session = discussion_with_topics(AgendaItem("payment", "支付", "如何恢复"))
+    issue = Issue("first", "payment", Role.CHALLENGER, "恢复后应核对支付状态", Severity.MAJOR,
+                  source_seqs=(1,), closure_condition="通过断点注入验证", draft_refs=(target,))
+    session.issues[issue.issue_id] = issue
+    assert engine.name_responses(session, {Role.ARCHITECT: (issue.issue_id,)}).tasks
+    issue.status = IssueStatus.ANSWERED
+    finding = ReviewFinding("finding", Severity.MAJOR, target, "冻结稿没有恢复步骤", "注明何时锁定款项",
+                            source_seqs=(1,))
+    review = ReviewResult("review", session.session_id, "draft", session.input_version, Verdict.REVISE,
+                          findings=(finding,))
+
+    for ordinal in range(2):
+        session.tasks.clear()
+        session.waiting_for = WaitingFor.HOST_DECISION
+        session.reviews.append(replace(review, review_id=f"review-{ordinal}"))
+        message = engine._append(session, Role.REVIEWER, MessageKind.REVIEW, "独立评审发现缺项",
+                                 item_refs=(target,), source_seqs=(1,))
+        next_issue = replace(issue, issue_id=f"next-{ordinal}", source_seqs=(message.seq,), status=IssueStatus.OPEN)
+        session.issues[next_issue.issue_id] = next_issue
+        decision = engine.name_responses(session, {Role.ARCHITECT: (next_issue.issue_id,)})
+        next_issue.status = IssueStatus.ANSWERED
+
+        if ordinal == 0:
+            assert decision.tasks
+        else:
+            assert not decision.tasks
+            assert session.waiting_for == WaitingFor.USER_INPUT
+
+
+def test_automatic_topic_switches_share_the_step_limit(tmp_path):
+    payment = AgendaItem("payment", "支付", "确认支付结果", depends_on=())
+    refund = AgendaItem("refund", "退款", "谁能退款", depends_on=())
+    _, session = discussion_with_topics(payment, refund)
+    for topic in (payment, refund):
+        completed_checks(session, topic)
+    dispute = Issue("dispute", refund.topic_id, Role.CHALLENGER, refund.question, Severity.BLOCKING,
+                    kind=DivergenceKind.VALUE, needs_user=True, source_seqs=(1,))
+    session.issues[dispute.issue_id] = dispute
+    service = build_service(tmp_path / "steps.sqlite3")
+    service.repo.create_session(session, agent_mode="simulation")
+    execution = AgentExecution(ModelSettings("simulation", "fixture", ""))
+    execution.MAX_AUTO_BATCHES = 1
+
+    asyncio.run(execution.run(service, session.session_id))
+    saved, _ = service.repo.load_state(session.session_id)
+
+    assert saved.status == SessionStatus.PAUSED
+    assert saved.topic_id == refund.topic_id
+    assert saved.issues[dispute.issue_id].needs_user
+
+
+def test_optional_review_reserves_modules_drafting_and_review(tmp_path):
+    topic = AgendaItem("payment", "支付", "如何恢复")
+    _, session = discussion_with_topics(topic)
+    service = build_service(tmp_path / "sections.sqlite3")
+    execution = AgentExecution(ModelSettings("real", "deepseek-flash", "mock-key"))
+    job = execution._job(session, session.messages, "保留退款依据", "architect", "statement", topic.topic_id)
+    modules = [{"id": f"module-{n}"} for n in range(4)]
+    session.initial_draft = DraftRevision("working", 0, session.input_version, {"content": {"modules": modules}},
+                                          current=False, working_schema_version=2)
+    provider = DeepSeekProvider(api_key="mock-key", model="deepseek-flash")
+    session.call_budget = 17
+
+    assert not execution._can_review_optionally(service, session, job, provider)
+    session.call_budget = 18
+    assert execution._can_review_optionally(service, session, job, provider)
+
+
+def test_optional_review_retry_cannot_spend_required_calls(tmp_path, monkeypatch):
+    topic = AgendaItem("payment", "支付", "如何恢复", required_roles=(Role.ARCHITECT,))
+    engine, session = discussion_with_topics(topic)
+    # A focused peer task is dispatched in the normal statement phase.
+    decision = engine._enter_phase(session, Phase.STATEMENTS)
+    task, = decision.tasks
+    task = replace(task, peer_review_refs=("module-payment",))
+    session.tasks[task.task_id] = task
+    session.call_budget = 5  # One optional attempt and four estimated mandatory calls.
+
+    service = build_service(tmp_path / "optional.sqlite3")
+    service.repo.create_session(session, agent_mode="real")
+    execution = AgentExecution(ModelSettings("real", "deepseek-flash", "mock-key"))
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(503)
+
+    def provider(**args):
+        return DeepSeekProvider(**args, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr("backend.discussions.agent_execution.DeepSeekProvider", provider)
+    owner = "test-owner"
+    assert service.repo.claim_run(session.session_id, "real", owner, 120)
+    projection = WorkingDraftReview(draft_id="draft-payment", revision=1, product_name="支付",
+                                    topic_refs=("module-payment",), goals=(), constraints=(), assumptions=(),
+                                    entries=(DraftEntry(target_id="module-payment", section="modules", content={}),))
+    job = execution._job(session, session.messages, "保留退款依据", "architect", "statement", topic.topic_id,
+                         task=task, working_projection=projection)
+    monkeypatch.setattr(execution, "_jobs", lambda current: [job] if task.task_id in current.tasks else [])
+    asyncio.run(execution._drive(service, session.session_id, owner))
+    saved, _ = service.repo.load_state(session.session_id)
+
+    assert len(calls) == service.repo.charged_model_calls(session.session_id) == 1
+    assert saved.phase == Phase.CHALLENGE
+    assert task.task_id not in saved.tasks
