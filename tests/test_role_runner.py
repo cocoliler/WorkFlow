@@ -59,6 +59,28 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.error, "context_evidence_missing")
         self.assertEqual(provider.calls, 0)
 
+    async def test_focused_retry_rejects_missing_target_body_before_provider(self):
+        task = request(
+            kind="statement", focus="检查模块的权限边界", focus_reference_seq=1,
+            directed={"kind": "focused_analysis", "draft_item_id": "MOD-1"},
+            draft_excerpt=["MOD-1 仅授权管理员导出原始记录。"],
+            messages=[dict(seq=1, role="user", text="检查导出权限", session_id="s", input_version=1)],
+        )
+        provider = Fake(Completion("{}"), Completion('{"text":"复核完成","source_seqs":[1]}'))
+
+        def omit_target(messages, *args, **kwargs):
+            prompt = [dict(message) for message in messages]
+            data = json.loads(prompt[1]["content"])
+            data["draft_excerpt"] = []
+            prompt[1]["content"] = json.dumps(data)
+            return prompt
+
+        with patch("backend.roles.runner.retry_messages", side_effect=omit_target):
+            result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertEqual([attempt.error for attempt in result.attempts],
+                         ["invalid_output", "context_evidence_missing"])
+        self.assertEqual(provider.calls, 1)
+
     async def test_prompt_budget_drops_optional_context_but_keeps_original_constraint(self):
         protected = "只允许本地运行，不请求外部服务"
         task = request(kind="statement", messages=[
@@ -85,6 +107,28 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         actual = json.loads(seen[0]["messages"][1]["content"])["messages"]
         self.assertEqual(actual[0]["text"], protected)
         self.assertLess(len(actual), 29)
+
+    async def test_capacity_failure_does_not_send_or_report_success(self):
+        actual = []
+
+        class SmallContext(DeepSeekProvider):
+            @property
+            def draft_capabilities(self):
+                return 24_000, 1000, False
+
+        def respond(http_request):
+            actual.append(http_request)
+            return httpx.Response(500)
+
+        provider = SmallContext(api_key="test-key", model="test", max_tokens=600, transport=httpx.MockTransport(respond))
+        task = request(kind="statement", messages=[
+            dict(seq=1, role="user", text="必要的本地部署要求。" * 1600, session_id="s", input_version=1),
+        ])
+        result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertEqual(result.error, "context_exhausted")
+        self.assertIsNone(result.output)
+        self.assertEqual([attempt.status for attempt in result.attempts], ["failed"])
+        self.assertEqual(actual, [])
 
     async def test_integration_retries_http_size_rejection_with_smaller_optional_history(self):
         def message(seq, role, text):

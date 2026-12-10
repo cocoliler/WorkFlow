@@ -268,7 +268,7 @@ def host_feedback(session, task, messages):
         return (), set()
     visible = {message.seq: message for message in messages}
     available = {message.seq: message for message in session.messages}
-    cutoff = max(task.message_seqs, default=0)
+    cutoff = task.evidence_cutoff
     feedback = []
     sources = set()
     for entry in reversed(sorted(session.directed_tasks.values(), key=lambda value: value.submitted_message_seq or 0)):

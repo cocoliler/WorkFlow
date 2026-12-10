@@ -16,7 +16,9 @@ from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_PO
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
 from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
-from .prompt_builder import CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, required_context_seqs, retry_messages
+from .prompt_builder import (
+    CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
+)
 from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
@@ -403,9 +405,6 @@ class AdaptiveDraftEngine:
                     message.pop("analysis", None)
                     if message["seq"] not in trusted and len(message["text"]) > 240:
                         message["text"] = message["text"][:240] + "\n[历史发言节选]"
-                base = scoped["initial_task"].get("base_draft")
-                if base:
-                    base.pop("related_items", None)
             units = state["units"]
             # Carry the plan and IDs, with short descriptors. Full sections are
             # already durable and do not need to be sent to every subsequent call.
@@ -423,11 +422,12 @@ class AdaptiveDraftEngine:
             plan = units.get("plan", {})
             mode = state["mode"]
             references = None
-            if mode == "changes" and fields:
+            if mode == "changes" and (fields or compact):
                 base_context = scoped["initial_task"]["base_draft"]
                 section_context = _draft_context(
-                    task.base_draft.model_dump(mode="json"), scoped["user_input"], sections=fields,
-                    limit=2 if compact else 8, max_item_bytes=1200 if compact else 4500,
+                    task.base_draft.model_dump(mode="json", exclude_none=True), scoped["user_input"],
+                    sections=fields or None, limit=(2 if fields else 0) if compact else 8,
+                    max_item_bytes=1200 if compact else 4500,
                 )
                 base_context["related_items"] = section_context["related_items"]
             if unit == "plan":
@@ -541,14 +541,17 @@ class AdaptiveDraftEngine:
                             item_defs["Scenario"]["properties"]["actor_ids"]["items"]["enum"] = actor_ids
                     system += "\n按 section 选择 item 的完整类型: " + _json(
                         {"item_by_section": item_types, "$defs": item_defs})
-            return [
-                {"role": "system", "content": system},
-                {"role": "user", "content": _json({"task": scoped, "unit": unit, "plan": plan, "prior_ids": prior,
-                                                   **({"reference_catalog": references} if references is not None else {}),
-                                                   "shard": state["shards"].get(unit),
-                                                   "planned_items": {name.split("@")[0]: [item["id"] for item in data["items"]]
-                                                                     for name, data in units.items() if name.endswith("@index")}})},
-            ]
+            payload = {"task": scoped, "unit": unit, "plan": plan, "prior_ids": prior,
+                       **({"reference_catalog": references} if references is not None else {}),
+                       "shard": state["shards"].get(unit),
+                       "planned_items": {name.split("@")[0]: [item["id"] for item in data["items"]]
+                                         for name, data in units.items() if name.endswith("@index")}}
+            prompt = [{"role": "system", "content": system}, {"role": "user", "content": _json(payload)}]
+            try:
+                read_prompt_data(prompt, expected=payload)
+            except ContextProblem as exc:
+                pause(exc.code, str(exc))
+            return prompt
 
         def parse_unit(unit, fields, raw):
             payload = json.loads(raw, object_pairs_hook=_json_object)

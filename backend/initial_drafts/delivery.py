@@ -27,6 +27,7 @@ _LABELS = {
 _UNDECIDED = re.compile(r"暂未确定|尚未确定|待确认|待定|先讨论|由\s*Agent\s*推荐|\bTBD\b", re.I)
 _EXPLORATORY = re.compile(r"比较|还是|或者|二选一|可否|是否|能否|考虑|例如|比如|推荐|建议|也许|不确定|不需要|不要|不想|\b(?:or|compare|maybe)\b|[？?]", re.I)
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
+DELIVERY_CLARIFICATION = "首版唯一的交付形式应是哪一种？请填写「交付形式：…」。"
 _REVISION = re.compile(r"替换为|修改为|调整为|改为|改成")
 _COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
 _NETWORK = {
@@ -72,6 +73,39 @@ def network_requirements(messages) -> tuple[bool, int | None]:
         else:
             active_modes.update(modes)
     return len(active_modes) > 1, correction_seq
+
+
+def conflicting_delivery_formats(messages) -> bool:
+    """识别首版只允许一种交付形式却明确指定多个不同形式的情况。"""
+    replaced = {message.replaces_answer_seq for message in messages}
+    questions = {message.seq for message in messages if DELIVERY_CLARIFICATION in message.clarification_questions}
+    active = set()
+    for message in messages:
+        if message.kind.value != "user_input" or not message.substantive or message.seq in replaced:
+            continue
+        exclusive = set()
+        clarified = message.reply_to_seq in questions
+        decided = False
+        for clause in re.split(r"[。；;！!，,\n]", message.text):
+            if _EXPLORATORY.search(clause):
+                continue
+            match = re.fullmatch(
+                rf"\s*(?:{_LABELS['artifact']})\s*(?P<separator>[:：]|{_REVISION.pattern})\s*"
+                rf"(?P<exclusive>仅(?:限|交付|提供)?|只(?:能|交付|提供))?\s*(?P<artifact>{_ARTIFACT})\s*",
+                clause, re.I,
+            )
+            if not match:
+                continue
+            correction = clarified or match["separator"] not in (":", "：")
+            if match["exclusive"] or correction:
+                artifact = match["artifact"].casefold().strip(".")
+                exclusive.add("web" if artifact not in {"exe", "apk"} else artifact)
+                decided |= correction
+        if decided and len(exclusive) == 1:
+            active = exclusive
+        else:
+            active.update(exclusive)
+    return len(active) > 1
 
 
 def delivery_values(text: str) -> dict[str, str | None]:

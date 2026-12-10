@@ -762,6 +762,8 @@ class DiscussionEngine:
         problem = citation_problem(session, output.source_seqs, output.reply_to_seq)
         if problem:
             return self._reject(session, problem[0], problem[1])
+        if task.cutoff_seq is not None and max((*output.source_seqs, output.reply_to_seq or 0)) > task.cutoff_seq:
+            return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "结果引用了任务派发后的消息")
         if focused and (set(output.source_seqs) - set(task.message_seqs) or output.reply_to_seq not in (None, task.focus_seq)):
             return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "分析结果引用了任务快照之外的消息")
         problem = self._validate_payload(session, task, output)
@@ -1264,6 +1266,7 @@ class DiscussionEngine:
                     message_seqs=seqs,
                     issue_ids=issue_ids,
                     working_draft_id=self._working_draft_id(session),
+                    cutoff_seq=session.last_seq,
                 )
             )
         for task in tasks:
@@ -1348,7 +1351,7 @@ class DiscussionEngine:
             return SpeakerTask(task_id, session.session_id, role, TaskKind.STATEMENT, Phase.STATEMENTS,
                                session.round_kind or RoundKind.FIRST, session.round_no, item.topic_id,
                                session.snapshot_ref, session.input_version, self._context_seqs(session),
-                               working_draft_id=draft_id, peer_review_refs=(target,))
+                               working_draft_id=draft_id, peer_review_refs=(target,), cutoff_seq=session.last_seq)
         return None
 
     def _await_host(self, session: DiscussionSession) -> Decision:
@@ -1415,7 +1418,7 @@ class DiscussionEngine:
                 return (ReasonCode.EMPTY_OUTPUT, "质疑发言正文不能为空")
             if output.no_new_issues:
                 # 快照可含本轮派发前的整合摘要与历史依据，但不能引用派发后的发言。
-                cutoff = max(task.message_seqs, default=0)
+                cutoff = task.evidence_cutoff
                 if output.raised_issues or output.issue_ids or not output.source_seqs or max(output.source_seqs) > cutoff:
                     return (ReasonCode.CONTRACT_MISMATCH, "无新增异议须引用本次任务中的发言，且不能同时提交问题")
                 return None
@@ -1437,8 +1440,9 @@ class DiscussionEngine:
                     return (ReasonCode.INVALID_ISSUE, "质疑点名角色不在当前议题范围内")
                 if issue.topic_id != task.topic_id:
                     return (ReasonCode.INVALID_ISSUE, "问题所属议题与当前议题不一致")
-                if task.kind != TaskKind.CHALLENGE and (issue.raised_by != task.role
-                        or max(issue.source_seqs, default=0) > max(task.message_seqs, default=0)):
+                if ((task.kind != TaskKind.CHALLENGE and issue.raised_by != task.role)
+                        or (task.cutoff_seq is not None or task.kind != TaskKind.CHALLENGE)
+                        and max(issue.source_seqs, default=0) > task.evidence_cutoff):
                     return (ReasonCode.CONTRACT_MISMATCH, "专业异议必须归属当前角色且引用派发快照")
                 if task.peer_review_refs and (
                     not issue.draft_refs or not set(issue.draft_refs) <= set(task.peer_review_refs)
@@ -1568,7 +1572,7 @@ class DiscussionEngine:
     @staticmethod
     def _visible_user_sources(session: DiscussionSession, task: SpeakerTask) -> set[int]:
         # 仍有效的早期约束可供评分读取，派发时间点之后的用户消息不属于本次快照。
-        cutoff = max(task.message_seqs, default=0)
+        cutoff = task.evidence_cutoff
         return {message.seq for message in session.messages
                 if message.role == Role.USER and message.substantive and message.seq <= cutoff} - {
                     message.replaces_answer_seq for message in session.messages
@@ -1650,6 +1654,7 @@ class DiscussionEngine:
             message_seqs=self._context_seqs(session),
             issue_ids=tuple(issue.issue_id for issue in issues),
             working_draft_id=self._working_draft_id(session),
+            cutoff_seq=session.last_seq,
         )
         session.tasks[task.task_id] = task
         session.dispatch_units += 1
@@ -1705,6 +1710,7 @@ class DiscussionEngine:
                 input_version=session.input_version, message_seqs=message_seqs,
                 issue_ids=task.issue_ids,
                 working_draft_id=task.working_draft_id,
+                cutoff_seq=seq - 1,
             )
             for role in stance_roles
         )

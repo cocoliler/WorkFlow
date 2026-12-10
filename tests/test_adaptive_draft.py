@@ -751,3 +751,59 @@ def test_provider_stream_partial_and_native_prefix():
 
     asyncio.run(scenario())
     assert calls[1][1]["messages"][-1] == {"role": "assistant", "content": "已有正文，", "prefix": True}
+
+
+def test_adaptive_unit_fails_before_transport_when_encoded_plan_is_lost(draft_setup, monkeypatch):
+    service, job, owner, _, _ = draft_setup(long=True)
+    request = job.request
+
+    def planned(unit, attempt, prefix, thinking, seed, data):
+        if unit == "plan":
+            for key in ("content", "changes", "plain_summary"):
+                seed.pop(key, None)
+            seed["chapter_plan"] = {"foundation": ["保留总部预约的用户目标"]}
+            return Completion(json.dumps(seed))
+
+    model = DraftModel(request, planned)
+    encode = adaptive._json
+
+    def omit_plan(data):
+        if isinstance(data, dict) and data.get("unit") == "foundation":
+            data = {**data, "plan": {}}
+        return encode(data)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(adaptive, "_json", omit_plan)
+        with pytest.raises(ProviderError, match="context_evidence_missing"):
+            run(model, service, request, owner)
+    assert model.count == {"plan": 1}
+    assert progress(service, request)["completed"] == ["plan"]
+    validate_output(request, run(model, service, request, owner).content)
+    assert model.count["plan"] == model.count["foundation"] == 1
+
+
+def test_compacted_incremental_unit_keeps_long_explicitly_targeted_item(incremental_setup):
+    service, job, _, _ = incremental_setup
+    task = job.request.initial_task
+    base = task.base_draft
+    targeted = base.content.business_flows[0]
+    targeted = targeted.model_copy(update={"text": targeted.text + "完整流程细节。" * 900})
+    content = base.content.model_copy(update={"business_flows": (targeted, *base.content.business_flows[1:])})
+    request = job.request.model_copy(update={
+        "initial_task": task.model_copy(update={"base_draft": base.model_copy(update={"content": content})}),
+        "messages": [message.model_copy(update={"text": f"更新流程 {targeted.id}。新增范围：允许管理员导出预约记录。"})
+                     if message.seq in task.new_source_seqs else message for message in job.request.messages],
+    })
+
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit == "flows":
+            if attempt == 1:
+                raise ProviderError("context_exhausted")
+            items = data["task"]["initial_task"]["base_draft"]["related_items"]
+            assert next(row["item"]["text"] for row in items if row["item"]["id"] == targeted.id) == targeted.text
+
+    model = DraftModel(request, faults)
+    validate_output(request, run(model, service, request, "second").content)
+    assert model.count["flows"] == 2

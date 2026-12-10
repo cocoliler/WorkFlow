@@ -133,11 +133,11 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         if request.kind == "draft":
             output = json.loads(result.content)
             requirement = output["content"]["requirements"][0]
-            if missing_first_implementation and sum(call.kind == "draft" for call in calls) == 1:
-                requirement["acceptance_criteria"].append("当用户提交有效登记时，显示登记成功。")
-                return Completion(json.dumps(output), result.usage)
             issue = next(issue for issue in request.issues if issue.severity == "blocking")
-            requirement["acceptance_criteria"].append(criterion)
+            missing_treatment = missing_first_implementation and sum(call.kind == "draft" for call in calls) == 1
+            check = "当用户提交有效登记时，显示登记成功。" if missing_treatment else criterion
+            if check not in requirement["acceptance_criteria"]:
+                requirement["acceptance_criteria"].append(check)
             response_seqs = [message.seq for message in request.messages
                              if message.seq in issue.source_seqs and criterion in message.text
                              and message.role == "architect"]
@@ -166,6 +166,10 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         if missing_first_implementation:
             assert session.reviews[0].findings[0].severity.value == "blocking"
             assert session.current_draft.parent_id == session.reviews[0].draft_id
+            first_req = session.drafts[0].content["requirements"][0]
+            assert criterion not in first_req["acceptance_criteria"]
+            assert any(message.role.value == "architect" and criterion in message.text
+                       and message.seq in first_req["source_seqs"] for message in session.messages)
         issue, = session.issues.values()
         assert issue.status.value == "closed"
         finding, = session.reviews[-1].verified_findings
