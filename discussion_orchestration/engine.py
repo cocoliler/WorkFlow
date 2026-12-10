@@ -1179,6 +1179,10 @@ class DiscussionEngine:
         if phase == Phase.STANCES:
             return self._complete_scoring(session)
         if phase == Phase.STATEMENTS:
+            if task := self._focused_peer_review(session):
+                session.tasks[task.task_id] = task
+                session.dispatch_units += 1
+                return self._result(session, ReasonCode.OK, tasks=(task,))
             return self._enter_phase(session, Phase.CHALLENGE)
         if phase == Phase.RESPONSES:
             if not session.round_challenged:
@@ -1191,6 +1195,36 @@ class DiscussionEngine:
                 return self._await_host(session)
             return self._enter_phase(session, Phase.INTEGRATION)
         return self._await_host(session)
+
+    def _focused_peer_review(self, session: DiscussionSession) -> SpeakerTask | None:
+        """首批并行提交后，给有冲突的同一设计对象至多追加一次独立核对。"""
+        item, draft_id = session.current_item(), self._working_draft_id(session)
+        if not session.focused_collaboration or not item or not draft_id:
+            return None
+        task_id = f"{session.session_id}:r{session.round_no}:peer-review"
+        if task_id in session.round_results:
+            return None
+        targets = {}
+        for message in session.messages:
+            if (message.round_no != session.round_no or message.input_version != session.input_version
+                    or message.topic_id != item.topic_id or message.kind != MessageKind.STATEMENT):
+                continue
+            for suggestion in message.draft_suggestions:
+                if suggestion["draft_id"] == draft_id and suggestion["operation"] in {"update", "delete"}:
+                    targets.setdefault(suggestion["target_id"], []).append((message, suggestion))
+        for target, suggestions in targets.items():
+            authors = {message.role for message, _ in suggestions}
+            changes = {(entry["operation"], entry["proposed_change"]) for _, entry in suggestions}
+            role = next((role for role in item.required_roles if role not in authors), None)
+            if len(authors) < 2 or len(changes) < 2 or role is None:
+                continue
+            self._append(session, Role.HOST, MessageKind.DECISION, f"请 {role.value} 交叉核对 {target} 的冲突修改。",
+                         item_refs=(target,), source_seqs=tuple(dict.fromkeys(msg.seq for msg, _ in suggestions)))
+            return SpeakerTask(task_id, session.session_id, role, TaskKind.STATEMENT, Phase.STATEMENTS,
+                               session.round_kind or RoundKind.FIRST, session.round_no, item.topic_id,
+                               session.snapshot_ref, session.input_version, self._context_seqs(session),
+                               working_draft_id=draft_id, peer_review_refs=(target,))
+        return None
 
     def _await_host(self, session: DiscussionSession) -> Decision:
         session.waiting_for = WaitingFor.HOST_DECISION
@@ -1250,7 +1284,8 @@ class DiscussionEngine:
             if not output.raised_issues:
                 return None
 
-        if task.kind in (TaskKind.STATEMENT, TaskKind.CHALLENGE):
+        if task.kind in (TaskKind.STATEMENT, TaskKind.CHALLENGE) or (
+                task.kind == TaskKind.INTEGRATION and output.raised_issues):
             if not output.text.strip():
                 return (ReasonCode.EMPTY_OUTPUT, "质疑发言正文不能为空")
             if output.no_new_issues:
@@ -1277,7 +1312,7 @@ class DiscussionEngine:
                     return (ReasonCode.INVALID_ISSUE, "质疑点名角色不在当前议题范围内")
                 if issue.topic_id != task.topic_id:
                     return (ReasonCode.INVALID_ISSUE, "问题所属议题与当前议题不一致")
-                if task.kind == TaskKind.STATEMENT and (issue.raised_by != task.role
+                if task.kind != TaskKind.CHALLENGE and (issue.raised_by != task.role
                         or max(issue.source_seqs, default=0) > max(task.message_seqs, default=0)):
                     return (ReasonCode.CONTRACT_MISMATCH, "专业异议必须归属当前角色且引用派发快照")
                 if issue.kind == DivergenceKind.TRADEOFF and issue.severity == Severity.BLOCKING:
@@ -1407,7 +1442,7 @@ class DiscussionEngine:
     ) -> None:
         if task.kind == TaskKind.STATEMENT:
             session.covered_statements.setdefault(task.topic_id, set()).add(task.role)
-        if task.kind in (TaskKind.STATEMENT, TaskKind.CHALLENGE):
+        if task.kind in (TaskKind.STATEMENT, TaskKind.CHALLENGE, TaskKind.INTEGRATION):
             if task.kind == TaskKind.CHALLENGE:
                 session.challenged_topics.add(task.topic_id)
             for issue in output.raised_issues:

@@ -122,6 +122,7 @@ class DiscussionService:
         session.max_revision_rounds = _configured_limit(
             "DISCUSSION_MAX_REVISION_ROUNDS", getattr(session, "max_revision_rounds", None)
         )
+        session.focused_collaboration = os.getenv("DISCUSSION_FOCUSED_COLLABORATION") == "1"
         body = self._render(session, {"state_version": 1})
         try:
             self.repo.create_session(
@@ -907,7 +908,7 @@ class DiscussionService:
                                             "content_hash": patch_content_hash(candidate.content),
                                             "working_mapping": "unmapped"}
             if (result.ok and output.kind.value == "integration" and task.working_draft_id
-                    and session.messages[-1].task_id == task.task_id):
+                    and session.messages[-1].task_id == task.task_id and not session.messages[-1].issue_ids):
                 rejected = revise_working_draft(session, output, task, session.last_seq)
                 if rejected:
                     message = session.messages[-1]

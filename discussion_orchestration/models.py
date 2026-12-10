@@ -227,6 +227,7 @@ class SpeakerTask:
     focus_seq: int | None = None
     working_draft_id: str | None = None
     focus_draft_id: str | None = None
+    peer_review_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -452,6 +453,7 @@ class DiscussionSession:
     #: 可选的单个输入版本内的轮次保护。
     max_directed_rounds: int | None = None
     max_revision_rounds: int | None = None
+    focused_collaboration: bool = False
     dispatch_units: int = 0
     round_challenged: bool = False
     paused_from: SessionStatus | None = None

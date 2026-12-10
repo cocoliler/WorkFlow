@@ -446,6 +446,9 @@ def _review(req):
 
 class SimulationProvider:
     async def complete(self, request: RoleRequest, messages: list[dict]) -> Completion:
+        if request.peer_review_refs:
+            return Completion(json.dumps({"text": "已核对冲突方案，暂无新增异议。", "basis": "assumption",
+                                          "source_seqs": [], "disposition": "no_new_input"}), usage={"total_tokens": 0})
         if request.directed:
             reference = next((message for message in request.messages if message.seq == request.focus_reference_seq), None)
             evidence = reference or next((message for message in request.messages if message.role == "user"), None)

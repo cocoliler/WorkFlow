@@ -699,10 +699,15 @@ class AgentExecution:
         pending = ()
         if working and task and task.working_draft_id == working.draft_id:
             item = session.agenda.item(topic_id)
-            refs = tuple(dict.fromkeys((*item.draft_refs, *(ref for issue in issues for ref in issue.draft_refs))))
-            if kind in {"integration", "challenge"}:
+            refs = task.peer_review_refs or tuple(dict.fromkeys(
+                (*item.draft_refs, *(ref for issue in issues for ref in issue.draft_refs))))
+            if kind in {"integration", "challenge"} or task.peer_review_refs:
                 pending = pending_suggestions(working, messages, topic_id)
-            review = build_review(working, ROLE_ALIASES.get(role, role), refs, pending, for_candidate=kind == "draft")
+            if task.peer_review_refs:
+                pending = tuple((suggestion, seq) for suggestion, seq in pending
+                                if suggestion.target_id in task.peer_review_refs)
+            review = build_review(working, ROLE_ALIASES.get(role, role), refs, pending, for_candidate=kind == "draft",
+                                  explicit=bool(task.peer_review_refs))
         if kind not in {"agenda", "initial_outline"}:
             cited = {seq for issue in issues for seq in issue.source_seqs}
             feedback, feedback_sources = directed.host_feedback(session, task, messages) if task else ((), set())
@@ -756,6 +761,7 @@ class AgentExecution:
             focus=focus, focus_reference_seq=focus_reference_seq if focus_reference_seq in visible else None,
             directed=directed_prompt,
             host_feedback=feedback,
+            peer_review_refs=list(task.peer_review_refs) if task else [],
             draft_excerpt=list(draft_excerpt),
             issues=[issue.model_copy(update={"source_seqs": [seq for seq in issue.source_seqs if seq in visible]}) for issue in issues],
             **({"allowed_roles": [ROLE_ALIASES.get(r.value, r.value) for r in allowed_roles]}
@@ -923,7 +929,9 @@ class AgentExecution:
             for key in ("basis", "verification", "agreements", "alternatives", "disagreements", "assumptions", "risks", "plain_summary"):
                 if key in output:
                     payload[key] = output[key]
-            if task.kind in (TaskKind.STATEMENT, TaskKind.CHALLENGE):
+            if task.kind == TaskKind.INTEGRATION:
+                payload["draft_decisions"] = output.get("draft_decisions", [])
+            if task.kind in (TaskKind.STATEMENT, TaskKind.CHALLENGE, TaskKind.INTEGRATION):
                 prefix = f"I-{task.round_no}-{task.task_id.rsplit(':', 1)[-1]}"
                 payload["no_new_issues"] = output.get("no_new_issues", False)
                 objections = list(output.get("objections") or [])
@@ -937,7 +945,7 @@ class AgentExecution:
                         payload["source_seqs"] = list(dict.fromkeys([
                             *payload["source_seqs"], *(seq for item in suggestions for seq in item.source_seqs),
                         ]))
-                elif not objections and not payload["no_new_issues"]:
+                elif task.kind == TaskKind.CHALLENGE and not objections and not payload["no_new_issues"]:
                     objections = [{
                         "description": output["text"], "owner_role": output["target_roles"][0],
                         "source_seqs": output["source_seqs"], "verification": output["verification"],
@@ -950,7 +958,7 @@ class AgentExecution:
                 payload["raised_issues"] = [
                     {"issue_id": f"{prefix}-{index}" if len(objections) > 1 or output.get("objections") else prefix,
                      "topic_id": task.topic_id, "raised_by": job.role, "severity": item.get("severity", "major"),
-                     "kind": item["divergence"], "user_question": item["user_question"],
+                     "kind": item["divergence"], "user_question": item.get("user_question"),
                      "summary": item["description"], "source_seqs": item["source_seqs"],
                      "assignee": ENGINE_ROLES.get(item["owner_role"], item["owner_role"]),
                      "closure_condition": item["verification"], "proposed_resolution": item.get("proposed_resolution"),
@@ -995,8 +1003,6 @@ class AgentExecution:
                 payload["item_refs"] = [
                     str(option.get("option_id", "")) for option in payload["scorecard"]["options"]
                 ]
-            elif task.kind == TaskKind.INTEGRATION:
-                payload["draft_decisions"] = output.get("draft_decisions", [])
             elif task.kind == TaskKind.DRAFT:
                 payload["draft_content"] = build_draft_content(output)
                 if output.get("module_topics"):

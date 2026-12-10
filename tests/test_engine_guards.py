@@ -53,6 +53,47 @@ class RoundLimitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.engine = DiscussionEngine()
 
+    def test_conflicting_peer_suggestions_dispatch_one_new_snapshot_before_challenge(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        session.focused_collaboration = True
+        session.initial_draft = DraftRevision("working", 1, 1, {}, working_schema_version=2)
+        roles = session.current_item().required_roles
+        sources = []
+        for index, role in enumerate(roles[:2]):
+            msg = self.engine._append(session, role, MessageKind.STATEMENT, f"专业观点 {index}")
+            session.messages[-1] = replace(msg, draft_suggestions=({
+                "target_id": "module", "operation": "update", "proposed_change": f"方案 {index}", "draft_id": "working",
+            },))
+            sources.append(msg.seq)
+        result = self.engine._advance(session, Phase.STATEMENTS)
+        peer, = result.tasks
+        self.assertEqual(peer.kind, TaskKind.STATEMENT)
+        self.assertEqual(peer.role, roles[2])
+        self.assertEqual(peer.peer_review_refs, ("module",))
+        self.assertTrue(set(sources) <= set(peer.message_seqs))
+
+        output = SpeakerOutput(peer.task_id, session.session_id, peer.role, peer.kind, peer.input_version,
+                               peer.snapshot_ref, peer.round_no, peer.topic_id, text="两方均已核对",
+                               disposition="no_new_input")
+        checked = self.engine.submit_output(session, output)
+        self.assertTrue(checked.ok, checked.code)
+        self.assertEqual([task.kind for task in checked.tasks], [TaskKind.CHALLENGE])
+
+    def test_host_integration_records_grounded_gap_before_drafting(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        task, = self.engine._enter_phase(session, Phase.INTEGRATION).tasks
+        issue = Issue("host-gap", task.topic_id, task.role, "缺少并发失败恢复",
+                      Severity.BLOCKING, source_seqs=(1,), assignee=Role.ARCHITECT,
+                      closure_condition="第二个请求看到冲突提示")
+        output = SpeakerOutput(task.task_id, session.session_id, task.role, task.kind, task.input_version,
+                               task.snapshot_ref, task.round_no, task.topic_id, text="发现覆盖缺口",
+                               source_seqs=(1,), raised_issues=(issue,))
+        self.assertTrue(self.engine.submit_output(session, output).ok)
+        self.assertEqual(session.issues["host-gap"].status, IssueStatus.OPEN)
+        self.assertFalse(self.engine.submit_candidate_draft(session).ok)
+
     def test_legacy_answer_without_verification_cannot_freeze_or_sign(self):
         session = build_session(self.engine)
         item = session.current_item()

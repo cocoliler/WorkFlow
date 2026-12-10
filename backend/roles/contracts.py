@@ -246,6 +246,7 @@ class RoleRequest(Contract):
     focus_reference_seq: Positive | None = None
     directed: DirectedPrompt | None = None
     host_feedback: tuple[Text, ...] = Field(default=(), max_length=4)
+    peer_review_refs: list[Text] = Field(default_factory=list, max_length=2)
     draft_excerpt: list[Text] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -267,6 +268,9 @@ class RoleRequest(Contract):
             raise RoleRuleError("directed tasks require a focused specialist")
         if self.host_feedback and self.kind not in {"integration", "draft"}:
             raise RoleRuleError("submitted feedback is reserved for Host checkpoints")
+        if self.peer_review_refs and (self.kind != "statement" or self.directed or not self.working_review
+                                      or set(self.peer_review_refs) - self.working_review.target_ids):
+            raise RoleRuleError("peer review must identify assigned working draft targets")
         if self.focus_reference_seq is not None and (
             self.focus is None or self.focus_reference_seq not in {message.seq for message in self.messages}
         ):
@@ -460,6 +464,7 @@ class IntegrationOutput(RoleOutput):
     disagreements: list[Text]
     assumptions: list[Text]
     risks: list[Text]
+    objections: list[ObjectionInput] = Field(default_factory=list, max_length=2)
 
 
 class WorkingIntegrationOutput(IntegrationOutput):
@@ -917,6 +922,11 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
     if request.kind == "integration":
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
                             "引用支持本轮结论的消息，并省略规格正文、来源映射和需求变更记录。")
+        instructions.append("在整合前核对用户目标、硬约束、关键场景和先前决定。只有有依据且会影响后续推进的覆盖缺口"
+                            "才通过 objections 提出，注明负责角色和可核对的关闭条件。")
+    if request.peer_review_refs:
+        instructions.append("只核对 peer_review_refs 指向的冲突设计对象。对照已提交的修改建议和双方证据，"
+                            "引用有分歧的相关发言。没有新的实质风险时填写 no_new_input。")
     elif request.kind == "draft" or role == "scribe":
         constraint_limit = TECHNICAL_CONSTRAINTS_SCHEMA["items"]["maxLength"]
         constraint_count = TECHNICAL_CONSTRAINTS_SCHEMA["maxItems"]
@@ -1226,6 +1236,8 @@ def check_objections(request: RoleRequest, objections: list[ObjectionInput], vis
     targets = request.working_review.target_ids if request.working_review else set()
     for index, item in enumerate(objections):
         path = f"objections/{index}"
+        if request.peer_review_refs and (not item.draft_refs or not set(item.draft_refs) <= set(request.peer_review_refs)):
+            raise RoleRuleError(f"{path}/draft_refs must stay within the peer review targets")
         if set(item.draft_refs) - targets:
             raise RoleRuleError(f"{path}/draft_refs must match the assigned draft excerpt")
         if item.divergence == "tradeoff" and item.severity == "blocking":
@@ -1493,6 +1505,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     elif isinstance(output, IntegrationOutput):
         if not output.source_seqs:
             raise RoleRuleError("integration source_seqs must cite at least one snapshot message")
+        check_objections(request, output.objections, visible)
         if isinstance(output, WorkingIntegrationOutput):
             ids = [decision.suggestion_id for decision in output.draft_decisions]
             unique(ids, "draft_decisions/suggestion_id")
