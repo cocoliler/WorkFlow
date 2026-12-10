@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import httpx
 
 from .telemetry import USAGE_FIELDS
+from .prompt_builder import CONTEXT_MARGIN, estimate_prompt_tokens
 
 
 _CHAT_URL = "https://api.deepseek.com/chat/completions"
@@ -149,7 +150,7 @@ class DeepSeekProvider:
             budget = min(budget, initial_task.policy.output_token_budget)
         if directed:
             budget = min(budget, 768 if directed.kind == "ask_agent" else 2048)
-        return budget
+        return min(budget, self.draft_capabilities[1])
 
     async def complete(self, request: object, messages: Sequence[Mapping[str, str]]) -> Completion:
         """提交角色提示词并增量读取响应；请求上下文只供上层构建提示词使用。"""
@@ -196,6 +197,8 @@ class DeepSeekProvider:
     async def _send(self, payload, *, url=_CHAT_URL, adaptive=False, prose=False):
         from .model_observation import observe_exchange
 
+        if estimate_prompt_tokens(payload["messages"]) + payload["max_tokens"] + CONTEXT_MARGIN > self.draft_capabilities[0]:
+            raise ProviderError("context_exhausted", diagnostic="请求及预留输出超过模型容量")
         return await observe_exchange(
             lambda: self._send_response(payload, url=url, adaptive=adaptive, prose=prose),
             model=self.model, output_budget=payload["max_tokens"],

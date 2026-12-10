@@ -17,6 +17,7 @@ from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
 from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
 from .prompt_builder import _draft_context, retry_messages
+from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
 
@@ -59,11 +60,6 @@ def _json(value):
 
 def _validated(request, payload, *, assembled=False):
     return validate_output(request, _json(payload), assembled_initial_draft=assembled).model_dump(mode="json")
-
-
-def _tokens(messages):
-    # Conservative reservation for unknown tokenizers. Returned usage settles it.
-    return sum(len(message["content"].encode("utf-8")) + 8 for message in messages) + 16
 
 
 def reported_total(usage):
@@ -180,6 +176,13 @@ class DiscussionBudgetProvider:
     async def complete(self, request, messages):
         return await self._complete(request, messages, self.provider.output_budget(request),
                                     lambda: self.provider.complete(request, messages))
+
+    @property
+    def draft_capabilities(self):
+        return self.provider.draft_capabilities
+
+    def output_budget(self, request):
+        return self.provider.output_budget(request)
 
     async def complete_section(self, request, messages, budget):
         budget = min(budget, self.provider.max_tokens, self.provider.draft_capabilities[1])

@@ -143,9 +143,7 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
         from_staged_outline=draft.generation_strategy == "staged",
         goals=tuple(entry(item.id) for item in draft.content.goals if item.id in index),
         constraints=tuple(DraftEntry(target_id=item.id, section="constraints", content=item.model_dump(mode="json"))
-                          for item in draft.content.constraints
-                          if explicit or for_candidate or role in {"host", "architect", "critic", "scribe"}
-                          or item.id not in {"delivery-build", "delivery-stack"}),
+                          for item in draft.content.constraints),
         assumptions=tuple(entry(item.id) for item in draft.content.assumptions
                           if item.id in index and (item.id in refs or role == "research")),
         entries=(*entries, *(entry(key) for key in secondary[:6])),

@@ -7,6 +7,95 @@ import re
 
 PROMPT_VERSION = "role-prompt/v13"
 SCHEMA_VERSION = "role-output/v2"
+CONTEXT_MARGIN = 128
+
+
+class ContextProblem(ValueError):
+    def __init__(self, code, diagnostic):
+        super().__init__(diagnostic)
+        self.code = code
+
+
+def estimate_prompt_tokens(messages):
+    """无专用 tokenizer 时按 UTF-8 字节及消息封装保守预留。"""
+    return sum(len(message["content"].encode("utf-8")) + 8 for message in messages) + 16
+
+
+def required_context_seqs(request):
+    required = set(request.protected_source_seqs)
+    required.update(message.seq for message in request.messages if message.role == "user")
+    required.update(seq for issue in request.issues for seq in issue.source_seqs)
+    if request.focus_reference_seq:
+        required.add(request.focus_reference_seq)
+    if request.draft:
+        required.update(seq for group in request.draft.source_map.values() for seq in group)
+    if request.working_review:
+        review = request.working_review
+        required.update(seq for entry in (*review.constraints, *review.goals, *review.entries, *review.assumptions)
+                        for seq in entry.content.get("source_seqs", ()))
+        required.update(seq for suggestion in review.suggestions for seq in suggestion.source_seqs)
+        required.update(review.suggestion_message_seqs.values())
+    return required
+
+
+def fit_role_prompt(request, messages, limit=None, reserved_output=0):
+    """核对实际序列化请求的快照与证据，只有可选历史允许从请求中移除。"""
+    data = json.loads(messages[1]["content"])
+    expected = {message.seq: message for message in request.messages}
+    rows = data.get("messages", ())
+    included = {row["seq"]: row for row in rows}
+    required = required_context_seqs(request)
+    if len(included) != len(rows) or not included.keys() <= expected.keys():
+        raise ContextProblem("context_evidence_missing", "请求含重复或超出任务快照的消息")
+    for field in ("session_id", "logical_task_id", "input_version", "topic_id", "role"):
+        if data.get(field) != getattr(request, field):
+            raise ContextProblem("context_evidence_missing", f"请求快照字段不一致：{field}")
+    for seq in sorted(required):
+        source, row = expected.get(seq), included.get(seq)
+        if not source or not row or row.get("text") != source.text:
+            raise ContextProblem("context_evidence_missing", f"必需原文缺失：消息 #{seq}")
+    for seq, row in included.items():
+        source = expected[seq]
+        if any(row.get(field) != getattr(source, field) for field in ("session_id", "input_version", "role")):
+            raise ContextProblem("context_evidence_missing", f"请求消息范围不一致：#{seq}")
+    if data.get("issues", []) != [issue.model_dump(mode="json", exclude_none=True) for issue in request.issues]:
+        raise ContextProblem("context_evidence_missing", "请求缺少指定问题或处理依据")
+    if request.draft:
+        frozen = data.get("draft", {})
+        if (frozen.get("id"), frozen.get("revision"), frozen.get("content")) != (
+                request.draft.id, request.draft.revision, request.draft.content):
+            raise ContextProblem("context_evidence_missing", "请求缺少当前候选稿正文或版本")
+    if request.working_review:
+        view = data.get("working_review", {})
+        expected_view = request.working_review.model_dump(mode="json", exclude_none=True)
+        for field in ("draft_id", "revision", "goals", "constraints", "entries"):
+            if view.get(field) != expected_view[field]:
+                raise ContextProblem("context_evidence_missing", f"请求缺少工作稿数据：{field}")
+
+    estimated = estimate_prompt_tokens(messages)
+    if limit and estimated + reserved_output + CONTEXT_MARGIN > limit:
+        for row in rows:
+            if estimated + reserved_output + CONTEXT_MARGIN <= limit:
+                break
+            if row["seq"] in required:
+                continue
+            included.pop(row["seq"])
+            data["messages"] = list(included.values())
+            messages = [messages[0], {**messages[1], "content": _encode(data)}, *messages[2:]]
+            estimated = estimate_prompt_tokens(messages)
+        if estimated + reserved_output + CONTEXT_MARGIN > limit:
+            raise ContextProblem("context_exhausted", "必需上下文和预留输出超过模型容量")
+    visible = request.model_copy(update={"messages": [message for message in request.messages if message.seq in included]})
+    return messages, visible, {
+        "input_version": request.input_version,
+        "draft_revision": (request.draft.revision if request.draft else
+                           request.working_review.revision if request.working_review else None),
+        "cutoff_seq": max(expected, default=0),
+        "required_refs": sorted(required),
+        "included_refs": sorted(included),
+        "estimated_input_tokens": estimated,
+        "reserved_output_tokens": reserved_output,
+    }
 
 
 def policy_version(request):
@@ -85,8 +174,7 @@ def encode_task(request, *, review_targets=None):
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
         frozen.pop("analysis", None)
-        protected = {seq for seqs in frozen["source_map"].values() for seq in seqs}
-        protected.update(seq for issue in request.issues for seq in issue.source_seqs)
+        protected = required_context_seqs(request)
         design = frozen.get("design_context", {})
         protected.update(seq for field in ("module_details", "design_decisions")
                          for item in design.get(field, ()) for seq in item.get("source_seqs", ()))
@@ -104,11 +192,12 @@ def encode_task(request, *, review_targets=None):
         initial = data["initial_task"]
         if base := initial.get("base_draft"):
             new_seqs = set(task.new_source_seqs)
+            protected = required_context_seqs(request)
             new_text = "\n".join(message.text for message in request.messages if message.seq in new_seqs)
             initial["base_draft"] = _draft_context(base, new_text)
             data["user_input"] = new_text
             for message in data["messages"]:
-                if message["seq"] not in new_seqs and message["role"] != "user":
+                if message["seq"] not in new_seqs and message["seq"] not in protected:
                     message["text"] = message["text"][:240]
                     message.pop("analysis", None)
         elif task.template.ref.version >= 2:
@@ -142,14 +231,7 @@ def encode_task(request, *, review_targets=None):
 def compact_integration_messages(request, messages):
     """Shorten optional narrative while keeping the working draft and cited evidence."""
     task = json.loads(messages[1]["content"])
-    protected = {seq for issue in request.issues for seq in issue.source_seqs}
-    source_map = request.draft.source_map if request.draft else {}
-    protected.update(seq for seqs in source_map.values() for seq in seqs)
-    review = request.working_review
-    if review:
-        protected.update(seq for suggestion in review.suggestions for seq in suggestion.source_seqs)
-        protected.update(seq for entry in (*review.goals, *review.entries, *review.constraints, *review.assumptions)
-                         for seq in entry.content.get("source_seqs", ()))
+    protected = required_context_seqs(request)
     changed = False
     for message in task["messages"]:
         text = message["text"]
@@ -170,6 +252,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
             "优先保留用户明确要求、硬约束、核心模块、主流程和来源引用。"
             "省略重复摘要、可选的 discussion_targets 和缺少依据的扩展内容，确保写完对象的闭合符号。"
+        )
+    elif diagnostic == "output_truncated":
+        feedback["format_instruction"] = (
+            "重新返回一个完整且可解析的 JSON 对象。压缩叙述，保留所有必填字段、问题编号、"
+            "所需证据及验证条件。省略可选摘要和重复说明。"
         )
     elif re.fullmatch(r"literal_error at objections/\d+/severity", diagnostic):
         feedback["format_instruction"] = (

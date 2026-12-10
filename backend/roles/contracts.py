@@ -230,6 +230,7 @@ class RoleRequest(Contract):
     user_input: Text
     round: Positive = 1
     messages: list[SourceMessage] = Field(default_factory=list)
+    protected_source_seqs: Seqs = Field(default_factory=list)
     consensus: list[Text] = Field(default_factory=list)
     candidate_options: list[CandidateOption] = Field(default_factory=list)
     previous_requirement_ids: list[Text] = Field(default_factory=list)

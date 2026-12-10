@@ -12,7 +12,7 @@ from typing import Callable, Literal, Protocol
 from pydantic import BaseModel, ValidationError
 
 from .contracts import ReviewOutput, RoleRequest, RoleRuleError, build_messages, output_model, validate_output
-from .prompt_builder import compact_integration_messages, retry_messages
+from .prompt_builder import ContextProblem, compact_integration_messages, fit_role_prompt, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import PromptMeter
 
@@ -113,6 +113,7 @@ class RoleRunner:
         digest = hashlib.sha256(snapshot.encode()).hexdigest()
         task_id = request.logical_task_id
         simple_outline = request.kind == "initial_outline"
+        short_task = request.kind not in {"draft", "review"}
         result = RoleResult(logical_task_id=task_id, session_id=self.session_id, role=request.role,
                             input_version=request.input_version, snapshot_ref=digest,
                             mode=self.mode, model=getattr(self.provider, "model", None), attempts=[])
@@ -129,12 +130,12 @@ class RoleRunner:
             result = previous.model_copy(deep=True)
             if previous.attempts and previous.attempts[-1].error == "invalid_output":
                 validation_diagnostic = previous.attempts[-1].diagnostic
-            elif previous.attempts and previous.attempts[-1].error == "output_truncated" and simple_outline:
+            elif previous.attempts and previous.attempts[-1].error == "output_truncated" and short_task:
                 validation_diagnostic = "output_truncated"
 
         system_sizes = {}
         messages = build_messages(request, system_sizes=system_sizes)
-        allow_compaction = request.kind == "integration" and not adaptive_draft
+        allow_compaction = not adaptive_draft
         if allow_compaction and validation_diagnostic in CONTEXT_ERRORS:
             messages = compact_integration_messages(request, messages) or messages
             allow_compaction = False
@@ -149,7 +150,6 @@ class RoleRunner:
                 if self.calls_used >= self.call_limit:
                     result.error = "call_limit"
                     break
-                self.calls_used += 1
                 started_at = datetime.now(timezone.utc)
                 start = perf_counter()
                 usage = None
@@ -163,21 +163,29 @@ class RoleRunner:
                         if validation_diagnostic and not adaptive_draft:
                             # 反馈仅包含服务端校验诊断，原任务快照和冻结稿保持一致。
                             prompt = retry_messages(messages, validation_diagnostic, simple_outline=simple_outline)
-                        prompt_metrics = self._prompt_meter.measure(request, result.model, prompt, system_sizes)
                         provider_request = request
                         task = request.initial_task
                         if validation_diagnostic == "output_truncated" and task and task.policy.retry_output_token_budget:
                             retry_policy = task.policy.model_copy(update={"output_token_budget": task.policy.retry_output_token_budget})
                             provider_request = request.model_copy(update={"initial_task": task.model_copy(update={"policy": retry_policy})})
+                        capability = getattr(self.provider, "draft_capabilities", None)
+                        output_budget = getattr(self.provider, "output_budget", None)
+                        budget = output_budget(provider_request) if output_budget else 0
+                        prompt, visible_request, context = fit_role_prompt(
+                            request, prompt, capability[0] if capability and not adaptive_draft else None, budget)
+                        prompt_metrics = self._prompt_meter.measure(request, result.model, prompt, system_sizes)
+                        prompt_metrics["context"] = context
+                        self.calls_used += 1
                         with observation(number) if observation else nullcontext():
                             if adaptive_draft:
                                 response = await adaptive_draft.complete(request, prompt)
                             else:
-                                response = await self.provider.complete(provider_request, prompt)
+                                response = await self.provider.complete(
+                                    provider_request.model_copy(update={"messages": visible_request.messages}), prompt)
                     usage = response.usage
                     try:
                         output = validate_output(
-                            request, response.content,
+                            visible_request, response.content,
                             allow_missing_agenda_outline=request.kind == "agenda" and number == self.MAX_ATTEMPTS,
                             assembled_initial_draft=bool(adaptive_draft and request.initial_task),
                         )
@@ -199,6 +207,8 @@ class RoleRunner:
                 except ProviderError as exc:
                     error, retryable, usage = exc.code, exc.retryable, exc.usage
                     diagnostic = exc.diagnostic
+                except ContextProblem as exc:
+                    error, diagnostic = exc.code, str(exc)
                 except asyncio.CancelledError:
                     error = "cancelled"
                     raise
@@ -219,7 +229,7 @@ class RoleRunner:
                 if error == "invalid_output":
                     validation_diagnostic = diagnostic
                     retryable = self.calls_used < self.call_limit
-                elif error == "output_truncated" and simple_outline:
+                elif error == "output_truncated" and short_task:
                     validation_diagnostic = error
                     retryable = self.calls_used < self.call_limit
                 elif error in CONTEXT_ERRORS and allow_compaction:

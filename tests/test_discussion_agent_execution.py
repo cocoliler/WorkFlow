@@ -51,24 +51,26 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             Message(10, Role.HOST, MessageKind.DECISION, "评分后采纳方案 A", 3, 3, "T1", item_refs=("A", "B")),
         ]
         session.messages.extend(Message(seq, Role.PRODUCT, MessageKind.STATEMENT, "详" * 2000, 3, 4, "T1")
-                                for seq in range(11, 50))
+                                for seq in range(11, 511))
         session.issues["I1"] = Issue("I1", "T1", Role.CHALLENGER, "核对名额回滚", Severity.BLOCKING,
                                      source_seqs=(7,), assignee=Role.ARCHITECT, input_version=3)
         session.tasks["respond"] = SpeakerTask(
             "respond", session.session_id, Role.ARCHITECT, TaskKind.RESPONSE, Phase.RESPONSES,
-            RoundKind.DIRECTED, 4, "T1", session.snapshot_ref, 3, tuple(range(11, 50)), ("I1",),
+            RoundKind.DIRECTED, 4, "T1", session.snapshot_ref, 3, tuple(range(11, 511)), ("I1",),
         )
         expected, = AgentExecution()._jobs(session)
-        session.messages.append(Message(50, Role.DESIGNER, MessageKind.RESPONSE, "并行角色稍后提交", 3, 4, "T1"))
+        session.messages.append(Message(511, Role.DESIGNER, MessageKind.RESPONSE, "并行角色稍后提交", 3, 4, "T1"))
         recovered, = AgentExecution()._jobs(load_session(dump_session(session)))
         self.assertEqual(recovered.request, expected.request)
         messages = recovered.request.messages
         seqs = {message.seq for message in messages}
-        self.assertTrue({1, 3, 5, 6, 7, 10, 49} <= seqs)
-        self.assertTrue({2, 4, 8, 9, 50}.isdisjoint(seqs))
+        self.assertTrue({1, 3, 5, 6, 7, 10, 510} <= seqs)
+        self.assertTrue({2, 4, 8, 9, 511}.isdisjoint(seqs))
         self.assertEqual(recovered.request.consensus, ["统一预约校验规则"])
         self.assertEqual(recovered.request.issues[0].source_seqs, [7])
-        self.assertLessEqual(sum(len(message.text) for message in messages if message.seq not in {1, 3, 7}), 16000)
+        self.assertLessEqual(sum(len(message.text) for message in messages
+                                 if message.seq not in recovered.request.protected_source_seqs
+                                 and message.role != "user"), 16000)
 
     def test_challenge_sees_open_issue_and_peer_views_without_closed_problem_history(self):
         session = DiscussionSession("session", "project", round_no=2, topic_id="T1",

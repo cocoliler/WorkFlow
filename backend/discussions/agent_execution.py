@@ -731,6 +731,7 @@ class AgentExecution:
             messages = AgentExecution._select_context(session, messages, kind, topic_id, task, cited, scoped=bool(review))
         else:
             feedback = ()
+            cited = set()
         visible = {m.seq for m in messages}
         request = RoleRequest(
             role=ROLE_ALIASES.get(role, role), kind=kind,
@@ -748,6 +749,7 @@ class AgentExecution:
                               analysis=AgentExecution._message_analysis(m))
                 for m in messages
             ], draft=snapshot,
+            protected_source_seqs=sorted(cited.intersection(visible)),
             initial_outline=encode(initial.content) if initial and not working else None,
             working_review=review,
             initial_task=initial_task, agenda_only=agenda_only,
@@ -794,8 +796,10 @@ class AgentExecution:
             if scoped:
                 recent = [m for m in recent if m.topic_id == topic_id][-8:]
 
+        keep.update(message.seq for message in checkpoints if message is not None)
+        cited.update(message.seq for message in checkpoints if message is not None)
         remaining = OPTIONAL_CONTEXT_CHARS
-        for message in (*checkpoints, *reversed(recent[-RECENT_CONTEXT_LIMIT:])):
+        for message in reversed(recent[-RECENT_CONTEXT_LIMIT:]):
             if message is None or message.seq in keep or len(message.text) > remaining:
                 continue
             keep.add(message.seq)
