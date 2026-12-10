@@ -336,8 +336,7 @@ class AgentExecution:
     def _can_review_optionally(service, session, job, provider):
         from backend.roles.contracts import build_messages
         from backend.roles.design_stages import (
-            REQUIREMENT_PAGE_SIZE, SEGMENTED_DRAFT_REQUIREMENT_COUNT, SEGMENTED_MODULE_COUNT,
-            group_previous_requirements, needs_segmented_review,
+            REQUIREMENT_PAGE_SIZE, SEGMENTED_DRAFT_REQUIREMENT_COUNT, SEGMENTED_MODULE_COUNT, needs_segmented_review,
         )
         from backend.roles.prompt_builder import estimate_prompt_tokens
 
@@ -349,30 +348,20 @@ class AgentExecution:
         content = (working.content if working and working.working_schema_version == 2
                    and working.input_version == session.input_version else {})
         modules = (content.get("content") or {}).get("modules") or ()
-        module_ids = [item["id"] for item in modules if isinstance(item, Mapping) and isinstance(item.get("id"), str)]
+        module_ids = {item["id"] for item in modules if isinstance(item, Mapping) and isinstance(item.get("id"), str)}
         module_count = len(module_ids)
         previous = session.drafts[-1].content if session.drafts else {}
-        requirement_ids = set(DraftSpec.parse(previous).requirement_ids) if previous else set()
+        requirement_count = len(set(DraftSpec.parse(previous).requirement_ids)) if previous else 0
         complex_draft = module_count >= SEGMENTED_MODULE_COUNT or content.get("generation_strategy") == "staged"
         extra_calls = 0
-        if complex_draft or len(requirement_ids) > SEGMENTED_DRAFT_REQUIREMENT_COUNT:
-            scopes = {}
-            raw_requirements = previous.get("requirements")
-            for item in raw_requirements if isinstance(raw_requirements, (list, tuple)) else ():
-                identifier = item.get("id") if isinstance(item, Mapping) else None
-                if isinstance(identifier, str) and identifier in requirement_ids:
-                    try:
-                        scopes[identifier] = parse_scope(item).model_dump()
-                    except (TypeError, ValueError):
-                        # 旧稿无法解析的归属元数据按无模块归属估算，需求 ID 仍计入分页。
-                        scopes.pop(identifier, None)
-            groups = group_previous_requirements(module_ids, ({"id": rid} for rid in requirement_ids), scopes)
-            pages = sum(max(1, ceil(len(items) / REQUIREMENT_PAGE_SIZE)) for items in groups.values())
+        if complex_draft or requirement_count > SEGMENTED_DRAFT_REQUIREMENT_COUNT:
+            # 未选定父稿时，旧需求 ID 可能全部进入全局页，各模块仍需一个起始页。
+            pages = module_count + max(1, ceil(requirement_count / REQUIREMENT_PAGE_SIZE))
             # 全局规格替代基础成稿调用。另估算必需需求页、一次续页和一次分段重试。
             extra_calls += pages + 2
             if complex_draft:
                 extra_calls += module_count  # 模块预分析
-        if needs_segmented_review(module_count, len(requirement_ids)):
+        if needs_segmented_review(module_count, requirement_count):
             extra_calls += module_count + 1  # 模块独立评审和一次分段重试
         if job.host_decision:
             # Host 可能拆分原有派发组，保留各组必要回应的调用和 token。

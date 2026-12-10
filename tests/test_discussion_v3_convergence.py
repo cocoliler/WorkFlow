@@ -253,6 +253,19 @@ def test_optional_review_reserves_each_known_inherited_requirement_page(tmp_path
     assert allowed()
 
 
+def test_optional_review_reserves_global_inherited_pages_without_a_parent(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    inherited = [
+        {"id": f"REQ-{index}", "module_ids": [f"module-{index // 8}"] if index < 32 else []}
+        for index in range(40)
+    ]
+    session.drafts.append(DraftRevision("previous", 1, session.input_version, {"requirements": inherited}))
+    session.call_budget = 24
+    assert not allowed()  # Without a selected parent, all 40 IDs can enter the global pages.
+    session.call_budget = 25
+    assert allowed()
+
+
 def test_optional_review_reserves_segmented_review_for_small_module_index(tmp_path):
     session, allowed = optional_review_fixture(tmp_path, 2)
     session.call_budget = 16

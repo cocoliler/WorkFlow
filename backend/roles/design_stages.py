@@ -46,15 +46,6 @@ def needs_segmented_review(module_count, requirement_count):
     return module_count >= SEGMENTED_MODULE_COUNT or (module_count > 0 and requirement_count > 36)
 
 
-def group_previous_requirements(module_ids, requirements, scopes):
-    """旧需求归入首个仍有效的所属模块，否则由全局需求段处理。"""
-    groups = {mid: [] for mid in (*module_ids, None)}
-    for item in requirements:
-        owner = next((mid for mid in scopes.get(item["id"], {}).get("module_ids", ()) if mid in groups), None)
-        groups[owner].append(item)
-    return groups
-
-
 class DesignStages:
     def __init__(self, provider, repository, owner):
         self.provider = provider
@@ -276,7 +267,11 @@ class DesignStages:
         prior_scopes = (previous.design_context or {}).get("requirement_scopes", {}) if previous else {}
         previous_items = (previous.content["requirements"] if previous else [{"id": rid} for rid in request.previous_requirement_ids])
         existing = {item["id"] for item in previous_items}
-        by_module = group_previous_requirements((item["id"] for item in modules), previous_items, prior_scopes)
+        by_module = {item["id"]: [] for item in modules}
+        by_module[None] = []
+        for item in previous_items:
+            owner = next((mid for mid in prior_scopes.get(item["id"], {}).get("module_ids", ()) if mid in by_module), None)
+            by_module[owner].append(item)
 
         async def requirements(module, note):
             mid = module["id"] if module else None
