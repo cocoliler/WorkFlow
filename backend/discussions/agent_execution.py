@@ -777,11 +777,10 @@ class AgentExecution:
                 issues = [self._prior_issue(visible, issue, issue.assignee.value if issue.assignee in NAMABLE_ROLES else "recorder")
                           for issue in (*current_issues, *blocking_answers, *advisory_answers[-4:])]
             if task.kind in (TaskKind.SCORING, TaskKind.STANCE):
-                # Older snapshots did not store the tradeoff IDs on scoring tasks.
-                issue_ids = task.issue_ids or tuple(
-                    issue.issue_id for issue in session.open_issues(task.topic_id)
-                    if issue.kind == DivergenceKind.TRADEOFF
-                )
+                issue_ids = task.issue_ids
+                if task.kind == TaskKind.STANCE and not issue_ids:
+                    issue_ids = tuple(issue.issue_id for issue in session.open_issues(task.topic_id)
+                                      if issue.kind == DivergenceKind.TRADEOFF)
                 issues = [self._prior_issue(visible, session.issues[issue_id], "recorder") for issue_id in issue_ids
                           if issue_id in session.issues]
                 parent = None
@@ -848,6 +847,7 @@ class AgentExecution:
                           ),
                           owner_role=ROLE_ALIASES.get(owner, owner),
                           closure_condition=issue.closure_condition or issue.summary,
+                          proposed_resolution=(issue.proposed_resolution or "").strip() or None,
                           treatment=(None if issue.status == IssueStatus.DEFERRED else
                                      response.treatment if response else closing.text if closing else None),
                           verification=response.verification if response and response.verification.strip() else None,

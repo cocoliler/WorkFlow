@@ -156,6 +156,7 @@ class Issue(Contract):
 class PriorIssue(Issue):
     # 交由评审复核的上轮整改说明与依据。原问题 ID 随版本保留。
     owner_role: Specialist | Literal["scribe"] | None
+    proposed_resolution: Text | None = None
     treatment: Text | None = None
     verification: Text | None = None
     source_seqs: Seqs = Field(default_factory=list)
@@ -1437,7 +1438,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     context = None
     if request.role == "reviewer":
         context = {"prior_issues": {issue.issue_id: issue for issue in request.issues}}
-    working_statement = request.kind == "statement" and request.working_review is not None and not request.directed
+    working_statement = request.kind == "statement" and request.working_review is not None and not request.focus
     if request.kind in {"challenge", "scoring", "stance", "response"} or working_statement:
         payload = _recover_role_json(raw, allow_identical=request.kind == "challenge")
     else:

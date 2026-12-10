@@ -670,6 +670,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                     "description": "预约冲突时需要明确用户反馈。", "owner_role": "designer",
                     "severity": "blocking", "source_seqs": [source], "user_decision_scope": "product_scope",
                     "verification": "当两个请求互斥时，第二个请求显示冲突提示。",
+                    "proposed_resolution": "冲突提示应给出可选的相邻时段。",
                 }])
             elif request.kind == "challenge":
                 output = {"text": "复核现有阻断项，无新增异议。", "no_new_issues": True, "source_seqs": [source]}
@@ -691,6 +692,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(response.role, "designer")
                 issue = response.issues[0]
                 self.assertEqual(issue.severity, "blocking")
+                self.assertEqual(issue.proposed_resolution, "冲突提示应给出可选的相邻时段。")
                 self.assertTrue(any(item.issue_id == issue.issue_id for item in review.issues))
                 self.assertIn(state["status"], {"awaiting_confirmation", "clarifying"})
                 routing = next(event["payload"]["routing"] for event in service.repo.list_events(state["id"])

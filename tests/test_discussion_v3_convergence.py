@@ -336,3 +336,17 @@ def test_optional_review_retry_cannot_spend_required_calls(tmp_path, monkeypatch
     assert len(calls) == service.repo.charged_model_calls(session.session_id) == 1
     assert saved.phase == Phase.CHALLENGE
     assert task.task_id not in saved.tasks
+
+
+def test_legacy_scoring_does_not_claim_new_coverage_for_unassigned_tradeoffs():
+    engine, session = discussion_with_topics(AgendaItem("payment", "支付", "如何恢复"))
+    issue = Issue("open-tradeoff", "payment", Role.CHALLENGER, "恢复取舍", Severity.MAJOR,
+                  kind=DivergenceKind.TRADEOFF, source_seqs=(1,), closure_condition="比较恢复方案")
+    session.issues[issue.issue_id] = issue
+    task, = engine._dispatch_scoring(session, ()).tasks
+
+    job, = AgentExecution(ModelSettings("simulation", "deepseek-flash", ""))._jobs(session)
+
+    assert task.issue_ids == ()
+    assert job.kind == "scoring"
+    assert not job.request.issues
