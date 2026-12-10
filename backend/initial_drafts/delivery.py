@@ -41,6 +41,14 @@ def delivery_kind(identifier: str) -> str | None:
     return kind if identifier.startswith(_PREFIX) and kind in DELIVERY_LABELS else None
 
 
+def conflicting_network_requirements(text: str) -> bool:
+    """只捕捉同一输入中互斥的明确联网要求，探索性文字交现有讨论处理。"""
+    clauses = [clause for clause in re.split(r"[。；;！!，,\n]", text) if not _EXPLORATORY.search(clause)]
+    offline = any(re.search(r"必须离线|仅可离线|不得联网|禁止联网", clause) for clause in clauses)
+    online = any(re.search(r"必须联网|禁止离线|不得离线", clause) for clause in clauses)
+    return offline and online
+
+
 def delivery_values(text: str) -> dict[str, str | None]:
     """Return verbatim values. A labelled undecided answer retires an earlier value."""
     values = {}

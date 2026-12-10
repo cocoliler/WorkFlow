@@ -15,23 +15,29 @@ _logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def observe_provider(write, **references):
+def observe_provider(write, *, admit=None, **references):
     parent = _observer.get()
     if parent:
-        write, outer = parent
+        write, outer, inherited = parent
+        admit = inherited if inherited is not None else admit
         references = {**references, **outer}
-    token = _observer.set((write, references))
+    token = _observer.set((write, references, admit))
     try:
         yield
     finally:
         _observer.reset(token)
 
 
+def may_send_model_call():
+    active = _observer.get()
+    return active is None or active[2] is None or active[2]()
+
+
 async def observe_exchange(send, *, model, output_budget):
     active = _observer.get()
     if active is None:
         return await send()
-    write, references = active
+    write, references, _ = active
     call_id = str(uuid4())
     common = {**references, "call_id": call_id, "model": model,
               "output_budget": output_budget, "execution_mode": "real"}

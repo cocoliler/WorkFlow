@@ -164,6 +164,9 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
 
 def encode_task(request, *, review_targets=None):
     data = request.model_dump(mode="json", exclude_none=True)
+    for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence"):
+        if not data[field]:
+            del data[field]
     if request.draft and request.draft.design_context:
         design = data["draft"]["design_context"]
         if "module_details" in design:

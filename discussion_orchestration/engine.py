@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import asdict, dataclass, replace
 from typing import Mapping
@@ -157,6 +158,8 @@ class DiscussionEngine:
         session.snapshot_ref = f"snap-v{session.input_version}"
         session.covered_statements.clear()
         session.challenged_topics.clear()
+        session.closed_topics.clear()
+        session.response_dispatches.clear()
         session.round_results.clear()
         session.directed_rounds = 0
         session.revision_rounds = 0
@@ -302,25 +305,43 @@ class DiscussionEngine:
         tradeoffs = self._open_tradeoffs(session)
         if tradeoffs:
             return self._dispatch_scoring(session, tradeoffs)
-        if session.open_issues(item.topic_id):
+        open_issues = session.open_issues(item.topic_id)
+        if open_issues and not (session.adaptive_convergence and all(issue.needs_user for issue in open_issues)):
             return self._reject(
                 session, ReasonCode.OPEN_BLOCKING_ISSUES, "当前议题仍有未关闭问题"
             )
         items = session.agenda.items if session.agenda else ()
         index = next(i for i, candidate in enumerate(items) if candidate.topic_id == item.topic_id)
-        if index + 1 >= len(items):
-            return self._reject(session, ReasonCode.LAST_TOPIC, "已是最后一个议题，可提交候选稿")
-
-        session.closed_topics.add(item.topic_id)
-        next_item = items[index + 1]
+        if session.adaptive_convergence:
+            completed = set(session.closed_topics)
+            if not open_issues:
+                completed.add(item.topic_id)
+            remaining = (*items[index + 1:], *items[:index])
+            next_item = next((candidate for candidate in remaining if candidate.topic_id not in completed and (
+                candidate.depends_on is not None and set(candidate.depends_on) <= completed
+                or candidate.depends_on is None and not open_issues)), None)
+        else:
+            next_item = items[index + 1] if index + 1 < len(items) else None
+        if next_item is None:
+            code = ReasonCode.OPEN_BLOCKING_ISSUES if open_issues else ReasonCode.LAST_TOPIC
+            return self._reject(session, code, "当前议题需要补充，且没有可独立处理的议题" if open_issues
+                                else "没有可继续的议题")
+        if not open_issues:
+            session.closed_topics.add(item.topic_id)
         self._activate_topic(session, next_item)
         self._append(
             session,
             Role.HOST,
             MessageKind.DECISION,
-            f"议题 {item.topic_id} 已收敛，转入 {next_item.topic_id}",
+            (f"保留议题 {item.topic_id} 的待确认问题，转入独立议题 {next_item.topic_id}" if open_issues
+             else f"议题 {item.topic_id} 已收敛，转入 {next_item.topic_id}"),
             topic_id=next_item.topic_id,
         )
+        if (session.adaptive_convergence and next_item.topic_id in session.challenged_topics
+                and not missing_statements(session).get(next_item.topic_id)
+                and session.open_issues(next_item.topic_id)):
+            session.round_challenged = True
+            return self._await_host(session)
         return self._begin_round(session, RoundKind.FIRST)
 
     # ------------------------------------------------------------ 主持人调度
@@ -458,6 +479,16 @@ class DiscussionEngine:
         problem = validate_assignments(session, assignments)
         if problem:
             return self._reject(session, problem[0], problem[1])
+        if session.adaptive_convergence:
+            evidence = tuple(sorted(
+                (role.value, tuple(sorted((repr(issue_fingerprint(session.issues[key])),
+                                          tuple(sorted(session.issues[key].source_seqs))) for key in keys)))
+                for role, keys in assignments.items()
+            ))
+            fingerprint = hashlib.sha256(repr((session.input_version, session.topic_id, evidence)).encode()).hexdigest()
+            if fingerprint in session.response_dispatches:
+                return self.pause(session, "当前问题和证据未变化，请补充依据后再继续")
+            session.response_dispatches.add(fingerprint)
 
         for role, issue_ids in assignments.items():
             for issue_id in issue_ids:
@@ -1019,19 +1050,28 @@ class DiscussionEngine:
         self._pause(session, reason or "角色任务失败，讨论暂停")
         return self._result(session, ReasonCode.OK, detail={"task_id": task_id})
 
-    def pause(self, session: DiscussionSession, reason: str = "") -> Decision:
+    def pause(self, session: DiscussionSession, reason: str = "", *, budget_kind: str | None = None) -> Decision:
         if session.status == SessionStatus.PAUSED:
             return self._reject(session, ReasonCode.INVALID_STATUS, "会话已暂停")
         if not can_pause(session.status):
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前阶段不能暂停")
         self._pause(session, reason or "讨论已暂停")
+        session.budget_pause = budget_kind
         return self._result(session, ReasonCode.OK)
 
-    def resume(self, session: DiscussionSession) -> Decision:
+    def resume(self, session: DiscussionSession, *, extra_calls: int = 0, extra_tokens: int = 0) -> Decision:
         if session.status != SessionStatus.PAUSED:
             return self._reject(session, ReasonCode.INVALID_STATUS, "会话未暂停")
         if not can_resume(session.paused_from):
             return self._reject(session, ReasonCode.INVALID_TRANSITION, "缺少可恢复的暂停点")
+        if (type(extra_calls) is not int or type(extra_tokens) is not int
+                or not 0 <= extra_calls <= 32 or not 0 <= extra_tokens <= 600_000):
+            return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "追加额度超出单次授权范围")
+        if ((session.budget_pause == "calls" and not extra_calls)
+                or (session.budget_pause == "tokens" and not extra_tokens)):
+            return self._reject(session, ReasonCode.REASON_REQUIRED, "当前暂停需要用户明确授权追加对应额度")
+        if (extra_calls or extra_tokens) and session.budget_pause is None:
+            return self._reject(session, ReasonCode.INVALID_STATUS, "当前暂停未要求追加额度")
         legacy_dispatch_pause = next(
             (message.text for message in reversed(session.messages) if message.kind == MessageKind.SYSTEM),
             "",
@@ -1046,10 +1086,24 @@ class DiscussionEngine:
         session.waiting_for = session.paused_waiting_for or fallback.get(
             session.status, WaitingFor.ROLE_RESULTS if session.tasks else WaitingFor.HOST_DECISION)
         session.paused_waiting_for = None
-        self._append(session, Role.HOST, MessageKind.SYSTEM, "已恢复讨论")
+        session.call_budget += extra_calls
+        session.token_budget += extra_tokens
+        session.budget_pause = None
+        note = f"，追加调用 {extra_calls} 次、token {extra_tokens}" if extra_calls or extra_tokens else ""
+        self._append(session, Role.HOST, MessageKind.SYSTEM, f"已恢复讨论{note}")
         if legacy_dispatch_pause and session.status == SessionStatus.DISCUSSING and not session.tasks and session.phase:
             return self._enter_phase(session, session.phase)
         return self._result(session, ReasonCode.OK)
+
+    def skip_peer_review(self, session: DiscussionSession, task_id: str) -> Decision:
+        task = session.tasks.get(task_id)
+        if (session.status != SessionStatus.DISCUSSING or task is None or not task.peer_review_refs
+                or task.input_version != session.input_version or task.snapshot_ref != session.snapshot_ref):
+            return self._reject(session, ReasonCode.INVALID_STATUS, "当前没有可略过的额外核对")
+        session.tasks.pop(task_id)
+        self._append(session, Role.HOST, MessageKind.DECISION, "额外核对的额度留给成稿及独立评审。",
+                     item_refs=task.peer_review_refs)
+        return self._enter_phase(session, Phase.CHALLENGE)
 
     def cancel(self, session: DiscussionSession, reason: str = "") -> Decision:
         if is_terminal(session.status):

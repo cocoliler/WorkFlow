@@ -167,11 +167,12 @@ def _replace_units(plan, unit, replacements, *, keep=False):
 class DiscussionBudgetProvider:
     """Reserve all other real role calls under the same session token ceiling."""
 
-    def __init__(self, provider, repository, owner):
+    def __init__(self, provider, repository, owner, *, token_limit=None):
         self.provider = provider
         self.repo = repository
         self.owner = owner
         self.model = provider.model
+        self.token_limit = token_limit
 
     async def complete(self, request, messages):
         return await self._complete(request, messages, self.provider.output_budget(request),
@@ -191,7 +192,7 @@ class DiscussionBudgetProvider:
     async def _complete(self, request, messages, budget, call):
         reservation = _tokens(messages) + budget
         session_id = request.session_id
-        if not self.repo.reserve_role_tokens(session_id, self.owner, reservation, SESSION_TOKENS):
+        if not self.repo.reserve_role_tokens(session_id, self.owner, reservation, self.token_limit or SESSION_TOKENS):
             raise ProviderError("discussion_budget_exhausted")
         usage = None
         try:
@@ -210,16 +211,20 @@ class DiscussionBudgetProvider:
 class AdaptiveDraftEngine:
     """Checkpoint one immutable request; resume its saved plan under the discussion lease."""
 
-    def __init__(self, provider, repository, owner, lease_seconds, *, timeout=45):
+    def __init__(self, provider, repository, owner, lease_seconds, *, timeout=45, token_limit=None):
         self.provider = provider
         self.repo = repository
         self.owner = owner
         self.lease_seconds = lease_seconds
         self.timeout = timeout
+        self.token_limit = token_limit
 
     async def complete(self, request, messages):
         def snapshot_key(task_request):
             identity = task_request.model_dump(mode="json")
+            for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence"):
+                if not identity[field]:
+                    del identity[field]
             identity["allowed_roles"] = sorted(task_request.allowed_roles)
             return hashlib.sha256(_json([ENGINE_VERSION, self.provider.model, identity]).encode()).hexdigest()
 
@@ -274,7 +279,7 @@ class AdaptiveDraftEngine:
             if (state["calls"] >= LIFETIME_CALLS or state["charged_tokens"] + reserve > DRAFT_TOKENS
                     or (had_attempt and state["recoveries"] >= RECOVERY_CALLS)):
                 pause("draft_budget_exhausted")
-            if session_charge + state["charged_tokens"] + reserve > SESSION_TOKENS:
+            if session_charge + state["charged_tokens"] + reserve > (self.token_limit or SESSION_TOKENS):
                 pause("discussion_budget_exhausted")
             if (state["calls"] - starting_calls >= CALLS_PER_RUN
                     or (had_attempt and state["recoveries"] - starting_recoveries >= RECOVERIES_PER_RUN)):

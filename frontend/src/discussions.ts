@@ -280,6 +280,7 @@ export type Session = {
     elapsed_ms: number;
   } | null;
   has_working_draft_history?: boolean;
+  budget_pause?: 'calls' | 'tokens' | null;
   scorecard?: Scorecard | null;
   drafts: (DraftVersion & { current: boolean })[];
   reviews: { review_id: string; draft_id: string; verdict: string; findings: Finding[]; verified_findings?: Finding[] }[];

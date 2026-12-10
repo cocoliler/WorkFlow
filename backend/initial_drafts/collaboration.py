@@ -152,6 +152,41 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
     )
 
 
+def plan_working_topics(content, opening, *, enabled):
+    """复杂工作稿按模块依赖分组；简单工作稿沿用单议题及角色配置。"""
+    modules = {item.id: item for item in content.modules}
+    if not enabled or len(modules) < 4:
+        return [opening]
+    pending = dict(modules)
+    ordered = []
+    while pending:
+        available = [item for item in pending.values() if not set(item.depends_on).intersection(pending)]
+        if not available:
+            return [opening]
+        for item in available:
+            ordered.append(pending.pop(item.id))
+    chunk = (len(ordered) + 2) // 3
+    opening = {**opening, "question": "明确首版目标、验收方向及适用的全局硬约束。",
+               "draft_refs": [ref for ref in opening["draft_refs"] if ref not in modules],
+               "depends_on": []}
+    topics = [opening]
+    previous = {}
+    for start in range(0, len(ordered), chunk):
+        group = ordered[start:start + chunk]
+        topic_id = f"{opening['topic_id']}-M{len(topics)}"
+        dependencies = {previous[key] for item in group for key in item.depends_on if key in previous}
+        topics.append({
+            "topic_id": topic_id,
+            "title": "、".join(item.name for item in group)[:80],
+            "question": "核对这些模块的业务场景、依赖、异常路径和可观察的验收条件。",
+            "required_roles": opening["required_roles"],
+            "draft_refs": [item.id for item in group],
+            "depends_on": [opening["topic_id"], *sorted(dependencies)],
+        })
+        previous.update((item.id, topic_id) for item in group)
+    return topics
+
+
 def bind_suggestion(suggestion, task_id, role, review, ordinal):
     return SubmittedSuggestion(
         **suggestion, suggestion_id=f"suggestion-{uuid5(NAMESPACE_URL, f'{task_id}:{ordinal}')}",

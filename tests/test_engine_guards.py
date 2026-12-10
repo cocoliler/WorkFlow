@@ -94,6 +94,63 @@ class RoundLimitTest(unittest.TestCase):
         self.assertEqual(session.issues["host-gap"].status, IssueStatus.OPEN)
         self.assertFalse(self.engine.submit_candidate_draft(session).ok)
 
+    def test_budget_pause_requires_explicit_extension_and_preserves_tasks(self):
+        session = build_session(self.engine)
+        outstanding = dict(session.tasks)
+        self.assertTrue(self.engine.pause(session, "本会话模型调用额度已耗尽", budget_kind="calls").ok)
+        self.assertFalse(self.engine.resume(session).ok)
+        self.assertFalse(self.engine.resume(session, extra_tokens=1000).ok)
+        before = session.call_budget
+        self.assertTrue(self.engine.resume(session, extra_calls=16).ok)
+        self.assertEqual(session.call_budget, before + 16)
+        self.assertEqual(session.tasks, outstanding)
+        self.assertIsNone(session.budget_pause)
+
+    def test_unresolved_topic_only_yields_to_a_declared_independent_topic(self):
+        session = self.engine.create_session(session_id="yield", project_id="p", idea=IDEA)
+        session.adaptive_convergence = True
+        agenda = Agenda(summary="预约、审批、交付", items=(
+            AgendaItem("T1", "权限", "谁能审批"),
+            AgendaItem("T2", "审批", "何时生效", depends_on=("T1",)),
+            AgendaItem("T3", "部署", "如何离线安装", depends_on=()),
+        ))
+        self.assertTrue(self.engine.submit_agenda(session, agenda).ok)
+        session.tasks.clear()
+        session.waiting_for = WaitingFor.HOST_DECISION
+        session.covered_statements["T1"] = set(agenda.items[0].required_roles)
+        session.challenged_topics.add("T1")
+        issue = Issue("user-choice", "T1", Role.CHALLENGER, "谁能审批", Severity.BLOCKING,
+                      kind=DivergenceKind.VALUE, needs_user=True, source_seqs=(1,))
+        session.issues[issue.issue_id] = issue
+        moved = self.engine.move_to_next_topic(session)
+        self.assertTrue(moved.ok, moved.code)
+        self.assertEqual(session.topic_id, "T3")
+        self.assertNotIn("T1", session.closed_topics)
+        self.assertEqual(issue.status, IssueStatus.OPEN)
+        self.assertIn(ReasonCode.OPEN_BLOCKING_ISSUES, draft_blockers(session, signing=True))
+
+    def test_new_evidence_allows_fourth_response_but_same_issue_and_evidence_cannot_repeat(self):
+        session = build_session(self.engine)
+        session.adaptive_convergence = True
+        session.tasks.clear()
+        for index in range(4):
+            session.waiting_for = WaitingFor.HOST_DECISION
+            evidence = self.engine._append(session, Role.USER, MessageKind.USER_INPUT, f"验收前提更新 {index}")
+            issue = Issue(f"issue-{index}", session.topic_id, Role.ARCHITECT, "确认失败恢复",
+                          Severity.MAJOR, source_seqs=(evidence.seq,), closure_condition="能恢复到一致状态")
+            session.issues = {issue.issue_id: issue}
+            decision = self.engine.name_responses(session, {Role.ARCHITECT: (issue.issue_id,)})
+            self.assertTrue(decision.ok, decision.code)
+            self.assertEqual(len(decision.tasks), 1)
+            session.tasks.clear()
+        session.waiting_for = WaitingFor.HOST_DECISION
+        cloned = replace(issue, issue_id="different-id", summary="确认失败恢复。")
+        session.issues = {cloned.issue_id: cloned}
+        stopped = self.engine.name_responses(session, {Role.ARCHITECT: (cloned.issue_id,)})
+        self.assertTrue(stopped.ok)
+        self.assertEqual(session.status, SessionStatus.PAUSED)
+        self.assertFalse(stopped.tasks)
+
     def test_legacy_answer_without_verification_cannot_freeze_or_sign(self):
         session = build_session(self.engine)
         item = session.current_item()

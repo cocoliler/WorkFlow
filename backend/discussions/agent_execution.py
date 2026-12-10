@@ -27,8 +27,10 @@ from spec_handoff.draft import DraftSpec
 
 from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
 from backend.initial_drafts.contracts import HardConstraint, WorkingDraft
-from backend.initial_drafts.delivery import merge_delivery_constraints
-from backend.initial_drafts.collaboration import agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions
+from backend.initial_drafts.delivery import conflicting_network_requirements, merge_delivery_constraints
+from backend.initial_drafts.collaboration import (
+    agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions, plan_working_topics,
+)
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, initial_strategy, prepare_working_draft
 from backend.initial_drafts.policy import MINIMAL_DRAFT_POLICY
 from backend.initial_drafts.template import MINIMAL_SOFTWARE_TEMPLATE
@@ -69,6 +71,7 @@ class AgentExecution:
     LEASE_SECONDS = 120
     MAX_ACTIVE_SESSIONS = 4
     MAX_PARALLEL_ROLES = 3
+    MAX_AUTO_BATCHES = 96
 
     def __init__(self, settings: ModelSettings | None = None) -> None:
         self.model_settings = settings or ModelSettings.from_environment()
@@ -176,14 +179,31 @@ class AgentExecution:
         from backend.roles.adaptive_draft import AdaptiveDraftEngine, DiscussionBudgetProvider
         from backend.roles.design_stages import DesignStages
 
-        adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS)
+        adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS,
+                                        token_limit=session.token_budget)
                     if self.mode == "real" and hasattr(provider, "complete_draft") else None)
         if adaptive:
-            provider = DiscussionBudgetProvider(provider, service.repo, owner)
+            provider = DiscussionBudgetProvider(provider, service.repo, owner, token_limit=session.token_budget)
         design_stages = DesignStages(provider, service.repo, owner)
         runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
+        batches = 0
         while jobs:
+            if batches >= self.MAX_AUTO_BATCHES:
+                self._pause_run(service, session_id, owner, jobs[0].request.input_version,
+                                "本次自动推进达到上限，请检查已有结果后恢复。")
+                return
+            batches += 1
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)
+            first = jobs[0]
+            if first.request.peer_review_refs and self.mode == "real" and not self._can_review_optionally(
+                    service, session, first, provider):
+                if not self._commit(service, session_id, "skip_peer_review", {"task_id": first.task.task_id},
+                                    lambda current: current.tasks.get(first.task.task_id) == first.task,
+                                    owner=owner, allow_rejection=True):
+                    return
+                session, _ = service._load(session_id)
+                jobs = self._next_jobs(service, session, owner)
+                continue
             # Keep each task and its retry in one batch. Recompute pending jobs from
             # committed state so rolling over cannot replay successful tasks.
             if runner.call_limit - runner.calls_used < runner.MAX_ATTEMPTS:
@@ -197,6 +217,8 @@ class AgentExecution:
                 if number > 1:
                     self._record(service, job, owner, attempt_no)
                 with provider_context(service.repo, session_id, price_book=self.price_book,
+                                      admit=lambda: service.repo.reserve_model_call(
+                                          session_id, owner, session.call_budget),
                                       logical_task_id=job.request.logical_task_id,
                                       attempt_no=attempt_no, input_version=job.request.input_version,
                                       role=job.role, task_kind=job.kind):
@@ -221,6 +243,7 @@ class AgentExecution:
                                                        **self._directed_run_options(service, job))
                                              for job, (number, diagnostic) in zip(jobs, starts)), return_exceptions=True)
             failed = False
+            exhausted = None
             for job, (number, _), result in zip(jobs, starts, results):
                 if isinstance(result, BaseException):
                     self._finish(service, job, owner, number, "FAILED", error={"code": "AGENT_EXECUTION_FAILED"})
@@ -247,6 +270,12 @@ class AgentExecution:
                 if not result.attempts:
                     self._finish(service, job, owner, number, "FAILED", error={"code": error or "NO_OUTPUT"})
                 failed |= bool(error) and job.request.directed is None
+                if error in {"discussion_budget_exhausted", "discussion_call_budget_exhausted"}:
+                    exhausted = "calls" if error == "discussion_call_budget_exhausted" else "tokens"
+            if exhausted:
+                reason = "会话模型调用额度已耗尽。" if exhausted == "calls" else "会话 token 额度不足。"
+                self._pause_run(service, session_id, owner, first.request.input_version, reason, exhausted)
+                return
             if failed:
                 return
             session, _ = service._load(session_id)
@@ -269,6 +298,28 @@ class AgentExecution:
                 return
             jobs = next_jobs
 
+    @staticmethod
+    def _can_review_optionally(service, session, job, provider):
+        from backend.roles.contracts import build_messages
+        from backend.roles.prompt_builder import estimate_prompt_tokens
+
+        unfinished = sum(item.topic_id not in session.closed_topics for item in session.agenda.items)
+        # 用必要议题的首批意见、质疑和整合估算保留调用，另保留冻结稿与独立评审。
+        reserved_calls = 2 + sum(len(item.required_roles) + 2 for item in session.agenda.items
+                                 if item.topic_id not in session.closed_topics and item.topic_id != session.topic_id)
+        reserved_calls += 2
+        quote = estimate_prompt_tokens(build_messages(job.request)) + provider.output_budget(job.request)
+        available_calls = session.call_budget - service.repo.charged_model_calls(session.session_id)
+        available_tokens = session.token_budget - service.repo.adaptive_session_reservations(session.session_id)
+        return available_calls > reserved_calls and available_tokens >= quote + 12_000 * (unfinished + 2)
+
+    def _pause_run(self, service, session_id, owner, input_version, reason, budget_kind=None):
+        self._commit(service, session_id, "pause", {"reason": reason, "budget_kind": budget_kind},
+                     lambda current: current.input_version == input_version
+                     and current.status in {SessionStatus.DISCUSSING, SessionStatus.CLARIFYING,
+                                            SessionStatus.REVIEWING, SessionStatus.AWAITING_CONFIRMATION},
+                     owner=owner, allow_rejection=True)
+
     def _next_jobs(self, service, session, owner, *, after_directed=False) -> list[Job]:
         if session.status not in {SessionStatus.PAUSED, SessionStatus.CANCELED, SessionStatus.COMPLETED}:
             for entry in sorted(session.directed_tasks.values(), key=lambda item: item.task.focus_seq):
@@ -279,6 +330,19 @@ class AgentExecution:
                     return [self._directed_job(session, entry)]
         if session.awaiting_draft_direction:
             return []
+        if (session.adaptive_convergence and session.status == SessionStatus.CLARIFYING
+                and session.waiting_for == WaitingFor.HOST_AGENDA):
+            latest = next((message for message in reversed(session.messages)
+                           if message.role == Role.USER and message.kind == MessageKind.USER_INPUT
+                           and message.input_version == session.input_version and message.substantive), None)
+            if latest and conflicting_network_requirements(latest.text):
+                self._commit(service, session.session_id, "submit_agenda", {
+                    "summary": "用户的离线和联网硬约束存在冲突。",
+                    "missing_facts": ["首版运行应强制离线，还是必须联网？"],
+                    "items": [{"topic_id": "T1", "title": "运行环境", "question": "确认首版联网要求"}],
+                }, lambda current: current.input_version == session.input_version and current.last_seq == session.last_seq,
+                    owner=owner, allow_rejection=True)
+                return []
         if (session.status == SessionStatus.DISCUSSING and session.waiting_for == WaitingFor.HOST_DECISION
                 and not session.tasks and session.current_item() is not None):
             item = session.current_item()
@@ -292,6 +356,14 @@ class AgentExecution:
             if routine:
                 proposal = {"action": "decide_routine", "issue_ids": routine}
             elif stalled_blockers or any(issue.needs_user for issue in issues):
+                if (session.adaptive_convergence and issues and all(issue.needs_user for issue in issues)
+                        and len(session.agenda.items) > 1
+                        and self._commit(service, session.session_id, "propose", {"action": "next_topic"},
+                                         lambda current: current.last_seq == session.last_seq
+                                         and current.input_version == session.input_version,
+                                         owner=owner, allow_rejection=True)):
+                    advanced, _ = service._load(session.session_id)
+                    return self._jobs(advanced) if advanced.tasks else self._next_jobs(service, advanced, owner)
                 questions_by_id = {
                     issue.issue_id: f"「{issue.summary}」经过两次核对仍缺少依据。请提供能验证「{issue.closure_condition or issue.summary}」的业务事实或限制。"
                     for issue in stalled_blockers
@@ -323,7 +395,7 @@ class AgentExecution:
                 )
                 if not assignable:
                     items = session.agenda.items
-                    proposal = {"action": "submit_draft" if item == items[-1] else "next_topic"}
+                    proposal = {"action": self._finish_action(session, item, items)}
                 else:
                     assignments, comparison = fact_routes(assignable, item.role_scope, session.messages,
                                                           active=self.routing_mode == "active")
@@ -337,13 +409,16 @@ class AgentExecution:
                                 "routing": {"mode": self.routing_mode, "comparison": comparison}}
             else:
                 items = session.agenda.items
-                proposal = {"action": "submit_draft" if item == items[-1] else "next_topic"}
+                proposal = {"action": self._finish_action(session, item, items)}
             if self._commit(service, session.session_id, "propose", proposal,
                             lambda current: current.status == session.status and current.waiting_for == session.waiting_for
                             and current.last_seq == session.last_seq and current.input_version == session.input_version,
                             owner=owner, allow_rejection=True):
                 session, _ = service._load(session.session_id)
                 if proposal["action"] in ("decide_routine", "defer_issues"):
+                    return self._next_jobs(service, session, owner)
+                if (proposal["action"] == "next_topic" and not session.tasks
+                        and session.waiting_for == WaitingFor.HOST_DECISION):
                     return self._next_jobs(service, session, owner)
         jobs = self._jobs(session)
         if after_directed and any(
@@ -354,6 +429,12 @@ class AgentExecution:
             # A new question is not a retry command for an unrelated failed batch.
             return []
         return jobs
+
+    @staticmethod
+    def _finish_action(session, item, items):
+        remaining = any(topic.topic_id not in session.closed_topics and topic != item for topic in items)
+        advance = remaining if session.adaptive_convergence else item != items[-1]
+        return "next_topic" if advance else "submit_draft"
 
     def _directed_job(self, session, entry):
         task = entry.task
@@ -762,6 +843,7 @@ class AgentExecution:
             directed=directed_prompt,
             host_feedback=feedback,
             peer_review_refs=list(task.peer_review_refs) if task else [],
+            adaptive_convergence=session.adaptive_convergence,
             draft_excerpt=list(draft_excerpt),
             issues=[issue.model_copy(update={"source_seqs": [seq for seq in issue.source_seqs if seq in visible]}) for issue in issues],
             **({"allowed_roles": [ROLE_ALIASES.get(r.value, r.value) for r in allowed_roles]}
@@ -886,6 +968,8 @@ class AgentExecution:
                     payload["summary"] = f"「{working.content.product_name}」开题：{payload['items'][0]['question']}"
                 payload["items"][0]["required_roles"] = [ENGINE_ROLES.get(role, role) for role in result.target_roles]
                 payload["items"][0]["draft_refs"] = list(agenda_refs(working.content, result.discussion_targets))
+                payload["items"] = plan_working_topics(working.content, payload["items"][0],
+                                                       enabled=request.adaptive_convergence)
                 payload["working_draft"] = encode(replace(working.as_working_revision(),
                                                           parent_id=result.base_draft_id,
                                                           quality_gate_result=report.model_dump(mode="json")))

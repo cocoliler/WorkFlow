@@ -102,6 +102,8 @@ def validate_agenda(agenda: Agenda) -> tuple[str, ...]:
             problems.append("议题 ID 不能为空")
         elif item.topic_id in seen:
             problems.append(f"{prefix}：议题 ID 重复")
+        if item.depends_on is not None and not set(item.depends_on) <= seen:
+            problems.append(f"{prefix}：依赖必须是先前出现的议题")
         seen.add(item.topic_id)
         if not item.title.strip():
             problems.append(f"{prefix}：缺少议题标题")

@@ -50,6 +50,7 @@ class AgendaItem:
     role_scope: tuple[Role, ...] = PROFESSIONAL_ROLES
     assumptions: tuple[Assumption, ...] = ()
     draft_refs: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -454,6 +455,11 @@ class DiscussionSession:
     max_directed_rounds: int | None = None
     max_revision_rounds: int | None = None
     focused_collaboration: bool = False
+    adaptive_convergence: bool = False
+    call_budget: int = 96
+    token_budget: int = 600_000
+    budget_pause: str | None = None
+    response_dispatches: set[str] = field(default_factory=set)
     dispatch_units: int = 0
     round_challenged: bool = False
     paused_from: SessionStatus | None = None

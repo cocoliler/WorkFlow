@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from backend.discussions.agent_execution import AgentExecution
 from backend.discussions.repository import LeaseLost
+from backend.discussions.observation_store import provider_context
 from backend.discussions.routes import build_service
 from backend.roles import adaptive_draft as adaptive
 from backend.roles.contracts import build_messages, validate_output
@@ -636,6 +637,31 @@ def test_role_reservations_and_draft_share_one_discussion_limit(draft_setup, mon
     service.repo.settle_role_tokens(sid, owner, 29_999, 100)
     validate_output(request, run(model, service, request, owner).content)
     assert service.repo.adaptive_session_reservations(sid) == 300
+
+
+def test_real_provider_call_budget_survives_restart_and_counts_physical_requests(draft_setup):
+    service, job, owner, generation, database = draft_setup()
+    sid = job.request.session_id
+    sent = []
+
+    def respond(request):
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]})
+
+    provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash", transport=httpx.MockTransport(respond))
+    messages = [{"role": "user", "content": "{}"}]
+    with provider_context(service.repo, sid, admit=lambda: service.repo.reserve_model_call(sid, owner, 1)):
+        asyncio.run(provider.complete(job.request, messages))
+        with pytest.raises(ProviderError, match="discussion_call_budget_exhausted"):
+            asyncio.run(provider.complete_draft(messages, 32))
+    assert len(sent) == 1
+    service.repo.release_run(sid, owner, generation, finished=False)
+    restarted = build_service(database)
+    assert restarted.repo.claim_run(sid, "real", "new-owner", 120) is not None
+    assert restarted.repo.charged_model_calls(sid) == 1
+    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner", 2)):
+        asyncio.run(provider.complete_draft(messages, 32))
+    assert restarted.repo.charged_model_calls(sid) == len(sent) == 2
 
 
 def test_cancelled_session_revokes_inflight_checkpoint_writer(draft_setup):

@@ -33,6 +33,21 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"DISCUSSION_INITIAL_DRAFT_MODE": "legacy_outline"}))
 
+    def test_conflicting_mandatory_network_requirements_wait_without_model_calls(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_ADAPTIVE_CONVERGENCE": "1",
+        }):
+            service = build_service(Path(directory) / "discussion.sqlite3")
+            with TestClient(create_app(service, with_agents=True)) as client:
+                created = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={
+                    "idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。运行时必须离线，同时必须联网。",
+                }, headers={"Idempotency-Key": str(uuid4())})
+                created.raise_for_status()
+                state = client.get(f"/api/v1/discussions/{created.json()['id']}").json()
+                self.assertEqual(state["waiting_for"], "user_input")
+                self.assertEqual(state["usage"]["calls"], 0)
+                self.assertIsNone(state["active_draft"])
+
     def test_role_memory_recovers_checkpoints_and_issue_evidence_at_dispatch_boundary(self):
         session = DiscussionSession("session", "project", input_version=3, round_no=4,
                                     topic_id="T1", status=SessionStatus.DISCUSSING,

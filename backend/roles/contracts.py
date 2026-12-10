@@ -247,6 +247,7 @@ class RoleRequest(Contract):
     directed: DirectedPrompt | None = None
     host_feedback: tuple[Text, ...] = Field(default=(), max_length=4)
     peer_review_refs: list[Text] = Field(default_factory=list, max_length=2)
+    adaptive_convergence: bool = False
     draft_excerpt: list[Text] = Field(default_factory=list)
 
     @model_validator(mode="after")

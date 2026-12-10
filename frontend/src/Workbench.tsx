@@ -1676,7 +1676,12 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 <span className="revision-mode"><span aria-hidden="true">↶</span>退回修订</span>
               </ComposerToolbar>
             </div> : paused ? <div className="composer-toolbar composer-actions">
-              <button type="button" disabled={busy} onClick={() => act('resume')}>恢复讨论</button>
+              <button type="button" disabled={busy} onClick={() => act('resume',
+                session.budget_pause === 'calls' ? { extra_calls: 16 }
+                  : session.budget_pause === 'tokens' ? { extra_tokens: 100_000 } : undefined)}>
+                {session.budget_pause === 'calls' ? '追加 16 次调用并恢复'
+                  : session.budget_pause === 'tokens' ? '追加 100,000 token 并恢复' : '恢复讨论'}
+              </button>
               <button type="button" disabled={busy} onClick={cancelDiscussion}>取消讨论</button>
             </div> : <AgentComposer key={session.id} composer={composer} text={text} setText={setText} mode={interactionMode}
               setMode={changeInteractionMode}
