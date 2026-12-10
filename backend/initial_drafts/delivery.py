@@ -29,7 +29,10 @@ _EXPLORATORY = re.compile(r"比较|还是|或者|二选一|可否|是否|能否|
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
 DELIVERY_CLARIFICATION = "首版唯一的交付形式应是哪一种？请填写「交付形式：…」。"
 _REVISION = re.compile(r"替换为|修改为|调整为|改为|改成")
-_COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
+_COMPONENT_NETWORK = re.compile(
+    r"(?:客户端|服务端|服务器|后端|同步|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))"
+    r"|(?:登录|认证|离线作业|连接恢复)(?:时|期间|的?时候)"
+)
 _NETWORK = {
     "offline": re.compile(r"必须离线|仅(?:可|能)?离线|不得联网|禁止联网|\b(?:must be offline|offline only|must not (?:go online|connect to the internet))\b", re.I),
     "online": re.compile(r"必须联网|禁止离线|不得离线|\b(?:must be online|online only|must connect to the internet)\b", re.I),
@@ -129,6 +132,8 @@ def delivery_values(text: str) -> dict[str, str | None]:
                 continue
             clause = _REVISION.split(clause)[-1].strip()
             for kind, pattern in _NATURAL.items():
+                if kind == "environment" and _COMPONENT_NETWORK.search(clause):
+                    continue
                 match = pattern.search(clause)
                 if match:
                     values[kind] = match[1] if match.lastindex else match[0]
@@ -139,7 +144,7 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
     def still_active(item):
         if not network_correction_seq or item.origin != "user" or max(item.source_seqs) >= network_correction_seq:
             return True
-        text = item.text.removesuffix("运行").strip()
+        text = re.sub(r"^(?:首版(?:软件|应用|系统)?|软件|应用|系统)\s*", "", item.text.removesuffix("运行")).strip()
         return not any(pattern.fullmatch(text) for pattern in _NETWORK.values())
 
     merged = {item.id: item for item in constraints if still_active(item)}

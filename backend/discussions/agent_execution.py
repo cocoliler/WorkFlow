@@ -35,7 +35,7 @@ from backend.initial_drafts.delivery import (
     DELIVERY_CLARIFICATION, NETWORK_CLARIFICATION, conflicting_delivery_formats, merge_delivery_constraints, network_requirements,
 )
 from backend.initial_drafts.collaboration import (
-    agenda_refs, bind_suggestion, build_review, conflicting_targets, pending_suggestions, plan_working_topics,
+    agenda_refs, bind_suggestion, build_review, conflicting_targets, draft_entry_source_seqs, pending_suggestions, plan_working_topics,
 )
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, initial_strategy, prepare_working_draft
 from backend.initial_drafts.policy import MINIMAL_DRAFT_POLICY
@@ -48,7 +48,7 @@ from backend.roles.simulation import SimulationProvider
 from backend.roles.telemetry import PriceBook, PromptMeter
 from .codec import encode
 from .observation_store import provider_context
-from .project_design import parse_scope, review_context, working_base
+from .project_design import parse_scope, review_context
 from . import directed
 from .errors import ApiError
 from .repository import LeaseLost, VersionConflict
@@ -387,8 +387,7 @@ class AgentExecution:
                     return [self._directed_job(session, entry)]
         if session.awaiting_draft_direction:
             return []
-        if (session.adaptive_convergence and session.status == SessionStatus.CLARIFYING
-                and session.waiting_for == WaitingFor.HOST_AGENDA):
+        if session.status == SessionStatus.CLARIFYING and session.waiting_for == WaitingFor.HOST_AGENDA:
             conflict = None
             if network_requirements(session.messages)[0]:
                 conflict = ("运行环境", NETWORK_CLARIFICATION)
@@ -559,20 +558,15 @@ class AgentExecution:
         reference = next((message for message in messages if message.seq == focus.reply_to_seq), None)
         agenda_item = next((item for item in session.agenda.items if item.topic_id == task.topic_id), None) if session.agenda else None
         draft = directed.bound_draft(session, entry.draft_id)
-        review = None
         excerpt = ()
         constraints = tuple(item.text for item in self.initial_constraints)
         role = ROLE_ALIASES.get(task.role.value, task.role.value)
-        linked = draft if draft and draft.working_schema_version == 2 else working_base(session, draft) if draft else None
-        if linked:
-            working = WorkingDraft.model_validate(linked.content)
-            refs = (entry.draft_item_id,) if entry.draft_item_id else agenda_item.draft_refs if agenda_item else ()
-            review = build_review(working, role, refs, explicit=True)
-            # The projection must not introduce evidence newer than the pinned source set.
+        review = directed.working_projection(session, draft, task.role, task.topic_id, entry.draft_item_id)
+        if review and task.cutoff_seq is None:
+            # 旧专项任务仍按当时锁定的范围恢复。
             review = review.model_copy(update={key: tuple(
-                item.model_copy(update={"content": {**item.content, "source_seqs": [
-                    seq for seq in item.content.get("source_seqs", ()) if seq in scoped
-                ]}}) for item in getattr(review, key)
+                item.model_copy(update={"content": self._project_sources(item, scoped)})
+                for item in getattr(review, key)
             ) for key in ("goals", "entries", "constraints", "assumptions")})
         if draft and not draft.working_schema_version:
             spec = DraftSpec.parse(draft.content)
@@ -592,6 +586,14 @@ class AgentExecution:
                                            options=entry.options, constraints=tuple(dict.fromkeys(constraints))),
         )
         return job
+
+    @staticmethod
+    def _project_sources(item, scoped):
+        content = {**item.content, "source_seqs": [seq for seq in item.content.get("source_seqs", ()) if seq in scoped]}
+        if item.section == "business_flows":
+            content["steps"] = [{**step, "source_seqs": [seq for seq in step.get("source_seqs", ()) if seq in scoped]}
+                                for step in content.get("steps", ())]
+        return content
 
     @staticmethod
     def _directed_run_options(service, job):
@@ -650,7 +652,7 @@ class AgentExecution:
                 )
                 canonical = {item.id: item for item in (base.content.constraints if base else ())}
                 canonical.update((item.id, item) for item in (*self.initial_constraints, *explicit_user_constraints(user_messages)))
-                correction_seq = network_requirements(session.messages)[1] if session.adaptive_convergence else None
+                correction_seq = network_requirements(session.messages)[1]
                 task = InitialDraftTask(
                     snapshot_ref=session.snapshot_ref, template=MINIMAL_SOFTWARE_TEMPLATE,
                     policy=MINIMAL_DRAFT_POLICY,
@@ -948,14 +950,14 @@ class AgentExecution:
             if snapshot:
                 required.update(seq for seqs in snapshot.source_map.values() for seq in seqs)
                 if snapshot.design_context:
-                    required.update(seq for item in (*snapshot.design_context.get("module_details", ()),
-                                                     *snapshot.design_context.get("design_decisions", ()))
-                                    for seq in item.get("source_seqs", ()))
+                    required.update(seq for field in ("module_details", "design_decisions", "flow_index")
+                                    for item in snapshot.design_context.get(field, ())
+                                    for seq in draft_entry_source_seqs(item))
                 if draft.patch_metadata and draft.patch_metadata.get("user_approval_seq"):
                     required.add(draft.patch_metadata["user_approval_seq"])
             if review:
                 required.update(seq for entry in (*review.goals, *review.entries, *review.constraints, *review.assumptions)
-                                for seq in entry.content.get("source_seqs", ()))
+                                for seq in entry.source_seqs)
                 required.update(seq for suggestion in review.suggestions for seq in suggestion.source_seqs)
                 required.update(review.suggestion_message_seqs.values())
                 if kind == "draft":
@@ -1173,7 +1175,8 @@ class AgentExecution:
                 payload["items"][0]["required_roles"] = [ENGINE_ROLES.get(role, role) for role in result.target_roles]
                 payload["items"][0]["draft_refs"] = list(agenda_refs(working.content, result.discussion_targets))
                 payload["items"] = plan_working_topics(working.content, payload["items"][0],
-                                                       enabled=request.adaptive_convergence)
+                                                       enabled=request.adaptive_convergence,
+                                                       allowed_roles=[ENGINE_ROLES.get(role, role) for role in request.allowed_roles])
                 payload["working_draft"] = encode(replace(working.as_working_revision(),
                                                           parent_id=result.base_draft_id,
                                                           quality_gate_result=report.model_dump(mode="json")))

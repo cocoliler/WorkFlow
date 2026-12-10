@@ -4,6 +4,8 @@ from functools import lru_cache
 import json
 import re
 
+from backend.initial_drafts.collaboration import draft_entry_source_seqs
+
 
 PROMPT_VERSION = "role-prompt/v13"
 SCHEMA_VERSION = "role-output/v2"
@@ -30,8 +32,8 @@ def required_context_seqs(request):
     if request.draft:
         required.update(seq for group in request.draft.source_map.values() for seq in group)
         design = request.draft.design_context or {}
-        required.update(seq for field in ("module_details", "design_decisions")
-                        for item in design.get(field, ()) for seq in item.get("source_seqs", ()))
+        required.update(seq for field in ("module_details", "design_decisions", "flow_index")
+                        for item in design.get(field, ()) for seq in draft_entry_source_seqs(item))
     if request.initial_task:
         evidence = request.initial_task.evidence
         required.update(evidence.confirmed_source_seqs)
@@ -42,7 +44,7 @@ def required_context_seqs(request):
     if request.working_review:
         review = request.working_review
         required.update(seq for entry in (*review.constraints, *review.goals, *review.entries, *review.assumptions)
-                        for seq in entry.content.get("source_seqs", ()))
+                        for seq in entry.source_seqs)
         required.update(seq for suggestion in review.suggestions for seq in suggestion.source_seqs)
         required.update(review.suggestion_message_seqs.values())
     return required

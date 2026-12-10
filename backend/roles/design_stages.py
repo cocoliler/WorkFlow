@@ -6,6 +6,7 @@ from hashlib import sha256
 
 from pydantic import ValidationError
 
+from backend.initial_drafts.collaboration import draft_entry_source_seqs
 from backend.initial_drafts.contracts import DesignDecision
 from .contracts import (
     SPEC_SCHEMA, DirectedAnswer, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
@@ -151,17 +152,18 @@ class DesignStages:
         globals_seqs = {m.seq for m in request.messages if m.role == "user"}
         globals_seqs.update(seq for issue in request.issues for seq in issue.source_seqs)
         globals_seqs.update(request.protected_source_seqs)
-        globals_seqs.update(seq for entry in shared_entries for seq in entry.content.get("source_seqs", ()))
+        globals_seqs.update(seq for entry in shared_entries for seq in entry.source_seqs)
 
         def module_context(module):
             mid = module["id"]
             refs = {mid, module.get("parent_id"), *module.get("depends_on", ()), *module.get("interacts_with", ()),
                     *module.get("scenario_ids", ()), *module.get("risk_ids", ())}
-            entries = [item.content for item in working.entries if item.target_id in refs
+            entries = [item for item in working.entries if item.target_id in refs
                        or (item.section == "business_flows" and any(
                            step.get("module_id") == mid for step in item.content.get("steps", ())))] if working else []
-            seqs = globals_seqs | {seq for entry in entries for seq in entry.get("source_seqs", ())}
-            return {**shared_context, "module": module, "related_design": entries, "evidence": evidence(seqs)}
+            seqs = globals_seqs | {seq for entry in entries for seq in entry.source_seqs}
+            return {**shared_context, "module": module, "related_design": [entry.content for entry in entries],
+                    "evidence": evidence(seqs)}
 
         async def module_topic(module):
             mid = module["id"]
@@ -376,7 +378,8 @@ class DesignStages:
                 "content": {**request.draft.content, "requirements": [item for item in request.draft.content["requirements"]
                                                                     if item["id"] in source_map]}})
             seqs = {seq for group in source_map.values() for seq in group}
-            seqs.update(seq for item in (*module_details, *context["design_decisions"]) for seq in item.get("source_seqs", ()))
+            seqs.update(seq for field in ("module_details", "design_decisions", "flow_index")
+                        for item in context[field] for seq in draft_entry_source_seqs(item))
             sub = request.model_copy(update={"draft": draft, "issues": [], "logical_task_id": f"{request.logical_task_id}:module:{mid}",
                 "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
                 "protected_source_seqs": sorted(seqs),

@@ -3,9 +3,11 @@ from collections import Counter
 from copy import deepcopy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from backend.discussions.project_design import review_context
 from backend.roles.contracts import RoleRequest, SourceMessage, build_messages, validate_output
 from backend.roles.design_stages import DesignStages
 from backend.roles.provider import Completion, ProviderError
@@ -135,18 +137,27 @@ def test_segmented_review_resumes_only_missing_module_with_full_frozen_evidence(
     details = [{**module, "text": f"{module['name']} 冻结职责", "source_seqs": [3]}
                if module["id"] == "M1" else module for module in modules]
     dependency_evidence = "M1 读取权限由目录服务统一控制。"
+    step_evidence = "发起请求后先查询目录权限，再完成登记。"
+    step = {"id": "S1", "status": "proposed", "text": "读取目录权限", "module_id": "M0", "actor_id": "A1",
+            "outcome": "只接受已授权请求", "source_seqs": [4]}
+    flow_data = {"business_flows": [{"id": "F1", "status": "proposed", "text": "登记请求", "steps": [step]}]}
+    flow_index = review_context(
+        SimpleNamespace(working_base_of=lambda _: SimpleNamespace(content={"content": flow_data})),
+        SimpleNamespace(content={}, patch_metadata=None),
+    )["flow_index"]
     evidence = "冻结决定的完整引用。" * 180 + "禁止向第三方同步访客记录。"
     request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
                           input_version=1, topic_id="T1", user_input="复核冻结规格", messages=[
         SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="只允许本地使用。"),
         SourceMessage(session_id="room", input_version=1, seq=2, role="architect", text=evidence),
         SourceMessage(session_id="room", input_version=1, seq=3, role="architect", text=dependency_evidence),
+        SourceMessage(session_id="room", input_version=1, seq=4, role="architect", text=step_evidence),
     ], draft={
         "id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
         "content": {**spec, "requirements": requirements},
         "source_map": {item["id"]: [2] for item in requirements},
         "design_context": {
-            "module_index": modules, "module_details": details,
+            "module_index": modules, "module_details": details, "flow_index": flow_index,
             "requirement_scopes": {item["id"]: {"module_ids": [modules[n % 4]["id"]]}
                                    for n, item in enumerate(requirements)},
         },
@@ -170,6 +181,12 @@ def test_segmented_review_resumes_only_missing_module_with_full_frozen_evidence(
             if key.endswith(":M0"):
                 assert actual[3] == dependency_evidence
                 assert details[1] in data["draft"]["design_context"]["module_details"]
+            flows = data["draft"]["design_context"]["flow_index"]
+            if key.endswith(":M0") or key == "review":
+                assert actual[4] == step_evidence
+                assert flows[0]["steps"] == [step]
+            else:
+                assert not flows and 4 not in actual
             if key.endswith(":M2") or key.endswith(":M3"):
                 assert 3 not in actual
             assert all(item in requirements for item in data["draft"]["content"]["requirements"])

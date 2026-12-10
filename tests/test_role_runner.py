@@ -30,6 +30,22 @@ class Fake:
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_business_flow_step_citation_must_be_present_in_wire_evidence(self):
+        source = dict(seq=1, role="user", text="先核对预约权限", session_id="s", input_version=1)
+        task = request(role="host", kind="integration", messages=[source], working_review={
+            "draft_id": "draft-1", "revision": 1, "product_name": "预约工具", "topic_refs": ["booking"],
+            "goals": [], "constraints": [], "assumptions": [],
+            "entries": [{"target_id": "booking", "section": "business_flows", "content": {
+                "id": "booking", "text": "先核对权限，再保存预约", "source_seqs": [1],
+                "steps": [{"id": "check-permission", "text": "验证授权边界", "source_seqs": [2]}],
+            }}],
+        })
+        provider = Fake()
+        result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(result.error, "context_evidence_missing")
+        self.assertIn("#2", result.attempts[0].diagnostic)
+
     async def test_short_role_output_truncation_has_one_complete_retry(self):
         prompts = []
 

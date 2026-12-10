@@ -265,7 +265,7 @@ def test_conflicting_updates_need_user_choice_and_resume_after_explicit_correcti
             return {"Idempotency-Key": str(uuid4())}
 
         response = client.post(f"/api/v1/projects/{uuid4()}/discussions", headers=headers(), json={
-            "idea": "名称：访客记录。用户：前台。目标：登记来访信息并显示成功。约束：必须离线运行。",
+            "idea": "名称：访客记录。用户：前台。目标：登记来访信息并显示成功。约束：首版必须离线运行。",
         })
         response.raise_for_status()
         path = f"/api/v1/discussions/{response.json()['id']}"
@@ -290,3 +290,13 @@ def test_conflicting_updates_need_user_choice_and_resume_after_explicit_correcti
         assert repaired["active_draft"]["review_verdict"] in {"pass", "revise"}
         current, _ = service.repo.load_state(repaired["id"])
         assert not any("必须联网" in item["text"] for item in current.initial_draft.content["content"]["constraints"])
+
+
+def test_network_requirements_distinguish_global_launch_from_local_operations():
+    from backend.initial_drafts.delivery import delivery_values, network_requirements
+    from discussion_orchestration import Message, MessageKind, Role
+
+    text = "首次登录时必须联网；离线作业时禁止联网。"
+    message = Message(1, Role.USER, MessageKind.USER_INPUT, text, 1, 0)
+    assert network_requirements([message]) == (False, None)
+    assert "environment" not in delivery_values(text)

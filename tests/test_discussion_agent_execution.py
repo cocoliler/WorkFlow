@@ -50,7 +50,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
 
     def test_mutually_exclusive_delivery_formats_wait_without_model_calls(self):
         with TemporaryDirectory() as directory, patch.dict(os.environ, {
-            "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_ADAPTIVE_CONVERGENCE": "1",
+            "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_ADAPTIVE_CONVERGENCE": "0",
         }):
             service = build_service(Path(directory) / "discussion.sqlite3")
             with TestClient(create_app(service, with_agents=True)) as client:
