@@ -82,6 +82,77 @@ def test_complex_case_covers_module_topics_with_the_persisted_engine(tmp_path, m
         assert view["active_draft"]["review_verdict"] in {"pass", "revise"}
 
 
+
+@pytest.mark.parametrize("handling", ["unassigned", "assigned", "challenger", "indirect"])
+def test_direct_dependency_risk_uses_at_most_one_scoped_specialist(tmp_path, monkeypatch, handling):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "1")
+    monkeypatch.setenv("DISCUSSION_FOCUSED_COLLABORATION", "1")
+    complete = SimulationProvider.complete
+    targets, ordered = [], []
+
+    async def fixture(provider, request, messages):
+        response = await complete(provider, request, messages)
+        output = json.loads(response.content)
+        if request.kind == "initial_outline":
+            modules = output["content"]["modules"]
+            # Simulation generates a three-module dependency chain.
+            targets[:] = [modules[0]["id"], modules[2 if handling == "indirect" else 1]["id"]]
+            output.update(target_roles=["product", "architect"], discussion_targets=targets)
+        elif request.peer_review_refs:
+            ordered.append(request)
+            output.update(disposition="no_new_input", draft_suggestions=[], objections=[])
+        elif request.kind == "statement":
+            ordered.append(request)
+            if request.role == "product":
+                output.update(disposition="objection", objections=[{
+                    "description": "预约流程依赖通知状态，超时后可能显示错误结果。",
+                    "owner_role": "architect" if handling == "assigned" else None,
+                    "source_seqs": [1],
+                    "verification": "模拟通知超时并核对预约结果。",
+                    "divergence": "fact", "severity": "major", "draft_refs": targets,
+                }])
+        elif request.kind == "challenge":
+            ordered.append(request)
+            if len([call for call in ordered if call.kind == "challenge"]) == 1 and handling == "challenger":
+                source = next(m.seq for m in request.messages if m.role == "product")
+                output = {"text": "两个模块的状态需要定向核对。", "source_seqs": [source], "objections": [{
+                    "description": "请核对通知超时对应的预约状态。",
+                    "owner_role": "architect", "source_seqs": [source],
+                    "verification": "模拟通知超时并核对预约结果。",
+                    "divergence": "fact", "severity": "major", "draft_refs": targets,
+                }]}
+            else:
+                output = {"text": "常规审查没有新增异议。", "source_seqs": [1], "no_new_issues": True}
+        return Completion(json.dumps(output), response.usage)
+
+    monkeypatch.setattr(SimulationProvider, "complete", fixture)
+    service = build_service(tmp_path / "dependency-peer.sqlite3")
+    with TestClient(create_app(service, with_agents=True)) as client:
+        result = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={
+            "idea": "名称：会议室预约。用户：行政人员。目标：预约不得冲突。约束：首版只覆盖总部。",
+        }, headers={"Idempotency-Key": str(uuid4())})
+        result.raise_for_status()
+        state = client.get(f"/api/v1/discussions/{result.json()['id']}").json()
+    assert state["status"] == "awaiting_confirmation", state
+    checks = [request for request in ordered if request.peer_review_refs]
+    challenges = [request for request in ordered if request.kind == "challenge"]
+    assert len(challenges) == 1
+    if handling == "unassigned":
+        peer, = checks
+        assert peer.role == "architect"
+        assert set(peer.peer_review_refs) == set(targets)
+        assert set(peer.peer_review_refs) <= peer.working_review.target_ids
+        assert {message.role for message in peer.messages} >= {"product", "architect", "critic"}
+        issue, = peer.issues
+        assert set(issue.draft_refs) == set(targets)
+        assert set(issue.source_seqs) <= {message.seq for message in peer.messages}
+        assert ordered.index(challenges[0]) < ordered.index(peer)
+    else:
+        assert checks == []
+
+
 def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch):
     monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
     monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")

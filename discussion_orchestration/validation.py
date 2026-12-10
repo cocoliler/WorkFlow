@@ -30,6 +30,18 @@ def issue_fingerprint(issue: Issue) -> tuple:
             normalize_issue_text(issue.closure_condition), tuple(sorted(set(issue.draft_refs))))
 
 
+def competing_write_targets(writes: Iterable[tuple[str, str, str]]) -> set[str]:
+    """识别跨角色的保留更新与删除冲突。不同的更新正文留给语义判断。"""
+    by_target: dict[str, dict[str, set[str]]] = {}
+    for target, operation, author in writes:
+        by_target.setdefault(target, {}).setdefault(operation, set()).add(author)
+    return {
+        target for target, operations in by_target.items()
+        if "update" in operations and "delete" in operations
+        and len(operations["update"] | operations["delete"]) > 1
+    }
+
+
 def has_new_user_evidence(messages: Mapping[int, Message], sources: Iterable[int], after: int) -> bool:
     replaced = {message.replaces_answer_seq for message in messages.values() if message.replaces_answer_seq is not None}
 

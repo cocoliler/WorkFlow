@@ -519,7 +519,13 @@ class HostWorkingDraftTests(unittest.TestCase):
         }, "expired-run"))
         self.assertEqual(self.client.get(path).json()["initial_draft"]["draft_id"], current["draft_id"])
 
-    def test_competing_updates_score_and_do_not_overwrite_the_working_draft(self):
+    def test_mutually_exclusive_writes_score_and_do_not_overwrite_the_working_draft(self):
+        self._check_same_object_proposals(mutually_exclusive=True)
+
+    def test_complementary_suggestions_do_not_add_specialist_or_scoring_calls(self):
+        self._check_same_object_proposals(mutually_exclusive=False)
+
+    def _check_same_object_proposals(self, *, mutually_exclusive):
         original = SimulationProvider.complete
         checked = []
 
@@ -535,9 +541,10 @@ class HostWorkingDraftTests(unittest.TestCase):
                 output["disposition"] = "no_new_input"
             elif request.kind == "statement":
                 output["draft_suggestions"] = [{
-                    "target_id": request.working_review.topic_refs[0], "operation": "update",
-                    "proposed_change": f"{request.role} prefers a different workflow",
-                    "rationale": "Alternative processing order", "source_seqs": [1],
+                    "target_id": request.working_review.topic_refs[0],
+                    "operation": "delete" if mutually_exclusive and request.role == "product" else "update",
+                    "proposed_change": "保留操作日志" if request.role == "architect" else "注明开始和结束时间",
+                    "rationale": "补齐验收条件。", "source_seqs": [1],
                 }]
             elif request.kind == "challenge":
                 output = {"text": "已检查草稿。", "source_seqs": [1], "no_new_issues": True}
@@ -553,6 +560,11 @@ class HostWorkingDraftTests(unittest.TestCase):
             sid, path = self.create()
         state = self.client.get(path).json()
         self.assertEqual(state["status"], "awaiting_confirmation", state)
+        if not mutually_exclusive:
+            self.assertEqual(checked, [])
+            self.assertIsNone(state["scorecard"])
+            self.assertGreaterEqual(state["usage"]["by_task"]["challenge"]["calls"], 1)
+            return
         peer, = checked
         self.assertEqual(peer.role, "designer")
         self.assertEqual({item.agent_role for item in peer.working_review.suggestions}, {"product", "architect"})

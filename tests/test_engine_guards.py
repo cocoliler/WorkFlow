@@ -63,7 +63,8 @@ class RoundLimitTest(unittest.TestCase):
         for index, role in enumerate(roles[:2]):
             msg = self.engine._append(session, role, MessageKind.STATEMENT, f"专业观点 {index}")
             session.messages[-1] = replace(msg, draft_suggestions=({
-                "target_id": "module", "operation": "update", "proposed_change": f"方案 {index}", "draft_id": "working",
+                "target_id": "module", "operation": ("update", "delete")[index],
+                "proposed_change": f"方案 {index}", "draft_id": "working",
             },))
             sources.append(msg.seq)
         result = self.engine._advance(session, Phase.STATEMENTS)

@@ -14,7 +14,7 @@ from backend.platform.config import ModelSettings
 from backend.roles.provider import DeepSeekProvider
 from discussion_orchestration import (
     Agenda, AgendaItem, DiscussionEngine, Issue, IssueStatus, MessageKind, Role, SessionStatus,
-    Severity, WaitingFor,
+    RoundKind, Severity, SpeakerOutput, TaskKind, WaitingFor,
 )
 from discussion_orchestration.enums import DivergenceKind, Phase, Verdict
 from discussion_orchestration.models import DraftRevision, ReviewFinding, ReviewResult
@@ -33,6 +33,59 @@ def discussion_with_topics(*topics):
 def completed_checks(session, topic):
     session.covered_statements[topic.topic_id] = set(topic.required_roles)
     session.challenged_topics.add(topic.topic_id)
+
+
+
+def competing_reviews(engine, session, source):
+    batch = engine._begin_round(session, RoundKind.FIRST).tasks
+    for task in batch:
+        proposals = ()
+        if task.role != Role.DESIGNER:
+            proposals = ({
+                "target_id": "module-payment", "draft_id": "working", "source_seqs": (source,),
+                "operation": "update" if task.role == Role.PRODUCT else "delete",
+                "proposed_change": "保留收到付款的通知" if task.role == Role.PRODUCT else "删除付款通知",
+            },)
+        decision = engine.submit_output(session, SpeakerOutput(
+            task.task_id, session.session_id, task.role, task.kind, task.input_version,
+            task.snapshot_ref, task.round_no, task.topic_id, text="核对付款通知", source_seqs=(source,),
+            draft_suggestions=proposals, disposition="suggestion" if proposals else "no_new_input",
+        ))
+        assert decision.ok, decision.message
+    return decision.tasks
+
+
+def test_repeated_conflict_needs_new_effective_evidence_for_another_peer_check():
+    topic = AgendaItem("payment", "支付", "如何恢复")
+    engine, session = discussion_with_topics(topic)
+    session.focused_collaboration = True
+    session.initial_draft = DraftRevision("working", 1, session.input_version, {}, working_schema_version=2)
+
+    peer, = competing_reviews(engine, session, 1)
+    assert peer.peer_review_refs == ("module-payment",)
+    challenge, = engine.skip_peer_review(session, peer.task_id).tasks
+    assert challenge.kind == TaskKind.CHALLENGE
+    session.tasks.clear()
+    echo = engine._append(session, Role.PRODUCT, MessageKind.STATEMENT, "重复上一轮观察", source_seqs=(1,))
+    ordinary, = competing_reviews(engine, session, echo.seq)
+    assert ordinary.kind == TaskKind.CHALLENGE
+    session.tasks.clear()
+    new_evidence = engine._append(session, Role.USER, MessageKind.USER_INPUT, "确认回单须保留通知记录。")
+    recheck, = competing_reviews(engine, session, new_evidence.seq)
+    assert recheck.peer_review_refs == peer.peer_review_refs
+    assert recheck.role == peer.role
+
+
+def test_two_specialists_can_leave_competing_writes_to_the_challenger():
+    topic = AgendaItem("payment", "支付", "如何恢复", required_roles=(Role.PRODUCT, Role.ARCHITECT))
+    engine, session = discussion_with_topics(topic)
+    session.focused_collaboration = True
+    session.initial_draft = DraftRevision("working", 1, session.input_version, {}, working_schema_version=2)
+
+    task, = competing_reviews(engine, session, 1)
+
+    assert task.kind == TaskKind.CHALLENGE
+    assert not any(message.role == Role.DESIGNER for message in session.messages)
 
 
 def test_waiting_topics_do_not_move_back_and_forth(tmp_path):
