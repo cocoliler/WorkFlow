@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v14"
+PROMPT_VERSION = "role-prompt/v15"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
@@ -28,6 +28,11 @@ class ContextProblem(ValueError):
     def __init__(self, code, diagnostic):
         super().__init__(diagnostic)
         self.code = code
+
+
+def scored_tradeoff_ids(request):
+    """评分覆盖范围由本轮已分派的权衡问题决定。"""
+    return sorted({issue.issue_id for issue in request.issues if issue.kind == "tradeoff"})
 
 
 def estimate_prompt_tokens(messages):
@@ -130,6 +135,8 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
     constraints = data.get("_task_constraints", {})
     if not isinstance(constraints, dict):
         raise ContextProblem("context_evidence_missing", "请求缺少任务限制")
+    if request.kind == "scoring" and constraints.get("scored_tradeoff_ids") != scored_tradeoff_ids(request):
+        raise ContextProblem("context_evidence_missing", "请求缺少本轮评分问题范围")
     if request.role == "reviewer" and request.draft:
         from .contracts import review_target_ids
 
@@ -276,6 +283,8 @@ def encode_task(request, *, review_targets=None):
             del data[field]
     data["allowed_roles"] = sorted(data["allowed_roles"])
     constraints = {}
+    if request.kind == "scoring":
+        constraints["scored_tradeoff_ids"] = scored_tradeoff_ids(request)
     if review_targets is not None:
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
@@ -373,7 +382,14 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
         feedback["format_instruction"] = (
             "针对诊断所指建议核对关联，同时检查所有建议的严重度和用户确认条件，然后返回完整 JSON 对象。"
             + DRAFT_SUGGESTION_LINK_RULES
-            + "保留实质异议和实际需要用户裁决的事项，不编造依据或通过降级规避校验。"
+            + "如果修改建议只是异议的处理方案，可在原异议的 proposed_resolution 写下同样的处理方案，"
+            "省略重复的 draft_suggestions。保留实质异议和需要用户裁决的事项，禁止编造依据或降级。"
+        )
+    elif diagnostic == "covered_issue_ids outside the scored tradeoffs":
+        feedback["format_instruction"] = (
+            "重新检查每个方案的 covered_issue_ids。仅使用 _task_constraints.scored_tradeoff_ids 中"
+            "确实由该方案解决的 ID；无覆盖则填写空数组。其他事实问题、用户裁决及历史主题不能标记为覆盖。"
+            "保留五维评分和约束依据，返回完整评分对象。"
         )
     elif diagnostic.startswith("a value objection needs ") or re.fullmatch(
         r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification)",

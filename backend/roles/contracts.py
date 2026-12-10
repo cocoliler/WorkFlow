@@ -9,7 +9,9 @@ from typing import Annotated, Any, Literal, get_args
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 
-from .prompt_builder import DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, stable_system
+from .prompt_builder import (
+    DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
+)
 
 from backend.initial_drafts.generation import (
     InitialDraftModelOutput, InitialDraftOutput, InitialDraftTask, prepare_working_draft, restore_trusted_constraints,
@@ -863,6 +865,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             instructions.append(
                 "有具体改动时填写 draft_suggestions，包含 target_id、operation、proposed_change、rationale、"
                 "severity 和有依据的 source_seqs。update 给出该条目的替换文字，add 给出该条目的补充建议。"
+                "如果改动是处理重大异议或待裁决冲突，优先直接写进异议的 proposed_resolution，省略重复建议。"
                 "没有具体改动可省略 draft_suggestions。"
                 + DRAFT_SUGGESTION_LINK_RULES
             )
@@ -967,7 +970,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "省略议程、派工和下一步动作字段。"
         )
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
-        instructions.append("每个方案仅在 covered_issue_ids 中填写它实际解决的权衡问题 ID。若违反已明确的用户硬约束，"
+        instructions.append("covered_issue_ids 仅填写 _task_constraints.scored_tradeoff_ids 中由该方案实际解决的 ID，"
+                            "未覆盖任何分派问题时填空数组。若违反已明确的用户硬约束，"
                             "constraint_source_seqs 填入该约束的用户消息序号；程序将排除此方案。")
     if request.kind == "integration":
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
@@ -1234,9 +1238,9 @@ def _json_object(pairs, *, allow_identical=False):
     return result
 
 
-def _challenge_json(raw: str) -> Any:
-    """恢复质疑输出的格式缺陷，保持实质字段及冲突键校验。"""
-    decoder = json.JSONDecoder(object_pairs_hook=lambda pairs: _json_object(pairs, allow_identical=True))
+def _recover_role_json(raw: str, *, allow_identical: bool) -> Any:
+    """恢复有限的 JSON 标点和转义，保留实质字段及冲突键校验。"""
+    decoder = json.JSONDecoder(object_pairs_hook=lambda pairs: _json_object(pairs, allow_identical=allow_identical))
     try:
         return decoder.decode(raw)
     except json.JSONDecodeError as exc:
@@ -1433,7 +1437,11 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     context = None
     if request.role == "reviewer":
         context = {"prior_issues": {issue.issue_id: issue for issue in request.issues}}
-    payload = _challenge_json(raw) if request.kind == "challenge" else json.loads(raw, object_pairs_hook=_json_object)
+    working_statement = request.kind == "statement" and request.working_review is not None and not request.directed
+    if request.kind in {"challenge", "scoring", "stance", "response"} or working_statement:
+        payload = _recover_role_json(raw, allow_identical=request.kind == "challenge")
+    else:
+        payload = json.loads(raw, object_pairs_hook=_json_object)
     visible = {message.seq for message in request.messages}
     model = InitialDraftOutput if assembled_initial_draft and request.initial_task else output_model(request)
     if request.directed:
@@ -1518,7 +1526,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         if output.topic_id != request.topic_id:
             raise RoleRuleError("host topic_id does not match the task")
         unique([option.option_id for option in output.scorecard.options], "scorecard option IDs")
-        issue_ids = {issue.issue_id for issue in request.issues if issue.kind == "tradeoff"}
+        issue_ids = set(scored_tradeoff_ids(request))
         user_seqs = {message.seq for message in request.messages if message.role == "user"}
         for option in output.scorecard.options:
             unique(option.covered_issue_ids, "covered_issue_ids")

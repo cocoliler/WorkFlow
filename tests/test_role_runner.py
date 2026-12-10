@@ -327,14 +327,15 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         objection = dict(description="访客开放规则需要用户确定", owner_role="product", source_seqs=[1],
                          verification="用户明确确认访客开放范围", severity="major", draft_refs=["booking"],
                          divergence="value", user_question="访客可以预约吗？", user_decision_scope="business_policy")
-        good = dict(text="确认访客预约规则", basis="evidence", source_seqs=[1],
+        good = dict(text="确认访客预约规则。\n核对限制。", basis="evidence", source_seqs=[1],
                     draft_suggestions=[suggestion], objections=[objection])
         for bad_objections, field in (
             ([dict(objection, draft_refs=["lobby"])], "requires_user_confirmation"),
             ([dict(objection, severity="minor")], "severity"),
         ):
             with self.subTest(field=field):
-                provider = Fake(Completion(json.dumps(dict(good, objections=bad_objections))), Completion(json.dumps(good)))
+                malformed = json.dumps(dict(good, objections=bad_objections), ensure_ascii=False).replace(r"\n", "\n")
+                provider = Fake(Completion(malformed), Completion(json.dumps(good)))
                 result = await RoleRunner("s", provider, mode="real").run(task)
 
                 self.assertIsNone(result.error)
@@ -345,6 +346,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 for field_name in ("target_id", "draft_refs", "major", "blocking",
                                    "divergence", "user_question", "user_decision_scope"):
                     self.assertIn(field_name, feedback["format_instruction"])
+                self.assertIn("proposed_resolution", feedback["format_instruction"])
 
     async def test_retry_reports_exact_nested_objection_field_without_echoing_model_value(self):
         source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
@@ -374,6 +376,32 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.attempts[0].diagnostic, "missing at scorecard/options/0/scores/risk")
         self.assertEqual(provider.calls, 2)
 
+    async def test_scoring_repairs_literal_newline_and_retries_only_scoped_coverage(self):
+        issues = [
+            dict(issue_id="TRADE-1", target_item="scope", description="保存策略", severity="advisory",
+                 owner_role="architect", closure_condition="选择保存规则", kind="tradeoff"),
+            dict(issue_id="FACT-2", target_item="scope", description="校验读权限", severity="advisory",
+                 owner_role="architect", closure_condition="验证访问权限", kind="fact"),
+        ]
+        scores = dict(user_value=4, feasibility=3, cost=3, differentiation=2, risk=4)
+        card = dict(text="比较方案。\n核对保存策略。", source_seqs=[], action="SCORE", topic_id="scope", scorecard={"options": [
+            dict(option_id="A", title="本地保存", scores=scores, covered_issue_ids=["TRADE-1"]),
+            dict(option_id="B", title="只保留状态", scores=scores, covered_issue_ids=[]),
+        ]})
+        raw_good = json.dumps(card, ensure_ascii=False).replace(r"\n", "\n")
+        raw_bad = raw_good.replace("TRADE-1", "FACT-2")
+        provider = Fake(Completion(raw_bad), Completion(raw_good))
+
+        result = await RoleRunner("s", provider, mode="real").run(request(role="host", kind="scoring", issues=issues))
+
+        self.assertIsNone(result.error)
+        self.assertEqual(result.attempts[0].diagnostic, "covered_issue_ids outside the scored tradeoffs")
+        self.assertEqual(result.output["text"], card["text"])
+        self.assertEqual(result.output["scorecard"]["options"][0]["covered_issue_ids"], ["TRADE-1"])
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(json.loads(provider.prompts[0][1]["content"])["_task_constraints"]["scored_tradeoff_ids"], ["TRADE-1"])
+        self.assertIn("scored_tradeoff_ids", json.loads(provider.prompts[1][-1]["content"])["format_instruction"])
+
     async def test_scoring_uses_only_the_assigned_scorecard_fields(self):
         scores = dict(user_value=4, feasibility=3, cost=3, differentiation=2, risk=4)
         card = dict(text="比较方案", source_seqs=[], action="SCORE", topic_id="scope", scorecard={"options": [
@@ -395,12 +423,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_stances_keep_positions_and_only_evidenced_score_adjustments(self):
         source = dict(seq=1, role="user", text="前台处理重复提交", session_id="s", input_version=1)
         options = [dict(option_id=key, title=f"方案 {key}") for key in "ABC"]
-        payload = dict(text="比较前台处理步骤", source_seqs=[1], basis="evidence", stances=[
+        payload = dict(text="比较前台处理步骤。\n核对重复提交。", source_seqs=[1], basis="evidence", stances=[
             dict(option_id="A", position="support", reason="支持前台方案", source_seqs=[1], score_dimension="risk"),
             dict(option_id="B", position="conditional", reason="怀疑采用新存储的成本", score_dimension="cost"),
             dict(option_id="C", position="oppose", reason="消息 #1 的重复提交场景仍未覆盖", score_dimension="risk"),
         ])
-        response = Completion(json.dumps(payload))
+        response = Completion(json.dumps(payload, ensure_ascii=False).replace(r"\n", "\n"))
         provider = Fake(response, response)
         task = request(role="designer", kind="stance", candidate_options=options, messages=[source])
         result = await RoleRunner("s", provider, mode="real").run(task)
