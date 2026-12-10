@@ -100,6 +100,8 @@ def review_problem(session, draft, review):
             return mismatch, "通过的复核必须关联已跟踪的问题和证据"
         issue = answered.get(key)
         original = historical.get(key)
+        if issue and draft.content.get("schema_version") and item.target_item not in targets:
+            return mismatch, "阻断问题的关闭必须关联当前冻结规格中的实际条目"
         relevant = set(original.source_seqs if original else ()) - superseded
         if issue:
             relevant.update((*issue.source_seqs, *issue.response.source_seqs))

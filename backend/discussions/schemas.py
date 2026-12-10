@@ -179,6 +179,7 @@ class ScoredOptionView(_Strict):
     scores: dict[str, int] = Field(default_factory=dict)
     total: float
     rank: int
+    constraint_source_seqs: list[int] = Field(default_factory=list)
 
 
 class OptionStanceView(_Strict):

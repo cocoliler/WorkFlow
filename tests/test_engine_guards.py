@@ -53,6 +53,27 @@ class RoundLimitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.engine = DiscussionEngine()
 
+    def test_legacy_answer_without_verification_cannot_freeze_or_sign(self):
+        session = build_session(self.engine)
+        item = session.current_item()
+        session.tasks.clear()
+        session.covered_statements[item.topic_id] = set(item.required_roles)
+        session.challenged_topics.add(item.topic_id)
+        session.waiting_for = WaitingFor.HOST_DECISION
+        issue = Issue("legacy-answered", item.topic_id, Role.REVIEWER, "需要验证并发",
+                      Severity.BLOCKING, status=IssueStatus.ANSWERED, source_seqs=(1,))
+        session.issues[issue.issue_id] = issue
+        self.assertFalse(self.engine.submit_candidate_draft(session).ok)
+
+        draft = DraftRevision("legacy-draft", 1, session.input_version, {}, review_id="legacy-review")
+        session.drafts.append(draft)
+        session.reviews.append(ReviewResult(draft.review_id, session.session_id, draft.draft_id,
+                                            session.input_version, Verdict.PASS))
+        session.status = SessionStatus.AWAITING_CONFIRMATION
+        session.waiting_for = WaitingFor.USER_INPUT
+        self.assertFalse(self.engine.confirm(session, draft_id=draft.draft_id, input_version=session.input_version).ok)
+        self.assertEqual(issue.status, IssueStatus.ANSWERED)
+
     def test_host_decides_only_reversible_issues_and_records_when_to_reopen(self) -> None:
         session = build_session(self.engine)
         session.tasks.clear()

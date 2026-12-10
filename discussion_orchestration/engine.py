@@ -415,7 +415,7 @@ class DiscussionEngine:
             issue = session.issues.get(issue_id)
             if issue is None:
                 return self._reject(session, ReasonCode.UNKNOWN_ISSUE, f"问题 {issue_id} 不存在")
-            if issue.status != IssueStatus.OPEN:
+            if issue.status != IssueStatus.OPEN and issue_id not in blocking_issue_ids(session):
                 return self._reject(
                     session, ReasonCode.ISSUE_ALREADY_CLOSED, f"问题 {issue_id} 已处理"
                 )
@@ -913,7 +913,7 @@ class DiscussionEngine:
             or draft.review_id != review.review_id
         ):
             return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "当前草稿没有同版本的签收评审")
-        blockers = draft_blockers(session)
+        blockers = draft_blockers(session, signing=True)
         if blockers:
             return self._reject(
                 session,
@@ -1386,6 +1386,15 @@ class DiscussionEngine:
                 return problem
             if output.scorecard.topic_id and output.scorecard.topic_id != session.topic_id:
                 return (ReasonCode.INVALID_SCORECARD, "评分卡议题与当前议题不一致")
+            visible_user = {message.seq for message in session.messages
+                            if message.role == Role.USER and message.substantive
+                            and message.seq in task.message_seqs}
+            visible_user.difference_update(message.replaces_answer_seq for message in session.messages)
+            for option in output.scorecard.options:
+                if not set(option.covered_issue_ids) <= set(task.issue_ids):
+                    return (ReasonCode.INVALID_SCORECARD, "备选方案只能声明覆盖已派发的权衡问题")
+                if not set(option.constraint_source_seqs) <= visible_user:
+                    return (ReasonCode.INVALID_SCORECARD, "硬约束冲突必须引用快照内仍有效的用户依据")
             return None
         return None
 
@@ -1557,21 +1566,38 @@ class DiscussionEngine:
         rationale = card.rationale
         if changes:
             rationale = " ".join(filter(None, (rationale, f"根据有依据的角色异议复核评分：{'、'.join(changes)}。")))
-        ranked = rank_options(tuple(options), card.weights)
-        stored = replace(card, options=tuple(options), rationale=rationale, chosen_option_id=ranked[0].option_id)
+        eligible = tuple(option for option in options if not option.constraint_source_seqs)
+        ranked = rank_options(eligible, card.weights)
+        blocked = tuple(option for option in options if option.constraint_source_seqs)
+        if blocked:
+            sources.update(seq for option in blocked for seq in option.constraint_source_seqs)
+            excluded = "、".join(option.option_id for option in blocked)
+            rationale = " ".join(filter(None, (rationale, f"排除与用户硬约束冲突的方案：{excluded}。")))
+        stored = replace(card, options=tuple(options), rationale=rationale,
+                         chosen_option_id=ranked[0].option_id if ranked else "")
         session.scorecards[session.scorecards.index(card)] = stored
-        session.chosen_option_id = stored.chosen_option_id
+        session.chosen_option_id = stored.chosen_option_id or None
         ranking = "；".join(f"{item.rank}. {item.option_id}「{item.title}」{item.total:.2f}" for item in ranked)
-        text = f"收敛评分：{ranking}。采纳 {stored.chosen_option_id}。"
+        text = f"收敛评分：{ranking}。采纳 {stored.chosen_option_id}。" if ranked else "没有符合用户硬约束的备选方案。"
         if stored.rationale:
             text += f"依据：{stored.rationale}"
         decision = self._append(session, Role.HOST, MessageKind.DECISION, text,
-                                plain_summary=f"本轮暂选「{ranked[0].title}」。",
-                                item_refs=tuple(item.option_id for item in ranked), source_seqs=tuple(sorted(sources)))
+                                plain_summary=f"本轮暂选「{ranked[0].title}」。" if ranked else text,
+                                item_refs=tuple(option.option_id for option in options), source_seqs=tuple(sorted(sources)))
+        chosen = next((option for option in eligible if option.option_id == stored.chosen_option_id), None)
+        covered = set(chosen.covered_issue_ids) if chosen else set()
         for issue in self._open_tradeoffs(session):
-            issue.status = IssueStatus.CLOSED
-            issue.closed_by_seq = decision.seq
-            issue.assignee = Role.HOST
+            if issue.issue_id in covered:
+                issue.status = IssueStatus.CLOSED
+                issue.closed_by_seq = decision.seq
+                issue.assignee = Role.HOST
+        remaining = self._open_tradeoffs(session)
+        if remaining:
+            return self.ask_user(
+                session,
+                tuple(f"请补充「{issue.summary[:120]}」的选择条件或可行方案。" for issue in remaining),
+                tuple(issue.issue_id for issue in remaining),
+            )
         working_id = self._working_draft_id(session)
         if (working_id and not session.open_issues(session.topic_id)
                 and any(suggestion["draft_id"] == working_id for message in session.messages

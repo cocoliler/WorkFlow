@@ -18,6 +18,7 @@ from typing import Any, Mapping
 from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, MessageKind, Role, RoundKind, SessionStatus, WaitingFor
 from discussion_orchestration.models import ClarificationAnswer
 from discussion_orchestration.scoring import rank_options
+from discussion_orchestration.validation import blocking_issue_ids
 from spec_handoff import DraftSpec, content_hash as signed_content_hash
 from spec_handoff.validation import build_report, parent_draft
 from backend.initial_drafts.contracts import WorkingDraft
@@ -1277,6 +1278,8 @@ class DiscussionService:
         elif review:
             blocked = verdict == "needs_input" or any(getattr(finding.severity, "value", finding.severity) == "blocking"
                                                      for finding in review.findings)
+            if draft.current and session.status != SessionStatus.COMPLETED:
+                blocked = blocked or bool(blocking_issue_ids(session, signing=True))
             if draft.patch_metadata:
                 blocked = blocked or review.reviewed_content_hash != draft.patch_metadata["content_hash"]
             delivery_status = "blocked_review" if blocked else "ready"
@@ -1309,7 +1312,10 @@ class DiscussionService:
         ), None)
         if card is None:
             return None
-        ranked = rank_options(card.options, card.weights)
+        eligible = tuple(option for option in card.options if not option.constraint_source_seqs)
+        excluded = tuple(option for option in card.options if option.constraint_source_seqs)
+        ranked = (*rank_options(eligible, card.weights), *rank_options(excluded, card.weights))
+        conflicts = {option.option_id: option.constraint_source_seqs for option in excluded}
         return {
             "scorecard_id": card.scorecard_id,
             "topic_id": card.topic_id,
@@ -1324,7 +1330,8 @@ class DiscussionService:
                     "title": option.title,
                     "scores": {dimension.value: value for dimension, value in option.scores.items()},
                     "total": option.total,
-                    "rank": option.rank,
+                    "rank": 0 if option.option_id in conflicts else option.rank,
+                    "constraint_source_seqs": list(conflicts.get(option.option_id, ())),
                 }
                 for option in ranked
             ],

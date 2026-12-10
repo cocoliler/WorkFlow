@@ -180,6 +180,8 @@ class OptionScore:
     option_id: str
     title: str
     scores: Mapping[ScoreDimension, int]
+    covered_issue_ids: tuple[str, ...] = ()
+    constraint_source_seqs: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

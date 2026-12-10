@@ -64,7 +64,7 @@ def tradeoff_issue(session) -> Issue:
 def scorecard(rationale: str = "优先用户价值") -> Scorecard:
     return Scorecard(
         options=(
-            OptionScore(option_id="A", title="全量开放", scores={
+            OptionScore(option_id="A", title="全量开放", covered_issue_ids=("I-T",), scores={
                 ScoreDimension.USER_VALUE: 5, ScoreDimension.FEASIBILITY: 4,
                 ScoreDimension.COST: 3, ScoreDimension.DIFFERENTIATION: 3, ScoreDimension.RISK: 3,
             }),
@@ -194,6 +194,21 @@ class TradeoffScoringFlowTest(unittest.TestCase):
         self.assertEqual(rejected.code, ReasonCode.INVALID_SCORECARD)
         self.assertEqual(self.session.scorecards, [])
         self.assertIsNone(self.session.chosen_option_id)
+
+    def test_scoring_excludes_conflicted_option_and_keeps_uncovered_tradeoff(self):
+        session = self.session
+        other = replace(session.issues["I-T"], issue_id="I-other", summary="保留多长审计历史")
+        session.issues[other.issue_id] = other
+        base = scorecard()
+        high, low = base.options
+        high = replace(high, constraint_source_seqs=(1,), covered_issue_ids=("I-T", "I-other"))
+        low = replace(low, covered_issue_ids=("I-T",))
+        session.scorecards.append(replace(base, topic_id=session.topic_id, options=(high, low)))
+        result = self.engine._complete_scoring(session)
+        self.assertTrue(result.ok, result.code)
+        self.assertEqual(session.chosen_option_id, "B")
+        self.assertEqual(session.issues["I-T"].status.value, "closed")
+        self.assertEqual(other.status.value, "open")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from discussion_orchestration import (
 )
 from discussion_orchestration.enums import NAMABLE_ROLES, RoundKind
 from discussion_orchestration.review_validation import answered_blockers, review_parent
+from discussion_orchestration.validation import blocking_issue_ids
 from spec_handoff.draft import DraftSpec
 
 from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
@@ -286,6 +287,8 @@ class AgentExecution:
             stalled = stalled_facts(session, issues)
             stalled_blockers = [issue for issue in stalled if issue.severity == Severity.BLOCKING]
             stalled_advisories = [issue.issue_id for issue in stalled if issue.severity != Severity.BLOCKING]
+            incomplete = [session.issues[key] for key in blocking_issue_ids(session)
+                          if session.issues[key].status == IssueStatus.ANSWERED]
             if routine:
                 proposal = {"action": "decide_routine", "issue_ids": routine}
             elif stalled_blockers or any(issue.needs_user for issue in issues):
@@ -307,6 +310,11 @@ class AgentExecution:
             elif stalled_advisories:
                 proposal = {"action": "defer_issues", "issue_ids": stalled_advisories,
                             "reason": "两次核对得出相同结论，暂无新的独立依据。这些非阻断问题保留为待验证项。"}
+            elif incomplete:
+                proposal = {"action": "ask_user",
+                            "questions": list(dict.fromkeys(
+                                f"请为「{issue.summary[:120]}」补充处理方案和可核对的验收条件。" for issue in incomplete)),
+                            "issue_ids": [issue.issue_id for issue in incomplete]}
             elif issues:
                 # 权衡分歧不能点名争论，交给引擎的收敛打分；只有事实分歧才点名回应。
                 assignable = sorted(

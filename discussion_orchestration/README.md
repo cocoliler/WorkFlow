@@ -95,7 +95,7 @@ stateDiagram-v2
 | 修订收敛 | 同一输入版本再次出现相同规格正文和同一组未解决评审项时，生成澄清问题 | `AWAITING_USER_INPUT` |
 | 轮次上限 | 启用轮次保护后，超限时定向轮返回 `ROUND_LIMIT`，修订轮转人工澄清 | `detail.remaining_*_rounds` 给出余量；修订超限时 `detail.escalated="revision_limit"` |
 | 价值分歧 | `Issue.kind=value` 的问题标记为待用户裁决，不允许点名角色回应，也不能成稿 | `ISSUE_NEEDS_USER` / `VALUE_DIVERGENCE_UNRESOLVED` |
-| 权衡打分 | `Issue.kind=tradeoff` 的问题不能点名；成稿或切议题前必须由主持人提交评分卡，按用户价值/可行性/成本/差异化/风险加权，最高分方案被采纳，相关分歧自动关闭 | 缺评分卡时 `submit_candidate_draft` / `move_to_next_topic` 改为派发 `SCORING` 任务；`detail.ranking` 返回排名，不合格返回 `INVALID_SCORECARD` |
+| 权衡打分 | `Issue.kind=tradeoff` 的问题在成稿或切议题前交评分。先排除有用户硬约束冲突的方案，再按五维加权，所选方案只关闭明确覆盖的问题 | 缺评分卡时派发 `SCORING`。排名展示合格方案，未覆盖问题保留并请求补充 |
 
 人工澄清与多议题调度的行为约定：
 

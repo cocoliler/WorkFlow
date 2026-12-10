@@ -34,6 +34,7 @@ def _scoring(req):
     topic = (req.topic or "").strip() or _goal(req)
     options = [
         {"option_id": "A", "title": f"方案 A：{topic[:60]}",
+         "covered_issue_ids": [issue.issue_id for issue in req.issues if issue.kind == "tradeoff"],
          "scores": {"user_value": 5, "feasibility": 4, "cost": 3, "differentiation": 3, "risk": 3}},
         {"option_id": "B", "title": "方案 B：延后到下一版本，先交付最小可用范围",
          "scores": {"user_value": 3, "feasibility": 5, "cost": 5, "differentiation": 2, "risk": 4}},

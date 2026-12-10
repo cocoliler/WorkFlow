@@ -344,6 +344,8 @@ class OptionScoreInput(Contract):
     title: Text
     #: 五个维度各 0-5 分，统一按「越高越好」记分（成本/风险记可控程度）。
     scores: OptionScores
+    covered_issue_ids: list[Text] = Field(default_factory=list)
+    constraint_source_seqs: Seqs = Field(default_factory=list)
 
 
 class ScorecardInput(Contract):
@@ -909,6 +911,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "省略议程、派工和下一步动作字段。"
         )
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
+        instructions.append("每个方案仅在 covered_issue_ids 中填写它实际解决的权衡问题 ID。若违反已明确的用户硬约束，"
+                            "constraint_source_seqs 填入该约束的用户消息序号；程序将排除此方案。")
     if request.kind == "integration":
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
                             "引用支持本轮结论的消息，并省略规格正文、来源映射和需求变更记录。")
@@ -1382,6 +1386,13 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         if output.topic_id != request.topic_id:
             raise RoleRuleError("host topic_id does not match the task")
         unique([option.option_id for option in output.scorecard.options], "scorecard option IDs")
+        issue_ids = {issue.issue_id for issue in request.issues if issue.kind == "tradeoff"}
+        user_seqs = {message.seq for message in request.messages if message.role == "user"}
+        for option in output.scorecard.options:
+            unique(option.covered_issue_ids, "covered_issue_ids")
+            if not set(option.covered_issue_ids) <= issue_ids:
+                raise RoleRuleError("covered_issue_ids outside the scored tradeoffs")
+            check_sources(option.constraint_source_seqs, user_seqs, "constraint_source_seqs")
     elif isinstance(output, HostOutput):
         check_host(request, output, allow_missing_agenda_outline=allow_missing_agenda_outline)
     elif isinstance(output, OpinionOutput):

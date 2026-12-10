@@ -181,6 +181,7 @@ export type ScoredOption = {
   scores: Record<string, number>;
   total: number;
   rank: number;
+  constraint_source_seqs?: number[];
 };
 
 export type Scorecard = {

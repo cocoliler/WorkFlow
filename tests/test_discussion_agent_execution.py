@@ -788,7 +788,8 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 ]}
             if request.kind == "scoring":
                 output["scorecard"]["options"] = [
-                    {"option_id": key, "title": title, "scores": {"user_value": 4, "feasibility": 4,
+                    {"option_id": key, "title": title, "covered_issue_ids": [issue.issue_id for issue in request.issues],
+                     "scores": {"user_value": 4, "feasibility": 4,
                      "cost": 4, "differentiation": 4, "risk": risk}}
                     for key, title, risk in [("A", "同步提交", 4), ("B", "异步登记", 4)]
                 ]

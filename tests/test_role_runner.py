@@ -125,7 +125,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         provider = Fake(response, response)
         result = await RoleRunner("s", provider, mode="real").run(request(role="host", kind="scoring"))
         self.assertIsNone(result.error)
-        self.assertEqual(result.output["scorecard"]["options"], card["scorecard"]["options"])
+        self.assertEqual(result.output["scorecard"]["options"], [
+            {**option, "covered_issue_ids": [], "constraint_source_seqs": []}
+            for option in card["scorecard"]["options"]
+        ])
         self.assertNotIn("target_roles", result.output)
         self.assertNotIn("analysis", result.output)
         self.assertEqual(provider.calls, 1)
