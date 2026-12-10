@@ -188,7 +188,20 @@ class HostWorkingDraftTests(unittest.TestCase):
         self.assertEqual(self.client.get(path).json(), after)
 
     def test_review_remediation_submits_without_advancing_input_version(self):
-        _, path = self.create()
+        original = SimulationProvider.complete
+
+        async def advisory_review(provider, request, messages):
+            result = await original(provider, request, messages)
+            if request.kind != "review":
+                return result
+            output = json.loads(result.content)
+            for finding in output["findings"]:
+                if finding["severity"] == "blocking":
+                    finding["severity"] = "advisory"
+            return Completion(json.dumps(output), result.usage)
+
+        with patch.object(SimulationProvider, "complete", advisory_review):
+            _, path = self.create()
         before = self.client.get(path).json()
         draft = before["active_draft"]
         changes = self.client.get(f"{path}/changes").json()["items"]
@@ -491,10 +504,13 @@ class HostWorkingDraftTests(unittest.TestCase):
         self.assertEqual(new_content["boundaries"][0]["text"], "Updated boundaries detail")
         self.assertEqual(new_content["constraints"], old_content["constraints"])
         self.assertEqual(new_content["business_flows"], old_content["business_flows"])
-        self.assertEqual([entry[0] for entry in observed_drafts], ["draft", "review"])
-        self.assertIsNone(observed_drafts[1][1])
-        self.assertIsNone(observed_drafts[1][2])
-        self.assertIsNotNone(observed_drafts[1][3])
+        self.assertEqual([entry[0] for entry in observed_drafts], ["draft", "review", "draft", "review"])
+        for _, outline, working_review, candidate in observed_drafts[1::2]:
+            self.assertIsNone(outline)
+            self.assertIsNone(working_review)
+            self.assertIsNotNone(candidate)
+        self.assertEqual(observed_drafts[1][3].id, state["active_draft"]["parent_id"])
+        self.assertEqual(observed_drafts[3][3].id, state["active_draft"]["draft_id"])
         self.assertEqual(state["active_draft"]["based_on_working_draft_id"], current["draft_id"])
         self.assertEqual(self.client.get(f"{path}/drafts/{current['draft_id']}").status_code, 404)
         old_job = old_jobs["product"]

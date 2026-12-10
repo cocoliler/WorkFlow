@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 import re
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import Field, model_validator
 
@@ -14,6 +14,7 @@ from .validation import EvidenceContext, InitialDraftQualityGate, content_eviden
 
 ChangeSection = Literal["positioning", "goals", "actors", "scenarios", "modules", "business_flows", "scope_in",
                         "scope_out", "boundaries", "external_dependencies", "suggestions", "assumptions", "risks"]
+MAX_SECTION_CHANGES = 24
 
 
 class InitialDraftTask(DraftModel):
@@ -66,11 +67,30 @@ class InitialDraftOutput(DraftModel):
     questions: tuple[ClarificationQuestion, ...] = ()
     content: WorkingDraftContent | None = None
     base_draft_id: Identifier | None = None
-    changes: tuple[InitialDraftChange, ...] = Field(default=(), max_length=24)
+    # 分段生成最多为每个可编辑章节运行一次独立单元，合并时保留全部已校验变更。
+    changes: tuple[InitialDraftChange, ...] = Field(default=(), max_length=MAX_SECTION_CHANGES * len(get_args(ChangeSection)))
     target_roles: tuple[Identifier, ...] = ()
     discussion_focus: Text | None = None
     discussion_targets: tuple[Identifier, ...] = Field(default=(), max_length=12)
     resolved_questions: tuple[ClarificationResolution, ...] = ()
+
+
+class InitialDraftModelOutput(InitialDraftOutput):
+    """单次模型响应的变更上限，适用于整稿与单元生成。"""
+
+    changes: tuple[InitialDraftChange, ...] = Field(default=(), max_length=MAX_SECTION_CHANGES)
+
+
+def restore_trusted_constraints(content: dict[str, Any], task: InitialDraftTask) -> None:
+    """按已登记 ID 恢复快照中的约束，其他条目仍须通过常规校验。"""
+    raw = content.get("constraints")
+    if not isinstance(raw, list):
+        return
+    trusted = {item.id: item.model_dump(mode="json") for item in task.evidence.required_constraints}
+    content["constraints"] = [
+        trusted.get(entry["id"], entry) if isinstance(entry, dict) and isinstance(entry.get("id"), str) else entry
+        for entry in raw
+    ]
 
 
 def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:

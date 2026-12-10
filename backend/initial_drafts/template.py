@@ -32,6 +32,10 @@ class DraftTemplate(DraftModel):
     fields: tuple[TemplateField, ...] = Field(min_length=1)
     generation_requirements: tuple[Text, ...] = ()
 
+    @property
+    def extension_fields(self) -> dict[str, TemplateField]:
+        return {field.id: field for field in self.fields if field.id not in CORE_FIELD_KINDS}
+
     @model_validator(mode="after")
     def check_fields(self):
         seen = set()

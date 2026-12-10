@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 from backend.discussions import routes
 from backend.main import create_app
 from backend.roles.contracts import SPEC_VALIDATOR
+from backend.roles.provider import Completion
+from backend.roles.simulation import SimulationProvider
 from spec_handoff import content_hash, dump_text
 
 
@@ -156,14 +158,27 @@ class SignedSpecExportTests(unittest.TestCase):
 
 
     def test_sign_revise_reopen_and_keep_both_signed_downloads(self):
-        created = self.workbench.post(
-            f"/api/v1/projects/{self.project_id}/discussions",
-            json={"idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。"},
-            headers={"Idempotency-Key": str(uuid4())},
-        )
-        self.assertEqual(created.status_code, 201, created.text)
-        path = f"/api/v1/discussions/{created.json()['id']}"
-        first = self.wait_for_new_review(path, None)
+        original = SimulationProvider.complete
+
+        async def advisory_review(provider, request, messages):
+            result = await original(provider, request, messages)
+            if request.kind != "review":
+                return result
+            output = json.loads(result.content)
+            for finding in output["findings"]:
+                if finding["severity"] == "blocking":
+                    finding["severity"] = "advisory"
+            return Completion(json.dumps(output), result.usage)
+
+        with patch.object(SimulationProvider, "complete", advisory_review):
+            created = self.workbench.post(
+                f"/api/v1/projects/{self.project_id}/discussions",
+                json={"idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。"},
+                headers={"Idempotency-Key": str(uuid4())},
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+            path = f"/api/v1/discussions/{created.json()['id']}"
+            first = self.wait_for_new_review(path, None)
         self.assertEqual(first["active_draft"]["review_verdict"], "revise")
         old_id = first["active_draft"]["draft_id"]
         first_body = {"draft_id": old_id, "input_version": first["input_version"],

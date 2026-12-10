@@ -807,8 +807,8 @@ class ExecutionService:
                         helper_ports = sorted(set(mapped_ports) - set(entry_ports))
                         guidance = delivery_build.GUIDANCE
                         if entry_ports:
-                            guidance += (" Entrypoint deliverables " + ", ".join(entry_ports)
-                                         + " must export handle(state, request), returning state and result keys.")
+                            guidance += (" Entrypoint deliverables " + ", ".join(entry_ports) + ": "
+                                         + delivery_build.HANDLER_CONTRACT)
                         if helper_ports:
                             guidance += (" Helper deliverables " + ", ".join(helper_ports)
                                          + " must supply reusable helpers and omit handle.")

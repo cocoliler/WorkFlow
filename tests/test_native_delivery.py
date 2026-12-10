@@ -3,13 +3,15 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from io import BytesIO
+from threading import Event
+from uuid import uuid4
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 import pytest
 
 from backend.execution.model import ModelReply, ToolCall
-from test_execution_control import events, launch, project, wait_status
+from test_execution_control import command, events, launch, project, wait_status
 from test_native_execution import wait_run
 
 
@@ -19,6 +21,81 @@ SOURCE = """def handle(state, request):
     return {"state": state, "result": state.get("items", [])}
 """
 WRONG = SOURCE.replace('[request["item"]]', '["bad"]')
+
+
+def test_web_retry_reports_handler_contract_policy_and_conflict(project, monkeypatch):
+    app, frozen = project
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_PYTHON_DELIVERY", "1")
+    tuple_source = SOURCE.replace('{"state": state, "result": state.get("items", [])}', '(state, state.get("items", []))')
+    prohibited = SOURCE.replace('    if request', '    try:\n        pass\n    except ValueError:\n        pass\n    if request')
+    tuple_sha = sha256(tuple_source.encode()).hexdigest()
+    prohibited_sha = sha256(prohibited.encode()).hexdigest()
+    entered, guidance_sent = Event(), Event()
+    requests = []
+    guidance = "保留冻结验收用例，修复业务入口。"
+
+    class Model:
+        def __init__(self, key, model):
+            self.model = model
+
+        def complete(self, messages, tools, **kwargs):
+            requests.append(messages.copy())
+            turn = len(requests)
+            if turn <= 2:
+                return ModelReply("", (), 50, 20, 70, "stop")
+            receipts = [json.loads(item["content"]) for item in messages if item["role"] == "tool"]
+            if turn == 3:
+                entered.set()
+                assert guidance_sent.wait(8)
+                assert 'return {"state": state, "result": result}' in messages[0]["content"]
+                content, previous = tuple_source, None
+            elif turn == 4:
+                assert any(guidance in row["content"] for row in messages if row["role"] == "user")
+                assert receipts[-1]["issues"][0]["code"] == "PYTHON_HANDLER_OUTPUT"
+                assert receipts[-1]["candidate_revisions"][0]["sha256"] == tuple_sha
+                content, previous = prohibited, tuple_sha
+            elif turn == 5:
+                issue = receipts[-1]["issues"][0]
+                assert (issue["code"], issue["line"], issue["construct"]) == ("PYTHON_SOURCE_POLICY", 2, "Try")
+                content, previous = SOURCE, tuple_sha
+            else:
+                assert turn == 6
+                conflict = receipts[-1]
+                assert conflict["code"] == "CANDIDATE_CONFLICT"
+                assert conflict["deliverable_id"] == "patch" and conflict["current_sha256"] == prohibited_sha
+                content, previous = SOURCE, prohibited_sha
+            calls = (ToolCall(f"write-{turn}", "write_and_submit", {
+                "deliverable_id": "patch", "expected_sha256": previous, "content": content,
+            }),)
+            return ModelReply("", calls, 50, 20, 70, "tool_calls")
+
+    with TestClient(app(execution_provider_factory=Model)) as client:
+        base, plan = frozen(client, delivery="目标平台：Web；交付形式：可部署 Web 应用；运行环境：离线。")
+        spec = client.get(base + "/spec-revisions").json()[0]
+        path = launch(client, base, plan, workflow(spec), mode="DEEPSEEK",
+                      check={"kind": "python", "required_names": ["handle"]})
+        failed = wait_run(client, path)
+        assert failed["error_code"] == "MODEL_NO_TOOL_PROGRESS"
+        assert command(client, path, failed, "retry").status_code == 200
+        try:
+            assert entered.wait(8)
+            instruction = {"instruction_id": str(uuid4()), "scope": "node", "target_id": "dev",
+                           "text": guidance, "kind": "guidance"}
+            assert client.post(path + "/instructions", json=instruction).status_code == 202
+        finally:
+            guidance_sent.set()
+        [approval] = wait_status(client, path, "WAITING_USER")["approvals"]
+        stream = events(client, path)
+        assert sum(row["type"] == "artifact.diff" for row in stream) == 3
+        assert sum(row["type"] == "node.started" and row["node_id"] == "entry" for row in stream) == 1
+        assert sum(row["type"] == "instruction.applied" for row in stream) == 1
+        assert any(row["type"] == "tool.completed" and row["payload"].get("code") == "CANDIDATE_CONFLICT"
+                   for row in stream)
+        assert client.post(path + "/approvals/" + approval["id"], json={
+            "subject_hash": approval["subject_hash"], "decision": "approve",
+        }).status_code == 200
+        assert wait_run(client, path)["status"] == "SUCCEEDED"
 
 
 def workflow(spec):

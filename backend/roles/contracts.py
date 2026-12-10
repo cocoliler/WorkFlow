@@ -11,7 +11,9 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 
 from .prompt_builder import PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, stable_system
 
-from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, prepare_working_draft
+from backend.initial_drafts.generation import (
+    InitialDraftModelOutput, InitialDraftOutput, InitialDraftTask, prepare_working_draft, restore_trusted_constraints,
+)
 from backend.initial_drafts.delivery import candidate_delivery_fields, delivery_kind
 from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
 from backend.initial_drafts.contracts import DesignDecision, RequirementScope
@@ -37,6 +39,12 @@ TECHNICAL_CONSTRAINTS_SCHEMA = SPEC_SCHEMA["properties"]["technical_constraints"
 
 class RoleRuleError(ValueError):
     """可记录的语义错误；消息仅使用固定规则描述、Schema 字段或数组索引。"""
+
+
+class InitialRoutingError(RoleRuleError):
+    def __init__(self, field: str, message: str):
+        self.field = field
+        super().__init__(message)
 
 
 def unique(values, label):
@@ -655,7 +663,7 @@ def output_model(request: RoleRequest) -> type[RoleOutput]:
     if request.directed:
         return DirectedAnswer
     if request.kind == "initial_outline":
-        return InitialDraftOutput
+        return InitialDraftModelOutput
     if request.kind == "agenda":
         return HostAgendaOutput
     if request.kind == "scoring":
@@ -758,8 +766,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "不嵌套额外的 content 或完整草稿信封，不写 draft_id、schema_version、requirements 或 acceptance_criteria。"
             "discussion_targets 可省略。若填写，只复制本次 content 中实际存在的条目 ID，优先定位关键模块、流程、边界、风险和待确认事项。"
             "important/deferred 问题写入 content.open_questions。为模块与角色指定唯一稳定 ID，流程逐步引用实际 ID。",
-            "原样复制 evidence.required_constraints。引用用户原话时写入当前可见消息序号。"
-            "硬约束只写可核对的已知规则或用户原话。推断出的限制放进 assumptions 或 boundaries 待确认。"
+            "evidence.required_constraints 会由服务端保留，无需重写。新增硬约束只写用户原话，origin 用 user，"
+            "source_seqs 填可见用户消息序号，省略 rule_ref。推断出的限制放进 assumptions 或 boundaries 待确认。"
+            f"custom_sections 仅可使用模板声明的字段 {list(request.initial_task.template.extension_fields)}。无可用字段时填空对象。"
+            "用户的验收条件可写入对应模块的 acceptance_criteria 或带依据的 goals，验收建议放入 suggestions。"
             "仅有明确的用户确认依据时使用 confirmed，并给出对应 source_seqs。推断的场景、模块和步骤按实际情况标为建议、假设或待确认。"
             "affected_modules 仅填写本次 content.modules 中的实际 ID。工作草稿身份与版本由服务端生成。",
             "覆盖模板必填内容。text 只需一句发布或澄清说明，省略 plain_summary。"
@@ -854,8 +864,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "独立比较 candidate_options。stances 必须为每个选项提交一条 option_id、position、reason、source_seqs。"
                 "issues 只说明方案取舍的背景。此任务只输出 stances，不输出 responses，也不要使用 issue_id 代替 option_id。"
                 "position 取 support、oppose 或 conditional；有条件赞同时在理由中写出条件。"
-                "如果反对或有条件赞同，且引用能证明某个具体维度存在未解决风险，可指定 score_dimension。"
-                "该维度最终最多调低 1 分，重复异议不叠加。只有假设或没有证据时省略该字段。"
+                "只有 oppose 或 conditional 且本条 source_seqs 引用能证明该维度存在未解决风险时，才填写 score_dimension。"
+                "position 为 support 或缺少本条证据时省略 score_dimension。该维度最终最多调低 1 分，重复异议不叠加。"
             )
         elif request.kind == "response":
             instructions.append(
@@ -894,7 +904,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "routine 和 tradeoff 不使用 blocking。draft_suggestions 中的 advisory 仅用于建议，不用于异议。"
         )
     if request.kind == "scoring":
-        instructions.append("当前只做方案评分。action 固定为 SCORE。每个 option_id 唯一，scores 必须填齐五个维度。")
+        instructions.append(
+            "当前只做方案评分。action 固定为 SCORE。每个 option_id 唯一，scores 必须填齐五个维度。"
+            "省略议程、派工和下一步动作字段。"
+        )
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
     if request.kind == "integration":
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
@@ -939,13 +952,16 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "可以把相关发现合在一个段落里。若需要用户决定，最后直接问他需要确认的具体事项。"
             "draft_id 原样复制 draft.id。每条记录的 source_seqs 至少填一个当前 messages 中的整数 seq。"
             "新增问题放入 new_findings，系统将登记为开放。填写全新的 issue_id、target_item、severity 和可验证的 closure_condition。"
-            "新发现的 target_item 使用 draft.source_map 的需求 ID、draft.content 的顶层字段名，"
-            "或 draft.design_context 的模块和决策 ID。核对跨模块职责、数据边界与依赖，缺少依据的细节应留待验证。"
+            "新发现的 target_item 直接复制 _task_constraints.review_target_ids 中的 ID。"
+            "验收项等子字段使用所属需求 ID，在 description 指明具体条目。"
+            "核对跨模块职责、数据边界与依赖，缺少依据的细节应留待验证。"
             "severity 仅 blocking/advisory。"
             "历史项只放入 reassessments，逐项复制 issues 中的 issue_id，按原关闭条件填 open 或 closed，"
-            "在 description 说明复核结果并引用证据。若目标已移除，核对移除是否实际解决问题。"
+            "在 description 说明复核结果并引用证据。关闭时，如果该问题有 issues.source_seqs 或当前需求的 draft.source_map，"
+            "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已移除，核对移除是否实际解决问题。"
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
-            "PASS 不可含开放阻断项；REVISE 至少含一个开放项。这两种结论的 questions 都填 []。"
+            "PASS 不可含开放阻断项。若冻结稿已满足已确认的交付条件，剩余问题可以延期，只列为 advisory 并给 PASS。"
+            "REVISE 表示必须先修改，并给出具体关闭条件。这两种结论的 questions 都填 []。"
             "NEEDS_INPUT 至少含一个开放的 blocking 项，并在 questions 列出需要用户回答的问题。"
             "只有产品功能取舍、重大冲突或缺少无法推断的业务事实才用 NEEDS_INPUT。"
             "能由现有需求推导的验收条件、明确的结构整改用 REVISE 和可验证的关闭条件。"
@@ -975,7 +991,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                                   tuple(global_rules), tuple(instructions), spec_schema_index)
     if system_sizes is not None:
         system_sizes.update(sizes)
-    return [{"role": "system", "content": system}, {"role": "user", "content": encode_task(request)}]
+    targets = sorted(review_target_ids(request.draft)) if role == "reviewer" and request.draft else None
+    return [{"role": "system", "content": system}, {"role": "user", "content": encode_task(request, review_targets=targets)}]
 
 
 @lru_cache(maxsize=32)
@@ -1048,6 +1065,13 @@ def build_draft_content(output: dict) -> dict:
         **({"design_decisions": output["design_decisions"]} if output.get("design_decisions") else {})}
 
 
+def review_target_ids(draft):
+    design = draft.design_context or {}
+    return draft.source_map.keys() | draft.content.keys() | {
+        item["id"] for item in (*design.get("module_index", ()), *design.get("design_decisions", ()))
+    }
+
+
 def check_review(request, output, visible):
     draft = request.draft
     if output.draft_id != draft.id:
@@ -1059,9 +1083,7 @@ def check_review(request, output, visible):
         check_sources(report.source_seqs, visible)
         if set(report.finding_ids) - {item.issue_id for item in output.findings}:
             raise RoleRuleError("module_reviews contains an unknown finding")
-    targets = draft.source_map.keys() | draft.content.keys() | {
-        item["id"] for item in (*design.get("module_index", ()), *design.get("design_decisions", ()))
-    }
+    targets = review_target_ids(draft)
     previous = {issue.issue_id: issue for issue in request.issues}
     ids = [finding.issue_id for finding in output.findings]
     unique(ids, "finding IDs")
@@ -1097,11 +1119,17 @@ def check_review(request, output, visible):
 
 def merge_review_report(report: ReviewReport, issues: list[PriorIssue]) -> ReviewOutput:
     previous = {issue.issue_id: issue for issue in issues}
+    reassessed = {entry.issue_id for entry in report.reassessments}
     findings = []
     for index, finding in enumerate(report.new_findings):
-        if finding.issue_id in previous:
-            raise RoleRuleError(f"new_findings/{index}/issue_id is already tracked; use reassessments")
-        findings.append(Finding(**finding.model_dump(), status="open"))
+        if prior := previous.get(finding.issue_id):
+            if finding.issue_id in reassessed or finding.target_item != prior.target_item:
+                raise RoleRuleError(f"new_findings/{index}/issue_id is already tracked; use reassessments")
+            metadata = prior.model_dump(include=HISTORICAL_FINDING_FIELDS)
+            findings.append(Finding(issue_id=finding.issue_id, status="open", description=finding.description,
+                                    source_seqs=finding.source_seqs, **metadata))
+        else:
+            findings.append(Finding(**finding.model_dump(), status="open"))
     for index, entry in enumerate(report.reassessments):
         issue = previous.get(entry.issue_id)
         if not issue:
@@ -1148,6 +1176,13 @@ def _restore_source_seqs(payload: dict, request: RoleRequest, visible: set[int])
                 refs = explicit_refs(finding.get("description"))
                 if refs:
                     finding["source_seqs"] = refs
+
+    if request.kind == "stance" and isinstance(stances := payload.get("stances"), list):
+        for stance in stances:
+            if isinstance(stance, dict) and stance.get("source_seqs", []) == []:
+                refs = explicit_refs(stance.get("reason"))
+                if refs:
+                    stance["source_seqs"] = refs
 
     if "source_seqs" in payload:
         return
@@ -1208,19 +1243,78 @@ def check_objections(request: RoleRequest, objections: list[ObjectionInput], vis
             objections[index] = item.model_copy(update={"user_decision_scope": None})
 
 
-def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outline: bool = False) -> RoleOutput:
+def validate_initial_routing(request: RoleRequest, output: InitialDraftOutput, visible: set[int]) -> InitialDraftOutput:
+    """在生成内容之前检查可见证据、澄清状态及主持人的路由。"""
+    try:
+        check_sources(output.source_seqs, visible)
+    except RoleRuleError as exc:
+        raise InitialRoutingError("source_seqs", str(exc)) from exc
+    task = request.initial_task
+    previous_ids = {question.question_id for question in task.previous_questions}
+    resolved_ids = [item.question_id for item in output.resolved_questions]
+    if len(resolved_ids) != len(set(resolved_ids)):
+        raise InitialRoutingError("resolved_questions", "resolved clarification IDs contain duplicates")
+    for item in output.resolved_questions:
+        if (item.question_id not in previous_ids or not item.source_seqs
+                or any(seq <= task.clarification_seq or seq not in task.evidence.confirmed_source_seqs
+                       for seq in item.source_seqs)
+                or not set(item.source_seqs) <= set(output.source_seqs)):
+            raise InitialRoutingError(
+                "resolved_questions", "initial_outline clarification resolution needs new user evidence for an existing question",
+            )
+    unresolved = previous_ids - set(resolved_ids)
+    if output.action == "ASK_USER":
+        if (output.content is not None or output.target_roles or output.discussion_targets
+                or output.changes or output.base_draft_id):
+            raise RoleRuleError("initial_outline ASK_USER must omit content, target_roles and discussion_targets")
+        if not output.questions or any(question.category != "blocking" for question in output.questions):
+            raise RoleRuleError("initial_outline ASK_USER needs at least one questions entry; all categories must be blocking")
+        unique([question.question_id for question in output.questions], "initial clarification IDs")
+        unique([question.question.casefold() for question in output.questions], "initial clarification questions")
+        for question in output.questions:
+            check_sources(question.source_seqs, visible, "initial clarification source_seqs")
+        if set(resolved_ids) & {question.question_id for question in output.questions}:
+            raise RoleRuleError("resolved questions cannot be asked again")
+        old_pending = [item for item in task.previous_questions if item.question_id in unresolved]
+        previous_text = {item.question.casefold() for item in task.previous_questions}
+        new_pending = [item for item in output.questions if item.question_id not in previous_ids
+                       and item.question.casefold() not in previous_text]
+        if not old_pending and not new_pending:
+            raise RoleRuleError("initial_outline ASK_USER requires at least one unresolved blocking question")
+        return output.model_copy(update={"questions": tuple((*old_pending, *new_pending))})
+    if unresolved:
+        raise InitialRoutingError("resolved_questions", "initial_outline unresolved blocking questions must have new user evidence")
+    if output.questions:
+        raise InitialRoutingError("questions", f"initial_outline {output.action} must omit questions; record non-blocking unknowns in content/open_questions")
+    if output.action == "CREATE_OUTLINE" and (output.changes or output.base_draft_id):
+        raise InitialRoutingError("base_draft_id", "initial_outline CREATE_OUTLINE must omit base_draft_id and changes")
+    if not output.target_roles or len(output.target_roles) != len(set(output.target_roles)):
+        raise InitialRoutingError("target_roles", "initial_outline requires nonempty, distinct target_roles")
+    if set(output.target_roles) - set(request.allowed_roles):
+        raise InitialRoutingError("target_roles", "initial_outline target_roles outside allowed_roles")
+    if not output.discussion_focus:
+        raise InitialRoutingError("discussion_focus", "initial_outline requires discussion_focus")
+    if output.action == "UPDATE_OUTLINE" and (not task.base_draft or output.base_draft_id != task.base_draft.draft_id):
+        raise InitialRoutingError("base_draft_id", "UPDATE_OUTLINE must reference the assigned base_draft_id")
+    return output
+
+
+def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outline: bool = False,
+                    assembled_initial_draft: bool = False) -> RoleOutput:
     """按固定角色解码，再核对可见消息、调度建议、草稿或冻结评审的引用。"""
     context = None
     if request.role == "reviewer":
         context = {"prior_issues": {issue.issue_id: issue for issue in request.issues}}
     payload = json.loads(raw, object_pairs_hook=_json_object)
     visible = {message.seq for message in request.messages}
-    model = output_model(request)
+    model = InitialDraftOutput if assembled_initial_draft and request.initial_task else output_model(request)
     if request.directed:
         output = DirectedAnswer.model_validate(payload)
         check_sources(output.source_seqs, visible)
         return output
     if isinstance(payload, dict):
+        if request.initial_task and isinstance(initial_content := payload.get("content"), dict):
+            restore_trusted_constraints(initial_content, request.initial_task)
         if request.kind == "agenda" and (payload.get("action") == "ASK_USER" or request.agenda_only):
             payload.pop("initial_outline", None)
         summary = payload.get("plain_summary")
@@ -1236,9 +1330,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             _expand_focused_revision(payload, request)
             normalize_scribe(payload)
         if request.kind == "scoring":
-            for field in ("target_roles", "issue_ids", "questions", "question_options"):
-                if payload.get(field) in ([], {}):
-                    payload.pop(field)
+            # 评分任务只登记评分卡，忽略模型附带的派工和其他顶层注解。
+            payload = {field: value for field, value in payload.items() if field in model.model_fields}
         if request.kind in OPINION_TASK_FIELDS:
             # Some providers emit both arrays. Only the assigned array can
             # contribute data, and it must still pass the full task contract.
@@ -1259,54 +1352,12 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             payload = {field: value for field, value in payload.items() if field in model.model_fields}
         _restore_source_seqs(payload, request, visible)
     output = model.model_validate(payload, context=context)
-    check_sources(output.source_seqs, visible)
     if isinstance(output, InitialDraftOutput):
-        task = request.initial_task
-        previous_ids = {question.question_id for question in task.previous_questions}
-        resolved_ids = [item.question_id for item in output.resolved_questions]
-        unique(resolved_ids, "resolved clarification IDs")
-        for item in output.resolved_questions:
-            if (item.question_id not in previous_ids or not item.source_seqs
-                    or any(seq <= task.clarification_seq or seq not in task.evidence.confirmed_source_seqs
-                           for seq in item.source_seqs)
-                    or not set(item.source_seqs) <= set(output.source_seqs)):
-                raise RoleRuleError("initial_outline clarification resolution needs new user evidence for an existing question")
-        unresolved = previous_ids - set(resolved_ids)
-        if output.action == "ASK_USER":
-            if (output.content is not None or output.target_roles or output.discussion_targets
-                    or output.changes or output.base_draft_id):
-                raise RoleRuleError("initial_outline ASK_USER must omit content, target_roles and discussion_targets")
-            if not output.questions or any(question.category != "blocking" for question in output.questions):
-                raise RoleRuleError("initial_outline ASK_USER needs at least one questions entry; all categories must be blocking")
-            unique([question.question_id for question in output.questions], "initial clarification IDs")
-            unique([question.question.casefold() for question in output.questions], "initial clarification questions")
-            for question in output.questions:
-                check_sources(question.source_seqs, visible, "initial clarification source_seqs")
-            if set(resolved_ids) & {question.question_id for question in output.questions}:
-                raise RoleRuleError("resolved questions cannot be asked again")
-            old_pending = [item for item in task.previous_questions if item.question_id in unresolved]
-            previous_text = {item.question.casefold() for item in task.previous_questions}
-            new_pending = [item for item in output.questions if item.question_id not in previous_ids
-                           and item.question.casefold() not in previous_text]
-            if not old_pending and not new_pending:
-                raise RoleRuleError("initial_outline ASK_USER requires at least one unresolved blocking question")
-            output = output.model_copy(update={"questions": tuple((*old_pending, *new_pending))})
-        else:
-            if unresolved:
-                raise RoleRuleError("initial_outline unresolved blocking questions must have new user evidence")
-            if output.questions:
-                raise RoleRuleError("initial_outline CREATE_OUTLINE must omit questions; record non-blocking unknowns in content/open_questions")
-            if output.action == "CREATE_OUTLINE" and (output.changes or output.base_draft_id):
-                raise RoleRuleError("initial_outline CREATE_OUTLINE must omit base_draft_id and changes")
-            required = ("content", "target_roles", "discussion_focus") if output.action == "CREATE_OUTLINE" else (
-                "base_draft_id", "changes", "target_roles", "discussion_focus"
-            )
-            missing = [field for field in required if not getattr(output, field)]
-            if missing:
-                raise RoleRuleError(f"initial_outline {output.action} missing required fields: " + ", ".join(missing))
-            unique(list(output.target_roles), "target_roles")
-            if set(output.target_roles) - set(request.allowed_roles):
-                raise RoleRuleError("initial_outline target_roles outside allowed_roles")
+        output = validate_initial_routing(request, output, visible)
+        if output.action != "ASK_USER":
+            field = "content" if output.action == "CREATE_OUTLINE" else "changes"
+            if not getattr(output, field):
+                raise RoleRuleError(f"initial_outline {output.action} missing required fields: {field}")
             try:
                 working, report = prepare_working_draft(request, output)
                 targets = target_index(working.content)
@@ -1322,6 +1373,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                 blocking = [f"{finding.rule_id} at {finding.path}" for finding in report.findings if finding.blocks_publication]
                 raise RoleRuleError("initial_outline quality gate: " + "; ".join(blocking[:5]))
         return output
+    check_sources(output.source_seqs, visible)
     if isinstance(output, (HostOutput, CriticOutput)):
         unique(output.target_roles, "target_roles")
         if set(output.target_roles) - set(request.allowed_roles):
@@ -1372,10 +1424,14 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             unique(ids, "stance option IDs")
             if set(ids) != {option.option_id for option in request.candidate_options}:
                 raise RoleRuleError("stances must include exactly one entry for each candidate option")
+            stances = []
             for index, stance in enumerate(output.stances):
                 check_sources(stance.source_seqs, visible, f"stances/{index}/source_seqs")
+                # 保留独立立场与理由，只有带依据的异议可以改变评分。
                 if stance.score_dimension and (stance.position == "support" or not stance.source_seqs):
-                    raise RoleRuleError("score_dimension needs a conditional or opposing stance with cited evidence")
+                    stance = stance.model_copy(update={"score_dimension": None})
+                stances.append(stance)
+            output = output.model_copy(update={"stances": stances})
         elif isinstance(output, ResponseOutput):
             ids = [response.issue_id for response in output.responses]
             unique(ids, "response issue IDs")

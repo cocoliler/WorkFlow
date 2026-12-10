@@ -34,13 +34,23 @@ METHODS = set("""append clear copy count extend get index insert items keys lowe
                 setdefault sort split startswith endswith strip upper update values join""".split())
 CHECK_SCHEMA = "native-python-check/v1"
 GUIDANCE = (
-    "Implement restricted pure Python functions. All inputs are JSON. "
-    "Only top-level functions and optional docstrings, no imports, globals, decorators, defaults, "
-    "annotations, dunder or private names, classes, or externally visible side effects. "
-    "Use simple conditions, for loops, standard JSON types and common list/dict/string operations. "
-    "Keep source succinct. For a single deliverable you can write and submit with one write_and_submit call. "
-    "The host runs immutable functional cases; fix the exact test failures without changing their assertions."
+    "Use pure top-level Python functions with JSON data, conditions, for loops and common list/dict/string operations. "
+    "No imports, globals, classes, try/except, annotations, private names, decorators, defaults, or external effects. "
+    "Use one concise write_and_submit call for single-output work. The host runs frozen cases on each submission."
 )
+HANDLER_CONTRACT = (
+    'Define handle(state, request). Both arguments are dictionaries. For every request, '
+    'return {"state": state, "result": result} with exactly those keys, a dictionary state and a JSON-serializable '
+    'result. The host starts state at {} and persists it after each successful request.'
+)
+
+
+class _SourcePolicyViolation(ExecutionFailure):
+    def __init__(self, filename, node, message):
+        super().__init__("PYTHON_SOURCE_POLICY")
+        self.issue = {"code": self.code, "file": filename, "construct": type(node).__name__, "message": message}
+        if hasattr(node, "lineno"):
+            self.issue["line"] = node.lineno
 
 
 def profile_fingerprint(enabled):
@@ -65,21 +75,21 @@ def validate_sources(files):
                 raise ValueError
             text = data.decode("utf-8")
             tree = compile(data, name, "exec", ast.PyCF_ONLY_AST, dont_inherit=True)
-            sources.append((tree, text))
-        functions = [fn for tree, _ in sources for fn in tree.body if isinstance(fn, ast.FunctionDef)]
+            sources.append((name, tree, text))
+        functions = [fn for _, tree, _ in sources for fn in tree.body if isinstance(fn, ast.FunctionDef)]
         names = {fn.name for fn in functions}
         if len(names) != len(functions) or not any(
             fn.name == "handle" and len(fn.args.args) == 2 for fn in functions
         ):
             raise ValueError
-        for tree, _ in sources:
-            if any(not isinstance(item, ast.FunctionDef) and not (
-                isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str)
-            ) for item in tree.body):
-                raise ValueError
-        for fn in functions:
-            _validate_function(fn, names)
-        combined = "\n\n".join(text for _, text in sources)
+        for name, tree, _ in sources:
+            for item in tree.body:
+                if isinstance(item, ast.FunctionDef):
+                    _validate_function(item, names, name)
+                elif not (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
+                          and isinstance(item.value.value, str)):
+                    raise _SourcePolicyViolation(name, item, "Only top-level functions and docstrings are allowed.")
+        combined = "\n\n".join(text for _, _, text in sources)
         bundled = combined.encode("utf-8")
         compile(bundled, "logic.py", "exec", dont_inherit=True)
         return bundled
@@ -87,12 +97,12 @@ def validate_sources(files):
         raise ExecutionFailure("PYTHON_SOURCE_POLICY") from None
 
 
-def _validate_function(fn, names):
+def _validate_function(fn, names, filename):
     args = fn.args
     if (fn.name.startswith("_") or fn.name in DENIED_NAMES or fn.decorator_list or fn.returns or getattr(fn, "type_params", None)
             or args.defaults or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
             or any(arg.annotation or arg.arg.startswith("_") or arg.arg in DENIED_NAMES for arg in args.args)):
-        raise ValueError
+        raise _SourcePolicyViolation(filename, fn, "Use public function and argument names without annotations or defaults.")
     nodes = list(ast.walk(fn))
     locals_ = {arg.arg for arg in args.args} | {node.id for node in nodes
                                               if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
@@ -100,20 +110,20 @@ def _validate_function(fn, names):
         if isinstance(node, ast.Lambda):
             nested = node.args
             if nested.defaults or nested.posonlyargs or nested.kwonlyargs or nested.vararg or nested.kwarg:
-                raise ValueError
+                raise _SourcePolicyViolation(filename, node, "Lambda arguments must be positional without defaults.")
             locals_.update(arg.arg for arg in nested.args)
     for node in nodes:
         if type(node) not in ALLOWED or (isinstance(node, ast.FunctionDef) and node is not fn):
-            raise ValueError
+            raise _SourcePolicyViolation(filename, node, "Use only supported pure Python constructs in function bodies.")
         if isinstance(node, ast.Name) and (node.id.startswith("_") or node.id in DENIED_NAMES or node.id not in names | locals_ | BUILTINS):
-            raise ValueError
+            raise _SourcePolicyViolation(filename, node, "Use a public local name, allowed builtin or declared helper.")
         if isinstance(node, ast.Attribute) and (node.attr not in METHODS or not isinstance(node.ctx, ast.Load)):
-            raise ValueError
+            raise _SourcePolicyViolation(filename, node, "Use an allowed list, dictionary or string method.")
         if isinstance(node, ast.Call) and not (
             isinstance(node.func, ast.Name) and node.func.id in names | BUILTINS
             or isinstance(node.func, ast.Attribute) and node.func.attr in METHODS
         ):
-            raise ValueError
+            raise _SourcePolicyViolation(filename, node, "Call an allowed builtin, declared helper or allowed method.")
 
 
 def _archive(entries):
@@ -193,12 +203,35 @@ def candidate_checker(workspace, delivery, mapped_ports, emit, canceled, secret)
                       for port, name in mapped_ports.items()]
             sources, _ = _evidence_source(_Workspace(workspace), delivery["sources"], staged, secret)
             result, code = _run(workspace, CHECK_TOOL, _app(sources), delivery["cases"], emit, canceled, secret)
+        except _SourcePolicyViolation as error:
+            return [error.issue]
         except ExecutionFailure as error:
             if error.code in {"PYTHON_SOURCE_POLICY", "INTEGRATION_SOURCE_CONFLICT"}:
                 return [{"code": error.code, "message": "Use only accepted pure Python functions and the specified API."}]
             raise
-        return [row["failure"] | {"case_id": row["case_id"]} for row in result["checks"] if "failure" in row] if code else []
+        if not code:
+            return []
+        issues = [row["failure"] | {"case_id": row["case_id"]} for row in result["checks"] if "failure" in row]
+        if any(issue["code"] == "ValueError" for issue in issues) and (line := _invalid_handler_return(sources)):
+            for issue in issues:
+                if issue["code"] == "ValueError":
+                    issue.update(code="PYTHON_HANDLER_OUTPUT", file="logic.py", line=line, message=HANDLER_CONTRACT)
+        return issues
     return check
+
+
+def _invalid_handler_return(sources):
+    # 只在测试失败后提示明确的返回形状错误。保持冻结的 Web 启动器与交付摘要稳定。
+    tree = ast.parse(sources["logic.py"])
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.name != "handle":
+            continue
+        returns = [node for node in ast.walk(fn) if isinstance(node, ast.Return)]
+        if len(returns) == 1 and (returns[0].value is None or isinstance(
+            returns[0].value, (ast.Tuple, ast.List, ast.Set, ast.Constant, ast.ListComp, ast.SetComp, ast.GeneratorExp),
+        )):
+            return returns[0].lineno
+    return None
 
 
 def execute_check(workspace, node, inputs, config, emit, canceled, secret):

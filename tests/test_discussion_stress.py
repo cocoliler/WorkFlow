@@ -104,7 +104,8 @@ class AgentStressTests(IsolatedAsyncioTestCase):
             for session_id in sessions:
                 state = service.view(session_id)
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
-                self.assertEqual(state["active_draft"]["review_verdict"], "revise")
+                self.assertEqual(state["active_draft"]["review_verdict"], "pass")
+                self.assertEqual([review["verdict"] for review in state["reviews"]], ["revise", "pass"])
 
     async def test_delete_during_call_revokes_lease_and_model_result(self):
         with TemporaryDirectory() as temp, patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}):

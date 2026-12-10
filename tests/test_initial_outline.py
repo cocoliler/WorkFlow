@@ -66,8 +66,11 @@ class InitialOutlineTest(unittest.TestCase):
                     self.assertEqual(stored.draft_id, outline["draft_id"])
                     self.assertIsNone(frozen)
                     self.assertEqual(in_context.model_dump(), outline["content"])
-                self.assertEqual(state["active_draft"]["version"], 1)
-                self.assertIsNone(state["active_draft"]["parent_id"])
+                initial_candidate, revised_candidate = state["drafts"]
+                self.assertEqual(initial_candidate["version"], 1)
+                self.assertIsNone(client.get(f"{path}/drafts/{initial_candidate['draft_id']}").json()["parent_id"])
+                self.assertEqual(state["active_draft"]["draft_id"], revised_candidate["draft_id"])
+                self.assertEqual(state["active_draft"]["parent_id"], initial_candidate["draft_id"])
                 self.assertNotIn(outline["draft_id"], [d["draft_id"] for d in state["drafts"]])
                 self.assertEqual(client.get(f"{path}/drafts/{outline['draft_id']}").status_code, 404)
                 self.assertEqual(client.get(f"{path}/export", params={"draft_id": outline["draft_id"]}).status_code, 404)
@@ -195,7 +198,9 @@ class InitialOutlineTest(unittest.TestCase):
                     created.raise_for_status()
                     path = f"/api/v1/discussions/{created.json()['id']}"
                     metrics = client.get(f"{path}/draft-metrics").json()
-                    milestones = {item["stage"]: item for item in metrics["milestones"]}
+                    milestones = {}
+                    for event in metrics["milestones"]:
+                        milestones.setdefault(event["stage"], event)
                     self.assertEqual("outline_committed" in milestones, publish_outline)
                     first = milestones["outline_committed" if publish_outline else "candidate_frozen"]
                     frozen = milestones["candidate_frozen"]

@@ -196,7 +196,7 @@ def test_reuse_verified_predecessor_and_reject_forged_or_tampered_input(tmp_path
 @pytest.mark.parametrize("bad_call", [
     call("run_command", command="unexpected executable"),
     call("write_candidate", deliverable_id="../outside.py", expected_sha256=None, content=GOOD),
-    call("write_candidate", deliverable_id="script", expected_sha256="a"*64, content=GOOD),
+    call("write_candidate", deliverable_id="script", expected_sha256={}, content=GOOD),
     call("write_candidate", deliverable_id="script", expected_sha256=None, content=GOOD, path="../outside.py"),
 ])
 def test_tool_denial_at_local_boundary(tmp_path, bad_call):
@@ -208,6 +208,51 @@ def test_tool_denial_at_local_boundary(tmp_path, bad_call):
     assert not list(workspace.iterdir())
     assert not (workspace.parent/"outside.py").exists()
     assert any(kind == "tool.completed" and data["status"] == "FAILED" for kind, data, _ in events)
+
+
+def test_first_write_with_an_old_attempts_sha_can_refresh_to_a_new_candidate(tmp_path):
+    workspace = setup(tmp_path)
+
+    def repair(messages):
+        [conflict] = results(messages)
+        assert conflict["code"] == "CANDIDATE_CONFLICT" and conflict["current_sha256"] is None
+        assert not list(workspace.iterdir())
+        return reply(write(GOOD), call("submit"))
+
+    [artifact] = run(workspace, Provider(reply(write(GOOD, "a" * 64)), repair))
+    assert artifact["path"].endswith(".v1.py")
+
+
+@pytest.mark.parametrize("expected", [{}, {"expected_sha256": None}, {"expected_sha256": "a" * 64}])
+def test_failed_revision_cannot_submit_the_old_candidate_in_same_batch(tmp_path, expected):
+    updated = GOOD.replace("Task", "Updated")
+    original_sha = sha256(GOOD.encode()).hexdigest()
+    stale = call("write_candidate", deliverable_id="script", content=updated, **expected)
+    workspace = setup(tmp_path)
+
+    def repair(messages):
+        _, conflict, deferred = results(messages)
+        assert conflict["code"] == "CANDIDATE_CONFLICT" and conflict["current_sha256"] == original_sha
+        assert deferred["code"] == "SUBMISSION_DEFERRED"
+        assert len(list(workspace.glob("*.py"))) == 1
+        return reply(write(updated, original_sha), call("submit"))
+
+    provider = Provider(reply(write(GOOD)), reply(stale, call("submit")), repair)
+    [artifact] = run(workspace, provider)
+    assert artifact["path"].endswith(".v2.py")
+    assert (workspace / artifact["path"]).read_bytes() == updated.encode()
+
+
+def test_repeated_revision_conflict_without_progress_remains_terminal(tmp_path):
+    updated = GOOD.replace("Task", "Updated")
+    workspace = setup(tmp_path)
+    provider = Provider(reply(write(GOOD)), reply(write(updated)), reply(write(updated)))
+
+    with pytest.raises(ExecutionFailure, match="CANDIDATE_CONFLICT"):
+        run(workspace, provider)
+
+    [untouched] = workspace.glob("*.py")
+    assert untouched.read_bytes() == GOOD.encode()
 
 
 def test_budget_reserves_input_and_never_spends_overflow_on_a_mutation(tmp_path):
@@ -332,6 +377,36 @@ def test_child_context_compacts_before_refusing_an_admissible_turn(tmp_path):
     assert request[1] == provider.requests[0][0][1]
     assert "workspace_now" in request[-1]["content"]
     assert "x" * 200 not in request[-1]["content"]
+
+
+def test_native_repair_reserves_inside_remaining_budget_with_full_provenance(tmp_path):
+    events = []
+    workspace = setup(tmp_path)
+    bad = "def wrong(): return 0"
+    bad_sha = sha256(bad.encode()).hexdigest()
+    source = {**SOURCE, "project_id": str(uuid4()), "package_hash": "sha256:" + "0" * 64,
+              **{name: "sha256:" + "a" * 64 for name in (
+                  "spec_hash", "plan_hash", "engineering_workflow_hash", "workflow_revision_hash", "workflow_hash",
+              )}}
+    total_budget = 5350
+    first_usage = 2400
+
+    def repair(messages):
+        assert messages[:2] == provider.requests[0][0][:2]
+        assert "REQUIRED_NAMES_MISSING" in messages[-1]["content"]
+        return reply(write(GOOD, bad_sha), call("submit"))
+
+    provider = Provider(reply(write(bad), call("submit"), text="diagnosis " * 80, total_tokens=first_usage), repair)
+    [artifact] = execute_real_node(
+        workspace, source=source, requirements=REQUIREMENTS, input_artifacts=[],
+        emit=lambda *event: events.append(event), provider=provider, budget={**BUDGET, "total_tokens": total_budget},
+        check=CHECK, cancelled=lambda: False,
+        node={"node_id": "T1", "objective": "Implement title", "requirement_refs": ["R-1"],
+              "acceptance_criteria": ["Declare title"], "output_ports": [{"id": "script"}]},
+    )
+    assert artifact["sha256"] == sha256(GOOD.encode()).hexdigest()
+    _, resumed = [payload for event, payload, _ in events if event == "model.started"]
+    assert resumed["reservation_tokens"] <= total_budget - first_usage
 
 
 def test_child_can_write_and_explicitly_submit_in_one_call(tmp_path):

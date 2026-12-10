@@ -79,7 +79,7 @@ class UserInteractionTests(unittest.TestCase):
         self.assertEqual(self.post(path, pre, "question", "这条发言是什么意思？", key=key, **fields).json(),
                          first.json())
         self.assertEqual(len(self.get(f"{path}/draft-metrics")["attempts"]), len(before) + 1)
-        thread = self.get(f"{path}/messages")["items"]
+        thread = self.get(f"{path}/messages?limit=100")["items"]
         question, answer = [item for item in thread if item.get("interaction_id") == key]
         self.assertEqual((question["interaction_type"], answer["interaction_type"]), ("question", "question"))
         self.assertFalse(question["substantive"])
@@ -93,7 +93,7 @@ class UserInteractionTests(unittest.TestCase):
         analysis = self.post(path, state, "directed_analysis", "分析重复预约的冲突条件",
                              target_role="architect", target_draft_id=draft["draft_id"])
         analysis.raise_for_status()
-        result = self.get(f"{path}/messages")["items"][-1]
+        result = self.get(f"{path}/messages?limit=100")["items"][-1]
         self.assertEqual((result["interaction_type"], result["role"]), ("directed_analysis", "architect"))
         self.assertEqual(result["reply_to_seq"], analysis.json()["tasks"][0]["focus_seq"])
         state = self.get(path)

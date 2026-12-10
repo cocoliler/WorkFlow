@@ -176,9 +176,11 @@ class RoleRunner:
                                 response = await self.provider.complete(provider_request, prompt)
                     usage = response.usage
                     try:
-                        output = validate_output(request, response.content, allow_missing_agenda_outline=(
-                            request.kind == "agenda" and number == self.MAX_ATTEMPTS
-                        ))
+                        output = validate_output(
+                            request, response.content,
+                            allow_missing_agenda_outline=request.kind == "agenda" and number == self.MAX_ATTEMPTS,
+                            assembled_initial_draft=bool(adaptive_draft and request.initial_task),
+                        )
                         result.output = output.model_dump(mode="json")
                         if adaptive_draft and response.module_topics:
                             result.output["module_topics"] = dict(response.module_topics)

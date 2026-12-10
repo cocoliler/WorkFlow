@@ -115,6 +115,39 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.attempts[0].diagnostic, "missing at scorecard/options/0/scores/risk")
         self.assertEqual(provider.calls, 2)
 
+    async def test_scoring_uses_only_the_assigned_scorecard_fields(self):
+        scores = dict(user_value=4, feasibility=3, cost=3, differentiation=2, risk=4)
+        card = dict(text="比较方案", source_seqs=[], action="SCORE", topic_id="scope", scorecard={"options": [
+            dict(option_id="A", title="方案 A", scores=scores),
+            dict(option_id="B", title="方案 B", scores=scores),
+        ]}, target_roles=["architect"], analysis="额外输出的说明")
+        response = Completion(json.dumps(card))
+        provider = Fake(response, response)
+        result = await RoleRunner("s", provider, mode="real").run(request(role="host", kind="scoring"))
+        self.assertIsNone(result.error)
+        self.assertEqual(result.output["scorecard"]["options"], card["scorecard"]["options"])
+        self.assertNotIn("target_roles", result.output)
+        self.assertNotIn("analysis", result.output)
+        self.assertEqual(provider.calls, 1)
+
+    async def test_stances_keep_positions_and_only_evidenced_score_adjustments(self):
+        source = dict(seq=1, role="user", text="前台处理重复提交", session_id="s", input_version=1)
+        options = [dict(option_id=key, title=f"方案 {key}") for key in "ABC"]
+        payload = dict(text="比较前台处理步骤", source_seqs=[1], basis="evidence", stances=[
+            dict(option_id="A", position="support", reason="支持前台方案", source_seqs=[1], score_dimension="risk"),
+            dict(option_id="B", position="conditional", reason="怀疑采用新存储的成本", score_dimension="cost"),
+            dict(option_id="C", position="oppose", reason="消息 #1 的重复提交场景仍未覆盖", score_dimension="risk"),
+        ])
+        response = Completion(json.dumps(payload))
+        provider = Fake(response, response)
+        task = request(role="designer", kind="stance", candidate_options=options, messages=[source])
+        result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertIsNone(result.error)
+        self.assertEqual([item["position"] for item in result.output["stances"]], ["support", "conditional", "oppose"])
+        self.assertEqual([item["score_dimension"] for item in result.output["stances"]], [None, None, "risk"])
+        self.assertEqual([item["source_seqs"] for item in result.output["stances"]], [[1], [], [1]])
+        self.assertEqual(provider.calls, 1)
+
     async def test_challenger_retries_the_second_objections_unknown_severity(self):
         source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
         common = dict(owner_role="architect", source_seqs=[1], verification="核对并发写入与冲突提示")

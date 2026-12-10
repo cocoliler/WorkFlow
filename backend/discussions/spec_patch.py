@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
 from typing import Any, Literal
@@ -12,6 +13,7 @@ from pydantic import AwareDatetime, Field, model_validator
 from backend.initial_drafts.contracts import DraftModel, Identifier, Positive, Sources, Text
 
 from .changes import ChangeBaseline
+from .design_objects import text_object_key
 
 OperationType = Literal["ADD_OBJECT", "UPDATE_FIELD", "REMOVE_OBJECT", "REPLACE_OBJECT",
                         "LINK_OBJECT", "UNLINK_OBJECT", "REFINE_REQUIREMENT",
@@ -268,6 +270,23 @@ def _intent_allowed(report, op):
     return True
 
 
+def _acceptance_replacement_allowed(report, requirement_id, before, after):
+    if not isinstance(after, list) or len(before) != len(after):
+        return False
+    addressed = {key for intent in report.detected_intents
+                 if intent.origin == "explicit" and intent.type in {"UPDATE", "REFINE", "REPLACE"}
+                 for key in intent.target_ids}
+    allowed = {item.object_id for item in report.directly_affected
+               if item.kind == "acceptance" and item.permission == "proposed_change"} & addressed
+    occurrences = Counter()
+    for original, replacement in zip(before, after, strict=True):
+        key = text_object_key(requirement_id, "acceptance", original)
+        occurrences[key] += 1
+        if original != replacement and f"@{key}:{occurrences[key]}" not in allowed:
+            return False
+    return True
+
+
 def merge_patch(base, kind, report, operations, *, replacement_evidence=(), validate=None, semantic_checks=None):
     """Return a preview and an independent result. A rejected result is never returned for application."""
     draft = json.loads(json.dumps(base, ensure_ascii=False))
@@ -404,7 +423,8 @@ def merge_patch(base, kind, report, operations, *, replacement_evidence=(), vali
                     ):
                         raise PermissionError("删除既有章节条目需要显式替换授权")
                     if field == "acceptance_criteria" and set(expected or ()) - set(after or ()):
-                        raise PermissionError("移除既有验收条件需要单独的替代提案")
+                        if kind != "candidate" or not _acceptance_replacement_allowed(report, key, expected, after):
+                            raise PermissionError("移除既有验收条件需要单独的替代提案")
                     if kind == "candidate" and section == "requirements" and not _same(before, after):
                         existing["source_seqs"] = sorted(set(existing.get("source_seqs", ())) | set(op.source_seqs))
                     if is_scalar:

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from backend.discussions.agent_execution import AgentExecution
 from backend.discussions.repository import LeaseLost
@@ -13,6 +14,7 @@ from backend.discussions.routes import build_service
 from backend.roles import adaptive_draft as adaptive
 from backend.roles.contracts import build_messages, validate_output
 from backend.roles.provider import Completion, DeepSeekProvider, ProviderError
+from backend.roles.runner import RoleRunner
 from backend.roles.simulation import SimulationProvider
 
 
@@ -58,7 +60,9 @@ class DraftModel:
                 if change["section"] in fields]}), {"prompt_tokens": 120, "completion_tokens": 50, "total_tokens": 170})
         content = {field: seed["content"].get(field, {} if field == "custom_sections" else []) for field in fields}
         if self.long:
-            field = next(field for field, value in content.items() if isinstance(value, list) and value)
+            if "suggestions" in content and not content["suggestions"]:
+                content["suggestions"] = [{"id": "coverage-note", "text": "附加验收建议", "status": "proposed"}]
+            field = next(field for field, value in content.items() if field != "constraints" and isinstance(value, list) and value)
             item = content[field][0]
             item["text"] += ("本章节记录独立的业务事实、约束和验收检查项。" * 217)
         raw = json.dumps(content, ensure_ascii=False)
@@ -106,6 +110,30 @@ def test_simple_keeps_one_call_and_replay_has_no_additional_cost(draft_setup):
     assert replayed.content == first.content and replayed.usage is None
     assert model.count == {"whole": 1}
     assert progress(service, request)["completed"] == ["whole"]
+
+
+def test_staged_foundation_accepts_exact_content_wrapper_and_repairs_wrong_keys(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+
+    def fault(unit, count, prefix, thinking, seed, data):
+        if unit != "foundation":
+            return None
+        content = {key: seed["content"][key] for key in adaptive.GROUPS["foundation"]}
+        if count == 1:
+            content["invented_field"] = content.pop("goals")
+            return Completion(json.dumps(content))
+        assert "goals" in model.last_prompt and "unexpected" in model.last_prompt
+        assert "invented_field" not in model.last_prompt
+        return Completion(json.dumps({"content": content}))
+
+    class WrappedDraftModel(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            self.last_prompt = messages[0]["content"]
+            return await super().complete_draft(messages, budget, **options)
+
+    model = WrappedDraftModel(job.request, fault=fault)
+    assert validate_output(job.request, run(model, service, job.request, owner).content).action == "CREATE_OUTLINE"
+    assert model.count["foundation"] == 2
 
 
 def test_over_16000_tokens_at_8046_limit_and_programmatic_merge(draft_setup, capsys):
@@ -174,6 +202,45 @@ def test_malformed_whole_gets_one_diagnostic_retry(draft_setup):
     assert [entry[1] for entry in model.calls] == [3500, 6144]
 
 
+def test_verification_restores_trusted_constraints_and_guides_unknown_section_repair(draft_setup):
+    service, job, owner, _, _ = draft_setup()
+    request = job.request
+    trusted, = request.initial_task.evidence.required_constraints
+    criteria = "添加温度计后，列表应显示一条记录。"
+    prompts = []
+
+    class VerificationModel(DraftModel):
+        async def complete_draft(self, messages, budget):
+            if json.loads(messages[1]["content"]).get("unit") == "verification":
+                prompts.append(messages[0]["content"])
+            return await super().complete_draft(messages, budget)
+
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit != "verification":
+            return None
+        content = {field: seed["content"].get(field, {} if field == "custom_sections" else [])
+                   for field in adaptive.GROUPS["verification"]}
+        # 模型错误地补写了已知约束。服务端应保留可信快照的原文和来源。
+        content["constraints"] = [{"id": trusted.id, "text": "模型自拟文案", "origin": "enterprise"}]
+        if attempt == 1:
+            content["custom_sections"] = {"acceptance_gate": [criteria]}
+        else:
+            content["suggestions"] = [{"id": "acceptance-suggestion", "text": criteria, "status": "proposed", "source_seqs": [1]}]
+        return Completion(json.dumps(content, ensure_ascii=False))
+
+    model = VerificationModel(request, faults)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert output.content.constraints == (trusted,)
+    assert not output.content.custom_sections
+    assert output.content.suggestions[0].text == criteria
+    assert model.count["verification"] == 2
+    schema = json.loads(prompts[0].split("\nJSON Schema: ")[1])
+    assert schema["properties"]["custom_sections"]["additionalProperties"] is False
+    assert "template.unknown_field at custom_sections" in prompts[1] and "移入" in prompts[1]
+
+
 def test_resume_old_fingerprint_and_skip_unfinished_summary(draft_setup, monkeypatch):
     from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
     from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
@@ -213,6 +280,45 @@ def test_consistency_failure_recomputes_only_offending_chapter(draft_setup):
     validate_output(request, run(model, service, request, owner).content)
     assert model.count["flows"] == 2
     assert model.count["foundation"] == 1
+
+
+def test_foundation_repairs_external_host_reference_before_generating_flows(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+
+    class ExternalHostDraft(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            response = await super().complete_draft(messages, budget, **options)
+            if self.calls[-1][0] != "foundation":
+                return response
+            if self.count["foundation"] == 1:
+                content = json.loads(response.content)
+                content["modules"][0]["interacts_with"] = ["external-host"]
+                return Completion(json.dumps(content))
+            assert not self.count["flows"]
+            assert "modules/0/interacts_with" in messages[0]["content"]
+            assert "Use a module ID from this draft" in messages[0]["content"]
+            return response
+
+    model = ExternalHostDraft(job.request)
+    validate_output(job.request, run(model, service, job.request, owner).content)
+    assert model.count["foundation"] == 2 and model.count["flows"] == 1
+
+
+def test_staged_flow_without_user_evidence_stays_a_proposal(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+
+    def flow_without_confirmation(unit, count, prefix, thinking, seed, data):
+        if unit == "flows":
+            draft = seed["content"]
+            draft["business_flows"][0].update(status="confirmed", source_seqs=[])
+            draft["business_flows"][0]["steps"][0].update(status="confirmed", source_seqs=[1])
+            return Completion(json.dumps({key: draft[key] for key in adaptive.GROUPS["flows"]}))
+
+    model = DraftModel(job.request, fault=flow_without_confirmation)
+    draft = validate_output(job.request, run(model, service, job.request, owner).content)
+    flow = draft.content.business_flows[0]
+    assert flow.status == "proposed" and flow.steps[0].status == "confirmed"
+    assert model.count["flows"] == 1
 
 
 @pytest.mark.parametrize("legacy_checkpoint", [False, True])
@@ -322,9 +428,9 @@ def test_recovery_quantum_can_continue_without_resetting_lifetime_budget(draft_s
     assert progress(service, request)["calls"] == 5
 
 
-@pytest.mark.parametrize("stale_change", ["none", "response", "checkpoint", "flow_shape", "flow_reference"])
-def test_incremental_fallback_merges_only_section_changes(draft_setup, monkeypatch, stale_change):
-    service, job, owner, generation, _ = draft_setup()
+@pytest.fixture
+def incremental_setup(draft_setup):
+    service, job, owner, generation, database = draft_setup()
     initial = validate_output(job.request, run(DraftModel(job.request), service, job.request, owner).content)
     assert AgentExecution()._apply(service, job, initial.model_dump(mode="json"), owner)
     service.repo.release_run(job.request.session_id, owner, generation, finished=True)
@@ -340,7 +446,18 @@ def test_incremental_fallback_merges_only_section_changes(draft_setup, monkeypat
     next_job, = AgentExecution()._jobs(current)
     request = next_job.request
     base = request.initial_task.base_draft
-    assert base and service.repo.claim_run(sid, "real", "second", 120)
+    assert base
+    generation = service.repo.claim_run(sid, "real", "second", 120)
+    assert generation is not None
+    return service, next_job, generation, database
+
+
+@pytest.mark.parametrize("stale_change", ["none", "response", "checkpoint", "flow_shape", "flow_reference"])
+def test_incremental_fallback_merges_only_section_changes(incremental_setup, monkeypatch, stale_change):
+    service, next_job, _, _ = incremental_setup
+    request = next_job.request
+    base = request.initial_task.base_draft
+    sid = request.session_id
 
     def faults(unit, attempt, prefix, thinking, seed, data):
         if unit == "whole":
@@ -408,6 +525,101 @@ def test_incremental_fallback_merges_only_section_changes(draft_setup, monkeypat
     published, _ = service._load(sid)
     assert published.initial_draft.content["content"]["constraints"] == [rule.model_dump(mode="json") for rule in base.content.constraints]
     assert progress(service, request)["strategy"] == "incremental"
+
+
+@pytest.mark.parametrize("field", ["target_roles", "resolved_questions"])
+def test_incremental_plan_repairs_routing_before_section_calls(incremental_setup, field):
+    service, job, _, _ = incremental_setup
+    request = job.request
+    plan_prompts = []
+
+    class PlanModel(DraftModel):
+        async def complete_draft(self, messages, budget):
+            if json.loads(messages[1]["content"]).get("unit") == "plan":
+                plan_prompts.append(messages[0]["content"])
+            return await super().complete_draft(messages, budget)
+
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit == "plan" and attempt == 1:
+            seed.pop("changes")
+            if field == "target_roles":
+                seed[field] = ["reviewer"]
+            else:
+                seed[field] = [{"question_id": "invented-question", "reason": "用户已澄清",
+                                "source_seqs": list(request.initial_task.new_source_seqs)}]
+            return Completion(json.dumps(seed))
+
+    model = PlanModel(request, faults)
+    output = validate_output(request, run(model, service, request, "second").content)
+    assert output.action == "UPDATE_OUTLINE"
+    assert [call[0] for call in model.calls] == ["whole", "plan", "plan", "foundation", "flows", "scope", "verification"]
+    assert f"修复服务端校验路径 {field}" in plan_prompts[1]
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "legacy-checkpoint"])
+def test_incremental_assembles_more_changes_than_a_single_call(incremental_setup, resume):
+    service, job, generation, database = incremental_setup
+    request = job.request
+    sid = request.session_id
+    fresh_sources = list(request.initial_task.new_source_seqs)
+    owner = "second"
+
+    def changes(section, count):
+        return [{
+            "operation": "add", "section": section, "item_id": f"extra-{section}-{index}",
+            "source_seqs": fresh_sources,
+            "item": {"id": f"extra-{section}-{index}", "text": f"预约记录导出附加条件 {index}", "status": "proposed"},
+        } for index in range(count)]
+
+    additions = {"scope": changes("scope_in", 12), "verification": changes("risks", 13)}
+
+    def fallback(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated", usage={"total_tokens": 8046})
+        if not resume and unit in additions:
+            existing = [change for change in seed["changes"] if change["section"] in adaptive.GROUPS[unit]]
+            return Completion(json.dumps({"changes": existing + additions[unit]}, ensure_ascii=False), {"total_tokens": 200})
+
+    model = DraftModel(request, fallback)
+    if resume:
+        run(model, service, request, owner)
+        with service.repo.connect() as conn:
+            key, = conn.execute("SELECT snapshot_key FROM adaptive_drafts WHERE task_id=?",
+                                (request.logical_task_id,)).fetchone()
+        state = service.repo.read_adaptive_draft(sid, request.logical_task_id, key)
+        # 旧版合并 26 条更新失败后，误把路由当成待修章节，删除了计划但保留已有四章。
+        for unit, extra in additions.items():
+            state["units"][unit]["changes"].extend(extra)
+        state["units"].pop("plan")
+        state.pop("output")
+        state.update(status="paused", active_unit="plan", error="draft_consistency")
+        state["repairs"]["plan"] = "final/routing"
+        service.repo.write_adaptive_draft(sid, request.logical_task_id, request.input_version, key, owner, state)
+        service.repo.release_run(sid, owner, generation, finished=False)
+        service = build_service(database)
+        owner = "after-restart"
+        assert service.repo.claim_run(sid, "real", owner, 120) == generation
+        model = DraftModel(request, fallback)
+
+    engine = adaptive.AdaptiveDraftEngine(model, service.repo, owner, 120)
+    result = asyncio.run(RoleRunner(sid, model, mode="real").run(request, adaptive_draft=engine))
+    assert result.error is None, result.attempts
+    assert result.output["action"] == "UPDATE_OUTLINE"
+    assert len(result.output["changes"]) == 26
+    with pytest.raises(ValidationError, match="at most 24 items"):
+        validate_output(request, json.dumps(result.output))
+    assert model.count == ({"plan": 1} if resume else {
+        "whole": 1, "plan": 1, "foundation": 1, "flows": 1, "scope": 1, "verification": 1,
+    })
+    assert AgentExecution()._apply(service, job, result.output, owner)
+    published, _ = service._load(sid)
+    assert published.initial_draft.quality_gate_result["can_publish"]
+    for unit_additions in additions.values():
+        for change in unit_additions:
+            items = published.initial_draft.content["content"][change["section"]]
+            assert any(item["id"] == change["item_id"] and item["source_seqs"] == fresh_sources for item in items)
 
 
 def test_role_reservations_and_draft_share_one_discussion_limit(draft_setup, monkeypatch):

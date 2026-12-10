@@ -73,7 +73,7 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
     }
 
 
-def encode_task(request):
+def encode_task(request, *, review_targets=None):
     data = request.model_dump(mode="json", exclude_none=True)
     if request.draft and request.draft.design_context:
         design = data["draft"]["design_context"]
@@ -81,6 +81,22 @@ def encode_task(request):
             design["module_details"] = design["module_details"][:6]
     data["allowed_roles"] = sorted(data["allowed_roles"])
     constraints = {}
+    if review_targets is not None:
+        constraints["review_target_ids"] = review_targets
+        frozen = data["draft"]
+        frozen.pop("analysis", None)
+        protected = {seq for seqs in frozen["source_map"].values() for seq in seqs}
+        protected.update(seq for issue in request.issues for seq in issue.source_seqs)
+        design = frozen.get("design_context", {})
+        protected.update(seq for field in ("module_details", "design_decisions")
+                         for item in design.get(field, ()) for seq in item.get("source_seqs", ()))
+        for message in data["messages"]:
+            if message["role"] == "user" or message["seq"] in protected:
+                continue
+            message.pop("analysis", None)
+            text = message["text"]
+            if len(text) > 320:
+                message["text"] = text[:240] + "\n[历史发言节选，保留消息编号]\n" + text[-80:]
     nested = {}
     if request.initial_task:
         task = request.initial_task
