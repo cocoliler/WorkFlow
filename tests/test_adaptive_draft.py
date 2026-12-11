@@ -102,6 +102,30 @@ def progress(service, request):
     return service.repo.adaptive_draft_progress(request.session_id, request.input_version)
 
 
+@pytest.mark.parametrize("error, keeps_reservation", [
+    ("discussion_call_budget_exhausted", False),
+    ("stream_interrupted", True),
+])
+def test_role_budget_refunds_only_requests_rejected_before_sending(draft_setup, error, keeps_reservation):
+    service, job, owner, _, _ = draft_setup()
+    request = job.request
+    messages = build_messages(request)
+
+    class RejectedRoleProvider:
+        model = "deepseek-flash"
+
+        def output_budget(self, request):
+            return 800
+
+        async def complete(self, request, messages):
+            raise ProviderError(error)
+
+    provider = adaptive.DiscussionBudgetProvider(RejectedRoleProvider(), service.repo, owner)
+    with pytest.raises(ProviderError, match=error):
+        asyncio.run(provider.complete(request, messages))
+    assert bool(service.repo.adaptive_session_reservations(request.session_id)) == keeps_reservation
+
+
 def test_simple_keeps_one_call_and_replay_has_no_additional_cost(draft_setup):
     service, job, owner, _, _ = draft_setup()
     request = job.request

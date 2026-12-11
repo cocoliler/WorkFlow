@@ -218,7 +218,8 @@ class DiscussionBudgetProvider:
             usage = response.usage
             return response
         except ProviderError as exc:
-            usage = exc.usage
+            # 调用额度在发送前拒绝时，没有请求需要计入 token。
+            usage = {"total_tokens": 0} if exc.code == "discussion_call_budget_exhausted" else exc.usage
             raise
         finally:
             total = reported_total(usage)
