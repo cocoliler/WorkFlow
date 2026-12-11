@@ -9,6 +9,8 @@ from typing import Annotated, Any, Literal, get_args
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 
+from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE
+
 from .prompt_builder import (
     DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
     user_source_seqs,
@@ -836,6 +838,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "按实际复杂度划分核心模块。单一目标可只保留一个模块。复杂项目先记录明确的职责和边界，"
             "接口、异常和方案选择留给后续讨论。depends_on 表示有向依赖，"
             "interacts_with 表示可双向的业务交互，引用只使用当前草稿条目 ID。",
+            EXTERNAL_DEPENDENCY_GUIDANCE,
             "其余情况选 CREATE_OUTLINE，填写 content、source_seqs、discussion_focus 和需要参加的 target_roles。"
             "content 采用 WorkingDraftContent，直接填写 product_name、goals、actors、modules、business_flows 等已定义字段。"
             "不嵌套额外的 content 或完整草稿信封，不写 draft_id、schema_version、requirements 或 acceptance_criteria。"

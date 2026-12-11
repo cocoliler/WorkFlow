@@ -468,3 +468,64 @@ def test_shared_prerequisite_does_not_merge_separate_workflows():
 
     assert len(plan) > 1
     assert any("read-failure" in topic["draft_refs"] for topic in plan[1:])
+
+
+def _browser_workflow_case():
+    content = confirmed_local_flow_case()
+    confirmed = {"status": "confirmed", "source_seqs": [1]}
+    raw = content.model_dump(mode="json")
+    raw["scope_in"].append(item("acceptance-pending", "后续独立执行验收。", "open"))
+    raw["boundaries"].append(item("design-detail", "模块实现细节后续补充。", "open"))
+    raw["constraints"] = [
+        {"id": "local-delivery", "text": "同一浏览器的 localhost 静态页，以 localStorage 保留记录。",
+         "origin": "user", "source_seqs": [1]},
+        {"id": "no-network", "text": "首版无账号、外网、外部同步。", "origin": "user", "source_seqs": [1]},
+    ]
+    raw["external_dependencies"] = [
+        item("browser-storage", "依赖浏览器 localStorage 作为唯一持久化载体。", **confirmed),
+        item("loopback", "依赖用户在同一浏览器的 localhost 静态页访问；不依赖外网、账号服务或外部同步服务。", **confirmed),
+        item("browser-support", "假设：用户使用支持 localStorage 且允许静态页本地访问的常见浏览器。", "assumed"),
+        item("browser-reload", "依赖用户通过重新加载页面来解除读取失败后的操作锁定。", "assumed"),
+    ]
+    raw["modules"][-1].update(
+        interfaces=["向列表返回读取结果。"],
+        acceptance_criteria=["读取失败时只显示最后可读状态，重新加载成功后解除锁定。"],
+        boundary_ids=["no-fallback"], risk_ids=["invalid-data"], scenario_ids=["offline"],
+        external_dependency_ids=["browser-storage", "loopback", "browser-reload"],
+    )
+    for flow in raw["business_flows"]:
+        flow.update(status="proposed", source_seqs=[])
+    return WorkingDraftContent.model_validate(raw)
+
+
+def test_confirmed_browser_workflow_keeps_runtime_references_in_one_topic():
+    content = _browser_workflow_case()
+
+    plan = plan_working_topics(content, OPENING_TOPIC, enabled=True)
+
+    assert len(plan) == 1
+    assert {"browser-storage", "loopback", "browser-support", "browser-reload", "invalid-data", "acceptance-pending",
+            "design-detail", "no-network", "read-failure"} <= set(plan[0]["draft_refs"])
+
+
+def test_confirmed_browser_workflow_with_remote_integration_still_splits():
+    content = _browser_workflow_case()
+    dependency = content.external_dependencies[0]
+    dependency = dependency.model_copy(update={"text": dependency.text + "另需调用远程认证 API。"})
+    content = content.model_copy(update={"external_dependencies": (dependency, *content.external_dependencies[1:])})
+
+    plan = plan_working_topics(content, OPENING_TOPIC, enabled=True)
+
+    assert len(plan) > 1
+    assert any(dependency.id in topic["draft_refs"] for topic in plan[1:])
+
+
+def test_confirmed_connected_workflow_needs_no_specific_runtime():
+    content = _browser_workflow_case()
+    modules = tuple(module.model_copy(update={"external_dependency_ids": ()}) for module in content.modules)
+    content = content.model_copy(update={"constraints": (), "external_dependencies": (), "modules": modules})
+
+    plan = plan_working_topics(content, OPENING_TOPIC, enabled=True)
+
+    assert len(plan) == 1
+    assert {"invalid-data", "read-failure", "no-fallback"} <= set(plan[0]["draft_refs"])

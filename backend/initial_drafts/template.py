@@ -16,6 +16,12 @@ CORE_FIELD_KINDS: dict[str, FieldKind] = {
     "suggestions": "items", "assumptions": "items", "risks": "items", "open_questions": "questions",
 }
 
+EXTERNAL_DEPENDENCY_GUIDANCE = (
+    "external_dependencies 记录产品边界之外、需要独立运行或维护并通过接口交互的系统、服务或受控数据源。"
+    "浏览器内建存储、同一部署的运行条件及页面刷新等恢复操作分别写入技术约束、系统边界或流程，"
+    "没有跨系统交接时 external_dependencies 留空。"
+)
+
 
 class TemplateField(DraftModel):
     id: Identifier

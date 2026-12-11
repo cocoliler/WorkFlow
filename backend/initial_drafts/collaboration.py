@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
+import re
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -21,6 +22,27 @@ ROLE_SECTIONS = {
     "critic": ("risks", "boundaries", "open_questions", "business_flows"),
 }
 ANCHOR_SECTIONS = ("modules", "business_flows", "boundaries", "assumptions", "risks", "open_questions", "constraints")
+
+_LOOPBACK = re.compile(r"\b(?:localhost|127\.0\.0\.1)\b", re.IGNORECASE)
+_STATIC_PAGE = re.compile(r"静态(?:页面|页|网页)|\bstatic (?:page|site)\b", re.IGNORECASE)
+_BROWSER = re.compile(r"浏览器|\bbrowser\b", re.IGNORECASE)
+_BROWSER_NATIVE = re.compile(
+    r"\b(?:localstorage|sessionstorage|indexeddb)\b|(?:重新加载|刷新)(?:页面|网页)|\breload (?:the )?page\b",
+    re.IGNORECASE,
+)
+_NO_EXTERNAL_NETWORK = re.compile(
+    r"(?:无|无需|禁止|排除|不(?:访问|依赖|连接))[^。；;]{0,16}(?:外网|外部网络)|"
+    r"不联网|\b(?:no|without) (?:public internet|internet|external network(?: access)?)\b",
+    re.IGNORECASE,
+)
+_OUTSIDE_RUNTIME = re.compile(
+    r"外网|外部|第三方|远程|云端|服务|联网|同步|认证|账号|登录|上传|代理|接口|数据库|网关|另需|还需|https?://|"
+    r"\b(?:cloud|remote|external|third[- ]party|api|server|service|oauth|sync|authentication|network|database|"
+    r"redis|mongodb|postgres(?:ql)?|mysql|proxy|gateway)\b",
+    re.IGNORECASE,
+)
+_DEPENDENCY_CLAUSES = re.compile(r"[。；;，,]|但(?:是)?|\b(?:but|however)\b", re.IGNORECASE)
+_EXCLUDED_DEPENDENCY = re.compile(r"^(?:不依赖|不使用|不调用|无需|无须|without\b|no\b)", re.IGNORECASE)
 
 
 class DraftSuggestion(DraftModel):
@@ -163,22 +185,57 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
     )
 
 
-def _has_confirmed_single_workflow(content, modules):
-    """核对带有确认依据的单一角色、范围与流程，以及模块能否联合验收。"""
-    if len(content.actors) != 1 or not content.scope_in or not content.business_flows:
+def _only_legacy_browser_dependencies(content, modules):
+    """用户原文约定本地部署时，兼容把浏览器自带能力记为外部依赖的旧稿。"""
+    trusted_texts = tuple(item.text for item in content.constraints if item.origin == "user")
+    if not any(_LOOPBACK.search(text) and _STATIC_PAGE.search(text) and _BROWSER.search(text)
+               for text in trusted_texts) or not any(_NO_EXTERNAL_NETWORK.search(text) for text in trusted_texts):
         return False
-    if content.external_dependencies or any(module.external_dependency_ids for module in content.modules):
+
+    # 老稿会把宿主能力列为外部依赖。只有明确的浏览器原生能力可以留在同一个议题。
+    dependency_ids = {item.id for item in content.external_dependencies}
+    if any(set(module.external_dependency_ids) - dependency_ids for module in modules.values()):
+        return False
+    for item in content.external_dependencies:
+        clauses = (clause.strip() for clause in _DEPENDENCY_CLAUSES.split(item.text))
+        active = " ".join(clause for clause in clauses if not _EXCLUDED_DEPENDENCY.match(clause))
+        if _OUTSIDE_RUNTIME.search(active) or not (_BROWSER_NATIVE.search(active) or _LOOPBACK.search(active)):
+            return False
+    return True
+
+
+def _has_confirmed_single_workflow(content, modules, priority):
+    """核对带有确认依据的单一角色、范围与流程，以及模块能否联合验收。"""
+    if (len(content.actors) != 1 or not content.business_flows
+            or not any(item.status == "confirmed" and item.source_seqs for item in content.scope_in)):
         return False
 
     actor_id = content.actors[0].id
     steps = tuple(step for flow in content.business_flows for step in flow.steps)
     if {step.actor_id for step in steps} != {actor_id} or {step.module_id for step in steps} != modules.keys():
         return False
-    confirmed = (*content.actors, *content.modules, *content.scenarios, *content.business_flows,
-                 *steps, *content.scope_in, *content.scope_out, *content.boundaries)
+    # 流程段落可以是模型整理的草稿，具体步骤仍需逐项具备确认依据。
+    if any(flow.status not in {"proposed", "confirmed"} for flow in content.business_flows):
+        return False
+    confirmed = (*content.actors, *content.modules, *content.scenarios, *steps)
     if any(item.status != "confirmed" or not item.source_seqs for item in confirmed):
         return False
-    evidence = {seq for item in confirmed for seq in item.source_seqs}
+    confirmed_boundaries = tuple(item for item in content.boundaries
+                                 if item.status == "confirmed" and item.source_seqs)
+    scope = tuple(item for item in (*content.scope_in, *content.scope_out)
+                  if item.status == "confirmed" and item.source_seqs)
+    has_dependencies = content.external_dependencies or any(module.external_dependency_ids for module in modules.values())
+    if has_dependencies and not _only_legacy_browser_dependencies(content, modules):
+        return False
+    scenarios = {item.id for item in content.scenarios}
+    boundaries = {item.id for item in confirmed_boundaries}
+    if any(
+        not module.acceptance_criteria or not module.scenario_ids or set(module.scenario_ids) - scenarios
+        or set(module.boundary_ids) - boundaries
+        for module in (modules[key] for key in priority)
+    ):
+        return False
+    evidence = {seq for item in (*confirmed, *scope, *confirmed_boundaries) for seq in item.source_seqs}
     if any(not risk.source_seqs or set(risk.source_seqs) - evidence for risk in content.risks):
         return False
 
@@ -258,7 +315,8 @@ def plan_working_topics(content, opening, *, enabled, allowed_roles=None):
         lead = min(available, key=lambda item: item.id not in focus)
         ordered.append(pending.pop(lead.id))
 
-    if not priority and not blocking_questions and _has_confirmed_single_workflow(content, modules):
+    if (not blocking_questions and (not (priority or content.external_dependencies) or "architect" in opening["required_roles"])
+            and _has_confirmed_single_workflow(content, modules, priority)):
         # 沿用开题问题和角色范围，正常流程、异常、风险及仍待核对的问题一起交给后续评审。
         return [{**opening, "draft_refs": list(dict.fromkeys((*opening["draft_refs"], *target_index(content))))}]
     if len(modules) < 4 and not priority:

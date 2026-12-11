@@ -222,6 +222,25 @@ def test_working_outline_recovers_unambiguous_json_format_without_extra_calls(dr
     assert model.count == {"whole": 1}
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_outline_separates_runtime_capabilities_from_external_service_handoffs(draft_setup, staged):
+    service, job, owner, _, _ = draft_setup(long=staged)
+    prompts = {}
+
+    class InspectOutline(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            data = json.loads(messages[1]["content"])
+            prompts[data.get("unit", "whole")] = messages[0]["content"]
+            return await super().complete_draft(messages, budget, **options)
+
+    assert validate_output(job.request, run(InspectOutline(job.request), service, job.request, owner).content).action == "CREATE_OUTLINE"
+    units = ["plan", "foundation", "scope"] if staged else ["whole"]
+    for unit in units:
+        assert "独立运行或维护" in prompts[unit]
+        assert "浏览器内建存储" in prompts[unit]
+        assert "宿主和外部系统属于 external_dependencies" not in prompts[unit]
+
+
 def test_verification_restores_trusted_constraints_and_guides_unknown_section_repair(draft_setup):
     service, job, owner, _, _ = draft_setup()
     request = job.request
