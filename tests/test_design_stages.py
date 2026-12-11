@@ -121,6 +121,30 @@ def test_candidate_foundation_recovers_layout_without_resending_the_checkpoint()
     assert provider.calls == {"whole": 1, "foundation": 1, "first": 1, "second": 1}
 
 
+def test_candidate_keeps_tentative_defaults_out_of_confirmed_assumptions():
+    class EvidenceFixture(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            data = json.loads(messages[1]["content"])
+            if "scope" not in data:
+                assert [(entry["seq"], entry["role"]) for entry in data["evidence"]] == [(1, "user"), (2, "host")]
+                assert "confirmed_assumptions 仅记录用户明确确认" in messages[0]["content"]
+                assert "暂定默认" in messages[0]["content"] and "supplemental_text" in messages[0]["content"]
+            return await super().complete_section(request, messages, budget)
+
+    provider = EvidenceFixture()
+    provider.repair = True
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="assumptions", session_id="room",
+                          input_version=1, topic_id="T1", user_input="预约失败只显示错误",
+                          protected_source_seqs=[2], messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="预约失败只显示错误。"),
+        SourceMessage(session_id="room", input_version=1, seq=2, role="host", text="暂定默认保留上一页。"),
+    ])
+    messages = build_messages(request)
+    assert "confirmed_assumptions 仅记录用户明确确认" in messages[0]["content"]
+    result = asyncio.run(DesignStages(provider, Checkpoints(), "lease").complete(request, messages))
+    assert validate_output(request, result.content).content["confirmed_assumptions"] == provider.spec["confirmed_assumptions"]
+
+
 def test_segmented_candidate_preserves_full_user_evidence_and_rejects_unsent_citations():
     class ScopedFixture(BrokenWholeDraft):
         async def complete_section(self, request, messages, budget):

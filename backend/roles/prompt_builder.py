@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v18"
+PROMPT_VERSION = "role-prompt/v19"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
@@ -21,6 +21,14 @@ DRAFT_SUGGESTION_LINK_RULES = (
     "并从 allowed_roles 中选择 owner_role。"
 )
 
+
+CANDIDATE_EVIDENCE_RULES = (
+    "confirmed_assumptions 仅记录用户明确确认的事实，以当前有效的用户原话为准。"
+    "角色提案、主持人的暂定默认及待验证事项在 supplemental_text 标注状态和验证条件，"
+    "不要写成已经确认的事实或强制验收口径。"
+    "同一操作在不同前置状态下有不同结果时，分别写明触发条件和可观察结果，"
+    "避免在全局与模块间定义互斥的行为。"
+)
 
 class ContextProblem(ValueError):
     def __init__(self, code, diagnostic):

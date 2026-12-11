@@ -12,7 +12,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE
 
 from .prompt_builder import (
-    DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
+    CANDIDATE_EVIDENCE_RULES, DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
     user_source_seqs,
 )
 
@@ -899,6 +899,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "若有工作草稿，基于它和已有决策形成候选规格。沿用既有正式需求 ID，保留工作草稿中的有效约束、"
                 "假设、风险和未决问题。已采纳的设计补充仍需独立评审；逐项引用 messages 中的依据。"
                 "在 delivery_requirements 保留已确认的平台和交付物，在 technical_constraints 保留已确认的运行条件。备选栈仍写作备选。"
+                + CANDIDATE_EVIDENCE_RULES
             )
     if request.kind in {"agenda", "initial_outline", "statement"}:
         instructions.append("若提供 draft_excerpt，它是已存候选稿的相关背景。评估它与最新用户输入的差异，来源引用仍以 messages 为准。")

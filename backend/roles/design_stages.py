@@ -12,7 +12,7 @@ from .contracts import (
     SPEC_SCHEMA, DirectedAnswer, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
     check_source_map, check_sources, normalize_scribe, validate_output, _recover_role_json,
 )
-from .prompt_builder import ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
+from .prompt_builder import CANDIDATE_EVIDENCE_RULES, ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .runner import _validation_diagnostic
 
@@ -242,7 +242,8 @@ class DesignStages:
         global_context = {**shared_context, "evidence": evidence(global_seqs), "consensus": request.consensus,
                           "module_index": [{"id": item["id"], "name": item["name"]} for item in modules]}
         foundation_prompt = ("撰写全局规格，不撰写需求条目。返回 text、source_seqs、content 和可选的 "
-                             "agreements、alternatives、disagreements、assumptions、risks。content 字段符合 " + FOUNDATION_SCHEMA)
+                             "agreements、alternatives、disagreements、assumptions、risks。"
+                             + CANDIDATE_EVIDENCE_RULES + "content 字段符合 " + FOUNDATION_SCHEMA)
         def foundation(raw):
             value = _decode(raw)
             normalize_scribe(value)
