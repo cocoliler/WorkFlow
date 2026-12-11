@@ -686,7 +686,10 @@ class AgentExecution:
                     clarification_seq=next((message.seq for message in reversed(session.messages)
                                             if previous and message.kind == MessageKind.CLARIFICATION), 0),
                 )
-                return [self._job(session, scoped_messages, idea, "host", "initial_outline", session.topic_id or "T1",
+                topic_id = session.topic_id or "T1"
+                if session.adaptive_convergence and session.agenda and session.agenda.items:
+                    topic_id = session.agenda.items[0].topic_id
+                return [self._job(session, scoped_messages, idea, "host", "initial_outline", topic_id,
                                   initial_task=task, draft_excerpt=[] if base else self._draft_excerpt(latest))]
             return [self._job(session, user_messages, idea, "host", "agenda", session.topic_id or "T1",
                               draft_excerpt=self._draft_excerpt(latest), agenda_only=self.initial_mode == "discussion_first")]

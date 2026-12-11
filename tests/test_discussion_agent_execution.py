@@ -111,6 +111,22 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                                  if message.seq not in recovered.request.protected_source_seqs
                                  and message.role != "user"), 16000)
 
+    def test_adaptive_outline_reuses_original_root_after_clarifying_child_topic(self):
+        from discussion_orchestration import Agenda, AgendaItem
+
+        session = DiscussionSession("session", "project", input_version=2, topic_id="T1-M1",
+                                    status=SessionStatus.CLARIFYING, waiting_for=WaitingFor.HOST_AGENDA,
+                                    adaptive_convergence=True)
+        session.agenda = Agenda("预约议程", (AgendaItem("T1", "主流程", "核对主流程"),
+                                           AgendaItem("T1-M1", "冲突", "核对冲突范围")))
+        session.messages = [
+            Message(1, Role.USER, MessageKind.USER_INPUT, "预约会议室", 1, 0),
+            Message(2, Role.USER, MessageKind.USER_INPUT, "冲突只推荐当天候选。", 1, 1),
+        ]
+        with patch.dict(os.environ, {"DISCUSSION_INITIAL_DRAFT_MODE": "draft_first"}):
+            job, = AgentExecution()._jobs(session)
+        self.assertEqual(job.request.topic_id, "T1")
+
     def test_adaptive_discussion_receives_questions_linked_to_effective_answers(self):
         session = DiscussionSession("session", "project", input_version=3, round_no=3,
                                     topic_id="T1", adaptive_convergence=True)
