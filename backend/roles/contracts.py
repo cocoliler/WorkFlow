@@ -11,6 +11,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 
 from .prompt_builder import (
     DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
+    user_source_seqs,
 )
 
 from backend.initial_drafts.generation import (
@@ -56,10 +57,17 @@ def unique(values, label):
 
 
 def check_sources(seqs, visible, field="source_seqs"):
-    unique(seqs, "source_seqs")
+    unique(seqs, field)
     invalid = set(seqs) - visible
     if invalid:
         raise RoleRuleError(f"{field} outside the task snapshot: {sorted(invalid)[:12]}")
+
+
+def check_constraint_sources(seqs, visible, user_seqs, field):
+    """硬约束见证必须是在本次请求可见的用户原话。"""
+    check_sources(seqs, visible, field)
+    if set(seqs) - user_seqs:
+        raise RoleRuleError(f"{field} must cite user messages")
 
 
 def check_spec(content):
@@ -783,10 +791,18 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         "需要用户确认的情形包括会改变产品目标、首版范围、业务规则或硬约束的决定，缺失且只有用户知道的关键事实，以及用户明确保留的选择。",
     ]
     instructions = [role_instruction]
-    if request.adaptive_convergence and request.kind in {"agenda", "initial_outline", "challenge", "integration"}:
-        instructions.append("如果相同对象和场景下仍有效的用户硬约束互相排斥，引用各方依据并请用户裁决。"
-                            "已明确撤销的约束、不同模块或不同运行条件下可并存的要求不视为冲突。"
-                            "讨论中用 needs_user 的阻断异议保留该问题；用户裁决前不要自行选定规格。")
+    if request.adaptive_convergence and not request.focus:
+        if request.kind == "agenda":
+            instructions.append("同一对象和条件下仍有效的用户硬约束互相排斥时，引用各方依据，用 ASK_USER 请用户裁决。")
+        elif request.kind in {"statement", "challenge", "integration"}:
+            instructions.append(
+                "先按用户当前有效规则筛选方案。已有明确规则则落实，遗漏处写可执行的验证。"
+                "已授权、可逆且能给出明确验收的默认选择用 routine，填写 proposed_resolution 和 reopen_if。"
+                "至少两个仍可行的选项会造成实质差异才用 tradeoff。若必须由用户补充会改变结论的事实或决定，"
+                "用 divergence=value，说明已知事实、待确认差异及影响。"
+                "同一对象和条件下仍有效的硬约束互相排斥时，引用各方依据并用 blocking 的 divergence=value 异议，"
+                "user_decision_scope 填 mandatory_constraint，用户裁决前保留冲突。"
+            )
     engineering_focus = {
         "host": "识别用户期望的交付物。只在影响关键选择时澄清，允许继续探索或请团队推荐；已有可行方案且无实质分歧时继续推进。",
         "product": "区分首版必需能力与后续优化。结合交付复杂度给出可观察的核心成功标准。",
@@ -864,10 +880,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         )
         if request.kind == "statement" and request.working_review and not request.focus and not request.peer_review_refs:
             instructions.append(
-                "有具体改动时填写 draft_suggestions，包含 target_id、operation、proposed_change、rationale、"
+                "普通且可独立处理的具体补充写在 draft_suggestions，包含 target_id、operation、proposed_change、rationale、"
                 "severity 和有依据的 source_seqs。update 给出该条目的替换文字，add 给出该条目的补充建议。"
-                "如果改动是处理重大异议或待裁决冲突，优先直接写进异议的 proposed_resolution，省略重复建议。"
-                "没有具体改动可省略 draft_suggestions。"
                 + DRAFT_SUGGESTION_LINK_RULES
             )
         if request.kind == "integration":
@@ -920,12 +934,12 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         instructions.append("basis 区分 user_statement、evidence、assumption。如使用 evidence 必须提供来源；仅 market 可用 not_applicable。")
         if request.kind == "stance":
             instructions.append(
-                "独立比较 candidate_options。stances 必须为每个选项提交一条 option_id、position、reason、source_seqs。"
+                "独立比较 candidate_options。stances 为每个选项提交一条记录，原样复制 option_id，填写 position、reason、source_seqs。"
                 "issues 只说明方案取舍的背景。此任务只输出 stances，不输出 responses，也不要使用 issue_id 代替 option_id。"
                 "position 取 support、oppose 或 conditional；有条件赞同时在理由中写出条件。"
-                "只有 oppose 或 conditional 且本条 source_seqs 引用能证明该维度存在未解决风险时，才填写 score_dimension。"
-                "position 为 support 或缺少本条证据时省略 score_dimension。该维度最终最多调低 1 分，重复异议不叠加。"
-                "如果方案违反已明确的用户硬约束，在该立场的 source_seqs 和 constraint_source_seqs 一并引用约束消息；程序将排除该方案。"
+                "本条 source_seqs 只列支持该方案判断的消息。只有有依据的 oppose 或 conditional 才填 score_dimension；"
+                "同维度最终最多调低 1 分。只有方案违反明确的用户硬约束时才填 constraint_source_seqs，"
+                "从 _task_constraints.user_source_seqs 选取实际陈述该约束的消息。系统据此排除方案，支持的方案不能填此字段。"
             )
         elif request.kind == "response":
             instructions.append(
@@ -971,9 +985,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "省略议程、派工和下一步动作字段。"
         )
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
-        instructions.append("covered_issue_ids 仅填写 _task_constraints.scored_tradeoff_ids 中由该方案实际解决的 ID，"
+        instructions.append("covered_issue_ids 原样复制 _task_constraints.scored_tradeoff_ids 中由该方案实际解决的 ID，"
                             "未覆盖任何分派问题时填空数组。若违反已明确的用户硬约束，"
-                            "constraint_source_seqs 填入该约束的用户消息序号；程序将排除此方案。")
+                            "constraint_source_seqs 仅填 _task_constraints.user_source_seqs 中实际陈述该约束的消息；程序将排除此方案。")
     if request.kind == "integration":
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
                             "引用支持本轮结论的消息，并省略规格正文、来源映射和需求变更记录。")
@@ -1319,7 +1333,8 @@ def _restore_source_seqs(payload: dict, request: RoleRequest, visible: set[int])
         return
     task_field = OPINION_TASK_FIELDS.get(request.kind)
     if task_field and isinstance(entries := payload.get(task_field), list) and all(isinstance(entry, dict) for entry in entries):
-        refs = structural_refs(entry.get("source_seqs", []) for entry in entries)
+        fields = ("source_seqs", "constraint_source_seqs") if request.kind == "stance" else ("source_seqs",)
+        refs = structural_refs(entry.get(field, []) for entry in entries for field in fields)
         if refs:
             payload["source_seqs"] = refs
             return
@@ -1439,7 +1454,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     if request.role == "reviewer":
         context = {"prior_issues": {issue.issue_id: issue for issue in request.issues}}
     working_statement = request.kind == "statement" and request.working_review is not None and not request.focus
-    if request.kind in {"challenge", "scoring", "stance", "response"} or working_statement:
+    if request.kind in {"challenge", "scoring", "stance", "response", "draft", "review"} or working_statement:
         payload = _recover_role_json(raw, allow_identical=request.kind == "challenge")
     else:
         payload = json.loads(raw, object_pairs_hook=_json_object)
@@ -1528,12 +1543,12 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             raise RoleRuleError("host topic_id does not match the task")
         unique([option.option_id for option in output.scorecard.options], "scorecard option IDs")
         issue_ids = set(scored_tradeoff_ids(request))
-        user_seqs = {message.seq for message in request.messages if message.role == "user"}
+        user_seqs = set(user_source_seqs(request))
         for option in output.scorecard.options:
             unique(option.covered_issue_ids, "covered_issue_ids")
             if not set(option.covered_issue_ids) <= issue_ids:
                 raise RoleRuleError("covered_issue_ids outside the scored tradeoffs")
-            check_sources(option.constraint_source_seqs, user_seqs, "constraint_source_seqs")
+            check_constraint_sources(option.constraint_source_seqs, visible, user_seqs, "constraint_source_seqs")
     elif isinstance(output, HostOutput):
         check_host(request, output, allow_missing_agenda_outline=allow_missing_agenda_outline)
     elif isinstance(output, OpinionOutput):
@@ -1579,16 +1594,21 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             if set(ids) != {option.option_id for option in request.candidate_options}:
                 raise RoleRuleError("stances must include exactly one entry for each candidate option")
             stances = []
-            user_seqs = {message.seq for message in request.messages if message.role == "user"}
+            user_seqs = set(user_source_seqs(request))
             for index, stance in enumerate(output.stances):
                 check_sources(stance.source_seqs, visible, f"stances/{index}/source_seqs")
-                check_sources(stance.constraint_source_seqs, user_seqs.intersection(stance.source_seqs),
-                              f"stances/{index}/constraint_source_seqs")
+                check_constraint_sources(stance.constraint_source_seqs, visible, user_seqs,
+                                         f"stances/{index}/constraint_source_seqs")
                 if stance.constraint_source_seqs and stance.position == "support":
                     raise RoleRuleError("a supported option cannot declare a hard constraint conflict")
                 # 保留独立立场与理由，只有带依据的异议可以改变评分。
                 if stance.score_dimension and (stance.position == "support" or not stance.source_seqs):
                     stance = stance.model_copy(update={"score_dimension": None})
+                if stance.constraint_source_seqs:
+                    # 引用已由模型明确给出。合并后仍满足编排层所需的证据子集约束。
+                    stance = stance.model_copy(update={"source_seqs": list(dict.fromkeys(
+                        [*stance.source_seqs, *stance.constraint_source_seqs]
+                    ))})
                 stances.append(stance)
             output = output.model_copy(update={"stances": stances})
         elif isinstance(output, ResponseOutput):

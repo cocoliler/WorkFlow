@@ -14,7 +14,7 @@ from backend.platform.config import ModelSettings
 from backend.roles.provider import DeepSeekProvider
 from discussion_orchestration import (
     Agenda, AgendaItem, DiscussionEngine, Issue, IssueStatus, MessageKind, Role, SessionStatus,
-    RoundKind, Severity, SpeakerOutput, TaskKind, WaitingFor,
+    ReasonCode, RoundKind, Severity, SpeakerOutput, TaskKind, WaitingFor,
 )
 from discussion_orchestration.enums import DivergenceKind, Phase, Verdict
 from discussion_orchestration.models import DraftRevision, ReviewFinding, ReviewResult
@@ -86,6 +86,144 @@ def test_two_specialists_can_leave_competing_writes_to_the_challenger():
 
     assert task.kind == TaskKind.CHALLENGE
     assert not any(message.role == Role.DESIGNER for message in session.messages)
+
+
+def discussion_after_replacing_answer():
+    topic = AgendaItem("payment", "支付", "如何处理支付失败")
+    engine, session = discussion_with_topics(topic)
+    prompt = engine.ask_user(session, ("支付失败时怎么处理？",)).seq
+    assert engine.note_user_input(session, "支付失败时自动重试。", reply_to_seq=prompt).ok
+    replaced = next(message for message in session.messages if message.reply_to_seq == prompt)
+    assert engine.note_user_input(session, "支付失败时由用户重试。", reply_to_seq=prompt,
+                                  replaces_answer_seq=replaced.seq).ok
+    active = next(message for message in session.messages if message.replaces_answer_seq == replaced.seq)
+    statements = engine.submit_agenda(session, Agenda(summary="核对恢复约定", items=(topic,))).tasks
+    return engine, session, topic, replaced.seq, active.seq, statements
+
+
+@pytest.mark.parametrize("citation", ("output", "objection"))
+def test_challenge_cannot_cite_a_replaced_answer_as_evidence(citation):
+    engine, session, topic, replaced, active, statements = discussion_after_replacing_answer()
+    for statement in statements:
+        decision = engine.submit_output(session, SpeakerOutput(
+            statement.task_id, session.session_id, statement.role, statement.kind, statement.input_version,
+            statement.snapshot_ref, statement.round_no, statement.topic_id, text="核对失败后恢复流程",
+            disposition="no_new_input",
+        ))
+        assert decision.ok
+    challenge, = decision.tasks
+    refs = (1, active)
+    issue = Issue("recovery", topic.topic_id, Role.CHALLENGER, "银行重复扣款后需要谁发起退款？",
+                  Severity.BLOCKING, kind=DivergenceKind.VALUE,
+                  source_seqs=(replaced,) if citation == "objection" else refs,
+                  user_question="重复扣款后需要谁发起退款？")
+    output = SpeakerOutput(
+        challenge.task_id, session.session_id, challenge.role, challenge.kind, challenge.input_version,
+        challenge.snapshot_ref, challenge.round_no, challenge.topic_id, text="核对需要用户裁决的事项",
+        source_seqs=(replaced,) if citation == "output" else refs, raised_issues=(issue,),
+    )
+
+    rejected = engine.submit_output(session, output)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert challenge.task_id in session.tasks
+    assert issue.issue_id not in session.issues
+    assert any(message.seq == replaced for message in session.messages)
+
+    fresh = replace(output, source_seqs=refs, raised_issues=(replace(issue, source_seqs=refs),))
+    assert engine.submit_output(session, fresh).ok
+    saved = session.issues[issue.issue_id]
+    assert saved.needs_user
+    assert set(refs) <= set(saved.source_seqs)
+
+
+@pytest.mark.parametrize("section", ("requirements", "design_decisions"))
+def test_candidate_cannot_freeze_with_nested_replaced_evidence(section):
+    engine, session, topic, replaced, active, _ = discussion_after_replacing_answer()
+    session.tasks.clear()
+    session.waiting_for = WaitingFor.HOST_DECISION
+    completed_checks(session, topic)
+    relay = engine._append(session, Role.HOST, MessageKind.INTEGRATION, "落实用户发起支付重试",
+                           source_seqs=(1, active))
+    task, = engine.submit_candidate_draft(session).tasks
+    entry = {"id": "retry", "source_seqs": [replaced]}
+    output = SpeakerOutput(
+        task.task_id, session.session_id, task.role, task.kind, task.input_version,
+        task.snapshot_ref, task.round_no, task.topic_id, source_seqs=(active,),
+        draft_content={section: [entry]},
+    )
+
+    rejected = engine.submit_output(session, output)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert session.current_draft is None and task.task_id in session.tasks
+    entry["source_seqs"] = [1, relay.seq]
+    assert engine.submit_output(session, output).ok
+    assert session.current_draft.content[section][0]["source_seqs"] == [1, relay.seq]
+
+
+@pytest.mark.parametrize("section", ("requirements", "design_decisions"))
+def test_review_cannot_publish_on_a_legacy_candidate_with_replaced_evidence(section):
+    engine, session, _, replaced, active, _ = discussion_after_replacing_answer()
+    session.tasks.clear()
+    session.status = SessionStatus.REVIEWING
+    session.waiting_for = WaitingFor.REVIEW
+    historical = DraftRevision("historical", 1, session.input_version - 1, {},
+                               source_seqs=(replaced,), current=False, review_id="historical-review")
+    session.drafts.append(historical)
+    finding = ReviewFinding("retry-check", Severity.MINOR, "retry", "核对重试入口",
+                            "重试须由用户发起", source_seqs=(replaced,))
+    historical_review = ReviewResult(historical.review_id, session.session_id, historical.draft_id,
+                                     historical.input_version, Verdict.REVISE, findings=(finding,))
+    session.reviews.append(historical_review)
+    relay = engine._append(session, Role.HOST, MessageKind.INTEGRATION, "落实用户发起支付重试",
+                           source_seqs=(1, active))
+    entry = {"id": "retry", "source_seqs": [replaced]}
+    draft = DraftRevision("legacy-candidate", 2, session.input_version, {section: [entry]},
+                          source_seqs=(active,), parent_id=historical.draft_id)
+    session.drafts.append(draft)
+    review = ReviewResult("review", session.session_id, draft.draft_id, session.input_version,
+                          Verdict.PASS, source_seqs=(relay.seq,),
+                          verified_findings=(replace(finding, source_seqs=(relay.seq,)),))
+
+    rejected = engine.submit_review(session, review)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert session.status == SessionStatus.REVIEWING and session.reviews == [historical_review]
+    entry["source_seqs"] = [1, relay.seq]
+    for stale in (replace(review, findings=(finding,), verified_findings=()),
+                  replace(review, verified_findings=(finding,))):
+        assert engine.submit_review(session, stale).code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert engine.submit_review(session, review).ok
+    assert historical.source_seqs == (replaced,) and historical.review_id == historical_review.review_id
+    assert historical_review.findings[0].source_seqs == (replaced,)
+
+
+def test_signoff_rejects_an_already_reviewed_legacy_candidate_with_replaced_evidence():
+    engine, session, topic, replaced, active, _ = discussion_after_replacing_answer()
+    session.tasks.clear()
+    completed_checks(session, topic)
+    session.status = SessionStatus.AWAITING_CONFIRMATION
+    session.waiting_for = WaitingFor.USER_INPUT
+    historical = DraftRevision("signed-before-replacement", 1, session.input_version - 1, {},
+                               source_seqs=(replaced,), current=False, review_id="historic-review")
+    previous_signoff = engine._append(session, Role.USER, MessageKind.DECISION, "签收历史稿",
+                                     item_refs=(historical.draft_id, historical.review_id))
+    stale = DraftRevision("legacy-candidate", 2, session.input_version,
+                          {"requirements": [{"id": "retry", "source_seqs": [replaced]}]},
+                          parent_id=historical.draft_id, review_id="legacy-review")
+    session.drafts.extend((historical, stale))
+    session.reviews.append(ReviewResult(stale.review_id, session.session_id, stale.draft_id,
+                                        stale.input_version, Verdict.PASS, source_seqs=(active,)))
+
+    rejected = engine.confirm(session, draft_id=stale.draft_id, input_version=stale.input_version)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert session.status == SessionStatus.AWAITING_CONFIRMATION
+    assert [message for message in session.messages if message.kind == MessageKind.DECISION] == [previous_signoff]
+    session.drafts[-1] = replace(stale, content={"requirements": [{"id": "retry", "source_seqs": [active]}]})
+    assert engine.confirm(session, draft_id=stale.draft_id, input_version=stale.input_version).ok
+    assert historical.source_seqs == (replaced,) and previous_signoff in session.messages
 
 
 def test_waiting_topics_do_not_move_back_and_forth(tmp_path):

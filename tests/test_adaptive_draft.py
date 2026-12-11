@@ -204,6 +204,24 @@ def test_malformed_whole_gets_one_diagnostic_retry(draft_setup):
     assert [entry[1] for entry in model.calls] == [3500, 6144]
 
 
+def test_working_outline_recovers_unambiguous_json_format_without_extra_calls(draft_setup):
+    service, job, owner, _, _ = draft_setup()
+    summary = "先核对预约范围。\n再保留不可冲突的约束。"
+
+    def malformed(unit, count, prefix, thinking, seed, data):
+        if unit == "whole" and count == 1:
+            seed.pop("plain_summary", None)
+            raw = json.dumps(seed, ensure_ascii=False)
+            body = json.dumps(summary, ensure_ascii=False).replace(r"\n", "\n")
+            return Completion(raw[:-1] + ' "plain_summary": ' + body + "}")
+
+    model = DraftModel(job.request, malformed)
+    output = run(model, service, job.request, owner)
+    validated = validate_output(job.request, output.content)
+    assert validated.plain_summary == summary
+    assert model.count == {"whole": 1}
+
+
 def test_verification_restores_trusted_constraints_and_guides_unknown_section_repair(draft_setup):
     service, job, owner, _, _ = draft_setup()
     request = job.request

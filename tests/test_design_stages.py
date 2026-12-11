@@ -101,6 +101,26 @@ def test_large_candidate_is_assembled_from_bounded_pages():
     assert provider.calls["page"] == 10
 
 
+def test_candidate_foundation_recovers_layout_without_resending_the_checkpoint():
+    class LayoutFixture(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            response = await super().complete_section(request, messages, budget)
+            if "scope" not in json.loads(messages[1]["content"]):
+                return Completion(response.content.replace(', "source_seqs"', '\n "source_seqs"', 1))
+            return response
+
+    provider, repo = LayoutFixture(), Checkpoints()
+    provider.repair = True
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="layout", session_id="room",
+                          input_version=1, topic_id="T1", user_input="会议室预约", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="会议室预约"),
+    ])
+    output = asyncio.run(DesignStages(provider, repo, "lease").complete(request, build_messages(request)))
+    candidate = validate_output(request, output.content)
+    assert candidate.source_seqs == [1]
+    assert provider.calls == {"whole": 1, "foundation": 1, "first": 1, "second": 1}
+
+
 def test_segmented_candidate_preserves_full_user_evidence_and_rejects_unsent_citations():
     class ScopedFixture(BrokenWholeDraft):
         async def complete_section(self, request, messages, budget):

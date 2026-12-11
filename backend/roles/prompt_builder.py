@@ -7,20 +7,18 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v15"
+PROMPT_VERSION = "role-prompt/v16"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
 DRAFT_SUGGESTION_LINK_RULES = (
-    "先写有依据的顶层 objections，再填写关联的 draft_suggestions。"
-    "把建议的 target_id 原样复制到关联异议的 objections[].draft_refs 数组。"
-    "普通补充用 advisory。major 建议需要同目标的 major 或 blocking 异议，blocking 建议需要同目标的 blocking 异议。"
-    "requires_user_confirmation=true 需要同目标的 divergence=value 异议。异议写明 description、"
+    "独立补充用 advisory。重大风险或必须由用户决定的事项先写顶层 objections，"
+    "处理建议直接写在该异议的 proposed_resolution，省略重复的 draft_suggestions。"
+    "如需保留单独的关联建议，把它的 target_id 原样写进对应 objections[].draft_refs。"
+    "major 建议需要同目标的 major 或 blocking 异议，blocking 建议需要同目标的 blocking 异议。"
+    "requires_user_confirmation=true 需要同目标的 divergence=value 异议。异议填写 description、"
     "verification 和 source_seqs。value 异议还要填写 user_question、user_decision_scope，"
     "并从 allowed_roles 中选择 owner_role。"
-    '例如建议使用 {"target_id":"module.example","severity":"major","requires_user_confirmation":true} 时，'
-    '关联异议可使用 {"draft_refs":["module.example"],"severity":"major","divergence":"value"}，'
-    "补齐其余必填字段，并替换为当前任务中的实际条目与依据。"
 )
 
 
@@ -33,6 +31,11 @@ class ContextProblem(ValueError):
 def scored_tradeoff_ids(request):
     """评分覆盖范围由本轮已分派的权衡问题决定。"""
     return sorted({issue.issue_id for issue in request.issues if issue.kind == "tradeoff"})
+
+
+def user_source_seqs(request):
+    """可充当用户硬约束出处的消息编号。"""
+    return sorted(message.seq for message in request.messages if message.role == "user")
 
 
 def estimate_prompt_tokens(messages):
@@ -137,6 +140,8 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
         raise ContextProblem("context_evidence_missing", "请求缺少任务限制")
     if request.kind == "scoring" and constraints.get("scored_tradeoff_ids") != scored_tradeoff_ids(request):
         raise ContextProblem("context_evidence_missing", "请求缺少本轮评分问题范围")
+    if request.kind in {"stance", "scoring"} and constraints.get("user_source_seqs") != user_source_seqs(request):
+        raise ContextProblem("context_evidence_missing", "请求缺少本轮用户依据范围")
     if request.role == "reviewer" and request.draft:
         from .contracts import review_target_ids
 
@@ -285,6 +290,8 @@ def encode_task(request, *, review_targets=None):
     constraints = {}
     if request.kind == "scoring":
         constraints["scored_tradeoff_ids"] = scored_tradeoff_ids(request)
+    if request.kind in {"stance", "scoring"}:
+        constraints["user_source_seqs"] = user_source_seqs(request)
     if review_targets is not None:
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
@@ -361,6 +368,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     feedback = {"previous_validation_error": diagnostic}
     duplicate_key = diagnostic == "output contains a duplicate JSON key"
     invalid_json = diagnostic.startswith("invalid_json at ")
+    empty_json = diagnostic == "empty_json_output"
+    invalid_format = invalid_json or duplicate_key or empty_json
+    stance_refs = re.match(r"stances/\d+/(?:source_seqs|constraint_source_seqs) ", diagnostic)
+    stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
+    scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
+    scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
     if diagnostic == "output_truncated" and simple_outline:
         feedback["format_instruction"] = (
             "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
@@ -382,14 +395,29 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
         feedback["format_instruction"] = (
             "针对诊断所指建议核对关联，同时检查所有建议的严重度和用户确认条件，然后返回完整 JSON 对象。"
             + DRAFT_SUGGESTION_LINK_RULES
-            + "如果修改建议只是异议的处理方案，可在原异议的 proposed_resolution 写下同样的处理方案，"
-            "省略重复的 draft_suggestions。保留实质异议和需要用户裁决的事项，禁止编造依据或降级。"
+            + "按 output_example 的结构表达待裁决异议，替换实际目标、来源和正文。"
+            "保留实质异议、严重度、证据和完整处理建议。"
         )
-    elif diagnostic == "covered_issue_ids outside the scored tradeoffs":
+        feedback["output_example"] = {
+            "text": "保存规则待裁决", "source_seqs": [1], "basis": "evidence",
+            "disposition": "needs_clarification",
+            "objections": [{"description": "保存期限影响用户数据管理", "owner_role": "product",
+                            "source_seqs": [1], "severity": "major", "divergence": "value",
+                            "draft_refs": ["example"], "verification": "用户确认保存期限",
+                            "user_decision_scope": "business_policy", "user_question": "应保存多久？",
+                            "proposed_resolution": "按确认的时限自动清理"}],
+        }
+    elif scoring_coverage:
         feedback["format_instruction"] = (
-            "重新检查每个方案的 covered_issue_ids。仅使用 _task_constraints.scored_tradeoff_ids 中"
-            "确实由该方案解决的 ID；无覆盖则填写空数组。其他事实问题、用户裁决及历史主题不能标记为覆盖。"
+            "重新检查每个方案的 covered_issue_ids。原样复制 _task_constraints.scored_tradeoff_ids 中"
+            "确实由该方案解决的 ID。无覆盖填 []。"
             "保留五维评分和约束依据，返回完整评分对象。"
+        )
+    elif stance_refs or stance_conflict:
+        feedback["format_instruction"] = (
+            "重新返回完整 JSON 对象，核对诊断所指方案。source_seqs 引用实际考量的可见消息。"
+            "确实违反明确硬约束时，用 oppose 或 conditional，并在 constraint_source_seqs 引用"
+            "_task_constraints.user_source_seqs 中实际表达该约束的消息。保留每个选项的依据和理由。"
         )
     elif diagnostic.startswith("a value objection needs ") or re.fullmatch(
         r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification)",
@@ -421,13 +449,15 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "重新返回完整 JSON 对象。每个对象内的字段键必须唯一。"
             "依据当前消息和契约解决冲突值，保留实际证据，多个独立条目放在同一数组。"
         )
+    elif empty_json:
+        feedback["format_instruction"] = "首次没有返回正文。按当前任务生成一个完整 JSON 对象，保留必填字段及实际引用。"
     elif diagnostic.startswith("extra_forbidden at "):
         feedback["format_instruction"] = (
             "诊断中的路径指向包含非法键的对象。按当前任务 JSON Schema 核对该对象及其子对象，"
             "删除未声明的键，将有依据的有效内容放入契约允许的字段。保留合法的父字段与必填字段，"
             "并返回完整 JSON 对象。不要把未知字段移到另一层。"
         )
-    if kind == "challenge" and (invalid_json or duplicate_key):
+    if kind == "challenge" and invalid_format:
         feedback["format_instruction"] += (
             "检查每个对象的键唯一，键值对及数组项间有逗号。按 output_example 的结构返回，"
             "替换所有示例内容和序号，保留实质异议、实际引用和关闭条件。"
@@ -444,5 +474,27 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
                 "divergence": "fact",
                 "severity": "major",
             }],
+        }
+    elif kind == "stance" and (invalid_format or stance_refs or stance_conflict):
+        task = read_prompt_data(messages)
+        feedback["format_instruction"] += (
+            "按 output_example 给每个候选项写一条，按任务证据重写示例内容。"
+            "有明确约束冲突时，从 _task_constraints.user_source_seqs 引用原话。"
+        )
+        feedback["output_example"] = {
+            "text": "比较适用条件", "basis": "assumption", "source_seqs": [],
+            "stances": [{"option_id": option["option_id"], "position": "conditional",
+                         "reason": "相关条件", "source_seqs": []} for option in task["candidate_options"]],
+        }
+    elif kind == "scoring" and (invalid_format or scoring_coverage or scoring_dimensions):
+        task = read_prompt_data(messages)
+        scores = dict(user_value=3, feasibility=3, cost=3, differentiation=3, risk=3)
+        feedback["format_instruction"] = feedback.get("format_instruction", "补齐五个评分维度。") + (
+            "按 output_example 的字段格式返回，重写方案、分值和依据。"
+        )
+        feedback["output_example"] = {
+            "text": "方案比较", "source_seqs": [], "action": "SCORE", "topic_id": task["topic_id"],
+            "scorecard": {"options": [{"option_id": key, "title": f"方案 {key}", "scores": scores,
+                                       "covered_issue_ids": []} for key in ("A", "B")]},
         }
     return [*messages, {"role": "user", "content": _encode(feedback)}]

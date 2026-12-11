@@ -10,7 +10,7 @@ from backend.initial_drafts.collaboration import draft_entry_source_seqs
 from backend.initial_drafts.contracts import DesignDecision
 from .contracts import (
     SPEC_SCHEMA, DirectedAnswer, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
-    check_source_map, check_sources, normalize_scribe, validate_output, _json_object,
+    check_source_map, check_sources, normalize_scribe, validate_output, _recover_role_json,
 )
 from .prompt_builder import ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
@@ -22,7 +22,7 @@ def _json(value):
 
 
 def _decode(raw):
-    value = json.loads(raw, object_pairs_hook=_json_object)
+    value = _recover_role_json(raw, allow_identical=False)
     if not isinstance(value, dict):
         raise RoleRuleError("设计阶段必须返回 JSON 对象")
     return value

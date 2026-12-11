@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import httpx
 
-from backend.roles.contracts import RoleRequest, build_messages
+from backend.roles.contracts import RoleRequest, WorkingStatementOutput, build_messages, validate_output
 from backend.roles.provider import Completion, DeepSeekProvider, ProviderError
 from backend.roles.runner import RoleRunner
 
@@ -347,6 +347,30 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                    "divergence", "user_question", "user_decision_scope"):
                     self.assertIn(field_name, feedback["format_instruction"])
                 self.assertIn("proposed_resolution", feedback["format_instruction"])
+                example = WorkingStatementOutput.model_validate(feedback["output_example"])
+                self.assertEqual(example.disposition, "needs_clarification")
+                self.assertTrue(example.objections[0].proposed_resolution)
+
+    async def test_stance_retries_blank_json_with_scoped_example(self):
+        task = request(role="architect", kind="stance", messages=[
+            dict(seq=8, role="user", text="只做局域网版本", session_id="s", input_version=1),
+        ], candidate_options=[dict(option_id="lan", title="局域网"), dict(option_id="cloud", title="云端")])
+        payload = dict(text="优先保留局域网", basis="evidence", source_seqs=[8], stances=[
+            dict(option_id="lan", position="support", reason="符合要求", source_seqs=[8]),
+            dict(option_id="cloud", position="oppose", reason="超出首版约束", constraint_source_seqs=[8]),
+        ])
+        provider = Fake(Completion("    "), Completion(json.dumps(payload, ensure_ascii=False)))
+
+        result = await RoleRunner("s", provider, mode="real").run(task)
+
+        self.assertIsNone(result.error)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(result.attempts[0].diagnostic, "empty_json_output")
+        self.assertEqual(provider.prompts[1][:-1], provider.prompts[0])
+        feedback = json.loads(provider.prompts[1][-1]["content"])
+        self.assertIn("_task_constraints.user_source_seqs", feedback["format_instruction"])
+        self.assertEqual(validate_output(task, json.dumps(feedback["output_example"])).stances[0].option_id, "lan")
+        self.assertEqual(result.output["stances"][1]["constraint_source_seqs"], [8])
 
     async def test_retry_reports_exact_nested_objection_field_without_echoing_model_value(self):
         source = dict(seq=1, role="user", text="同一场地不能重复预约", session_id="s", input_version=1)
@@ -400,7 +424,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.output["scorecard"]["options"][0]["covered_issue_ids"], ["TRADE-1"])
         self.assertEqual(provider.calls, 2)
         self.assertEqual(json.loads(provider.prompts[0][1]["content"])["_task_constraints"]["scored_tradeoff_ids"], ["TRADE-1"])
-        self.assertIn("scored_tradeoff_ids", json.loads(provider.prompts[1][-1]["content"])["format_instruction"])
+        feedback = json.loads(provider.prompts[1][-1]["content"])
+        self.assertIn("scored_tradeoff_ids", feedback["format_instruction"])
+        scoring_task = request(role="host", kind="scoring", issues=issues)
+        self.assertEqual(len(validate_output(scoring_task, json.dumps(feedback["output_example"])).scorecard.options), 2)
 
     async def test_scoring_uses_only_the_assigned_scorecard_fields(self):
         scores = dict(user_value=4, feasibility=3, cost=3, differentiation=2, risk=4)

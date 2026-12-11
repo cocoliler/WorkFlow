@@ -78,6 +78,25 @@ class RoleContractTests(unittest.TestCase):
         result = self.check(task("reviewer", draft=frozen()), review(plain_summary=prose))
         self.assertEqual(result.plain_summary, prose)
 
+    def test_final_draft_and_review_recover_layout_then_enforce_contracts(self):
+        text = "第一项保留。\n第二项复核。"
+        draft = dict(text=text, source_seqs=[7], content=SPEC, source_map=frozen()["source_map"],
+                     agreements=[], alternatives=[], disagreements=[], assumptions=[], risks=[])
+        for role, kind, fields, forbidden, gate in (
+            ("scribe", "draft", draft, dict(source_map={"FR-01": [99], "FR-02": [7]}), "source_seqs"),
+            ("reviewer", "review", review(text=text), dict(draft_id="other"), "draft"),
+        ):
+            with self.subTest(kind=kind):
+                kwargs = {"draft": frozen()} if role == "reviewer" else {}
+                req = task(role, kind=kind, **kwargs)
+                raw = json.dumps(fields, ensure_ascii=False).replace(r"\n", "\n", 1)
+                self.assertEqual(validate_output(req, raw).text, text)
+                with self.assertRaisesRegex(RoleRuleError, "duplicate JSON key"):
+                    validate_output(req, raw.replace('"source_seqs":', '"source_seqs": [99], "source_seqs":', 1))
+                raw_invalid = json.dumps(dict(fields, **forbidden), ensure_ascii=False).replace(r"\n", "\n", 1)
+                with self.assertRaisesRegex(RoleRuleError, gate):
+                    validate_output(req, raw_invalid)
+
     def test_specialist_statement_ignores_extra_annotations_and_validates_evidence(self):
         req = task("architect", kind="statement")
         payload = {"text": "并发请求应共用同一个事务约束。", "source_seqs": [7], "basis": "evidence",
@@ -142,6 +161,52 @@ class RoleContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RoleRuleError, "assigned working draft"):
             self.check(req, dict(base, draft_suggestions=[{"target_id": "module-1"}]))
         self.assertNotIn("draft_suggestions", self.check(req, dict(base, draft_suggestions=[])).model_dump())
+
+    def test_stance_restores_only_explicit_visible_user_constraint_witnesses(self):
+        req = task("architect", kind="stance", messages=[message(1, role="user"), message(8, role="user"), message(11)],
+                   candidate_options=[dict(option_id=key, title=f"方案 {key}") for key in ("A", "B")])
+        witness = dict(option_id="A", position="oppose", reason="超出用户限定的范围",
+                       source_seqs=[11], constraint_source_seqs=[1, 8])
+        other = dict(option_id="B", position="support", reason="范围符合要求")
+        payload = dict(text="比较范围", basis="evidence", stances=[witness, other])
+
+        result = self.check(req, payload)
+        self.assertEqual(result.source_seqs, [11, 1, 8])
+        self.assertEqual(result.stances[0].source_seqs, [11, 1, 8])
+        self.assertEqual(result.stances[0].constraint_source_seqs, [1, 8])
+        self.assertEqual(result.stances[1].source_seqs, [])
+
+        result = self.check(req, dict(payload, stances=[dict(witness, source_seqs=[], score_dimension="risk"), other]))
+        self.assertEqual(result.source_seqs, [1, 8])
+        self.assertEqual(result.stances[0].source_seqs, [1, 8])
+        self.assertIsNone(result.stances[0].score_dimension)
+
+        for changes, diagnostic in (
+            (dict(constraint_source_seqs=[99]), r"constraint_source_seqs outside the task snapshot: \[99\]"),
+            (dict(constraint_source_seqs=[11]), "constraint_source_seqs must cite user messages"),
+            (dict(constraint_source_seqs=[8, 8]), "constraint_source_seqs contains duplicates"),
+            (dict(source_seqs=[99]), r"stances/0/source_seqs outside the task snapshot: \[99\]"),
+            (dict(position="support"), "a supported option cannot declare a hard constraint conflict"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RoleRuleError, diagnostic):
+                self.check(req, dict(payload, source_seqs=[11], stances=[dict(witness, **changes), other]))
+
+    def test_stance_prompt_names_the_constraint_witness_namespace(self):
+        req = task("architect", kind="stance", messages=[message(7), message(8, role="user")],
+                   candidate_options=[dict(option_id=key, title=f"方案 {key}") for key in ("A", "B")])
+        system, user = build_messages(req)
+        self.assertEqual(json.loads(user["content"])["_task_constraints"]["user_source_seqs"], [8])
+        self.assertIn("_task_constraints.user_source_seqs", system["content"])
+
+    def test_adaptive_discussion_prompt_routes_only_material_unresolved_choices(self):
+        for role, kind in (("product", "statement"), ("critic", "challenge"), ("host", "integration")):
+            with self.subTest(kind=kind):
+                system, _ = build_messages(task(role, kind=kind, adaptive_convergence=True))
+                self.assertIn("至少两个仍可行", system["content"])
+                self.assertIn("reopen_if", system["content"])
+                self.assertIn("divergence=value", system["content"])
+                self.assertIn("mandatory_constraint", system["content"])
+                self.assertNotIn("needs_user 的阻断异议", system["content"])
 
     def test_working_suggestions_require_a_visible_target_and_linked_severity(self):
         req = task("architect", kind="statement", working_review={

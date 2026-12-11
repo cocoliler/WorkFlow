@@ -16,7 +16,7 @@ from backend.initial_drafts.generation import (
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
-from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
+from .contracts import InitialRoutingError, _recover_role_json, validate_initial_routing, validate_output
 from .prompt_builder import (
     CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
 )
@@ -370,7 +370,7 @@ class AdaptiveDraftEngine:
                 limit = min(cap, task.policy.retry_output_token_budget or budget) if attempt else budget
                 try:
                     raw = await call("whole", prompt, limit)
-                    output = _validated(request, json.loads(raw, object_pairs_hook=_json_object))
+                    output = _validated(request, _recover_role_json(raw, allow_identical=False))
                 except ProviderError as exc:
                     if exc.code in CONTEXT_ERRORS:
                         if "plan" not in state["compact"]:
@@ -581,7 +581,7 @@ class AdaptiveDraftEngine:
             return prompt
 
         def parse_unit(unit, fields, raw):
-            payload = json.loads(raw, object_pairs_hook=_json_object)
+            payload = _recover_role_json(raw, allow_identical=False)
             if not isinstance(payload, dict):
                 raise ValueError("unit requires an object")
             if unit.endswith("@index"):

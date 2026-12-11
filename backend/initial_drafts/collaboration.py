@@ -163,6 +163,47 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
     )
 
 
+def _has_confirmed_single_workflow(content, modules):
+    """核对带有确认依据的单一角色、范围与流程，以及模块能否联合验收。"""
+    if len(content.actors) != 1 or not content.scope_in or not content.business_flows:
+        return False
+    if content.external_dependencies or any(module.external_dependency_ids for module in content.modules):
+        return False
+
+    actor_id = content.actors[0].id
+    steps = tuple(step for flow in content.business_flows for step in flow.steps)
+    if {step.actor_id for step in steps} != {actor_id} or {step.module_id for step in steps} != modules.keys():
+        return False
+    confirmed = (*content.actors, *content.modules, *content.scenarios, *content.business_flows,
+                 *steps, *content.scope_in, *content.scope_out, *content.boundaries)
+    if any(item.status != "confirmed" or not item.source_seqs for item in confirmed):
+        return False
+    evidence = {seq for item in confirmed for seq in item.source_seqs}
+    if any(not risk.source_seqs or set(risk.source_seqs) - evidence for risk in content.risks):
+        return False
+
+    # 只有直接交互或共同的流程步骤能证明联合验收。共用前置不意味着流程相同。
+    neighbors = {key: set() for key in modules}
+    for module in modules.values():
+        for other in module.interacts_with:
+            neighbors[module.id].add(other)
+            neighbors[other].add(module.id)
+    for flow in content.business_flows:
+        lead = flow.steps[0].module_id
+        for step in flow.steps[1:]:
+            neighbors[lead].add(step.module_id)
+            neighbors[step.module_id].add(lead)
+
+    visited = set()
+    pending = [next(iter(neighbors))]
+    while pending:
+        key = pending.pop()
+        if key not in visited:
+            visited.add(key)
+            pending.extend(neighbors[key] - visited)
+    return visited == neighbors.keys()
+
+
 def plan_working_topics(content, opening, *, enabled, allowed_roles=None):
     """优先覆盖当前工作稿的明确风险和目标，按可证明的关系安排前置议题。"""
     modules = {item.id: item for item in content.modules}
@@ -175,11 +216,11 @@ def plan_working_topics(content, opening, *, enabled, allowed_roles=None):
         for key in dict.fromkeys(step.module_id for step in flow.steps):
             if key in flows:
                 flows[key].append(flow.id)
-    for question in content.open_questions:
-        if question.category == "blocking":
-            for key in question.affected_modules:
-                if key in questions:
-                    questions[key].append(question.question_id)
+    blocking_questions = tuple(question for question in content.open_questions if question.category == "blocking")
+    for question in blocking_questions:
+        for key in question.affected_modules:
+            if key in questions:
+                questions[key].append(question.question_id)
     shared = {key: set((*flows[key], *questions[key])) for key in modules}
     priority = {
         item.id for item in modules.values()
@@ -194,23 +235,11 @@ def plan_working_topics(content, opening, *, enabled, allowed_roles=None):
     }
     global_refs = dict.fromkeys((
         *opening["draft_refs"], *(item.id for item in (*content.goals, *content.constraints, *content.risks)),
-        *(question.question_id for question in content.open_questions if question.category == "blocking"),
+        *(question.question_id for question in blocking_questions),
     ))
     all_refs = list(dict.fromkeys((*global_refs, *(ref for group in refs.values() for ref in group))))
     if any(references - modules.keys() for references in links.values()):
         return [{**opening, "question": f"{opening['question']}。请先确认缺失的模块依赖。", "draft_refs": all_refs}]
-    if len(modules) < 4 and not priority:
-        if content.risks or any(question.category == "blocking" for question in content.open_questions):
-            return [{**opening, "draft_refs": all_refs}]
-        return [opening]
-
-    confirmed_scenarios = {scenario.id for scenario in content.scenarios if scenario.status == "confirmed"}
-    profiles = {frozenset(item.scenario_ids) for item in modules.values()}
-    if (not priority and not content.risks and not any(links.values()) and len(profiles) == 1
-            and all(profile and profile <= confirmed_scenarios for profile in profiles)
-            and not any(item.interfaces or item.boundary_ids or item.external_dependency_ids or item.local_constraints
-                        for item in modules.values())):
-        return [{**opening, "draft_refs": all_refs}]
 
     # 先走风险模块及其明确前置；交互关系仅限制议题切换，不解释为模块执行顺序。
     focus = set(priority)
@@ -228,6 +257,20 @@ def plan_working_topics(content, opening, *, enabled, allowed_roles=None):
             return [{**opening, "question": f"{opening['question']}。请先澄清循环的模块依赖。", "draft_refs": all_refs}]
         lead = min(available, key=lambda item: item.id not in focus)
         ordered.append(pending.pop(lead.id))
+
+    if not priority and not blocking_questions and _has_confirmed_single_workflow(content, modules):
+        # 沿用开题问题和角色范围，正常流程、异常、风险及仍待核对的问题一起交给后续评审。
+        return [{**opening, "draft_refs": list(dict.fromkeys((*opening["draft_refs"], *target_index(content))))}]
+    if len(modules) < 4 and not priority:
+        return [{**opening, "draft_refs": all_refs}] if content.risks or blocking_questions else [opening]
+
+    confirmed_scenarios = {scenario.id for scenario in content.scenarios if scenario.status == "confirmed"}
+    profiles = {frozenset(item.scenario_ids) for item in modules.values()}
+    if (not priority and not content.risks and not blocking_questions and not any(links.values()) and len(profiles) == 1
+            and all(profile and profile <= confirmed_scenarios for profile in profiles)
+            and not any(item.interfaces or item.boundary_ids or item.external_dependency_ids or item.local_constraints
+                        for item in modules.values())):
+        return [{**opening, "draft_refs": all_refs}]
 
     chunk = (len(ordered) + 2) // 3
     groups = ([ordered[:len(focus)], ordered[len(focus):]] if len(ordered) < 4

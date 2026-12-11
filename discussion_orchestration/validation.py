@@ -64,6 +64,30 @@ def known_seqs(session: DiscussionSession) -> set[int]:
     return {message.seq for message in session.messages}
 
 
+def replaced_answer_seqs(session: DiscussionSession) -> set[int]:
+    return {message.replaces_answer_seq for message in session.messages if message.replaces_answer_seq is not None}
+
+
+def candidate_uses_replaced_answer(
+    content: Mapping[str, object], replaced: set[int], source_seqs: Iterable[int] = (),
+) -> bool:
+    """核对候选稿及其需求和设计决策的证据引用。"""
+    return bool(replaced) and (
+        not replaced.isdisjoint(source_seqs) or not replaced.isdisjoint(_candidate_entry_sources(content))
+    )
+
+
+def _candidate_entry_sources(content: Mapping[str, object]) -> Iterable[int]:
+    for section in ("requirements", "design_decisions"):
+        entries = content.get(section)
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for entry in entries:
+            refs = entry.get("source_seqs") if isinstance(entry, Mapping) else None
+            if isinstance(refs, (list, tuple)):
+                yield from (seq for seq in refs if type(seq) is int)
+
+
 def citation_problem(
     session: DiscussionSession,
     source_seqs: tuple[int, ...],

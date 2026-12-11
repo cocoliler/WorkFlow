@@ -187,6 +187,8 @@ class RoleRunner:
                                     provider_request.model_copy(update={"messages": visible_request.messages}), prompt)
                     usage = response.usage
                     try:
+                        if not response.content.strip():
+                            raise RoleRuleError("empty_json_output")
                         output = validate_output(
                             visible_request, response.content,
                             allow_missing_agenda_outline=request.kind == "agenda" and number == self.MAX_ATTEMPTS,

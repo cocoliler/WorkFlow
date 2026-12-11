@@ -389,3 +389,82 @@ def test_unlinked_global_risks_remain_visible_in_a_single_topic():
     )
     topic, = plan_working_topics(content, OPENING_TOPIC, enabled=True)
     assert {"goal", "cross-tenant", "approval-rule"} <= set(topic["draft_refs"])
+
+
+def confirmed_local_flow_case():
+    confirmed = {"status": "confirmed", "source_seqs": [1]}
+    return working_topic_case(
+        {
+            "entry": confirmed,
+            "listing": {**confirmed, "depends_on": ["storage"], "interacts_with": ["entry", "recovery"]},
+            "storage": confirmed,
+            "recovery": {**confirmed, "depends_on": ["storage"]},
+        },
+        goals=[item("goal", "完成单机登记", **confirmed)],
+        actors=[item("operator", "操作人员", **confirmed)],
+        scenarios=[item("offline", "离线登记", **confirmed, actor_ids=["operator"],
+                        trigger="提出登记", outcome="显示记录")],
+        business_flows=[
+            item("save", "录入并保存", **confirmed, steps=[
+                item(f"save-{key}", key, **confirmed, module_id=key, actor_id="operator", outcome="继续")
+                for key in ("entry", "storage", "listing")
+            ]),
+            item("read-failure", "读取失败", **confirmed, steps=[
+                item("lock", "保留最后的记录", **confirmed, module_id="recovery", actor_id="operator",
+                     outcome="进入只读状态")
+            ]),
+        ],
+        scope_in=[item("local-scope", "只在单机登记和查询", **confirmed)],
+        scope_out=[item("no-sync", "不提供跨设备同步", **confirmed)],
+        boundaries=[item("no-fallback", "读取失败时保持原状态", **confirmed)],
+        risks=[item("invalid-data", "损坏的原始记录必须保留", "open", [1])],
+        open_questions=[question(1, "important"), question(2, "deferred")],
+    )
+
+
+def test_single_workflow_with_evidenced_local_recovery_keeps_one_topic():
+    content = confirmed_local_flow_case()
+    opening = {**OPENING_TOPIC, "draft_refs": ["storage", "goal"], "role_scope": OPENING_TOPIC["required_roles"]}
+
+    plan = plan_working_topics(content, opening, enabled=True, allowed_roles=opening["role_scope"])
+
+    assert len(plan) == 1
+    refs = plan[0]["draft_refs"]
+    assert plan[0] == {**opening, "draft_refs": refs}
+    assert set(refs) == {
+        "storage", "goal", "invalid-data", "entry", "save", "listing", "recovery", "read-failure",
+        "operator", "offline", "no-fallback", "Q-1", "Q-2", "local-scope", "no-sync",
+    }
+
+
+def test_connected_local_workflow_with_a_global_blocker_still_splits():
+    content = confirmed_local_flow_case()
+    blocker = question(3, "blocking")
+    content = content.model_copy(update={"open_questions": (*content.open_questions, blocker)})
+
+    plan = plan_working_topics(content, OPENING_TOPIC, enabled=True)
+
+    assert len(plan) > 1
+    assert blocker.question_id in plan[0]["draft_refs"]
+
+
+def test_separate_workflow_still_splits_with_one_actor():
+    content = confirmed_local_flow_case()
+    modules = tuple(
+        module.model_copy(update={"depends_on": (), "interacts_with": ()}) for module in content.modules
+    )
+
+    plan = plan_working_topics(content.model_copy(update={"modules": modules}), OPENING_TOPIC, enabled=True)
+
+    assert len(plan) > 1
+    assert any("read-failure" in topic["draft_refs"] for topic in plan[1:])
+
+
+def test_shared_prerequisite_does_not_merge_separate_workflows():
+    content = confirmed_local_flow_case()
+    modules = tuple(module.model_copy(update={"interacts_with": ()}) for module in content.modules)
+
+    plan = plan_working_topics(content.model_copy(update={"modules": modules}), OPENING_TOPIC, enabled=True)
+
+    assert len(plan) > 1
+    assert any("read-failure" in topic["draft_refs"] for topic in plan[1:])

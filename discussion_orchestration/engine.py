@@ -58,12 +58,14 @@ from .validation import (
     has_new_user_evidence,
     issue_fingerprint,
     blocking_issue_ids,
+    candidate_uses_replaced_answer,
     citation_problem,
     competing_write_targets,
     draft_blockers,
     known_seqs,
     missing_statements,
     normalize_issue_text,
+    replaced_answer_seqs,
     validate_agenda,
     validate_assignments,
 )
@@ -764,6 +766,15 @@ class DiscussionEngine:
         problem = citation_problem(session, output.source_seqs, output.reply_to_seq)
         if problem:
             return self._reject(session, problem[0], problem[1])
+        if superseded := replaced_answer_seqs(session):
+            evidence = (*output.source_seqs,
+                        *(seq for item in (*output.raised_issues, *output.responses, *output.stances)
+                          for seq in item.source_seqs))
+            if superseded.intersection(evidence):
+                return self._reject(session, ReasonCode.CROSS_SESSION_REFERENCE, "角色结果不能使用已被替换的回答作为依据")
+            if (task.kind == TaskKind.DRAFT and output.draft_content
+                    and candidate_uses_replaced_answer(output.draft_content, superseded)):
+                return self._reject(session, ReasonCode.CROSS_SESSION_REFERENCE, "冻结稿条目不能引用已替换的回答")
         if task.cutoff_seq is not None and max((*output.source_seqs, output.reply_to_seq or 0)) > task.cutoff_seq:
             return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "结果引用了任务派发后的消息")
         if focused and (set(output.source_seqs) - set(task.message_seqs) or output.reply_to_seq not in (None, task.focus_seq)):
@@ -1000,6 +1011,8 @@ class DiscussionEngine:
             return self._reject(
                 session, ReasonCode.STALE_INPUT_VERSION, "签收的输入版本不是当前版本"
             )
+        if candidate_uses_replaced_answer(draft.content, replaced_answer_seqs(session), draft.source_seqs):
+            return self._reject(session, ReasonCode.CROSS_SESSION_REFERENCE, "当前冻结稿仍引用已替换的回答")
         review = session.review_of(draft.draft_id)
         if draft.patch_metadata and (review is None
                                      or review.reviewed_content_hash != draft.patch_metadata.get("content_hash")):
