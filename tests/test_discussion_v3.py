@@ -1,6 +1,7 @@
 """v3.0 的复杂议题覆盖及跨模块分歧处置。"""
 
 import json
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -167,7 +168,13 @@ def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch)
             response = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={"idea": idea},
                                    headers={"Idempotency-Key": str(uuid4())})
             response.raise_for_status()
-            view = client.get(f"/api/v1/discussions/{response.json()['id']}").json()
+            path = f"/api/v1/discussions/{response.json()['id']}"
+            view = client.get(path).json()
+            deadline = monotonic() + 12
+            # 初稿请求返回后，独立评审仍可能由后台 Worker 完成。
+            while view["status"] == "reviewing" and monotonic() < deadline:
+                sleep(0.05)
+                view = client.get(path).json()
             assert view["status"] == "awaiting_confirmation", view
             counts.append({kind: data["calls"] for kind, data in view["usage"]["by_task"].items()})
     assert counts[0] == counts[1] and counts[1]["review"] >= 1
