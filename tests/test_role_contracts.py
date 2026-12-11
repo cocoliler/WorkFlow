@@ -199,10 +199,15 @@ class RoleContractTests(unittest.TestCase):
         self.assertIn("_task_constraints.user_source_seqs", system["content"])
 
     def test_adaptive_discussion_prompt_routes_only_material_unresolved_choices(self):
+        evidence = message(seq=8, role="user", text="只推荐原房间当天的时段。展示条数委托团队决定。")
         for role, kind in (("product", "statement"), ("critic", "challenge"), ("host", "integration")):
             with self.subTest(kind=kind):
-                system, _ = build_messages(task(role, kind=kind, adaptive_convergence=True))
-                self.assertIn("至少两个仍可行", system["content"])
+                system, _ = build_messages(task(role, kind=kind, adaptive_convergence=True,
+                                                messages=[evidence]))
+                self.assertIn("至少两个仍符合用户约束", system["content"])
+                self.assertIn("已有明确首版规则时，以该规则排除不符合的方案", system["content"])
+                self.assertIn("展示条数", system["content"])
+                self.assertIn("只在合理默认值仍不能满足规则时提问", system["content"])
                 self.assertIn("reopen_if", system["content"])
                 self.assertIn("divergence=value", system["content"])
                 self.assertIn("mandatory_constraint", system["content"])

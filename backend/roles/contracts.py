@@ -798,10 +798,12 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             instructions.append("同一对象和条件下仍有效的用户硬约束互相排斥时，引用各方依据，用 ASK_USER 请用户裁决。")
         elif request.kind in {"statement", "challenge", "integration"}:
             instructions.append(
-                "先按用户当前有效规则筛选方案。已有明确规则则落实，遗漏处写可执行的验证。"
-                "已授权、可逆且能给出明确验收的默认选择用 routine，填写 proposed_resolution 和 reopen_if。"
-                "至少两个仍可行的选项会造成实质差异才用 tradeoff。若必须由用户补充会改变结论的事实或决定，"
-                "用 divergence=value，说明已知事实、待确认差异及影响。"
+                "已有明确首版规则时，以该规则排除不符合的方案。其他角色提出的越界扩展留作后续提案，不再请用户重选。"
+                "用户已授权且不改变业务结论的可逆细节（如文案、展示条数、内部字段）用 routine，"
+                "填写 proposed_resolution 和 reopen_if，记录可观察的验收。"
+                "至少两个仍符合用户约束的选项会造成实质差异才用 tradeoff。"
+                "只在合理默认值仍不能满足规则时提问，或用户明确保留该决定、关键事实只能由用户提供时提问。"
+                "此时用 divergence=value，说明已知依据和为什么现有规则不足以推进。"
                 "同一对象和条件下仍有效的硬约束互相排斥时，引用各方依据并用 blocking 的 divergence=value 异议，"
                 "user_decision_scope 填 mandatory_constraint，用户裁决前保留冲突。"
             )
