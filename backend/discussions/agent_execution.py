@@ -1006,6 +1006,7 @@ class AgentExecution:
         included = {m.seq for m in messages if eligible.get(m.seq) == m}
         if invalid := (required - included) | {m.seq for m in messages if m.seq not in included}:
             raise DispatchEvidenceMissing(session, task_id, role, kind, invalid)
+        link_clarifications = session.adaptive_convergence and kind in {"statement", "challenge", "integration"}
         request = RoleRequest(
             role=ROLE_ALIASES.get(role, role), kind=kind,
             logical_task_id=task_id, session_id=session.session_id,
@@ -1019,7 +1020,8 @@ class AgentExecution:
             messages=[
                 SourceMessage(session_id=session.session_id, input_version=m.input_version, seq=m.seq,
                               role=ROLE_ALIASES.get(m.role.value, m.role.value), text=m.text,
-                              analysis=AgentExecution._message_analysis(m))
+                              analysis=AgentExecution._message_analysis(
+                                  m, original.get(m.reply_to_seq) if link_clarifications else None))
                 for m in messages
             ], draft=snapshot,
             protected_source_seqs=sorted(required) if kind not in {"agenda", "initial_outline"} else [],
@@ -1087,9 +1089,14 @@ class AgentExecution:
         return [m for m in messages if m.seq in keep]
 
     @staticmethod
-    def _message_analysis(message) -> dict | None:
+    def _message_analysis(message, reply_target=None) -> dict | None:
         notes = {key: value for key in ("basis", "verification")
                  if (value := getattr(message, key, None)) and len(value) <= 600}
+        if (reply_target and message.kind == MessageKind.USER_INPUT
+                and reply_target.kind == MessageKind.CLARIFICATION and reply_target.seq < message.seq):
+            questions = [question for question in reply_target.clarification_questions if len(question) <= 600]
+            if questions:
+                notes["clarification_questions"] = questions[:4]
         if getattr(message, "kind", None) == MessageKind.CHALLENGE and not message.issue_ids:
             notes["challenge_result"] = "no_new_issues"
         for key in ("agreements", "alternatives", "disagreements", "assumptions", "risks"):

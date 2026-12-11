@@ -267,6 +267,13 @@ class RoleContractTests(unittest.TestCase):
             self.check(req, output)
         value = self.check(req, dict(output, objections=[dict(base, user_decision_scope="product_scope")]))
         self.assertEqual(value.objections[0].divergence, "value")
+        adaptive = req.model_copy(update={"adaptive_convergence": True})
+        default = dict(base, severity="minor", user_decision_scope="product_scope",
+                       proposed_resolution="按当前范围展示预约编号", reopen_if="范围发生变化")
+        with self.assertRaisesRegex(RoleRuleError, "minor value"):
+            self.check(adaptive, dict(output, objections=[default]))
+        preference = dict(default, user_decision_scope="explicit_preference")
+        self.assertEqual(self.check(adaptive, dict(output, objections=[preference])).objections[0].divergence, "value")
         routine = dict(base, divergence="routine", user_question=None, proposed_resolution="显示已取整提示",
                        reopen_if="用户要求界面仅显示数值")
         self.assertEqual(self.check(req, dict(output, objections=[routine])).objections[0].divergence, "routine")

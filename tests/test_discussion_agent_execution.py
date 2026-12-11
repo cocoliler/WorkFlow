@@ -102,6 +102,27 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                                  if message.seq not in recovered.request.protected_source_seqs
                                  and message.role != "user"), 16000)
 
+    def test_adaptive_discussion_receives_questions_linked_to_effective_answers(self):
+        session = DiscussionSession("session", "project", input_version=3, round_no=3,
+                                    topic_id="T1", adaptive_convergence=True)
+        question = "确认页可否只展示编号、房间和日期？"
+        answer = "确认，只展示这三个字段，不展示身份。"
+        session.messages = [
+            Message(1, Role.USER, MessageKind.USER_INPUT, "总部会议室预约", 1, 0),
+            Message(2, Role.HOST, MessageKind.CLARIFICATION, question, 1, 1, "T1",
+                    clarification_questions=(question,)),
+            Message(3, Role.USER, MessageKind.USER_INPUT, "还要姓名", 1, 1, reply_to_seq=2),
+            Message(4, Role.USER, MessageKind.USER_INPUT, answer, 2, 2, reply_to_seq=2,
+                    replaces_answer_seq=3),
+            Message(5, Role.ARCHITECT, MessageKind.STATEMENT, "选择凭编号定位。", 3, 3, "T1"),
+        ]
+        active = [message for message in session.messages if message.seq != 3]
+        job = AgentExecution._job(session, active, "总部会议室预约", "challenger", "challenge", "T1")
+        role_messages = {item.seq: item for item in job.request.messages}
+        self.assertNotIn(3, role_messages)
+        self.assertEqual(role_messages[4].text, answer)
+        self.assertEqual(role_messages[4].analysis["clarification_questions"], [question])
+
     def test_missing_required_issue_evidence_blocks_before_provider_contact(self):
         for loss in ("selection", "superseded", "future"):
             with self.subTest(loss=loss), TemporaryDirectory() as directory, patch.dict(

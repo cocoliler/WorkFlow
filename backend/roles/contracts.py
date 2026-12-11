@@ -799,6 +799,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         elif request.kind in {"statement", "challenge", "integration"}:
             instructions.append(
                 "已有明确首版规则时，以该规则排除不符合的方案。其他角色提出的越界扩展留作后续提案，不再请用户重选。"
+                "用户原话的 analysis.clarification_questions 是所答的关联问题。按原话识别已经确认的规则；"
+                "只有新证据显示实际缺口，才就未回答的部分追问。"
                 "用户已授权且不改变业务结论的可逆细节（如文案、展示条数、内部字段）用 routine，"
                 "填写 proposed_resolution 和 reopen_if，记录可观察的验收。"
                 "至少两个仍符合用户约束的选项会造成实质差异才用 tradeoff。"
@@ -1385,6 +1387,12 @@ def check_objections(request: RoleRequest, objections: list[ObjectionInput], vis
             raise RoleRuleError("a value objection needs a user_question")
         if item.divergence == "value" and item.user_decision_scope is None:
             raise RoleRuleError("a value objection needs user_decision_scope; use routine or tradeoff for choices agents can make")
+        if (request.adaptive_convergence and item.divergence == "value" and item.severity == "minor"
+                and item.proposed_resolution and item.reopen_if and item.user_decision_scope != "explicit_preference"):
+            raise RoleRuleError(
+                f"{path}/divergence: a minor value objection with a reversible default should use routine, "
+                "unless the user explicitly reserved the decision. Preserve mandatory constraints and genuine blockers."
+            )
         if item.divergence != "value" and item.user_question:
             raise RoleRuleError(f"{path}/user_question is reserved for value objections")
         if item.divergence == "routine" and (item.severity == "blocking" or not item.proposed_resolution
