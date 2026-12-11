@@ -185,7 +185,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         task = request(kind="statement", messages=[
             dict(seq=1, role="user", text=protected, session_id="s", input_version=1),
             *[dict(seq=seq, role="architect", text="历史建议" * 200, session_id="s", input_version=1)
-              for seq in range(2, 30)],
+              for seq in range(2, 501)],
         ])
         seen = []
 
@@ -205,7 +205,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.error)
         actual = json.loads(seen[0]["messages"][1]["content"])["messages"]
         self.assertEqual(actual[0]["text"], protected)
-        self.assertLess(len(actual), 29)
+        self.assertLess(len(actual), len(task.messages))
 
     async def test_capacity_failure_does_not_send_or_report_success(self):
         actual = []
