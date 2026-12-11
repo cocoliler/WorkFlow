@@ -171,8 +171,8 @@ def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch)
             path = f"/api/v1/discussions/{response.json()['id']}"
             view = client.get(path).json()
             deadline = monotonic() + 12
-            # 初稿请求返回后，独立评审仍可能由后台 Worker 完成。
-            while view["status"] == "reviewing" and monotonic() < deadline:
+            # 后台评审可先触发修订，再评审新冻结的草稿。
+            while view["status"] in {"discussing", "reviewing"} and monotonic() < deadline:
                 sleep(0.05)
                 view = client.get(path).json()
             assert view["status"] == "awaiting_confirmation", view
