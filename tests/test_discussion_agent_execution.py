@@ -33,6 +33,15 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"DISCUSSION_INITIAL_DRAFT_MODE": "legacy_outline"}))
 
+    def wait_for_confirmation(self, client, path):
+        state = client.get(path).json()
+        deadline = monotonic() + 12
+        while state["status"] in {"discussing", "reviewing"} and monotonic() < deadline:
+            sleep(0.05)
+            state = client.get(path).json()
+        self.assertEqual(state["status"], "awaiting_confirmation", state)
+        return state
+
     def test_conflicting_mandatory_network_requirements_wait_without_model_calls(self):
         with TemporaryDirectory() as directory, patch.dict(os.environ, {
             "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_ADAPTIVE_CONVERGENCE": "1",
@@ -628,8 +637,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 }, headers={"Idempotency-Key": str(uuid4())})
                 created.raise_for_status()
                 path = f"/api/v1/discussions/{created.json()['id']}"
-                state = client.get(path).json()
-                self.assertEqual(state["status"], "awaiting_confirmation", state)
+                state = self.wait_for_confirmation(client, path)
                 messages = client.get(f"{path}/messages").json()["items"]
                 self.assertEqual([m["role"] for m in messages if m["kind"] == "statement"], ["product"])
                 first_review = next(index for index, request in enumerate(requests) if request.kind == "review")
@@ -750,8 +758,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                     "idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。",
                 }, headers={"Idempotency-Key": str(uuid4())})
                 created.raise_for_status()
-                state = client.get(f"/api/v1/discussions/{created.json()['id']}").json()
-                self.assertEqual(state["status"], "awaiting_confirmation", state)
+                self.wait_for_confirmation(client, f"/api/v1/discussions/{created.json()['id']}")
                 self.assertEqual(peak, 2)
                 self.assertCountEqual([request.role for request in statements], ["product", "architect", "designer"])
                 self.assertTrue(all(request.messages == statements[0].messages for request in statements))
