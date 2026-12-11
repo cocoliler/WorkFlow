@@ -566,6 +566,43 @@ def test_incremental_fallback_merges_only_section_changes(incremental_setup, mon
     assert progress(service, request)["strategy"] == "incremental"
 
 
+def test_incremental_verification_prompt_is_scoped_to_its_chapter(incremental_setup):
+    service, job, _, _ = incremental_setup
+    request = job.request
+
+    class ScopedModel(DraftModel):
+        async def complete_draft(self, messages, budget, **kwargs):
+            data = json.loads(messages[1]["content"])
+            if data.get("unit") == "verification":
+                schema_line = next(line for line in messages[0]["content"].splitlines()
+                                   if line.startswith("JSON Schema: "))
+                schema = json.loads(schema_line.removeprefix("JSON Schema: "))
+                section = schema["$defs"]["InitialDraftChange"]["properties"]["section"]
+                assert set(section["enum"]) == set(adaptive.GROUPS["verification"]) & adaptive.CHANGE_FIELDS
+                assert data["plan"]["chapter_plan"] == {"verification": ["复核读取失败时保留数据。"]}
+            return await super().complete_draft(messages, budget, **kwargs)
+
+    def model_output(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit == "plan":
+            return Completion(json.dumps({
+                key: value for key, value in seed.items() if key in adaptive.ENVELOPE_FIELDS
+            } | {"chapter_plan": {
+                "flows": ["更新本地读取失败流程。"],
+                "verification": ["复核读取失败时保留数据。"],
+            }}))
+        if unit == "verification" and attempt == 1:
+            # 即使上游返回误配章节，服务端仍要拒绝并只重试当前章节。
+            return Completion(json.dumps({"changes": seed["changes"]}))
+
+    model = ScopedModel(request, model_output)
+    result = validate_output(request, run(model, service, request, "second").content)
+    assert [change.section for change in result.changes] == ["scope_in"]
+    assert model.count["verification"] == 2
+    assert model.count["foundation"] == model.count["flows"] == model.count["scope"] == 1
+
+
 @pytest.mark.parametrize("bad_source", ["prior-answer", "outside-snapshot"])
 def test_second_clarification_repairs_only_scope_with_actionable_source_feedback(incremental_setup, bad_source):
     service, job, generation, _ = incremental_setup

@@ -441,6 +441,12 @@ class AdaptiveDraftEngine:
                         )
             plan = units.get("plan", {})
             mode = state["mode"]
+            if mode == "changes" and unit != "plan":
+                briefs = plan.get("chapter_plan", {})
+                plan = {**plan, "chapter_plan": {
+                    name: briefs[name] for name, chapter_fields in GROUPS.items()
+                    if name in briefs and set(fields).intersection(chapter_fields)
+                }}
             references = None
             if mode == "changes" and (fields or compact):
                 base_context = scoped["initial_task"]["base_draft"]
@@ -475,7 +481,8 @@ class AdaptiveDraftEngine:
                     f"只输出 JSON 对象 {{\"changes\":[...]}}，仅生成 {fields} 中的变更。"
                     f"{_change_evidence_instruction(fresh_sources)}"
                     "更新和删除使用原稿中对应章节的条目 ID。新增和更新的 item 是完整条目，保留未改字段、步骤和已有引用。"
-                    "删除时省略 item。无变更返回空列表。"
+                    "删除时省略 item。其他章节的已存变更仅作参考，不能重复输出。"
+                    '本章没有变更时返回 {"changes":[]}。'
                 )
                 if FLOW_FIELDS.intersection(fields):
                     references = reference_catalog()
@@ -554,7 +561,9 @@ class AdaptiveDraftEngine:
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
                 if mode == "changes" and unit != "plan":
                     visible_seqs = {message["seq"] for message in scoped["messages"]}
-                    sources = definitions["InitialDraftChange"]["properties"]["source_seqs"]
+                    change_fields = definitions["InitialDraftChange"]["properties"]
+                    change_fields["section"]["enum"] = fields
+                    sources = change_fields["source_seqs"]
                     sources["items"]["enum"] = sorted(visible_seqs.intersection(task.evidence.visible_source_seqs))
                     sources["contains"] = {"enum": fresh_sources}
                 system += "\nJSON Schema: " + _json({"properties": properties, "$defs": definitions})
