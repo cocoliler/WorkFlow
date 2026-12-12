@@ -122,6 +122,14 @@ function describeAgentDiagnostic(role: string, diagnostic: string) {
   if (role === 'host' && (diagnostic === 'extra_forbidden at content' || diagnostic.startsWith('extra_forbidden at content/'))) {
     return '主持人的草稿包含当前格式不支持的字段。重试会要求按草稿格式重新生成。';
   }
+  const page = diagnostic.match(/^requirements:(.+?):(\d+):(\d+): (.+)$/);
+  if (page) {
+    const scope = page[1] === 'global' ? '全局需求' : `模块「${page[1]}」的需求`;
+    const reason = page[4] === '需求段数量、来源映射或分页状态无效'
+      ? '模型返回的条数、来源或分页标记不符合要求。'
+      : page[4];
+    return `${scope}未通过校验。${reason}`;
+  }
   if (diagnostic.startsWith('plan:')) {
     if (diagnostic.startsWith('plan: action:')) return '模型选择的初稿操作与当前阶段不符。继续生成时会重新核对新建或更新操作。';
     return '模型返回的初稿计划格式不正确。继续生成时会重新校验计划，保留已完成的内容。';

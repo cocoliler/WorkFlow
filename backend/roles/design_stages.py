@@ -34,8 +34,52 @@ def _encoded_schema(properties, required):
 
 GLOBAL_FIELDS = {key: value for key, value in SPEC_SCHEMA["properties"].items() if key != "requirements"}
 FOUNDATION_SCHEMA = _encoded_schema(GLOBAL_FIELDS, [key for key in SPEC_SCHEMA["required"] if key != "requirements"])
-REQUIREMENTS_SCHEMA = _encoded_schema({"requirements": SPEC_SCHEMA["properties"]["requirements"]}, ["requirements"])
+PAGE_LIMIT = 12
+REQUIREMENTS_SCHEMA = _encoded_schema({
+    "requirements": {**SPEC_SCHEMA["properties"]["requirements"], "minItems": 0, "maxItems": PAGE_LIMIT},
+    "source_map": {"type": "object", "additionalProperties": {
+        "type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "uniqueItems": True}},
+    "more": {"type": "boolean"},
+    "requirement_changes": {"type": "array", "items": RequirementChange.model_json_schema()},
+    "design_decisions": {"type": "array", "items": DesignDecision.model_json_schema()},
+}, ["requirements", "source_map", "more"])
 RECOVERABLE = {*CONTEXT_ERRORS, "output_truncated", "timeout", "invalid_output"}
+
+
+class PageFormatError(RoleRuleError):
+    """Safe, server-authored feedback to retain across retries."""
+
+
+def _requirement_page(raw):
+    page = _decode(raw)
+    items = page.get("requirements")
+    if not isinstance(items, list):
+        raise PageFormatError("requirements 必须是顶层数组，无需求时返回 []")
+    if len(items) > PAGE_LIMIT:
+        raise PageFormatError(f"requirements 每页最多 {PAGE_LIMIT} 条，请拆分并设置 more=true")
+    more = page.get("more", False)
+    if not isinstance(more, bool) or (not items and more):
+        raise PageFormatError("more 必须是布尔值，空页必须为 false")
+
+    # Accept explicit per-item citations without inferring a source from context.
+    mapping = page.setdefault("source_map", {})
+    if not isinstance(mapping, dict):
+        raise PageFormatError("source_map 必须是以需求 ID 为键、消息序号数组为值的对象")
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            raise PageFormatError("requirements 每个条目都必须提供字符串 id")
+        rid = item["id"]
+        if "source_seqs" in item:
+            inline = item.pop("source_seqs")
+            if rid in mapping and mapping[rid] != inline:
+                raise PageFormatError("source_map 与条目来源不一致，请核对后只保留 source_map")
+            mapping[rid] = inline
+        seqs = mapping.get(rid)
+        if not isinstance(seqs, list) or not seqs or any(type(seq) is not int or seq < 1 for seq in seqs):
+            raise PageFormatError("source_map 必须为每条需求提供非空的原始消息序号数组")
+    if not items and mapping:
+        raise PageFormatError("空需求段的 source_map 必须为 {}")
+    return page
 
 
 class DesignStages:
@@ -83,12 +127,13 @@ class DesignStages:
                     # 旧检查点也必须通过当前分片的来源校验。
                     units.pop(name)
             async with gate:
+                retry_diagnostic = state.get("page_feedback", {}).get(name)
                 for retry in range(2):
                     state["attempts"][name] = state["attempts"].get(name, 0) + 1
                     save()
                     try:
                         async with asyncio.timeout(50):
-                            response = await call(retry_diagnostic if retry else None)
+                            response = await call(retry_diagnostic)
                         charge(response)
                         result = validate(response.content)
                     except TimeoutError:
@@ -101,11 +146,14 @@ class DesignStages:
                     except ContextProblem as exc:
                         code, retry_diagnostic = exc.code, str(exc)
                     except (ValueError, TypeError, KeyError) as exc:
+                        if isinstance(exc, PageFormatError):
+                            state.setdefault("page_feedback", {})[name] = str(exc)
                         code = "invalid_output"
                         retry_diagnostic = (str(exc) if isinstance(exc, RoleRuleError) else
                                             _validation_diagnostic(request, exc) if isinstance(exc, ValidationError) else
                                             "JSON 字段结构无效")
                     else:
+                        state.get("page_feedback", {}).pop(name, None)
                         units[name] = result
                         save()
                         return result
@@ -277,7 +325,8 @@ class DesignStages:
                               "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。"
                               "与用户证据冲突或尚未确认的设计作为决策提议，不能写成硬性需求。"
                               "省略在此前页已覆盖的需求。旧 ID 必须原样沿用。"
-                              "如果仍有未输出的需求则 more=true。没有本范围需求可以返回空数组。契约 " + REQUIREMENTS_SCHEMA)
+                              "仍有未输出的需求时 more=true。source_map 的键必须与本页需求 ID 完全一致。"
+                              '无需求时返回 {"requirements":[],"source_map":{},"more":false}。契约 ' + REQUIREMENTS_SCHEMA)
                     data = {**context, "scope": "module" if mid else "global", "topic": note,
                             "global_specification": global_specification,
                             "previous": previous_page if page == 0 else [],
@@ -288,17 +337,11 @@ class DesignStages:
                     page_sources.update((note or {}).get("source_seqs", ()))
                     data["evidence"] = evidence(page_sources)
                     def parse(raw):
-                        candidate = _decode(raw)
-                        items = candidate.get("requirements")
-                        mapping = candidate.get("source_map")
-                        if (not isinstance(items, list) or not isinstance(mapping, dict) or len(items) > 12
-                                or not isinstance(candidate.get("more", False), bool)
-                                or (not items and candidate.get("more"))):
-                            raise RoleRuleError("需求段数量、来源映射或分页状态无效")
+                        candidate = _requirement_page(raw)
+                        items = candidate["requirements"]
+                        mapping = candidate["source_map"]
                         if items:
                             check_source_map({**base["content"], "requirements": items}, mapping, page_sources)
-                        elif mapping:
-                            raise RoleRuleError("空需求段不可引用需求来源")
                         changes = [RequirementChange.model_validate(item) for item in candidate.get("requirement_changes", ())]
                         changed = {item.previous_id for item in changes}
                         if len(changes) != len(changed) or changed - page_ids or set(mapping).intersection(existing) - page_ids:

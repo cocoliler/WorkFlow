@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from backend.roles.contracts import RoleRequest, SourceMessage, build_messages, validate_output
-from backend.roles.design_stages import DesignStages
+from backend.roles.design_stages import DesignStages, PageFormatError, REQUIREMENTS_SCHEMA, _requirement_page
 from backend.roles.provider import Completion, ProviderError
 
 
@@ -234,3 +234,64 @@ def test_incremental_review_matches_full_blockers_and_dependency_coverage():
     assert len(provider.calls) == 5
     assert incremental == full and full["verdict"] == "REVISE"
     assert full["findings"] == parent["findings"]
+
+
+def test_counter_retry_only_regenerates_failed_page_and_checks_sources():
+    modules = ["mod-ui", "mod-counter-core", "mod-persistence"]
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="counter", session_id="room",
+        input_version=1, topic_id="T1", user_input="计数器", messages=[
+            SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="点击加一。")],
+        working_review={"draft_id": "base", "revision": 1, "product_name": "计数器", "topic_refs": [],
+                        "goals": [], "constraints": [], "assumptions": [],
+                        "entries": [{"target_id": mid, "section": "modules",
+                                     "content": {"id": mid, "name": mid, "source_seqs": [1]}} for mid in modules]})
+
+    class CounterModel(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            data = json.loads(messages[1]["content"])
+            if "scope" not in data:
+                return await super().complete_section(request, messages, budget)
+            mid = data.get("module", {}).get("id", "global")
+            self.calls[mid] += 1
+            if mid != "mod-counter-core":
+                return Completion(json.dumps({"requirements": [], "source_map": {}, "more": False}))
+            item = {**self.spec["requirements"][0], "id": "FR-1", "text": "点击加一。"}
+            if self.calls[mid] <= 2:
+                return Completion(json.dumps({"requirements": [item], "more": False}))
+            assert "source_map" in data["上次校验反馈"]
+            return Completion(json.dumps({"requirements": [{**item, "source_seqs": [1]}], "more": False}))
+
+    provider, repo = CounterModel(), Checkpoints()
+    messages = build_messages(request)
+    with pytest.raises(ProviderError) as error:
+        asyncio.run(DesignStages(provider, repo, "lease").complete(request, messages))
+    assert len(next(iter(repo.records.values()))["units"]) == 4
+    assert "source_map" in error.value.diagnostic
+    response = asyncio.run(DesignStages(provider, repo, "lease").complete(request, messages))
+    assert list(validate_output(request, response.content).source_map.values()) == [[1]]
+    assert provider.calls == {"whole": 1, "foundation": 1, "global": 1, "mod-ui": 1,
+                              "mod-counter-core": 3, "mod-persistence": 1}
+
+
+def test_requirement_page_contract():
+    from jsonschema import Draft202012Validator
+    schema = Draft202012Validator(json.loads(REQUIREMENTS_SCHEMA))
+    item = BrokenWholeDraft().spec["requirements"][0]
+    schema.validate({"requirements": [], "source_map": {}, "more": False})
+    schema.validate({"requirements": [item], "source_map": {item["id"]: [1]}, "more": True})
+    assert not schema.is_valid({"requirements": [item] * 13, "source_map": {}, "more": True})
+    assert not schema.is_valid({"requirements": [item]})
+    assert _requirement_page('{"requirements": [], "more": false}')["source_map"] == {}
+
+
+@pytest.mark.parametrize("payload, field", [
+    ({"requirements": [], "more": True}, "more"),
+    ({"requirements": [], "more": "false"}, "more"),
+    ({"requirements": [{"id": "A"}] * 13}, "requirements"),
+    ({"requirements": [{"id": "A"}], "source_map": {"A": [True]}}, "source_map"),
+    ({"requirements": [{"id": "A", "source_seqs": [2]}], "source_map": {"A": [1]}}, "source_map"),
+    ({"requirements": [], "source_map": {"A": [1]}}, "source_map"),
+])
+def test_page_errors_identify_field_without_dropping_evidence(payload, field):
+    with pytest.raises(PageFormatError, match=field):
+        _requirement_page(json.dumps(payload))
