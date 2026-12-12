@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from contextlib import ExitStack
 from time import monotonic, sleep
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,13 +19,17 @@ from spec_handoff import content_hash, dump_text
 
 
 class SignedSpecExportTests(unittest.TestCase):
+    def start_workbench(self):
+        app = create_app(self.database)
+        self.service = app.state.discussion
+        self.workbench_stack = self.enterContext(ExitStack())
+        self.workbench = self.workbench_stack.enter_context(TestClient(app))
+
     def setUp(self):
         temp = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}))
-        app = create_app(Path(temp) / "sessions.sqlite")
-        self.service = app.state.discussion
-        self.workbench = self.enterContext(TestClient(app))
-        self.embedded = self.enterContext(TestClient(routes.create_app(self.service)))
+        self.database = Path(temp) / "sessions.sqlite"
+        self.start_workbench()
         project = self.workbench.post("/api/v1/projects", json={"name": "预约项目"},
                                      headers={"Idempotency-Key": str(uuid4())})
         self.assertEqual(project.status_code, 201, project.text)
@@ -148,9 +153,13 @@ class SignedSpecExportTests(unittest.TestCase):
         self.assert_download()
 
     def test_previous_signoff_and_replayed_receipt_can_download(self):
-        old = self.embedded.post(self.path + "/confirm", json=self.confirm, headers=self.headers)
-        self.assertIsNone(old.json()["handoff"]["export_url"])
-        self.assertEqual(self.embedded.get(self.path + "/export").status_code, 404)
+        # Each server must release the database lock before the next one starts.
+        self.workbench_stack.close()
+        with TestClient(routes.create_app(self.service)) as embedded:
+            old = embedded.post(self.path + "/confirm", json=self.confirm, headers=self.headers)
+            self.assertIsNone(old.json()["handoff"]["export_url"])
+            self.assertEqual(embedded.get(self.path + "/export").status_code, 404)
+        self.start_workbench()
         self.assert_download()
         replay = self.workbench.post(self.path + "/confirm", json=self.confirm, headers=self.headers)
         self.assertEqual(replay.json()["handoff"]["confirmed_at"], old.json()["handoff"]["confirmed_at"])
