@@ -870,11 +870,12 @@ class AgentExecution:
                 prior = self._prior_issue(visible, issue, issue.assignee.value if issue.assignee else "recorder")
             else:
                 prior = issues[index]
-                if not provisional_blocker_target(issue, prior.target_item):
-                    continue
             targets = implemented_blocker_targets(session.current_draft, issue)
-            target = next((ref for ref in issue.draft_refs if ref in targets), next(iter(targets), prior.target_item))
-            mapped = prior.model_copy(update={"target_item": target})
+            target = prior.target_item
+            if index is None or provisional_blocker_target(issue, target):
+                target = next((ref for ref in issue.draft_refs if ref in targets), next(iter(targets), target))
+            proofs = sorted(set(targets.get(target, ())).intersection(visible))
+            mapped = prior.model_copy(update={"target_item": target, "closure_source_seqs": proofs})
             if index is None:
                 issues.append(mapped)
             else:

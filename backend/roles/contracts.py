@@ -170,6 +170,7 @@ class PriorIssue(Issue):
     treatment: Text | None = None
     verification: Text | None = None
     source_seqs: Seqs = Field(default_factory=list)
+    closure_source_seqs: Seqs | None = None
 
 
 class DraftSnapshot(Contract):
@@ -858,7 +859,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "沿用尚未解决问题的 ID，不得将一般未知事项当成阻断。由服务端按预算筛选提问。",
             "previous_questions 中已经解决的阻断问题，需要在 resolved_questions 逐项给出原因和 clarification_seq 之后的用户依据。"
             "若仍有旧问题没有依据，继续选择 ASK_USER。",
-            "按实际复杂度划分核心模块。单一目标可只保留一个模块。复杂项目先记录明确的职责和边界，"
+            "按业务职责划分核心模块。同一用户操作同一份数据的一组动作优先合并到一个模块，"
+            "不要按增改查、展示、存储或异常分支逐一建模块；保留业务流程、例外和验收。"
+            "权限域、独立生命周期和外部接口仍需分清。复杂项目先记录明确的职责和边界，"
             "接口、异常和方案选择留给后续讨论。depends_on 表示有向依赖，"
             "interacts_with 表示可双向的业务交互，引用只使用当前草稿条目 ID。",
             EXTERNAL_DEPENDENCY_GUIDANCE,
@@ -1086,6 +1089,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "历史项只放入 reassessments，逐项复制 issues 中的 issue_id，按原关闭条件填 open 或 closed，"
             "在 description 说明复核结果并引用证据。关闭时，如果该问题有 issues.source_seqs 或当前需求的 draft.source_map，"
             "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已移除，核对移除是否实际解决问题。"
+            "新增阻断以需要修改的实际需求或模块为目标，未采纳的设计建议不能作为落实依据。"
+            "提供 closure_source_seqs 时关闭必须引用其中实际支持整改的一条，列表为空时务必保留 open。"
             "有 treatment 的阻断项，只有在冻结条目中找到对应处理及验收内容，且能引用实际回应或新增依据时才关闭。"
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
             "PASS 不可含开放阻断项。若冻结稿已满足已确认的交付条件，剩余问题可以延期，只列为 advisory 并给 PASS。"
@@ -1249,6 +1254,9 @@ def check_review(request, output, visible):
                 raise RoleRuleError(f"findings/{index}/issue_id: closed findings must identify a previously tracked issue in issues")
         elif finding.status == "closed":
             issue = previous[finding.issue_id]
+            if (issue.closure_source_seqs is not None
+                    and not set(issue.closure_source_seqs).intersection(finding.source_seqs)):
+                raise RoleRuleError(f"findings/{index}/source_seqs must cite closure_source_seqs; keep open without proof")
             relevant = set(issue.source_seqs) | set(draft.source_map.get(issue.target_item, ()))
             if relevant and not relevant.intersection(finding.source_seqs):
                 raise RoleRuleError(f"findings/{index}/source_seqs must cite evidence for the issue being closed")

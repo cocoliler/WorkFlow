@@ -212,8 +212,16 @@ def _has_confirmed_single_workflow(content, modules, priority):
 
     actor_id = content.actors[0].id
     steps = tuple(step for flow in content.business_flows for step in flow.steps)
-    if {step.actor_id for step in steps} != {actor_id} or {step.module_id for step in steps} != modules.keys():
+    covered = {step.module_id for step in steps}
+    if not covered <= modules.keys() or {step.actor_id for step in steps} != {actor_id}:
         return False
+    # An operation may share a view's flow step. Require its own observable
+    # acceptance and a direct interaction with a step, not a common dependency.
+    for key in modules.keys() - covered:
+        module = modules[key]
+        if (key in priority or not module.acceptance_criteria or module.external_dependency_ids
+                or not covered.intersection(module.interacts_with)):
+            return False
     # 流程段落可以是模型整理的草稿，具体步骤仍需逐项具备确认依据。
     if any(flow.status not in {"proposed", "confirmed"} for flow in content.business_flows):
         return False

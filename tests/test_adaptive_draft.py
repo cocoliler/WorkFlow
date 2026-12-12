@@ -1032,3 +1032,32 @@ def test_parallel_roles_wait_for_settlement_without_refunding_unknown_usage(draf
             assert isinstance(item, ProviderError) and item.code == "discussion_budget_exhausted"
     charged = service.repo.adaptive_session_reservations(job.request.session_id)
     assert charged == (reported or 36_216) * successes
+
+
+def test_foundation_repair_constrains_module_references_to_completed_chapters(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+
+    class MissingBoundary(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            response = await super().complete_draft(messages, budget, **options)
+            if self.calls[-1][0] != "foundation":
+                return response
+            if self.count["foundation"] == 1:
+                body = json.loads(response.content)
+                body["modules"][0]["boundary_ids"] = ["unregistered"]
+                return Completion(json.dumps(body))
+            data = json.loads(messages[1]["content"])
+            schema = json.loads(messages[0]["content"].split("JSON Schema: ")[1].splitlines()[0])
+            fields = schema["$defs"]["Module"]["properties"]
+            for key, section in (("boundary_ids", "boundaries"), ("risk_ids", "risks"),
+                                 ("scenario_ids", "scenarios"), ("external_dependency_ids", "external_dependencies")):
+                allowed = [item["id"] for item in data["prior_ids"].get(section, [])]
+                if allowed:
+                    assert fields[key]["items"]["enum"] == allowed
+                else:
+                    assert fields[key]["maxItems"] == 0
+            return response
+
+    model = MissingBoundary(job.request)
+    validate_output(job.request, run(model, service, job.request, owner).content)
+    assert model.count["foundation"] == 2 and model.count["scope"] == 1

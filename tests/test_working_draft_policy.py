@@ -529,3 +529,17 @@ def test_confirmed_connected_workflow_needs_no_specific_runtime():
 
     assert len(plan) == 1
     assert {"invalid-data", "read-failure", "no-fallback"} <= set(plan[0]["draft_refs"])
+
+
+def test_confirmed_local_action_connected_by_interaction_keeps_evidence_in_one_topic():
+    content = confirmed_local_flow_case()
+    entry = content.modules[0].model_copy(update={
+        "id": "mark", "text": "标记完成", "name": "标记", "interacts_with": ("listing",),
+        "acceptance_criteria": ("列表可核实标记结果",),
+    })
+    for changes, together in [({}, True), ({"acceptance_criteria": ()}, False),
+                              ({"interacts_with": ()}, False), ({"status": "proposed"}, False)]:
+        case = content.model_copy(update={"modules": (*content.modules, entry.model_copy(update=changes))})
+        plan = plan_working_topics(case, OPENING_TOPIC, enabled=True)
+        assert (len(plan) == 1) is together
+        assert "mark" in set().union(*(set(topic["draft_refs"]) for topic in plan))

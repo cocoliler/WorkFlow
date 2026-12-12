@@ -340,3 +340,12 @@ def test_candidate_compacts_only_optional_history_and_keeps_evidence_in_full():
     assert len(data["messages"][1]["text"]) < 400
     assert data["messages"][2]["text"] == text
     fit_role_prompt(request, messages)
+
+
+def test_revision_never_reuses_a_decision_id_by_page_position():
+    from backend.roles.design_stages import decision_id
+    prior = dict(id="ADR-old-1", topic="并发", conclusion="提交全序", module_ids=["booking"], requirement_ids=["r1"])
+    current = dict(prior, topic="权限", conclusion="员工仅能撤销本人预约")
+    assert decision_id(prior, [prior], "ADR-elsewhere-2") == "ADR-old-1"
+    assert decision_id(current, [prior], "ADR-old-1") != "ADR-old-1"
+    assert decision_id(dict(prior, requirement_ids=["r2"]), [prior], "ADR-old-1") != "ADR-old-1"

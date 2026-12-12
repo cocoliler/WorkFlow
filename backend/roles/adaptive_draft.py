@@ -522,6 +522,8 @@ class AdaptiveDraftEngine:
                         " depends_on、interacts_with 和 parent_id 只引用本稿内部模块的 ID，"
                         "不得引用宿主、外部系统或本模块自身的 interacts_with。"
                         "没有内部关系时填空数组或省略 parent_id。"
+                        "scenario_ids、boundary_ids、risk_ids、external_dependency_ids 只可引用 prior_ids 中"
+                        "对应章节已生成的 ID。尚不存在时填 []，在后续章节记录场景、边界、风险与依赖的正文。"
                     )
                 if "constraints" in fields:
                     directive += (
@@ -575,6 +577,15 @@ class AdaptiveDraftEngine:
                 definitions = {}
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
+                if mode == "create" and "modules" in fields and "Module" in definitions:
+                    properties_by_name = definitions["Module"]["properties"]
+                    for ref_field, section in (("scenario_ids", "scenarios"), ("boundary_ids", "boundaries"),
+                                               ("risk_ids", "risks"), ("external_dependency_ids", "external_dependencies")):
+                        allowed = [item["id"] for item in prior.get(section, ()) if "id" in item]
+                        if allowed:
+                            properties_by_name[ref_field]["items"]["enum"] = allowed
+                        else:
+                            properties_by_name[ref_field]["maxItems"] = 0
                 if mode == "changes" and unit != "plan":
                     visible_seqs = {message["seq"] for message in scoped["messages"]}
                     change_fields = definitions["InitialDraftChange"]["properties"]

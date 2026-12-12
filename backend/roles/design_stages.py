@@ -21,6 +21,22 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def decision_id(decision, previous, slot):
+    """A page position is not an identity across revisions."""
+    if not previous:
+        return slot
+
+    def identity(item):
+        return (item.get("topic"), item.get("conclusion"), sorted(item.get("module_ids", ())),
+                sorted(item.get("requirement_ids", ())))
+
+    key = identity(decision)
+    matches = [old["id"] for old in previous if identity(old) == key]
+    if len(matches) == 1:
+        return matches[0]
+    return f"{slot}-{sha256(_json(key).encode()).hexdigest()[:12]}"
+
+
 def _decode(raw):
     value = _recover_role_json(raw, allow_identical=False)
     if not isinstance(value, dict):
@@ -265,6 +281,7 @@ class DesignStages:
             "confirmed_assumptions",
         )}
         previous = request.draft
+        previous_decisions = (previous.design_context or {}).get("design_decisions", ()) if previous else ()
         prior_scopes = (previous.design_context or {}).get("requirement_scopes", {}) if previous else {}
         previous_items = (previous.content["requirements"] if previous else [{"id": rid} for rid in request.previous_requirement_ids])
         existing = {item["id"] for item in previous_items}
@@ -288,6 +305,8 @@ class DesignStages:
                               "requirement_changes（删除或合并时填写 previous_id、replacement_ids、reason）和布尔 more。"
                               "可用 design_decisions 保留带依据的建议，包含 id、topic、conclusion、rationale、"
                               "source_seqs、当前段 requirement_ids、module_ids 及 proposed 或 deferred 状态。"
+                              "仅在有实质架构取舍时记录决策，普通规则放入需求及其验收。"
+                              "优先合并同一行为的正反例，避免按每个输入值拆条。不要为凑页数填 more=true。"
                               "最多 12 条。以 global_specification 中的统一范围、接口、数据和验收口径为准。"
                               "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。"
                               "与用户证据冲突或尚未确认的设计作为决策提议，不能写成硬性需求。"
@@ -361,9 +380,10 @@ class DesignStages:
                     scopes[rid] = inherited if inherited else ({"module_ids": [mid], "scope": "modules"} if mid else {"scope": "global"})
                 changes.extend({**item, "replacement_ids": [renames.get(rid, rid) for rid in item["replacement_ids"]]}
                                for item in part.get("requirement_changes", ()))
-                decisions.extend({**item, "id": f"ADR-{key}-{index + 1}",
-                                  "requirement_ids": [renames.get(rid, rid) for rid in item.get("requirement_ids", ())]}
-                                 for index, item in enumerate(part.get("design_decisions", ())))
+                for index, item in enumerate(part.get("design_decisions", ())):
+                    entry = {**item, "requirement_ids": [renames.get(rid, rid) for rid in item.get("requirement_ids", ())]}
+                    entry["id"] = decision_id(entry, previous_decisions, f"ADR-{key}-{index + 1}")
+                    decisions.append(entry)
         candidate = {**base, "content": {**base["content"], "requirements": requirements_all}, "source_map": source_map,
                      "requirement_scopes": scopes, "requirement_changes": changes, "design_decisions": decisions,
                      "source_seqs": list(dict.fromkeys([*base["source_seqs"], *(seq for seqs in source_map.values() for seq in seqs)]))}

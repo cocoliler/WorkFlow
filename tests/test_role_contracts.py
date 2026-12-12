@@ -420,6 +420,18 @@ class RoleContractTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 self.check(req, output)
 
+    def test_blocker_closure_requires_frozen_proof_even_when_prior_issue_is_cited(self):
+        sources = [message(), message(seq=8)]
+        closed = dict(issue(), description="已核对整改", status="closed", source_seqs=[7])
+        for eligible in ([], [8]):
+            req = task("reviewer", draft=frozen(), messages=sources, issues=[
+                dict(issue(), source_seqs=[7, 8], treatment="记录结果", closure_source_seqs=eligible)])
+            with self.assertRaisesRegex(RoleRuleError, "closure_source_seqs"):
+                self.check(req, review(findings=[closed]))
+            if eligible:
+                self.check(req, review(findings=[dict(closed, source_seqs=[8])]))
+            self.check(req, review(verdict="REVISE", findings=[dict(closed, status="open")]))
+
     def test_review_uses_original_criteria_for_historical_findings(self):
         original = issue()
         req = task("reviewer", draft=frozen(), issues=[original])
