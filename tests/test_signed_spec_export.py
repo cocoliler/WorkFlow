@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.discussions import routes
@@ -24,7 +25,11 @@ class SignedSpecExportTests(unittest.TestCase):
         app = create_app(Path(temp) / "sessions.sqlite")
         self.service = app.state.discussion
         self.workbench = self.enterContext(TestClient(app))
-        self.embedded = self.enterContext(TestClient(routes.create_app(self.service)))
+        # The workbench already owns the database lease. Exercise the embedded
+        # router against that service without starting a second standalone owner.
+        embedded = FastAPI()
+        routes.install(embedded, self.service)
+        self.embedded = self.enterContext(TestClient(embedded))
         project = self.workbench.post("/api/v1/projects", json={"name": "预约项目"},
                                      headers={"Idempotency-Key": str(uuid4())})
         self.assertEqual(project.status_code, 201, project.text)
