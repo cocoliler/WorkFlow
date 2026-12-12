@@ -800,7 +800,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             instructions.append(
                 "已有明确首版规则时，以该规则排除不符合的方案。其他角色提出的越界扩展留作后续提案，不再请用户重选。"
                 "用户原话的 analysis.clarification_questions 是所答的关联问题。按原话识别已经确认的规则；"
-                "只有新证据显示实际缺口，才就未回答的部分追问。"
+                "只有新证据显示实际缺口，才就未回答的部分追问。与当前议题对象有关时填 draft_refs；"
+                "对已授权可逆细节不得使用 explicit_preference。已有明确答复就落实为验收条件，不得扩展首版范围。"
                 "用户已授权且不改变业务结论的可逆细节（如文案、展示条数、内部字段）用 routine，"
                 "填写 proposed_resolution 和 reopen_if，记录可观察的验收。"
                 "至少两个仍符合用户约束的选项会造成实质差异才用 tradeoff。"
@@ -1380,6 +1381,10 @@ def _restore_source_seqs(payload: dict, request: RoleRequest, visible: set[int])
 
 
 def check_objections(request: RoleRequest, objections: list[ObjectionInput], visible: set[int]) -> None:
+    from discussion_orchestration.models import question_key
+
+    answered = {question_key(q): msg.seq for msg in request.messages if msg.role == "user"
+                for q in (msg.analysis or {}).get("clarification_questions", ()) if isinstance(q, str)}
     unique([item.description for item in objections], "objection descriptions")
     targets = request.working_review.target_ids if request.working_review else set()
     for index, item in enumerate(objections):
@@ -1394,6 +1399,10 @@ def check_objections(request: RoleRequest, objections: list[ObjectionInput], vis
             raise RoleRuleError("objection owner_role outside the topic's allowed_roles")
         if item.divergence == "value" and not item.user_question:
             raise RoleRuleError("a value objection needs a user_question")
+        if request.adaptive_convergence and item.divergence == "value" and item.severity != "blocking":
+            prior = answered.get(question_key(item.user_question))
+            if prior and not any(seq > prior for seq in item.source_seqs):
+                raise RoleRuleError(f"{path}: already answered at seq {prior}; use the answer or specify the remaining gap")
         if item.divergence == "value" and item.user_decision_scope is None:
             raise RoleRuleError("a value objection needs user_decision_scope; use routine or tradeoff for choices agents can make")
         if (request.adaptive_convergence and item.divergence == "value" and item.severity == "minor"

@@ -18,6 +18,7 @@ import re
 from dataclasses import asdict, dataclass, replace
 from typing import Mapping
 
+from .models import question_key
 from .enums import (
     NAMABLE_ROLES,
     DivergenceKind,
@@ -452,6 +453,10 @@ class DiscussionEngine:
                     session, ReasonCode.ISSUE_ALREADY_CLOSED, f"问题 {issue_id} 已处理"
                 )
 
+        unique_questions = {}
+        for question in questions:
+            unique_questions.setdefault(question_key(question), question)
+        questions = tuple(unique_questions.values())
         for issue_id in issue_ids:
             session.issues[issue_id].needs_user = True
         self._transition(session, SessionStatus.CLARIFYING)
@@ -1903,7 +1908,10 @@ class DiscussionEngine:
         if remaining:
             return self.ask_user(
                 session,
-                tuple(f"请补充「{issue.summary[:120]}」的选择条件或可行方案。" for issue in remaining),
+                tuple(f"关于「{issue.summary}」"
+                      + (f"是否采纳以下建议？{issue.proposed_resolution} 如不采纳，请说明限制。"
+                         if issue.proposed_resolution else "请选择处理方式或说明限制。")
+                      for issue in remaining),
                 tuple(issue.issue_id for issue in remaining),
             )
         working_id = self._working_draft_id(session)

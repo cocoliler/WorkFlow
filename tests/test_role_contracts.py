@@ -283,6 +283,19 @@ class RoleContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RoleRuleError, "no user_question or blocking severity"):
             self.check(req, dict(output, objections=[dict(routine, severity="blocking")]))
 
+    def test_reasked_choice_requires_new_evidence_or_a_new_question(self):
+        req = task(kind="challenge", adaptive_convergence=True, allowed_roles=["architect"], messages=[
+            message(role="user", text="只限本房间。", analysis={"clarification_questions": ["是否跨房间？"]}),
+            message(seq=8, role="architect", text="当前约束冲突")])
+        item = dict(description="选择预约范围", owner_role="architect", source_seqs=[7],
+                    verification="核对范围", divergence="value", user_question="是否跨房间?",
+                    user_decision_scope="product_scope")
+        output = dict(text="确认范围", source_seqs=[7], objections=[item])
+        with self.assertRaisesRegex(RoleRuleError, "already answered"):
+            self.check(req, output)
+        item.update(severity="blocking", source_seqs=[7, 8])
+        self.assertEqual(self.check(req, output).objections[0].severity, "blocking")
+
     def test_review_assigns_new_findings_to_current_specialists_and_keeps_historical_owners(self):
         req = task("reviewer", draft=frozen())
         current = dict(issue(), owner_role="designer", status="open", source_seqs=[7])

@@ -505,3 +505,17 @@ def test_optional_review_accounts_for_user_evidence_in_both_required_stages(tmp_
     assert not execution._can_review_optionally(service, session, job, provider)
     session.token_budget = quote + 220_000
     assert execution._can_review_optionally(service, session, job, provider)
+
+
+def test_repeated_question_keeps_both_issue_ids_and_decision_scope():
+    from backend.discussions.codec import dump_session, load_session
+    engine, s = discussion_with_topics(AgendaItem("time", "时间", "哪个时段"))
+    for key in ("A", "B"):
+        s.issues[key] = Issue(key, "time", Role.PRODUCT, "候选范围", Severity.MAJOR, DivergenceKind.VALUE,
+                              source_seqs=(1,), user_question="是否允许跨日？")
+        s.issues[key].user_decision_scope = "product_scope"
+    assert engine.ask_user(s, ("是否允许跨日？", "是否允许跨日?", "是否允许跨房间？"), ("A", "B")).ok
+    saved = load_session(dump_session(s))
+    assert saved.messages[-1].clarification_questions == ("是否允许跨日？", "是否允许跨房间？")
+    assert saved.messages[-1].issue_ids == ("A", "B")
+    assert saved.issues["B"].user_decision_scope == "product_scope"

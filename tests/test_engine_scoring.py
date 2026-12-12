@@ -211,6 +211,19 @@ class TradeoffScoringFlowTest(unittest.TestCase):
         self.assertEqual(session.issues["I-T"].status.value, "closed")
         self.assertEqual(other.status.value, "open")
 
+    def test_uncovered_tradeoff_asks_about_the_complete_decision(self):
+        issue = self.session.issues["I-T"]
+        issue.summary = "生成引用时需要验证租户与可见性。" * 12 + "旧引用被删除后能否跳到新版？"
+        issue.proposed_resolution = "返回统一不可访问提示，不跳转。"
+        high, low = scorecard().options
+        self.session.scorecards.append(replace(scorecard(), topic_id=self.session.topic_id, options=(
+            replace(high, constraint_source_seqs=(1,)), replace(low, constraint_source_seqs=(1,)))))
+        self.assertTrue(self.engine._complete_scoring(self.session).ok)
+        question, = self.session.messages[-1].clarification_questions
+        self.assertIn("旧引用被删除后能否跳到新版", question)
+        self.assertIn(issue.proposed_resolution, question)
+        self.assertTrue(issue.needs_user)
+
     def test_scoring_can_cite_still_effective_user_constraint_after_user_supplement(self):
         session = self.session
         session.input_version = 2

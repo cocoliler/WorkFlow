@@ -172,6 +172,11 @@ class Issue:
     proposed_resolution: str | None = None
     reopen_if: str | None = None
     draft_refs: tuple[str, ...] = ()
+    user_decision_scope: str | None = None
+
+
+def question_key(question: str) -> str:
+    return " ".join(question.split()).rstrip("？?。").strip()
 
 
 @dataclass(frozen=True)

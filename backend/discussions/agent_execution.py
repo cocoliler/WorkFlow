@@ -1013,7 +1013,7 @@ class AgentExecution:
         included = {m.seq for m in messages if eligible.get(m.seq) == m}
         if invalid := (required - included) | {m.seq for m in messages if m.seq not in included}:
             raise DispatchEvidenceMissing(session, task_id, role, kind, invalid)
-        link_clarifications = session.adaptive_convergence and kind in {"statement", "challenge", "integration"}
+        link_clarifications = session.adaptive_convergence and kind in {"statement", "challenge", "integration", "scoring", "stance"}
         request = RoleRequest(
             role=ROLE_ALIASES.get(role, role), kind=kind,
             logical_task_id=task_id, session_id=session.session_id,
@@ -1287,6 +1287,7 @@ class AgentExecution:
                     {"issue_id": f"{prefix}-{index}" if len(objections) > 1 or output.get("objections") else prefix,
                      "topic_id": task.topic_id, "raised_by": job.role, "severity": item.get("severity", "major"),
                      "kind": item["divergence"], "user_question": item.get("user_question"),
+                     "user_decision_scope": item.get("user_decision_scope"),
                      "summary": item["description"], "source_seqs": item["source_seqs"],
                      "assignee": ENGINE_ROLES.get(item.get("owner_role"), item.get("owner_role")),
                      "closure_condition": item["verification"], "proposed_resolution": item.get("proposed_resolution"),
