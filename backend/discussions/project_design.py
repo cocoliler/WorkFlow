@@ -284,9 +284,9 @@ def frozen(service, session_id, draft_id):
     return read_frozen(service.repo, session_id, draft_id)
 
 
-def read_frozen(repository, session_id, draft_id):
-    signed = repository.get_signed_draft(session_id, draft_id)
-    saved = repository.read_design_package(session_id, draft_id)
+def read_frozen(repository, session_id, draft_id, *, conn=None):
+    signed = repository.get_signed_draft(session_id, draft_id, conn=conn)
+    saved = repository.read_design_package(session_id, draft_id, conn=conn)
     if saved is None:
         return None
     try:
@@ -403,8 +403,6 @@ def markdown(package):
             sections.extend((f"### {item['topic']} · {item['id']} · {item['status']}", item["conclusion"], item["rationale"]))
     if package["review"]:
         sections.extend(("## 独立评审", f"{package['review']['id']} · {package['review']['status']}"))
-    if package["modules"]:
-        sections.extend(("## 模块", "\n".join(f"- {item['name']}（{item['id']}） · {item['text']}" for item in package["modules"])))
     return "\n\n".join(sections) + "\n"
 
 

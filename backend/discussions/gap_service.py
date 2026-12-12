@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError
 
 from backend.initial_drafts.contracts import DraftModel, Positive
-from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_values
+from backend.initial_drafts.delivery import DELIVERY_LABELS, contextual_quote, delivery_values
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
 from backend.roles.provider import ProviderError
 from backend.platform.config import ModelSettings
@@ -191,7 +191,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
         seen = set()
         for item in findings:
             obj = allowed[item.object_id]
-            if item.quote and not any(row["seq"] in obj.source_seqs and item.quote in row["text"] for row in sources):
+            if item.quote and not any(row["seq"] in obj.source_seqs and contextual_quote(item.quote, row["text"]) for row in sources):
                 raise ValueError("semantic quote outside cited user text")
             key = (item.object_id, item.kind, " ".join(item.description.split()))
             if key in seen:

@@ -17,6 +17,9 @@ class Checkpoints:
     def __init__(self):
         self.records = {}
 
+    def completed_review(self, session, task):
+        return next(deepcopy(value) for (sid, tid, _), value in self.records.items() if (sid, tid) == (session, task))
+
     def read_adaptive_draft(self, session, task, key):
         return deepcopy(self.records.get((session, task, key)))
 
@@ -381,3 +384,80 @@ def test_topic_keeps_complete_evidence_once_and_preserves_related_flow():
 
     with pytest.raises(RuntimeError, match="request inspected"):
         asyncio.run(DesignStages(Inspect(), Checkpoints(), "lease").complete(request, build_messages(request)))
+
+
+def test_incremental_review_matches_full_blockers_and_dependency_coverage():
+    spec = BrokenWholeDraft().spec
+    modules = [{"id": f"M{i}", "name": f"模块{i}", "source_seqs": [1]} for i in range(4)]
+    modules[1]["depends_on"] = ["M0"]
+    modules[2]["depends_on"] = ["M1"]
+    scopes = {item["id"]: {"module_ids": ["M0"]} for item in spec["requirements"]}
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="parent", session_id="room",
+        input_version=1, topic_id="T1", user_input="复核规格", allowed_roles=["product"],
+        messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="数据按用户隔离。")],
+        draft={"id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
+               "content": spec, "source_map": {rid: [1] for rid in scopes},
+               "design_context": {"module_index": modules, "module_details": modules, "flow_index": [],
+                                  "requirement_scopes": scopes, "design_decisions": [], "ambiguous_ids": []}})
+
+    class Reviewer:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, request, messages):
+            self.calls.append(request.logical_task_id)
+            findings = []
+            if request.logical_task_id.endswith(":module:M3"):
+                findings.append({"issue_id": "isolation", "target_item": "M3", "severity": "blocking",
+                                 "owner_role": "product", "status": "open", "description": "缺少隔离规则。",
+                                 "closure_condition": "明确用户隔离边界。", "source_seqs": [1]})
+            if ":module:" not in request.logical_task_id:
+                assert "缺少隔离规则" in messages[-1]["content"]
+            return Completion(json.dumps({"draft_id": request.draft.id, "verdict": "REVISE" if findings else "PASS",
+                                          "questions": [], "findings": findings, "text": "已核查。", "source_seqs": [1]}))
+
+    provider = Reviewer()
+    stages = DesignStages(provider, Checkpoints(), "lease")
+
+    def run(task):
+        provider.calls.clear()
+        request.logical_task_id = task
+        response = asyncio.run(stages.complete(request, build_messages(request)))
+        return validate_output(request, response.content).model_dump(mode="json")
+
+    parent = run("parent")
+    request.draft.review_parent = {"draft": "draft-1", "task": "parent", "reports": parent["module_reviews"]}
+    request.draft.id = "draft-2"
+    request.draft.content["requirements"][0]["acceptance_criteria"] = ["成功后显示流水号。"]
+    incremental = run("incremental")
+    assert set(provider.calls) == {"incremental", *(f"incremental:module:M{i}" for i in range(3))}
+    request.draft.review_parent = None
+    full = run("full")
+    assert len(provider.calls) == 5
+    assert incremental == full and full["verdict"] == "REVISE"
+    assert full["findings"] == parent["findings"]
+
+
+def test_global_review_rejects_changed_module_after_prompt_serialization():
+    spec = BrokenWholeDraft().spec
+    modules = [{"id": "M", "name": "预约", "text": "仅本人可取消", "source_seqs": [1]}]
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+                          input_version=1, topic_id="T1", user_input="核对权限", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="仅本人可以取消预约。"),
+    ], draft={"id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
+              "content": spec, "source_map": {item["id"]: [1] for item in spec["requirements"]},
+              "design_context": {"module_index": modules, "module_details": modules}})
+    messages = build_messages(request)
+    request.draft.design_context["module_details"][0]["text"] = "任何人可取消"
+    calls = []
+
+    class Reviewer:
+        async def complete(self, scoped, prompt):
+            calls.append(scoped.logical_task_id)
+            return Completion(json.dumps({"draft_id": scoped.draft.id, "verdict": "PASS", "text": "已核查。",
+                                          "source_seqs": [1], "findings": [], "questions": []}))
+
+    with pytest.raises(ProviderError, match="context_evidence_missing") as error:
+        asyncio.run(DesignStages(Reviewer(), Checkpoints(), "lease").complete(request, messages))
+    assert error.value.diagnostic.startswith("review:global:")
+    assert calls == ["review:module:M"]

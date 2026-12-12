@@ -7,7 +7,10 @@ from typing import Any, Literal, get_args
 from pydantic import Field, model_validator
 
 from .contracts import Assumption, ClarificationQuestion, DraftItem, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
-from .delivery import delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate
+from .delivery import (
+    delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate,
+    outside_alternatives, scoped_sentences, standalone_artifact, withdrawn_artifacts,
+)
 from .policy import DraftPolicy
 from .template import DraftTemplate
 from .validation import EvidenceContext, InitialDraftQualityGate, content_evidence_nodes
@@ -100,11 +103,13 @@ def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:
         HardConstraint(id=f"USER-{message.seq}-{index}", text=match[1].strip(),
                        origin="user", source_seqs=(message.seq,))
         for message in messages
+        for active in (outside_alternatives(message.text),)
         for index, match in enumerate(re.finditer(
             r"(?:^|[。；;\n])\s*(?:硬性约束|约束|constraints?)\s*[:：]\s*([^。；;\n]+)",
             message.text, re.IGNORECASE,
         ), 1)
         if explicit_constraint(match[1].strip())
+        and active[match.start(1):match.end(1)] == match[1]
     ) + tuple(
         HardConstraint(id=f"USER-BAN-{message.seq}-{index}", text=text, origin="user", source_seqs=(message.seq,))
         for message in messages
@@ -202,8 +207,14 @@ def prepare_working_draft(request, output: InitialDraftOutput):
     # quotation from the stated user evidence can enter the trusted input set.
     trusted = {item.id: item for item in context.required_constraints}
     user_texts = {message.seq: message.text for message in request.messages if message.role == "user"}
+    retired = {}
+    for seq, text in sorted(user_texts.items()):
+        for artifact in withdrawn_artifacts(text):
+            retired[artifact] = seq
     for constraint in content.constraints:
         if (constraint.id not in trusted and not constraint.id.startswith("delivery-") and constraint.origin == "user"
+                and constraint.source_seqs
+                and max(constraint.source_seqs) > retired.get(standalone_artifact(constraint.text), 0)
                 and all(quoted_mandate(constraint.text, user_texts.get(seq, "")) for seq in constraint.source_seqs)
                 and not any(item.text == constraint.text for item in trusted.values())):
             trusted[constraint.id] = constraint
@@ -220,10 +231,10 @@ def prepare_working_draft(request, output: InitialDraftOutput):
         if conflicts and f"pending-delivery-{seq}" not in used_ids:
             assumptions.append(Assumption(id=f"pending-delivery-{seq}", text="同一交付字段存在不同取值，待确认当前版本目标。",
                                           source_seqs=(seq,)))
-        for number, sentence in enumerate(re.split(r"[。；;！!\n]", text), 1):
+        for number, (sentence, alternative) in enumerate(scoped_sentences(text), 1):
             sentence = sentence.strip()
             field = _REQUIREMENT_ITEM.match(sentence)
-            if not sentence or not (needs_context(sentence) or (field and not explicit_constraint(field[1].strip()))):
+            if not sentence or not (alternative or needs_context(sentence) or (field and not explicit_constraint(field[1].strip()))):
                 continue
             identifier = f"pending-context-{seq}-{number}"
             if identifier not in used_ids and not any(sentence in item.text and seq in item.source_seqs for item in assumptions):
@@ -245,9 +256,10 @@ def prepare_working_draft(request, output: InitialDraftOutput):
         for seq, text in user_texts.items():
             if seq not in relevant:
                 continue
+            active = outside_alternatives(text)
             for index, match in enumerate(_REQUIREMENT_ITEM.finditer(text), 1):
                 clause = match[0].strip()
-                if not explicit_constraint(match[1].strip()):
+                if not explicit_constraint(match[1].strip()) or active[match.start(1):match.end(1)] != match[1]:
                     continue
                 if any(hasattr(item, "text") and clause in item.text and seq in item.source_seqs
                        for _, item in content_evidence_nodes(content)):

@@ -35,7 +35,7 @@ from .changes import (
 from .errors import ApiError, decision_error_code, decision_status
 from .engineering_port import EngineeringModule
 from .project_design import assemble, retain_design_links, validate_design
-from .repository import IdempotencyRecorded, DiscussionRepository, NotFound, ReviewIdentityConflict, VersionConflict, utcnow
+from .repository import IdempotencyRecorded, DiscussionRepository, NotFound, PendingHandoff, ReviewIdentityConflict, VersionConflict, utcnow
 from .schemas import UserInteraction
 from .spec_patch import content_hash as patch_content_hash
 
@@ -146,6 +146,8 @@ class DiscussionService:
     def delete(self, session_id: str) -> None:
         try:
             self.repo.delete_discussion(session_id)
+        except PendingHandoff as exc:
+            raise ApiError("REVISION_CONFLICT", "此讨论包含待交接的签收版本，请完成工程交接后再删除", status=409) from exc
         except NotFound as exc:
             raise ApiError("NOT_FOUND", "找不到讨论会话", status=404) from exc
 

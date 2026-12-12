@@ -283,6 +283,20 @@ def test_design_freeze_export_planning_and_restart(database, monkeypatch, name, 
             Draft202012Validator(json.loads(schema.read_text(encoding="utf-8"))).validate(manifest)
             assert json.loads(files.read(prefix + "project-spec.json")) == spec
             md = files.read(prefix + "project-spec.md").decode()
+            from backend.discussions.project_design import markdown
+            package = {**candidate, "design": json.loads(files.read(prefix + "design.json"))}
+            modules = [json.loads(files.read(prefix + file))["module"] for file in manifest["module_paths"].values()]
+            assert md.splitlines().count("## 模块") == int(bool(modules))
+            for module in modules:
+                assert md.splitlines().count(f"### {module['name']} · {module['id']}") == 1
+            assert "## 模块" not in markdown({**package, "spec": spec, "modules": []}).splitlines()
+            if modules:
+                other = dict(modules[0], id="same-name", depends_on=[modules[0]["id"]])
+                sample = markdown({**package, "spec": spec, "modules": [modules[0], other]})
+                assert sample.splitlines().count("## 模块") == 1
+                assert f"### {other['name']} · same-name" in sample and f"依赖 · {modules[0]['id']}" in sample
+            with ZipFile(BytesIO(client.get(url + "/archive").content)) as repeated:
+                assert repeated.read(prefix + "project-spec.md").decode() == md
             assert all(item["text"] in md for item in spec["requirements"])
             assert all(sha256(files.read(prefix + file)).hexdigest() == digest for file, digest in manifest["files"].items())
             assert manifest["content_hash"] == content_hash(spec)
@@ -653,3 +667,55 @@ def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(
         assert state["active_draft"]["review_verdict"] == "revise"
         response = sign(client, path, state)
         assert not response["decision"]["ok"]
+
+
+@pytest.mark.parametrize("change_kind, expected", [
+    ("rename", 1), ("isolated", 2), ("broken", 5), ("model", 5), ("missing", 5),
+])
+def test_rename_reuses_verified_modules(database, monkeypatch, change_kind, expected):
+    from backend.discussions import agent_execution
+    from test_spec_patch import app_plan, generate
+    name, names, criterion = CASES[1]
+    use_fixture_provider(monkeypatch, names, criterion)
+    original = SimulationProvider.complete
+    calls = []
+
+    async def counted(self, request, messages):
+        if request.kind == "review":
+            calls.append(request.logical_task_id)
+        return await original(self, request, messages)
+
+    # Change the child snapshot before serialization so both module and global
+    # reviewers receive the same evidence. Never change the parent or a sent prompt.
+    review_context = agent_execution.review_context
+
+    def revised_context(session, draft):
+        context = review_context(session, draft)
+        if (draft.patch_metadata or {}).get("review_scope") == "targeted":
+            module = context["module_details"][-1]
+            if change_kind == "isolated":
+                module["text"] += "核对出处。"
+            elif change_kind == "broken":
+                module["depends_on"] = ["unknown"]
+            elif change_kind == "missing":
+                module["source_seqs"] = []
+        return context
+
+    monkeypatch.setattr(agent_execution, "review_context", revised_context)
+    monkeypatch.setattr(SimulationProvider, "complete", counted)
+    with TestClient(create_app(database)) as client:
+        path, state = open_design(client, create_project(client, name), name, names, criterion)
+        state = start_discussion(client, path, state)
+        assert len(calls) == 5
+        calls.clear()
+        if change_kind == "model":
+            monkeypatch.setattr(SimulationProvider, "model", "different-model", raising=False)
+        change = app_plan(client, path, state, "将产品名称改为知识助手")
+        patch = generate(client, change, state)
+        assert not calls
+        assert apply(client, change, state, patch).status_code == 200
+        revised = client.get(path).json()
+        assert revised["status"] == "awaiting_confirmation"
+        assert len(calls) == expected and calls[-1].endswith(":agent:review")
+        url = path + "/drafts/" + revised["active_draft"]["draft_id"] + "/design-package"
+        assert len(client.get(url).json()["review"]["module_reviews"]) == 4

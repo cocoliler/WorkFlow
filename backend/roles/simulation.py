@@ -392,6 +392,8 @@ def _review(req):
     draft = req.draft
     items = {i["id"]: i for i in draft.content["requirements"]}
     refs = sorted({seq for seqs in draft.source_map.values() for seq in seqs})
+    if ":module:" in req.logical_task_id:
+        refs = sorted(set(refs).union(req.protected_source_seqs))
     findings, questions = [], []
     for issue in req.issues:
         target = issue.target_item

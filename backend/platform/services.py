@@ -176,8 +176,11 @@ class SpecService:
             raise ApiError("NOT_FOUND", "找不到项目规格版本")
         return self._record(row)
 
-    def for_source(self, project_id, session_id, draft_id):
-        with self.store.connect() as conn:
+    def for_source(self, project_id, session_id, draft_id, *, conn=None):
+        if conn is None:
+            with self.store.connect() as db:
+                return self.for_source(project_id, session_id, draft_id, conn=db)
+        else:
             row = conn.execute(
                 "SELECT * FROM project_spec_revisions WHERE project_id=? AND session_id=? AND draft_id=?",
                 (project_id, session_id, draft_id),

@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.discussions import routes
@@ -152,6 +153,16 @@ class SignedSpecExportTests(unittest.TestCase):
         self.assertEqual(result.json()["handoff"]["export_url"], self.path + f"/export?draft_id={self.confirm['draft_id']}")
         self.assert_download()
 
+    def test_embedded_signoff_shares_workbench_lease(self):
+        # Route directly through the workbench service while it owns the lease.
+        embedded = FastAPI()
+        routes.install(embedded, self.service)
+        with TestClient(embedded) as client:
+            old = client.post(self.path + "/confirm", json=self.confirm, headers=self.headers)
+            self.assertIsNone(old.json()["handoff"]["export_url"])
+            self.assertEqual(client.get(self.path + "/export").status_code, 404)
+        self.assert_replayed_download(old)
+
     def test_previous_signoff_and_replayed_receipt_can_download(self):
         # Each server must release the database lock before the next one starts.
         self.workbench_stack.close()
@@ -160,6 +171,9 @@ class SignedSpecExportTests(unittest.TestCase):
             self.assertIsNone(old.json()["handoff"]["export_url"])
             self.assertEqual(embedded.get(self.path + "/export").status_code, 404)
         self.start_workbench()
+        self.assert_replayed_download(old)
+
+    def assert_replayed_download(self, old):
         self.assert_download()
         replay = self.workbench.post(self.path + "/confirm", json=self.confirm, headers=self.headers)
         self.assertEqual(replay.json()["handoff"]["confirmed_at"], old.json()["handoff"]["confirmed_at"])

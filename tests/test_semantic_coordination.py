@@ -41,6 +41,15 @@ def test_no_unconditional_promotion(text):
     assert not explicit_user_constraints([SimpleNamespace(seq=1, text="约束：" + text)])
 
 
+def test_alternative_and_clipped_delivery_evidence():
+    from backend.initial_drafts.delivery import contextual_quote
+    text = "以下仅为备选方案。约束：必须生成 APK。"
+    assert not explicit_user_constraints([SimpleNamespace(seq=1, text=text)])
+    for source in (text, "不打算生成 APK。", "客户确认后，生成 APK。", "生成 APK 的要求已取消。"):
+        assert not contextual_quote("生成 APK", source)
+    assert contextual_quote("生成 APK", "必须生成 APK。")
+
+
 def test_quality_scope():
     assert list(positive_delivery_clauses(["未来交付 APK，届时支持 Android 应用", "当前交付 Web 应用"])) == ["当前交付 Web 应用"]
 

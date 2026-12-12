@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.discussions.routes import build_service, install
-from backend.initial_drafts.delivery import delivery_values, merge_delivery_constraints
+from backend.initial_drafts.delivery import conflicting_delivery_formats, delivery_values, merge_delivery_constraints
 from backend.initial_drafts.policy import DraftPolicy
 from spec_handoff.schema import check_content
 from test_spec_patch import app_plan, apply, generate, key, sign
@@ -144,3 +144,52 @@ def test_delivery_change_requires_version_bound_approval(delivery_room):
         *draft.content["delivery_requirements"], "目标平台：Windows"]})
     with pytest.raises(ApiError, match="delivery-platform"):
         assemble(session, conflicting)
+
+
+@pytest.mark.parametrize("text", [
+    "不打算生成 APK。", "不排除生成 APK。", "客户确认后，生成 APK。",
+    "以下仅为备选方案。生成 APK。", "并非不需要生成 APK。", "生成 APK 的要求已取消。",
+])
+def test_context_does_not_promote_artifact(text):
+    assert not delivery_values(text).get("artifact")
+
+
+def test_targeted_withdrawal_and_context_reset():
+    from backend.initial_drafts.delivery import quoted_mandate
+    assert not quoted_mandate("必须生成 APK", "以下仅为备选方案。必须生成 APK。")
+    assert delivery_values("以下仅为备选方案。生成 APK。当前必须生成 EXE。") == {"artifact": "EXE"}
+    assert delivery_values("首版不生成 APK，只交付 Web 应用。") == {"platform": "Web"}
+    initial = SimpleNamespace(seq=1, text="目标平台：Android。必须生成 APK。")
+    old = merge_delivery_constraints([initial], ())
+    assert {c.text: c.source_seqs for c in old} == {"Android": (1,), "APK": (1,)}
+    for text in ("不排除生成 APK。", "生成 EXE 的要求已取消。", "如果生成 APK 的要求已取消。"):
+        assert merge_delivery_constraints([SimpleNamespace(seq=2, text=text)], old) == old
+    result = merge_delivery_constraints([SimpleNamespace(seq=2, text="生成 APK 的要求已取消。")], old)
+    assert [c.text for c in result] == ["Android"]
+    assert not delivery_values("必须生成 APK。生成 APK 的要求已取消。")
+    assert delivery_values("生成 APK 的要求已取消。当前必须生成 APK。") == {"artifact": "APK"}
+
+
+@pytest.mark.parametrize(("edits", "conflict"), [
+    (["以下为备选方案：\n交付形式：仅 APK。"], False),
+    (["如果改用手机，交付形式：仅 APK。"], False),
+    (["生成 EXE 的要求已取消。", "交付形式：仅 APK。"], False),
+    (["交付形式：仅 APK。生成 APK 的要求已取消。"], False),
+    (["生成 EXE 的要求已取消。当前必须生成 EXE。", "交付形式：仅 APK。"], True),
+    (["如果生成 EXE 的要求已取消。", "交付形式：仅 APK。"], True),
+    (["交付形式：仅 MSI。"], True),
+    (["生成 EXE 的要求已取消。交付形式：仅 EXE。", "交付形式：仅 APK。"], True),
+    (["交付形式：仅 AAB。", "打包 AAB 的要求已撤销。"], False),
+])
+def test_host_exclusive_delivery_uses_current_choices_only(edits, conflict):
+    messages = [SimpleNamespace(seq=n, text=text, kind=SimpleNamespace(value="user_input"),
+                                substantive=True, replaces_answer_seq=None, reply_to_seq=None,
+                                clarification_questions=())
+                for n, text in enumerate(["交付形式：仅 EXE。", *edits], 1)]
+    assert conflicting_delivery_formats(messages) is conflict
+
+
+def test_withdrawn_exclusive_artifact_is_not_carried_into_host_constraints():
+    messages = [SimpleNamespace(seq=1, text="交付形式：仅 EXE。"), SimpleNamespace(seq=2, text="生成 EXE 的要求已取消。")]
+    assert not merge_delivery_constraints(messages, ())
+    assert "artifact" not in delivery_values("交付形式：仅 EXE。生成 EXE 的要求已取消。")

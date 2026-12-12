@@ -39,6 +39,7 @@ _NEGATED = re.compile(r"(?:不|不得|禁止|无需|避免|没有|非)(?:再|需
 
 # Keep the premise with its consequences. Commas alone do not end a condition.
 _CONTEXT = re.compile(
+    r"备选|候选方案|不打算|不排除|不计划|(?:要求|需求|已)(?:取消|撤销|作废)|(?:确认|批准|同意|通过)(?:之)?后|"
     r"如果|假如|若|除非|只有|除[^，。；\n]{1,40}外|(?:当|在)[^，。；\n]{1,30}时|才(?:能|可|允许)|"
     r"未来|后续|以后|下一版|二期|届时|原(?:先|计划)|曾经|之前|将来|"
     r"并非|不是不|不(?:能|删除|新增|修改|变更|要求|强制|一定|必|考虑)|没有确定|(?:^|[：:，,])\s*(?:它|该项|前者|后者|上述|这项)|"
@@ -51,8 +52,35 @@ def needs_context(text):
     return bool(_CONTEXT.search(text) or _EXPLORATORY.search(text) or _UNDECIDED.search(text))
 
 
-def current_clauses(text):
+def scoped_sentences(text):
+    alternative = False
     for sentence in re.split(r"[。；;！!\n]", text):
+        sentence = sentence.strip()
+        if _CURRENT.match(sentence):
+            alternative = False
+        if re.search(r"以下.*(?:备选|候选)|(?:备选|候选)方案\s*[:：]?$", sentence):
+            alternative = True
+        yield sentence, alternative
+
+
+def outside_alternatives(text):
+    """Mask optional sentences while keeping offsets, delimiters and original evidence intact."""
+    result = list(text)
+    offset = 0
+    for sentence, alternative in scoped_sentences(text):
+        if not sentence:
+            continue
+        start = text.index(sentence, offset)
+        offset = start + len(sentence)
+        if alternative:
+            result[start:offset] = " " * len(sentence)
+    return "".join(result)
+
+
+def current_clauses(text):
+    for sentence, alternative in scoped_sentences(text):
+        if alternative or re.search(r"(?:取消|撤销|作废)\s*$", sentence):
+            continue
         pending = False
         for part in re.split(r"[，,]|但(?:是)?|而是", sentence):
             part = part.strip()
@@ -77,8 +105,8 @@ def explicit_constraint(text):
 
 
 def explicit_prohibitions(text):
-    for sentence in re.split(r"[。；;！!\n]", text):
-        if needs_context(sentence) or _REVISION.search(sentence):
+    for sentence, alternative in scoped_sentences(text):
+        if alternative or needs_context(sentence) or _REVISION.search(sentence):
             continue
         parts = re.split("[，,]", sentence)
         if len(parts) == 2 and _NATURAL["exclusive_stack"].fullmatch(parts[0].strip()):
@@ -90,7 +118,16 @@ def explicit_prohibitions(text):
 def quoted_mandate(quote, source):
     return any(sentence.strip() == quote.strip("。；;！! ") and explicit_constraint(sentence.strip())
                and re.search(r"必须|禁止|不得|仅限|只允许|\bmust\b", sentence, re.I)
-               for sentence in re.split(r"[。；;！!\n]", source))
+               for sentence, alternative in scoped_sentences(source) if not alternative)
+
+
+def contextual_quote(quote, source):
+    if not quote or quote not in source:
+        return False
+    if not delivery_values(quote):
+        return True
+    return any(not alternative and quote in sentence and delivery_values(quote).items() <= delivery_values(sentence).items()
+               for sentence, alternative in scoped_sentences(source))
 
 
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
@@ -150,6 +187,20 @@ def network_requirements(messages) -> tuple[bool, int | None]:
     return len(active_modes) > 1, correction_seq
 
 
+_EXCLUSIVE = r"仅(?:限|交付|提供)?|只(?:能|交付|提供)"
+_ARTIFACT_CLAIM = re.compile(
+    rf"(?:{_LABELS['artifact']})\s*(?P<separator>[:：]|{_REVISION.pattern})\s*"
+    rf"(?P<exclusive>{_EXCLUSIVE})?\s*(?P<artifact>{_ARTIFACT})", re.I,
+)
+
+
+def _artifact_key(value):
+    """Compare concrete formats without changing the user's original wording."""
+    match = re.fullmatch(rf"(?:{_EXCLUSIVE})?\s*({_ARTIFACT})", value, re.I)
+    name = (match[1] if match else value).casefold().lstrip(".")
+    return "deployable web" if re.fullmatch(ARTIFACTS["web"], name, re.I) else name
+
+
 def conflicting_delivery_formats(messages) -> bool:
     """识别首版只允许一种交付形式却明确指定多个不同形式的情况。"""
     replaced = {message.replaces_answer_seq for message in messages}
@@ -161,26 +212,44 @@ def conflicting_delivery_formats(messages) -> bool:
         exclusive = set()
         clarified = message.reply_to_seq in questions
         decided = False
-        for clause in re.split(r"[。；;！!，,\n]", message.text):
-            if _EXPLORATORY.search(clause):
-                continue
-            match = re.fullmatch(
-                rf"\s*(?:{_LABELS['artifact']})\s*(?P<separator>[:：]|{_REVISION.pattern})\s*"
-                rf"(?P<exclusive>仅(?:限|交付|提供)?|只(?:能|交付|提供))?\s*(?P<artifact>{_ARTIFACT})\s*",
-                clause, re.I,
-            )
+        for clause in current_clauses(message.text):
+            match = _ARTIFACT_CLAIM.fullmatch(clause)
             if not match:
                 continue
             correction = clarified or match["separator"] not in (":", "：")
             if match["exclusive"] or correction:
-                artifact = match["artifact"].casefold().strip(".")
-                exclusive.add("web" if artifact not in {"exe", "apk"} else artifact)
+                exclusive.add(_artifact_key(match["artifact"]))
                 decided |= correction
+        retired = withdrawn_artifacts(message.text)
+        active.difference_update(retired)
+        exclusive.difference_update(retired)
         if decided and len(exclusive) == 1:
             active = exclusive
         else:
             active.update(exclusive)
     return len(active) > 1
+
+
+def withdrawn_artifacts(text):
+    """Only an explicit, unconditional withdrawal can retire a named artifact."""
+    retired = set()
+    for sentence, alternative in scoped_sentences(text):
+        if alternative:
+            continue
+        if match := _WITHDRAW.fullmatch(sentence):
+            retired.add(_artifact_key(match[1]))
+        elif retired:
+            for part in positive_delivery_clauses([sentence]):
+                if match := _ARTIFACT_CLAIM.fullmatch(part):
+                    retired.discard(_artifact_key(match["artifact"]))
+                elif match := _NATURAL["artifact"].search(part):
+                    retired.discard(_artifact_key(match[1]))
+    return retired
+
+
+def standalone_artifact(text):
+    match = re.fullmatch(rf"(?:必须)?(?:生成|交付|输出|提供)\s*({_ARTIFACT})", text, re.I)
+    return _artifact_key(match[1]) if match else None
 
 
 def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
@@ -222,9 +291,15 @@ def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
                 match = pattern.search(clause)
                 if match:
                     record(kind.removeprefix("exclusive_"), match[1] if match.lastindex else match[0], revision)
+    if values.get("artifact") and _artifact_key(values["artifact"]) in withdrawn_artifacts(text):
+        del values["artifact"]
     if conflicts is not None:
         conflicts.update(ambiguous)
     return {key: value for key, value in values.items() if key not in ambiguous}
+
+
+_WITHDRAW = re.compile(
+    rf"(?:生成|交付|提供|输出|打包)\s*({_ARTIFACT})\s*(?:的)?(?:要求|需求)?(?:已经|已)?(?:取消|撤销|作废)", re.I)
 
 
 def merge_delivery_constraints(messages, constraints, *, network_correction_seq=None) -> tuple[HardConstraint, ...]:
@@ -236,7 +311,16 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
 
     merged = {item.id: item for item in constraints if still_active(item)}
     for message in messages:
-        for kind, value in delivery_values(message.text).items():
+        values = delivery_values(message.text)
+        retired = withdrawn_artifacts(message.text)
+        if retired:
+            for key, item in list(merged.items()):
+                if item.origin != "user" or not item.source_seqs or message.seq < max(item.source_seqs):
+                    continue
+                artifact = _artifact_key(item.text) if key == "delivery-artifact" else standalone_artifact(item.text)
+                if artifact in retired:
+                    del merged[key]
+        for kind, value in values.items():
             key = f"{_PREFIX}{kind}"
             existing = merged.get(key)
             if existing and max(existing.source_seqs, default=0) > message.seq:

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type LocalDiscussion, type LocalDiscussionPage } from './discussions';
+import { ApiError, api, type LocalDiscussion, type LocalDiscussionPage } from './discussions';
 import { ComposerMenu } from './ComposerMenu';
 import { mergeHistory, sessionTitle } from './sidebarModel';
 import { SidebarIcon } from './SidebarIcon';
@@ -91,8 +91,8 @@ export function LocalDiscussionHistory({ projectId, activeId, activeDiscussion, 
       deleted.current.add(item.id);
       setPage(current => ({ ...current, items: current.items.filter(discussion => discussion.id !== item.id) }));
       setFeedback({ kind: 'status', text: '会话已删除。' });
-    } catch {
-      setFeedback({ kind: 'alert', text: '删除失败，请重试。' });
+    } catch (error) {
+      setFeedback({ kind: 'alert', text: error instanceof ApiError ? error.message : '删除失败，请重试。' });
     }
   }
 

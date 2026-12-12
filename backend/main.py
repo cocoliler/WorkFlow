@@ -58,11 +58,28 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
         append_event(conn, record["project_id"], "specs", "spec.handed_off",
                      {"spec_revision_id": record["spec_revision_id"], "submission_id": record["submission_id"]}, request_id)
 
+    def planning_ready(conn, project_id, session_id, draft_id):
+        from functools import partial
+        from backend.discussions.errors import ApiError
+
+        try:
+            revision = services.specs.for_source(project_id, session_id, draft_id, conn=conn)
+            signed = repository.get_signed_draft(session_id, draft_id, conn=conn)
+            if not revision or revision["content_hash"] != signed["content_hash"]:
+                return False
+            prepared = spec_handoff.prepare_revision(revision, partial(repository.engineering_state, conn=conn))
+            handoff = spec_handoff.validate_receipts(*prepared)
+            spec_handoff.validate_design(handoff, read_frozen(repository, session_id, draft_id, conn=conn))
+            return True
+        except (ApiError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
     repository = DiscussionRepository(
         settings.db_path,
         register_discussion=services.projects.register_discussion,
         register_signed=register_signed,
         register_handoff=register_handoff,
+        planning_ready=planning_ready,
     )
     spec_handoff = SpecHandoffService(
         services.specs, repository.engineering_state,

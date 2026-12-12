@@ -1,4 +1,5 @@
 import copy
+import sqlite3
 import json
 from pathlib import Path
 
@@ -63,6 +64,8 @@ def test_gate_idempotence_history_and_project_isolation(tmp_path, monkeypatch):
         original = client.get(specs).json()[0]
         read = specs + f"/{original['id']}/planning-input"
         assert client.get(read).status_code == 409
+        assert client.delete(path).status_code == 409
+        assert client.get(path).json() == state
         assert act(client, url, state, report, "submit", project_id=other, expected_revision=0).status_code == 422
         assert client.get(url + "/bundle").status_code == 404
         first = act(client, url, state, report, "submit", expected_revision=0)
@@ -93,5 +96,89 @@ def test_gate_idempotence_history_and_project_isolation(tmp_path, monkeypatch):
         assert response.json()["submission"]["spec_revision"] == 2
         assert client.get(specs).json()[0] == original
         assert client.get(read).json() == planning_input
+        # A newer receipt cannot compensate for missing evidence on the first revision.
+        with sqlite3.connect(db) as conn:
+            sql = "UPDATE engineering_handoff_bundles SET bundle=? WHERE draft_id=?"
+            draft = original["draft_id"]
+            bundle = conn.execute("SELECT bundle FROM engineering_handoff_bundles WHERE draft_id=?", (draft,)).fetchone()[0]
+            conn.execute(sql, ("{}", draft))
+            conn.commit()
+            assert client.delete(path).status_code == 409
+            assert client.get(specs).json()[0] == original
+            from scripts.audit_pending_signoffs import audit
+            conn.execute("UPDATE discussion_sessions SET deleted_at='legacy' WHERE id=?", (state["id"],))
+            conn.commit()
+            assert list(audit(db)) == [{"project_id": pid, "session_id": state["id"], "draft_id": draft}]
+            conn.execute("UPDATE discussion_sessions SET deleted_at=NULL WHERE id=?", (state["id"],))
+            conn.execute(sql, (bundle, draft))
+        assert client.delete(path).status_code == 200
+        assert client.delete(path).status_code == 200
     with TestClient(create_app(db)) as client:
         assert client.get(read).json() == planning_input
+
+
+def test_web_delivery_survives_planning_without_apk(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "0")
+    with TestClient(create_app(tmp_path / "web.sqlite3")) as client:
+        pid = client.post("/api/v1/projects", json={"name": "Web 记账"}, headers=key()).json()["id"]
+        idea = ("名称：在线记账。用户：个人用户。目标：保存有效金额并显示当前余额。"
+                "首版不生成 APK，只交付 Web 应用。交付形式：可部署的 Web 应用。")
+        path, state = room(client, monkeypatch, project_id=pid, idea=idea)
+        report = check(client, path, state)
+        assert sign(client, path, state)["decision"]["ok"]
+        state = client.get(path).json()
+        result = act(client, endpoint(path, state), state, report, "submit", expected_revision=0)
+        assert result.status_code == 200, result.text
+        planning = client.get(result.json()["submission"]["planning"]["input_path"])
+        assert planning.status_code == 200
+        spec = planning.json()["revision"]["content"]
+        assert spec == client.get(path + "/export").json()
+        targets = " ".join(spec["delivery_requirements"] + spec["technical_constraints"])
+        assert "Web" in targets and "APK" not in targets
+
+
+@pytest.mark.parametrize("phase", ["sign", "submit"])
+def test_delete_race_never_orphans_a_revision(tmp_path, monkeypatch, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "0")
+    with TestClient(create_app(tmp_path / "race.sqlite3")) as client:
+        pid = client.post("/api/v1/projects", json={"name": "并发验收"}, headers=key()).json()["id"]
+        path, state = room(client, monkeypatch, project_id=pid)
+        report = check(client, path, state)
+        if phase == "submit":
+            assert sign(client, path, state)["decision"]["ok"]
+            state = client.get(path).json()
+        barrier = Barrier(2)
+
+        def advance():
+            barrier.wait(timeout=10)
+            if phase == "submit":
+                return act(client, endpoint(path, state), state, report, "submit", expected_revision=0)
+            return client.post(path + "/confirm", headers=key(), json={
+                "draft_id": state["active_draft"]["draft_id"], "input_version": state["input_version"],
+                "expected_state_version": state["state_version"],
+            })
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(advance)
+            barrier.wait(timeout=10)
+            deleted = client.delete(path)
+            result = future.result(timeout=20)
+        revisions = client.get(f"/api/v1/projects/{pid}/spec-revisions").json()
+        assert deleted.status_code in (200, 409)
+        if phase == "sign" and deleted.status_code == 200:
+            assert result.status_code in (404, 409) and not revisions
+            return
+        assert result.status_code == 200 and len(revisions) == 1
+        if phase == "sign":
+            assert deleted.status_code == 409 and client.get(path).status_code == 200
+        else:
+            planning = client.get(result.json()["submission"]["planning"]["input_path"])
+            assert planning.status_code == 200
+            assert planning.json()["revision"]["content_hash"] == revisions[0]["content_hash"]
