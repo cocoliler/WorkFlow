@@ -19,20 +19,24 @@ export function Lines({ label, value, onChange, disabled, error }: {
     onBlur={() => { if (value.some((line) => !line.trim())) onChange(value.filter((line) => line.trim())); }} /></Field>;
 }
 
-export function Issues({ issues, focus, warning = false }: {
+export function Issues({ issues, focus, warning = false, resolveCritical }: {
   issues: Issue[]; focus?(index: number, taskId?: string): void; warning?: boolean;
+  resolveCritical?(issue: Issue): void;
 }) {
   if (!issues.length) return null;
   const label = warning ? '校验警告' : '校验问题';
   return <section className={warning ? 'issues warnings' : 'issues'} aria-label={label}>
     <h3>{issues.length} 项{label}</h3>
-    <ul>{issues.map(({ path, message, task_ids }, index) => {
+    <ul>{issues.map((issue, index) => {
+      const { path, message, task_ids, code } = issue;
       const task = /^\/tasks\/(\d+)(?:\/|$)/.exec(path);
       return <li key={index}>
         {(task || task_ids?.length) && focus
           ? <button className="link" onClick={() => focus(task ? Number(task[1]) : -1, task_ids?.[0])}>定位</button>
           : <code>{path}</code>}
         <span>{message}</span>
+        {code === 'CRITICAL_ASSUMPTION' && resolveCritical &&
+          <button className="link" onClick={() => resolveCritical(issue)}>确认并转为一般假设</button>}
       </li>;
     })}</ul>
   </section>;
