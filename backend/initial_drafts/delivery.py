@@ -131,8 +131,12 @@ def contextual_quote(quote, source):
 
 
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
+DELIVERY_CLARIFICATION = "首版唯一的交付形式应是哪一种？请填写「交付形式：…」。"
 _REVISION = re.compile(r"替换为|修改为|调整为|改为|改成")
-_COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|功能|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
+_COMPONENT_NETWORK = re.compile(
+    r"(?:客户端|服务端|服务器|后端|同步|功能|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))"
+    r"|(?:登录|认证|离线作业|连接恢复)(?:时|期间|的?时候)"
+)
 _NETWORK = {
     "offline": re.compile(r"必须离线|仅(?:可|能)?离线|不得联网|禁止联网|\b(?:must be offline|offline only|must not (?:go online|connect to the internet))\b", re.I),
     "online": re.compile(r"必须联网|禁止离线|不得离线|\b(?:must be online|online only|must connect to the internet)\b", re.I),
@@ -183,6 +187,49 @@ def network_requirements(messages) -> tuple[bool, int | None]:
     return len(active_modes) > 1, correction_seq
 
 
+_EXCLUSIVE = r"仅(?:限|交付|提供)?|只(?:能|交付|提供)"
+_ARTIFACT_CLAIM = re.compile(
+    rf"(?:{_LABELS['artifact']})\s*(?P<separator>[:：]|{_REVISION.pattern})\s*"
+    rf"(?P<exclusive>{_EXCLUSIVE})?\s*(?P<artifact>{_ARTIFACT})", re.I,
+)
+
+
+def _artifact_key(value):
+    """Compare concrete formats without changing the user's original wording."""
+    match = re.fullmatch(rf"(?:{_EXCLUSIVE})?\s*({_ARTIFACT})", value, re.I)
+    name = (match[1] if match else value).casefold().lstrip(".")
+    return "deployable web" if re.fullmatch(ARTIFACTS["web"], name, re.I) else name
+
+
+def conflicting_delivery_formats(messages) -> bool:
+    """识别首版只允许一种交付形式却明确指定多个不同形式的情况。"""
+    replaced = {message.replaces_answer_seq for message in messages}
+    questions = {message.seq for message in messages if DELIVERY_CLARIFICATION in message.clarification_questions}
+    active = set()
+    for message in messages:
+        if message.kind.value != "user_input" or not message.substantive or message.seq in replaced:
+            continue
+        exclusive = set()
+        clarified = message.reply_to_seq in questions
+        decided = False
+        for clause in current_clauses(message.text):
+            match = _ARTIFACT_CLAIM.fullmatch(clause)
+            if not match:
+                continue
+            correction = clarified or match["separator"] not in (":", "：")
+            if match["exclusive"] or correction:
+                exclusive.add(_artifact_key(match["artifact"]))
+                decided |= correction
+        retired = withdrawn_artifacts(message.text)
+        active.difference_update(retired)
+        exclusive.difference_update(retired)
+        if decided and len(exclusive) == 1:
+            active = exclusive
+        else:
+            active.update(exclusive)
+    return len(active) > 1
+
+
 def withdrawn_artifacts(text):
     """Only an explicit, unconditional withdrawal can retire a named artifact."""
     retired = set()
@@ -190,17 +237,19 @@ def withdrawn_artifacts(text):
         if alternative:
             continue
         if match := _WITHDRAW.fullmatch(sentence):
-            retired.add(match[1].casefold().lstrip("."))
+            retired.add(_artifact_key(match[1]))
         elif retired:
             for part in positive_delivery_clauses([sentence]):
-                if match := _NATURAL["artifact"].search(part):
-                    retired.discard(match[1].casefold().lstrip("."))
+                if match := _ARTIFACT_CLAIM.fullmatch(part):
+                    retired.discard(_artifact_key(match["artifact"]))
+                elif match := _NATURAL["artifact"].search(part):
+                    retired.discard(_artifact_key(match[1]))
     return retired
 
 
 def standalone_artifact(text):
     match = re.fullmatch(rf"(?:必须)?(?:生成|交付|输出|提供)\s*({_ARTIFACT})", text, re.I)
-    return match[1].casefold().lstrip(".") if match else None
+    return _artifact_key(match[1]) if match else None
 
 
 def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
@@ -242,7 +291,7 @@ def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
                 match = pattern.search(clause)
                 if match:
                     record(kind.removeprefix("exclusive_"), match[1] if match.lastindex else match[0], revision)
-    if values.get("artifact") and values["artifact"].casefold().lstrip(".") in withdrawn_artifacts(text):
+    if values.get("artifact") and _artifact_key(values["artifact"]) in withdrawn_artifacts(text):
         del values["artifact"]
     if conflicts is not None:
         conflicts.update(ambiguous)
@@ -257,7 +306,7 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
     def still_active(item):
         if not network_correction_seq or item.origin != "user" or max(item.source_seqs) >= network_correction_seq:
             return True
-        text = item.text.removesuffix("运行").strip()
+        text = re.sub(r"^(?:首版(?:软件|应用|系统)?|软件|应用|系统)\s*", "", item.text.removesuffix("运行")).strip()
         return not any(pattern.fullmatch(text) for pattern in _NETWORK.values())
 
     merged = {item.id: item for item in constraints if still_active(item)}
@@ -268,7 +317,7 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
             for key, item in list(merged.items()):
                 if item.origin != "user" or not item.source_seqs or message.seq < max(item.source_seqs):
                     continue
-                artifact = item.text.casefold().lstrip(".") if key == "delivery-artifact" else standalone_artifact(item.text)
+                artifact = _artifact_key(item.text) if key == "delivery-artifact" else standalone_artifact(item.text)
                 if artifact in retired:
                     del merged[key]
         for kind, value in values.items():

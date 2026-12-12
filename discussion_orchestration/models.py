@@ -172,6 +172,11 @@ class Issue:
     proposed_resolution: str | None = None
     reopen_if: str | None = None
     draft_refs: tuple[str, ...] = ()
+    user_decision_scope: str | None = None
+
+
+def question_key(question: str) -> str:
+    return " ".join(question.split()).rstrip("？?。").strip()
 
 
 @dataclass(frozen=True)
@@ -230,6 +235,11 @@ class SpeakerTask:
     working_draft_id: str | None = None
     focus_draft_id: str | None = None
     peer_review_refs: tuple[str, ...] = ()
+    cutoff_seq: int | None = None
+
+    @property
+    def evidence_cutoff(self) -> int:
+        return self.cutoff_seq if self.cutoff_seq is not None else max(self.message_seqs, default=0)
 
 
 @dataclass(frozen=True)
@@ -438,6 +448,7 @@ class DiscussionSession:
     covered_statements: dict[str, set[Role]] = field(default_factory=dict)
     challenged_topics: set[str] = field(default_factory=set)
     closed_topics: set[str] = field(default_factory=set)
+    topic_evidence: dict[str, tuple[int, ...]] = field(default_factory=dict)
     drafts: list[DraftRevision] = field(default_factory=list)
     # Working artifact for this input version. Only frozen candidates belong in drafts.
     initial_draft: DraftRevision | None = None

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.discussions.routes import build_service, install
-from backend.initial_drafts.delivery import delivery_values, merge_delivery_constraints
+from backend.initial_drafts.delivery import conflicting_delivery_formats, delivery_values, merge_delivery_constraints
 from backend.initial_drafts.policy import DraftPolicy
 from spec_handoff.schema import check_content
 from test_spec_patch import app_plan, apply, generate, key, sign
@@ -168,3 +168,28 @@ def test_targeted_withdrawal_and_context_reset():
     assert [c.text for c in result] == ["Android"]
     assert not delivery_values("必须生成 APK。生成 APK 的要求已取消。")
     assert delivery_values("生成 APK 的要求已取消。当前必须生成 APK。") == {"artifact": "APK"}
+
+
+@pytest.mark.parametrize(("edits", "conflict"), [
+    (["以下为备选方案：\n交付形式：仅 APK。"], False),
+    (["如果改用手机，交付形式：仅 APK。"], False),
+    (["生成 EXE 的要求已取消。", "交付形式：仅 APK。"], False),
+    (["交付形式：仅 APK。生成 APK 的要求已取消。"], False),
+    (["生成 EXE 的要求已取消。当前必须生成 EXE。", "交付形式：仅 APK。"], True),
+    (["如果生成 EXE 的要求已取消。", "交付形式：仅 APK。"], True),
+    (["交付形式：仅 MSI。"], True),
+    (["生成 EXE 的要求已取消。交付形式：仅 EXE。", "交付形式：仅 APK。"], True),
+    (["交付形式：仅 AAB。", "打包 AAB 的要求已撤销。"], False),
+])
+def test_host_exclusive_delivery_uses_current_choices_only(edits, conflict):
+    messages = [SimpleNamespace(seq=n, text=text, kind=SimpleNamespace(value="user_input"),
+                                substantive=True, replaces_answer_seq=None, reply_to_seq=None,
+                                clarification_questions=())
+                for n, text in enumerate(["交付形式：仅 EXE。", *edits], 1)]
+    assert conflicting_delivery_formats(messages) is conflict
+
+
+def test_withdrawn_exclusive_artifact_is_not_carried_into_host_constraints():
+    messages = [SimpleNamespace(seq=1, text="交付形式：仅 EXE。"), SimpleNamespace(seq=2, text="生成 EXE 的要求已取消。")]
+    assert not merge_delivery_constraints(messages, ())
+    assert "artifact" not in delivery_values("交付形式：仅 EXE。生成 EXE 的要求已取消。")

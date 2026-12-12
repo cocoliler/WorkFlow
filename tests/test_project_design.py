@@ -673,7 +673,7 @@ def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(
     ("rename", 1), ("isolated", 2), ("broken", 5), ("model", 5), ("missing", 5),
 ])
 def test_rename_reuses_verified_modules(database, monkeypatch, change_kind, expected):
-    from backend.roles.design_stages import DesignStages
+    from backend.discussions import agent_execution
     from test_spec_patch import app_plan, generate
     name, names, criterion = CASES[1]
     use_fixture_provider(monkeypatch, names, criterion)
@@ -685,29 +685,31 @@ def test_rename_reuses_verified_modules(database, monkeypatch, change_kind, expe
             calls.append(request.logical_task_id)
         return await original(self, request, messages)
 
-    # Inject changes at the frozen review boundary, without mutating the parent.
-    run = DesignStages.complete
+    # Change the child snapshot before serialization so both module and global
+    # reviewers receive the same evidence. Never change the parent or a sent prompt.
+    review_context = agent_execution.review_context
 
-    async def revise(self, request, messages):
-        if request.kind == "review" and request.draft.review_parent:
-            module = request.draft.design_context["module_details"][-1]
+    def revised_context(session, draft):
+        context = review_context(session, draft)
+        if (draft.patch_metadata or {}).get("review_scope") == "targeted":
+            module = context["module_details"][-1]
             if change_kind == "isolated":
                 module["text"] += "核对出处。"
             elif change_kind == "broken":
                 module["depends_on"] = ["unknown"]
-            elif change_kind == "model":
-                self.provider.model = "different-model"
             elif change_kind == "missing":
                 module["source_seqs"] = []
-        return await run(self, request, messages)
+        return context
 
-    monkeypatch.setattr(DesignStages, "complete", revise)
+    monkeypatch.setattr(agent_execution, "review_context", revised_context)
     monkeypatch.setattr(SimulationProvider, "complete", counted)
     with TestClient(create_app(database)) as client:
         path, state = open_design(client, create_project(client, name), name, names, criterion)
         state = start_discussion(client, path, state)
         assert len(calls) == 5
         calls.clear()
+        if change_kind == "model":
+            monkeypatch.setattr(SimulationProvider, "model", "different-model", raising=False)
         change = app_plan(client, path, state, "将产品名称改为知识助手")
         patch = generate(client, change, state)
         assert not calls

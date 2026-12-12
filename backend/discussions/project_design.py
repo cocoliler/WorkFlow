@@ -93,7 +93,7 @@ def review_context(session, draft):
         "requirement_scopes": {item["id"]: scope.model_dump(mode="json") for item in draft.content.get("requirements", ())
                                if (scope := parse_scope(item)).module_ids or scope.constraint_ids},
         "design_decisions": list(draft.content.get("design_decisions", ())),
-        "flow_index": [{"id": flow.id, "text": flow.text,
+        "flow_index": [{**flow.model_dump(mode="json", exclude_defaults=True),
                         "module_ids": list(dict.fromkeys(step.module_id for step in flow.steps))}
                        for flow in working.business_flows],
     }

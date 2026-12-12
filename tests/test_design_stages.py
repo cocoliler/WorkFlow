@@ -3,9 +3,11 @@ from collections import Counter
 from copy import deepcopy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from backend.discussions.project_design import review_context
 from backend.roles.contracts import RoleRequest, SourceMessage, build_messages, validate_output
 from backend.roles.design_stages import DesignStages, PageFormatError, REQUIREMENTS_SCHEMA, _requirement_page
 from backend.roles.provider import Completion, ProviderError
@@ -102,6 +104,50 @@ def test_large_candidate_is_assembled_from_bounded_pages():
     assert provider.calls["page"] == 10
 
 
+def test_candidate_foundation_recovers_layout_without_resending_the_checkpoint():
+    class LayoutFixture(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            response = await super().complete_section(request, messages, budget)
+            if "scope" not in json.loads(messages[1]["content"]):
+                return Completion(response.content.replace(', "source_seqs"', '\n "source_seqs"', 1))
+            return response
+
+    provider, repo = LayoutFixture(), Checkpoints()
+    provider.repair = True
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="layout", session_id="room",
+                          input_version=1, topic_id="T1", user_input="会议室预约", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="会议室预约"),
+    ])
+    output = asyncio.run(DesignStages(provider, repo, "lease").complete(request, build_messages(request)))
+    candidate = validate_output(request, output.content)
+    assert candidate.source_seqs == [1]
+    assert provider.calls == {"whole": 1, "foundation": 1, "first": 1, "second": 1}
+
+
+def test_candidate_keeps_tentative_defaults_out_of_confirmed_assumptions():
+    class EvidenceFixture(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            data = json.loads(messages[1]["content"])
+            if "scope" not in data:
+                assert [(entry["seq"], entry["role"]) for entry in data["evidence"]] == [(1, "user"), (2, "host")]
+                assert "confirmed_assumptions 仅记录用户明确确认" in messages[0]["content"]
+                assert "暂定默认" in messages[0]["content"] and "supplemental_text" in messages[0]["content"]
+            return await super().complete_section(request, messages, budget)
+
+    provider = EvidenceFixture()
+    provider.repair = True
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="assumptions", session_id="room",
+                          input_version=1, topic_id="T1", user_input="预约失败只显示错误",
+                          protected_source_seqs=[2], messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="预约失败只显示错误。"),
+        SourceMessage(session_id="room", input_version=1, seq=2, role="host", text="暂定默认保留上一页。"),
+    ])
+    messages = build_messages(request)
+    assert "confirmed_assumptions 仅记录用户明确确认" in messages[0]["content"]
+    result = asyncio.run(DesignStages(provider, Checkpoints(), "lease").complete(request, messages))
+    assert validate_output(request, result.content).content["confirmed_assumptions"] == provider.spec["confirmed_assumptions"]
+
+
 def test_segmented_candidate_preserves_full_user_evidence_and_rejects_unsent_citations():
     class ScopedFixture(BrokenWholeDraft):
         async def complete_section(self, request, messages, budget):
@@ -134,17 +180,31 @@ def test_segmented_review_resumes_only_missing_module_with_full_frozen_evidence(
     requirements = [{**requirement, "id": f"FR-{n}", "text": "完整冻结需求。" * 45 + f"第 {n} 项"}
                     for n in range(1, 32)]
     modules = [{"id": f"M{n}", "name": f"模块 {n}"} for n in range(4)]
+    modules[0]["depends_on"] = ["M1"]
+    details = [{**module, "text": f"{module['name']} 冻结职责", "source_seqs": [3]}
+               if module["id"] == "M1" else module for module in modules]
+    dependency_evidence = "M1 读取权限由目录服务统一控制。"
+    step_evidence = "发起请求后先查询目录权限，再完成登记。"
+    step = {"id": "S1", "status": "proposed", "text": "读取目录权限", "module_id": "M0", "actor_id": "A1",
+            "outcome": "只接受已授权请求", "source_seqs": [4]}
+    flow_data = {"business_flows": [{"id": "F1", "status": "proposed", "text": "登记请求", "steps": [step]}]}
+    flow_index = review_context(
+        SimpleNamespace(working_base_of=lambda _: SimpleNamespace(content={"content": flow_data})),
+        SimpleNamespace(content={}, patch_metadata=None),
+    )["flow_index"]
     evidence = "冻结决定的完整引用。" * 180 + "禁止向第三方同步访客记录。"
     request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
                           input_version=1, topic_id="T1", user_input="复核冻结规格", messages=[
         SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="只允许本地使用。"),
         SourceMessage(session_id="room", input_version=1, seq=2, role="architect", text=evidence),
+        SourceMessage(session_id="room", input_version=1, seq=3, role="architect", text=dependency_evidence),
+        SourceMessage(session_id="room", input_version=1, seq=4, role="architect", text=step_evidence),
     ], draft={
         "id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
         "content": {**spec, "requirements": requirements},
         "source_map": {item["id"]: [2] for item in requirements},
         "design_context": {
-            "module_index": modules,
+            "module_index": modules, "module_details": details, "flow_index": flow_index,
             "requirement_scopes": {item["id"]: {"module_ids": [modules[n % 4]["id"]]}
                                    for n, item in enumerate(requirements)},
         },
@@ -163,7 +223,19 @@ def test_segmented_review_resumes_only_missing_module_with_full_frozen_evidence(
             self.calls[key] += 1
             if key.endswith(":M2") and not self.can_resume:
                 raise ProviderError("output_truncated")
-            assert data["messages"][-1]["text"] == evidence
+            actual = {row["seq"]: row["text"] for row in data["messages"]}
+            assert actual[2] == evidence
+            if key.endswith(":M0"):
+                assert actual[3] == dependency_evidence
+                assert details[1] in data["draft"]["design_context"]["module_details"]
+            flows = data["draft"]["design_context"]["flow_index"]
+            if key.endswith(":M0") or key == "review":
+                assert actual[4] == step_evidence
+                assert flows[0]["steps"] == [step]
+            else:
+                assert not flows and 4 not in actual
+            if key.endswith(":M2") or key.endswith(":M3"):
+                assert 3 not in actual
             assert all(item in requirements for item in data["draft"]["content"]["requirements"])
             if key == "review":
                 assert data["draft"]["content"]["requirements"] == requirements
@@ -182,6 +254,136 @@ def test_segmented_review_resumes_only_missing_module_with_full_frozen_evidence(
     assert set(output.module_reviews) == {module["id"] for module in modules}
     assert provider.calls == {"review:module:M0": 1, "review:module:M1": 1, "review:module:M2": 3,
                               "review:module:M3": 1, "review": 1}
+
+
+def test_section_encoding_losing_evidence_blocks_transport_and_resumes(monkeypatch):
+    from backend.roles import design_stages
+
+    provider, repo = BrokenWholeDraft(), Checkpoints()
+    provider.repair = True
+    task = RoleRequest(role="scribe", kind="draft", logical_task_id="write", session_id="room",
+                       input_version=1, topic_id="T1", user_input="会议室预约", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="仅保留本地会议预约记录"),
+    ])
+    stage = DesignStages(provider, repo, "lease")
+    prompt = build_messages(task)
+    encode = design_stages._json
+
+    def omit_evidence(data):
+        if isinstance(data, dict) and data.get("scope") == "global" and data["covered"]:
+            data = {**data, "evidence": []}
+        return encode(data)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(design_stages, "_json", omit_evidence)
+        with pytest.raises(ProviderError, match="context_evidence_missing"):
+            asyncio.run(stage.complete(task, prompt))
+    assert provider.calls == {"whole": 1, "foundation": 1, "first": 1}
+    assert asyncio.run(stage.complete(task, prompt)).content
+    assert provider.calls == {"whole": 1, "foundation": 1, "first": 1, "second": 1}
+
+
+def test_requirement_page_retries_missing_pagination_status():
+    class MissingPagination(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            response = await super().complete_section(request, messages, budget)
+            data = json.loads(response.content)
+            if "requirements" in data and data["more"] and self.calls["first"] == 1:
+                del data["more"]
+            return Completion(json.dumps(data))
+
+    provider = MissingPagination()
+    provider.repair = True
+    task = RoleRequest(role="scribe", kind="draft", logical_task_id="write", session_id="room",
+                       input_version=1, topic_id="T1", user_input="会议室预约", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="仅保留本地会议预约记录"),
+    ])
+    response = asyncio.run(DesignStages(provider, Checkpoints(), "lease").complete(task, build_messages(task)))
+    assert len(validate_output(task, response.content).content["requirements"]) == len(provider.spec["requirements"])
+    assert provider.calls["first"] == 2
+
+
+def test_review_checks_public_targets_and_preserves_seventh_module():
+    from backend.roles.prompt_builder import fit_role_prompt, ContextProblem
+
+    spec = BrokenWholeDraft().spec
+    modules = [{"id": f"M{i}", "name": f"模块{i}"} for i in range(7)]
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+                          input_version=1, topic_id="T1", user_input="复核冻结规格", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="第七模块必须离线"),
+    ], draft={
+        "id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
+        "content": spec, "source_map": {item["id"]: [1] for item in spec["requirements"]},
+        "design_context": {"module_index": modules, "module_details": modules,
+                           "review_target_ids": ["@product_name", "product_name", "M6"], "ambiguous_ids": []},
+    })
+    messages = build_messages(request)
+    fit_role_prompt(request, messages)
+    data = json.loads(messages[1]["content"])
+    assert data["_task_constraints"]["review_target_ids"] == ["M6", "product_name"]
+    assert "review_target_ids" not in data["draft"]["design_context"]
+    assert data["draft"]["design_context"]["module_details"] == modules
+    data["draft"]["design_context"]["module_details"].pop()
+    messages[1]["content"] = json.dumps(data)
+    with pytest.raises(ContextProblem):
+        fit_role_prompt(request, messages)
+
+
+def test_candidate_compacts_only_optional_history_and_keeps_evidence_in_full():
+    from backend.roles.prompt_builder import fit_role_prompt
+    text = "按原房间和原时长查找。" * 200
+    request = RoleRequest(role="host", kind="draft", session_id="room", logical_task_id="draft",
+                          topic_id="T1", input_version=1, user_input=text, protected_source_seqs=[3],
+                          messages=[SourceMessage(session_id="room", input_version=1, seq=seq, role=role, text=text)
+                                    for seq, role in [(1, "user"), (2, "architect"), (3, "critic")]])
+    messages = build_messages(request)
+    data = json.loads(messages[1]["content"])
+    assert len(data["user_input"]) < 400
+    assert data["messages"][0]["text"] == text
+    assert len(data["messages"][1]["text"]) < 400
+    assert data["messages"][2]["text"] == text
+    fit_role_prompt(request, messages)
+
+
+def test_revision_never_reuses_a_decision_id_by_page_position():
+    from backend.roles.design_stages import decision_id
+    prior = dict(id="ADR-old-1", topic="并发", conclusion="提交全序", module_ids=["booking"], requirement_ids=["r1"])
+    current = dict(prior, topic="权限", conclusion="员工仅能撤销本人预约")
+    assert decision_id(prior, [prior], "ADR-elsewhere-2") == "ADR-old-1"
+    assert decision_id(current, [prior], "ADR-old-1") != "ADR-old-1"
+    assert decision_id(dict(prior, requirement_ids=["r2"]), [prior], "ADR-old-1") != "ADR-old-1"
+
+
+def test_topic_keeps_complete_evidence_once_and_preserves_related_flow():
+    from backend.initial_drafts.collaboration import DraftEntry, WorkingDraftReview
+
+    source = "不允许跨部门预约。" * 60
+    module = {"id": "reserve", "name": "预约", "source_seqs": [1]}
+    flow = {"id": "flow", "steps": [{"module_id": "reserve", "source_seqs": [2]}]}
+    review = WorkingDraftReview(
+        draft_id="initial", revision=1, product_name="预订", from_staged_outline=True,
+        goals=(), constraints=(), assumptions=(), topic_refs=("reserve",), entries=(
+            DraftEntry(target_id="reserve", section="modules", content=module),
+            DraftEntry(target_id="flow", section="business_flows", content=flow),
+        ))
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="candidate", session_id="room",
+                          input_version=1, topic_id="T1", user_input=source, working_review=review, messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text=source),
+        SourceMessage(session_id="room", input_version=1, seq=2, role="architect", text="部门由登录态确定。"),
+    ])
+
+    class Inspect(BrokenWholeDraft):
+        async def complete(self, scoped, messages):
+            data = json.loads(messages[1]["content"])
+            body = json.loads(data["draft_excerpt"][0])
+            assert [m["text"] for m in data["messages"]] == [source, "部门由登录态确定。"]
+            assert data["protected_source_seqs"] == [1, 2]
+            assert "evidence" not in body
+            assert body["module"] == module and body["related_design"] == [flow]
+            raise RuntimeError("request inspected")
+
+    with pytest.raises(RuntimeError, match="request inspected"):
+        asyncio.run(DesignStages(Inspect(), Checkpoints(), "lease").complete(request, build_messages(request)))
 
 
 def test_incremental_review_matches_full_blockers_and_dependency_coverage():
@@ -285,6 +487,7 @@ def test_requirement_page_contract():
 
 
 @pytest.mark.parametrize("payload, field", [
+    ({"requirements": [], "source_map": {}}, "more"),
     ({"requirements": [], "more": True}, "more"),
     ({"requirements": [], "more": "false"}, "more"),
     ({"requirements": [{"id": "A"}] * 13}, "requirements"),
@@ -295,3 +498,28 @@ def test_requirement_page_contract():
 def test_page_errors_identify_field_without_dropping_evidence(payload, field):
     with pytest.raises(PageFormatError, match=field):
         _requirement_page(json.dumps(payload))
+
+
+def test_global_review_rejects_changed_module_after_prompt_serialization():
+    spec = BrokenWholeDraft().spec
+    modules = [{"id": "M", "name": "预约", "text": "仅本人可取消", "source_seqs": [1]}]
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+                          input_version=1, topic_id="T1", user_input="核对权限", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="仅本人可以取消预约。"),
+    ], draft={"id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
+              "content": spec, "source_map": {item["id"]: [1] for item in spec["requirements"]},
+              "design_context": {"module_index": modules, "module_details": modules}})
+    messages = build_messages(request)
+    request.draft.design_context["module_details"][0]["text"] = "任何人可取消"
+    calls = []
+
+    class Reviewer:
+        async def complete(self, scoped, prompt):
+            calls.append(scoped.logical_task_id)
+            return Completion(json.dumps({"draft_id": scoped.draft.id, "verdict": "PASS", "text": "已核查。",
+                                          "source_seqs": [1], "findings": [], "questions": []}))
+
+    with pytest.raises(ProviderError, match="context_evidence_missing") as error:
+        asyncio.run(DesignStages(Reviewer(), Checkpoints(), "lease").complete(request, messages))
+    assert error.value.diagnostic.startswith("review:global:")
+    assert calls == ["review:module:M"]

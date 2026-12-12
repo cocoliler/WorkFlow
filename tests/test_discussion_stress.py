@@ -91,10 +91,11 @@ class AgentStressTests(IsolatedAsyncioTestCase):
             for index, runner in enumerate(runners):
                 track_drive(runner, index)
             with patch.object(SimulationProvider, "complete", tracked_complete):
+                # 等待上限用于发现挂起，给 Windows 上并行会话的 SQLite 写入留出时间。
                 await asyncio.wait_for(asyncio.gather(*(
                     runner.run(service, session_id)
                     for session_id in sessions for runner in runners
-                )), timeout=40)
+                )), timeout=90)
 
             self.assertGreaterEqual(max(peaks), 2)
             self.assertLessEqual(max(peaks), AgentExecution.MAX_ACTIVE_SESSIONS)

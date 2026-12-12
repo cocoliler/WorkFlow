@@ -78,6 +78,25 @@ class RoleContractTests(unittest.TestCase):
         result = self.check(task("reviewer", draft=frozen()), review(plain_summary=prose))
         self.assertEqual(result.plain_summary, prose)
 
+    def test_final_draft_and_review_recover_layout_then_enforce_contracts(self):
+        text = "第一项保留。\n第二项复核。"
+        draft = dict(text=text, source_seqs=[7], content=SPEC, source_map=frozen()["source_map"],
+                     agreements=[], alternatives=[], disagreements=[], assumptions=[], risks=[])
+        for role, kind, fields, forbidden, gate in (
+            ("scribe", "draft", draft, dict(source_map={"FR-01": [99], "FR-02": [7]}), "source_seqs"),
+            ("reviewer", "review", review(text=text), dict(draft_id="other"), "draft"),
+        ):
+            with self.subTest(kind=kind):
+                kwargs = {"draft": frozen()} if role == "reviewer" else {}
+                req = task(role, kind=kind, **kwargs)
+                raw = json.dumps(fields, ensure_ascii=False).replace(r"\n", "\n", 1)
+                self.assertEqual(validate_output(req, raw).text, text)
+                with self.assertRaisesRegex(RoleRuleError, "duplicate JSON key"):
+                    validate_output(req, raw.replace('"source_seqs":', '"source_seqs": [99], "source_seqs":', 1))
+                raw_invalid = json.dumps(dict(fields, **forbidden), ensure_ascii=False).replace(r"\n", "\n", 1)
+                with self.assertRaisesRegex(RoleRuleError, gate):
+                    validate_output(req, raw_invalid)
+
     def test_specialist_statement_ignores_extra_annotations_and_validates_evidence(self):
         req = task("architect", kind="statement")
         payload = {"text": "并发请求应共用同一个事务约束。", "source_seqs": [7], "basis": "evidence",
@@ -143,6 +162,57 @@ class RoleContractTests(unittest.TestCase):
             self.check(req, dict(base, draft_suggestions=[{"target_id": "module-1"}]))
         self.assertNotIn("draft_suggestions", self.check(req, dict(base, draft_suggestions=[])).model_dump())
 
+    def test_stance_restores_only_explicit_visible_user_constraint_witnesses(self):
+        req = task("architect", kind="stance", messages=[message(1, role="user"), message(8, role="user"), message(11)],
+                   candidate_options=[dict(option_id=key, title=f"方案 {key}") for key in ("A", "B")])
+        witness = dict(option_id="A", position="oppose", reason="超出用户限定的范围",
+                       source_seqs=[11], constraint_source_seqs=[1, 8])
+        other = dict(option_id="B", position="support", reason="范围符合要求")
+        payload = dict(text="比较范围", basis="evidence", stances=[witness, other])
+
+        result = self.check(req, payload)
+        self.assertEqual(result.source_seqs, [11, 1, 8])
+        self.assertEqual(result.stances[0].source_seqs, [11, 1, 8])
+        self.assertEqual(result.stances[0].constraint_source_seqs, [1, 8])
+        self.assertEqual(result.stances[1].source_seqs, [])
+
+        result = self.check(req, dict(payload, stances=[dict(witness, source_seqs=[], score_dimension="risk"), other]))
+        self.assertEqual(result.source_seqs, [1, 8])
+        self.assertEqual(result.stances[0].source_seqs, [1, 8])
+        self.assertIsNone(result.stances[0].score_dimension)
+
+        for changes, diagnostic in (
+            (dict(constraint_source_seqs=[99]), r"constraint_source_seqs outside the task snapshot: \[99\]"),
+            (dict(constraint_source_seqs=[11]), "constraint_source_seqs must cite user messages"),
+            (dict(constraint_source_seqs=[8, 8]), "constraint_source_seqs contains duplicates"),
+            (dict(source_seqs=[99]), r"stances/0/source_seqs outside the task snapshot: \[99\]"),
+            (dict(position="support"), "a supported option cannot declare a hard constraint conflict"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RoleRuleError, diagnostic):
+                self.check(req, dict(payload, source_seqs=[11], stances=[dict(witness, **changes), other]))
+
+    def test_stance_prompt_names_the_constraint_witness_namespace(self):
+        req = task("architect", kind="stance", messages=[message(7), message(8, role="user")],
+                   candidate_options=[dict(option_id=key, title=f"方案 {key}") for key in ("A", "B")])
+        system, user = build_messages(req)
+        self.assertEqual(json.loads(user["content"])["_task_constraints"]["user_source_seqs"], [8])
+        self.assertIn("_task_constraints.user_source_seqs", system["content"])
+
+    def test_adaptive_discussion_prompt_routes_only_material_unresolved_choices(self):
+        evidence = message(seq=8, role="user", text="只推荐原房间当天的时段。展示条数委托团队决定。")
+        for role, kind in (("product", "statement"), ("critic", "challenge"), ("host", "integration")):
+            with self.subTest(kind=kind):
+                system, _ = build_messages(task(role, kind=kind, adaptive_convergence=True,
+                                                messages=[evidence]))
+                self.assertIn("至少两个仍符合用户约束", system["content"])
+                self.assertIn("已有明确首版规则时，以该规则排除不符合的方案", system["content"])
+                self.assertIn("展示条数", system["content"])
+                self.assertIn("只在合理默认值仍不能满足规则时提问", system["content"])
+                self.assertIn("reopen_if", system["content"])
+                self.assertIn("divergence=value", system["content"])
+                self.assertIn("mandatory_constraint", system["content"])
+                self.assertNotIn("needs_user 的阻断异议", system["content"])
+
     def test_working_suggestions_require_a_visible_target_and_linked_severity(self):
         req = task("architect", kind="statement", working_review={
             "draft_id": "draft-1", "revision": 1, "product_name": "预约", "goals": [], "topic_refs": ["module-1"],
@@ -162,6 +232,18 @@ class RoleContractTests(unittest.TestCase):
         major_suggestion = dict(payload, draft_suggestions=[dict(suggestion, severity="major")])
         with self.assertRaisesRegex(RoleRuleError, "draft_suggestions/0/severity"):
             self.check(req, dict(major_suggestion, objections=[dict(objection, severity="minor")]))
+
+    def test_working_statement_prompt_shows_the_paired_objection_contract(self):
+        req = task("product", kind="statement", working_review={
+            "draft_id": "draft-1", "revision": 1, "product_name": "预约", "goals": [], "topic_refs": ["module-1"],
+            "entries": [{"target_id": "module-1", "section": "modules", "content": {}}],
+            "constraints": [], "assumptions": [],
+        })
+        system = build_messages(req)[0]["content"]
+        self.assertIn("objections[].draft_refs", system)
+        self.assertIn("requires_user_confirmation=true", system)
+        self.assertIn("divergence=value", system)
+        self.assertNotIn("只记录解答或分析，不提交异议条目", system)
 
     def test_request_rejects_cross_session_future_or_ambiguous_sources(self):
         for messages in ([message(session_id="other")], [message(input_version=3)], [message(), message()]):
@@ -185,6 +267,13 @@ class RoleContractTests(unittest.TestCase):
             self.check(req, output)
         value = self.check(req, dict(output, objections=[dict(base, user_decision_scope="product_scope")]))
         self.assertEqual(value.objections[0].divergence, "value")
+        adaptive = req.model_copy(update={"adaptive_convergence": True})
+        default = dict(base, severity="minor", user_decision_scope="product_scope",
+                       proposed_resolution="按当前范围展示预约编号", reopen_if="范围发生变化")
+        with self.assertRaisesRegex(RoleRuleError, "minor value"):
+            self.check(adaptive, dict(output, objections=[default]))
+        preference = dict(default, user_decision_scope="explicit_preference")
+        self.assertEqual(self.check(adaptive, dict(output, objections=[preference])).objections[0].divergence, "value")
         routine = dict(base, divergence="routine", user_question=None, proposed_resolution="显示已取整提示",
                        reopen_if="用户要求界面仅显示数值")
         self.assertEqual(self.check(req, dict(output, objections=[routine])).objections[0].divergence, "routine")
@@ -193,6 +282,19 @@ class RoleContractTests(unittest.TestCase):
             self.assertEqual(checked.objections[0].severity, "minor")
         with self.assertRaisesRegex(RoleRuleError, "no user_question or blocking severity"):
             self.check(req, dict(output, objections=[dict(routine, severity="blocking")]))
+
+    def test_reasked_choice_requires_new_evidence_or_a_new_question(self):
+        req = task(kind="challenge", adaptive_convergence=True, allowed_roles=["architect"], messages=[
+            message(role="user", text="只限本房间。", analysis={"clarification_questions": ["是否跨房间？"]}),
+            message(seq=8, role="architect", text="当前约束冲突")])
+        item = dict(description="选择预约范围", owner_role="architect", source_seqs=[7],
+                    verification="核对范围", divergence="value", user_question="是否跨房间?",
+                    user_decision_scope="product_scope")
+        output = dict(text="确认范围", source_seqs=[7], objections=[item])
+        with self.assertRaisesRegex(RoleRuleError, "already answered"):
+            self.check(req, output)
+        item.update(severity="blocking", source_seqs=[7, 8])
+        self.assertEqual(self.check(req, output).objections[0].severity, "blocking")
 
     def test_review_assigns_new_findings_to_current_specialists_and_keeps_historical_owners(self):
         req = task("reviewer", draft=frozen())
@@ -317,6 +419,18 @@ class RoleContractTests(unittest.TestCase):
                        review(verdict="NEEDS_INPUT", findings=[dict(closed, status="open")])):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 self.check(req, output)
+
+    def test_blocker_closure_requires_frozen_proof_even_when_prior_issue_is_cited(self):
+        sources = [message(), message(seq=8)]
+        closed = dict(issue(), description="已核对整改", status="closed", source_seqs=[7])
+        for eligible in ([], [8]):
+            req = task("reviewer", draft=frozen(), messages=sources, issues=[
+                dict(issue(), source_seqs=[7, 8], treatment="记录结果", closure_source_seqs=eligible)])
+            with self.assertRaisesRegex(RoleRuleError, "closure_source_seqs"):
+                self.check(req, review(findings=[closed]))
+            if eligible:
+                self.check(req, review(findings=[dict(closed, source_seqs=[8])]))
+            self.check(req, review(verdict="REVISE", findings=[dict(closed, status="open")]))
 
     def test_review_uses_original_criteria_for_historical_findings(self):
         original = issue()
@@ -469,5 +583,7 @@ class RoleContractTests(unittest.TestCase):
     def test_rejects_duplicate_keys_and_manual_role_override(self):
         with self.assertRaises(ValueError):
             validate_output(task("product"), '{"text":"a","text":"b","basis":"assumption","source_seqs":[]}')
+        with self.assertRaisesRegex(RoleRuleError, "duplicate JSON key"):
+            validate_output(task("product"), '{"text":"a","text":"a","basis":"assumption","source_seqs":[]}')
         with self.assertRaises(ValueError):
             self.check(task("product"), dict(role="reviewer", text="通过", basis="assumption", source_seqs=[]))

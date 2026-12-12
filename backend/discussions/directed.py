@@ -3,7 +3,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
-from backend.initial_drafts.collaboration import target_index
+from backend.initial_drafts.collaboration import build_review, target_index
 from backend.initial_drafts.contracts import WorkingDraft
 from discussion_orchestration.enums import MessageKind, NAMABLE_ROLES, Phase, ReasonCode, Role, RoundKind, SessionStatus, TaskKind
 from discussion_orchestration.models import DirectedTask, SpeakerTask
@@ -11,7 +11,7 @@ from spec_handoff import DraftSpec
 
 from .errors import ApiError
 from .changes import draft_revision
-from .project_design import parse_scope, working_content
+from .project_design import parse_scope, working_base, working_content
 from .repository import utcnow
 from .routing import directed_role
 
@@ -90,6 +90,17 @@ def views(session, attempts):
     } for entry in sorted(getattr(session, "directed_tasks", {}).values(), key=lambda entry: entry.task.focus_seq)]
 
 
+def working_projection(session, draft, role, topic_id, target):
+    if not draft:
+        return None
+    linked = draft if draft.working_schema_version == 2 else working_base(session, draft)
+    if not linked:
+        return None
+    item = session.agenda.item(topic_id) if session.agenda else None
+    refs = (target,) if target else item.draft_refs if item else ()
+    return build_review(WorkingDraft.model_validate(linked.content), role.value, refs, explicit=True)
+
+
 def enqueue(engine, session, request, interaction_id, attempts):
     if session.status in {SessionStatus.COMPLETED, SessionStatus.CANCELED, SessionStatus.PAUSED}:
         raise ApiError("INVALID_STATUS", "此会话暂不接受专项任务。可查看已有发言和规格，暂停时请先恢复。", status=409)
@@ -154,10 +165,6 @@ def enqueue(engine, session, request, interaction_id, attempts):
                     sources.update(seq for entry in (*content.goals, *content.constraints) for seq in entry.source_seqs)
         if item is None:
             raise ApiError("VALIDATION_FAILED", "当前草稿中不存在该条目", status=422)
-    if draft and draft.working_schema_version == 2:
-        content = WorkingDraft.model_validate(draft.content).content
-        for item in (*content.goals, *content.constraints):
-            sources.update(item.source_seqs)
     for message in reversed(session.messages):
         if message.topic_id == topic_id and message.input_version == session.input_version and message.substantive and (
             message.kind in {MessageKind.DECISION, MessageKind.INTEGRATION}
@@ -189,6 +196,14 @@ def enqueue(engine, session, request, interaction_id, attempts):
     else:
         raise ApiError("VALIDATION_FAILED", "请选择要联系的专业角色", status=422)
 
+    review = working_projection(session, draft, role, topic_id, request.draft_item_id)
+    if review:
+        required = {seq for item in (*review.goals, *review.constraints, *review.entries, *review.assumptions)
+                    for seq in item.source_seqs}
+        if required - (messages.keys() - replaced):
+            raise ApiError("VALIDATION_FAILED", "当前设计对象缺少有效来源，请基于更新后的草稿发起专项分析", status=422)
+        sources.update(required)
+
     options = tuple(dict.fromkeys(option.strip() for option in request.options if option.strip()))
     if kind == "compare_options" and not options:
         card = next((card for card in reversed(session.scorecards)
@@ -205,7 +220,7 @@ def enqueue(engine, session, request, interaction_id, attempts):
     task = SpeakerTask(f"{session.session_id}:directed:{interaction_id}", session.session_id, role,
                        TaskKind.STATEMENT, session.phase or Phase.STATEMENTS, session.round_kind or RoundKind.FIRST,
                        session.round_no, topic_id, session.snapshot_ref, session.input_version,
-                       tuple(sorted(sources | {message.seq})), focus_seq=message.seq)
+                       tuple(sorted(sources | {message.seq})), focus_seq=message.seq, cutoff_seq=message.seq)
     session.directed_tasks[interaction_id] = DirectedTask(
         task, interaction_id, kind, utcnow(), draft.draft_id if draft else None, draft_revision(draft) if draft else None,
         request.draft_item_id, request.issue_id, issue.summary if issue else None, options,
@@ -268,7 +283,7 @@ def host_feedback(session, task, messages):
         return (), set()
     visible = {message.seq: message for message in messages}
     available = {message.seq: message for message in session.messages}
-    cutoff = max(task.message_seqs, default=0)
+    cutoff = task.evidence_cutoff
     feedback = []
     sources = set()
     for entry in reversed(sorted(session.directed_tasks.values(), key=lambda value: value.submitted_message_seq or 0)):
