@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v22"
+PROMPT_VERSION = "role-prompt/v23"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
@@ -164,6 +164,9 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
         raise ContextProblem("context_evidence_missing", "请求缺少任务限制")
     if show_citations(request) and constraints.get("citable_seqs") != list(included):
         raise ContextProblem("context_evidence_missing", "可引用消息范围与实际请求不一致")
+    if request.working_review and request.kind == "integration" and request.adaptive_convergence:
+        if constraints.get("suggestion_ids") != [s.suggestion_id for s in request.working_review.suggestions]:
+            raise ContextProblem("context_evidence_missing", "整合建议编号与当前工作稿不符")
     if request.kind == "scoring" and constraints.get("scored_tradeoff_ids") != scored_tradeoff_ids(request):
         raise ContextProblem("context_evidence_missing", "请求缺少本轮评分问题范围")
     if request.kind in {"stance", "scoring"} and constraints.get("user_source_seqs") != user_source_seqs(request):
@@ -320,6 +323,8 @@ def encode_task(request, *, review_targets=None):
     constraints = {}
     if show_citations(request):
         constraints["citable_seqs"] = [message.seq for message in request.messages]
+        if request.kind == "integration" and request.working_review:
+            constraints["suggestion_ids"] = [s.suggestion_id for s in request.working_review.suggestions]
     if request.kind == "scoring":
         constraints["scored_tradeoff_ids"] = scored_tradeoff_ids(request)
     if request.kind in {"stance", "scoring"}:
@@ -496,7 +501,23 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "删除未声明的键，将有依据的有效内容放入契约允许的字段。保留合法的父字段与必填字段，"
             "并返回完整 JSON 对象。不要把未知字段移到另一层。"
         )
-    if kind == "challenge" and invalid_format:
+    if kind == "integration":
+        limits = read_prompt_data(messages).get("_task_constraints", {})
+        if "citable_seqs" in limits:
+            feedback["format_instruction"] = feedback.get("format_instruction", "") + (
+                "按 output_example 的顶层键返回完整对象。各项使用真实内容，每个键仅出现一次。"
+                "source_seqs 必须非空。新增实质异议保留在 objections，逐条写明 verification。"
+            )
+            example = dict(text="本轮结论", source_seqs=[], agreements=[], alternatives=[],
+                           disagreements=[], assumptions=[], risks=[], objections=[])
+            if "suggestion_ids" in limits:
+                feedback["format_instruction"] += (
+                    "draft_decisions 仅针对 _task_constraints.suggestion_ids 中的本版建议，"
+                    "使用 suggestion_id、decision、reason 三个键，未决或无建议时填空数组。"
+                )
+                example["draft_decisions"] = []
+            feedback["output_example"] = example
+    elif kind == "challenge" and invalid_format:
         feedback["format_instruction"] += (
             "检查每个对象的键唯一，键值对及数组项间有逗号。按 output_example 的结构返回，"
             "替换所有示例内容和序号，保留实质异议、实际引用和关闭条件。"
@@ -525,7 +546,8 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "stances": [{"option_id": option["option_id"], "position": "conditional",
                          "reason": "相关条件", "source_seqs": []} for option in task["candidate_options"]],
         }
-    elif kind == "scoring" and (invalid_format or scoring_coverage or scoring_dimensions):
+    elif kind == "scoring" and (invalid_format or scoring_coverage or scoring_dimensions
+                                or diagnostic.startswith("too_short at scorecard/options")):
         task = read_prompt_data(messages)
         scores = dict(user_value=3, feasibility=3, cost=3, differentiation=3, risk=3)
         feedback["format_instruction"] = feedback.get("format_instruction", "补齐五个评分维度。") + (

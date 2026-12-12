@@ -580,3 +580,17 @@ def test_local_answer_reuses_only_attested_unchanged_completed_topics(mode, expe
                                               and m.kind in {MessageKind.STATEMENT, MessageKind.CHALLENGE,
                                                              MessageKind.INTEGRATION}}
         assert "D" not in s.closed_topics
+
+
+def test_challenger_sees_only_unresolved_questions_from_the_selected_statement():
+    engine, s = discussion_with_topics(AgendaItem("time", "预约", "确认范围"))
+    m = replace(s.messages[-1], role=Role.ARCHITECT, kind=MessageKind.STATEMENT, issue_ids=("Q", "old"))
+    for key in m.issue_ids:
+        s.issues[key] = Issue(key, "time", Role.ARCHITECT, "候选范围", Severity.MAJOR, DivergenceKind.VALUE,
+                              input_version=s.input_version, source_seqs=(1, m.seq), user_question="允许跨部门吗？")
+    s.issues["old"].status = IssueStatus.CLOSED
+    notes = AgentExecution._message_analysis(m, pending=s.issues)
+    assert notes["open_user_questions"] == {"Q": "允许跨部门吗？"}
+    assert "open_user_questions" not in (AgentExecution._message_analysis(m) or {})
+    s.issues["Q"].input_version += 1
+    assert "open_user_questions" not in (AgentExecution._message_analysis(m, pending=s.issues) or {})

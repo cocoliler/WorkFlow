@@ -1030,7 +1030,9 @@ class AgentExecution:
                 SourceMessage(session_id=session.session_id, input_version=m.input_version, seq=m.seq,
                               role=ROLE_ALIASES.get(m.role.value, m.role.value), text=m.text,
                               analysis=AgentExecution._message_analysis(
-                                  m, original.get(m.reply_to_seq) if link_clarifications else None))
+                                  m, original.get(m.reply_to_seq) if link_clarifications else None,
+                                   pending=(session.issues if link_clarifications and kind == "challenge"
+                                            and m.input_version == session.input_version else None)))
                 for m in messages
             ], draft=snapshot,
             protected_source_seqs=sorted(required) if kind not in {"agenda", "initial_outline"} else [],
@@ -1103,9 +1105,18 @@ class AgentExecution:
         return [m for m in messages if m.seq in keep]
 
     @staticmethod
-    def _message_analysis(message, reply_target=None) -> dict | None:
+    def _message_analysis(message, reply_target=None, *, pending=None) -> dict | None:
         notes = {key: value for key in ("basis", "verification")
                  if (value := getattr(message, key, None)) and len(value) <= 600}
+        if pending and message.kind == MessageKind.STATEMENT:
+            questions = {
+                key: issue.user_question for key in message.issue_ids
+                if (issue := pending.get(key)) and issue.user_question
+                and issue.status == IssueStatus.OPEN and issue.input_version == message.input_version
+                and issue.topic_id == message.topic_id and message.seq in issue.source_seqs
+            }
+            if questions:
+                notes["open_user_questions"] = questions
         if (reply_target and message.kind == MessageKind.USER_INPUT
                 and reply_target.kind == MessageKind.CLARIFICATION and reply_target.seq < message.seq):
             questions = [question for question in reply_target.clarification_questions if len(question) <= 600]

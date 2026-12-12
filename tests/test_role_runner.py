@@ -499,6 +499,47 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result.attempts), 2)
         self.assertIn("17", result.attempts[0].diagnostic)
 
+    async def test_adaptive_integration_retries_with_only_current_suggestion_ids(self):
+        task = request(role="host", kind="integration", adaptive_convergence=True,
+                       messages=[dict(seq=7, role="user", text="预约", session_id="s", input_version=1)],
+                       working_review={
+                           "draft_id": "draft-1", "revision": 2, "product_name": "预约", "topic_refs": ["booking"],
+                           "goals": [], "constraints": [], "assumptions": [],
+                           "entries": [{"target_id": "booking", "section": "modules", "content": {}}],
+                           "suggestions": [dict(suggestion_id="S-new", agent_role="product", draft_id="draft-1",
+                                                base_revision=2, target_id="booking", operation="add",
+                                                proposed_change="确认结果", rationale="避免重复提交", source_seqs=[7])],
+                       })
+        body = dict(text="保留结果", source_seqs=[7], agreements=["保留结果"], alternatives=[],
+                    disagreements=[], assumptions=[], risks=[])
+        def answer(key):
+            return Completion(json.dumps(dict(body, draft_decisions=[
+                dict(suggestion_id=key, decision="accept", reason="有依据")])))
+        provider = Fake(answer("S-old"), answer("S-new"))
+        result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertIsNone(result.error)
+        self.assertEqual(provider.calls, 2)
+        for prompt in provider.prompts:
+            limits = json.loads(prompt[1]["content"])["_task_constraints"]
+            self.assertEqual(limits["suggestion_ids"], ["S-new"])
+        feedback = json.loads(provider.prompts[1][-1]["content"])
+        self.assertIn("suggestion_ids", feedback["format_instruction"])
+        self.assertNotIn("S-old", str(feedback))
+        self.assertIn("agreements", feedback["output_example"])
+        self.assertNotIn("content", feedback["output_example"])
+
+    def test_adaptive_roles_keep_validation_but_remove_schema_annotations(self):
+        task = request(role="host", kind="integration", adaptive_convergence=True)
+        compact = build_messages(task)[0]["content"]
+        regular = build_messages(task.model_copy(update={"adaptive_convergence": False}))[0]["content"]
+        schema = json.loads(compact.splitlines()[-1])
+        self.assertNotIn("title", schema)
+        self.assertIn("source_seqs", schema["required"])
+        self.assertFalse(schema["additionalProperties"])
+        self.assertLess(len(compact.encode()), len(regular.encode()))
+        scoring = json.loads(build_messages(task.model_copy(update={"kind": "scoring"}))[0]["content"].splitlines()[-1])
+        self.assertTrue(any("title" in node.get("properties", {}) for node in scoring["$defs"].values()))
+
     async def test_sparse_recovery_retries_only_with_visible_source_ids(self):
         task = request(role="architect", kind="statement", adaptive_convergence=True, messages=[
             dict(seq=i, role="user", text="只读原文", session_id="s", input_version=1)
