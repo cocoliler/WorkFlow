@@ -9,7 +9,7 @@ import { SpecChanges } from './SpecChanges';
 import { requirementTarget } from './specDiff';
 import { hasRevisionNotes, type RevisionNote } from './specRevisionNotes';
 import { ReviewConclusion, ReviewFindings, verdictLabels } from './ReviewFindings';
-import { EngineeringHandoff } from './EngineeringHandoff';
+import { EngineeringHandoff, type EngineeringStatus } from './EngineeringHandoff';
 import { ProjectDesignPanel } from './ProjectDesignPanel';
 
 
@@ -20,8 +20,8 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ inactive = false, gapStatus, checkRevision, checkingGaps, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, discussModule, editModule, resize }: {
-  gapStatus?: string; checkRevision?: number; checkingGaps?: boolean;
+export function DiscussionSpec({ inactive = false, gapStatus, engineering, confirmLabel, checkRevision, checkingGaps, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, discussModule, editModule, resize }: {
+  engineering?: EngineeringStatus; confirmLabel?: string; gapStatus?: string; checkRevision?: number; checkingGaps?: boolean;
   onGapCheck?: () => void;
   resize?: ReactNode;
   session: Session | null;
@@ -99,7 +99,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, checkRevision, che
     ready: '已通过 FlowStudio 导入预检',
   };
   const deliveryLabel = draft?.delivery_status ? deliveryLabels[draft.delivery_status] : '等待导入预检';
-  const canUseReviewReasons = verdict === 'revise';
+
   const openIssues = selected?.open_issue_ids ?? [];
   const scorecard = draft?.scorecard;
   const draftToLoad = !draft ? selected?.draft_id : view === 'changes' && !priorDraft ? priorId : undefined;
@@ -296,7 +296,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, checkRevision, che
         : !priorId && <p className="draft-context">此版本未记录父版本，暂无可比较的差异。</p>)}
       {view === 'overview' && draft && <>
       {!collapsed && session && <EngineeringHandoff key={draft.draft_id} sessionId={session.id} draftId={draft.draft_id}
-        checkRevision={checkRevision} stateVersion={session.state_version} busy={busy || !!checkingGaps} onRequirement={id => {
+        shared={current ? { status: engineering } : undefined} checkRevision={checkRevision} stateVersion={session.state_version} busy={busy || !!checkingGaps} onRequirement={id => {
           const field = document.getElementById(`spec-field-${id}`);
           if (field) { field.focus({ preventScroll: true }); field.scrollIntoView({ block: 'nearest' }); }
           else if (id === 'requirements') setView('requirements');
@@ -359,7 +359,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, checkRevision, che
     {current && (confirm || requestChanges) && <footer className="spec-actions">
       <div className="action-row">
         {confirm && <button className="primary" disabled={busy || checkingGaps} onClick={() => inDiscussion(confirm)}>
-          {canUseReviewReasons ? '直接签收' : '签收'} v{selected.version}
+          {confirmLabel ?? '签收'} v{selected.version}
         </button>}
         {requestChanges && <button type="button" disabled={busy} onClick={() => inDiscussion(requestChanges)}>在讨论中填写修订意见</button>}
       </div>

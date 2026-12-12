@@ -56,6 +56,10 @@ export function groupReviewItems<T extends { category: string; key: string; labe
 }
 
 
+export function automaticDepth(kind: 'candidate' | 'working_draft') {
+  return kind === 'candidate' ? 'structured' : 'outline';
+}
+
 export function needsAutomaticCheck(report: { draft_id: string; stale: boolean } | undefined, draftId: string) {
   return !report || report.stale || report.draft_id !== draftId;
 }
@@ -67,4 +71,49 @@ export function answerSelection(previous: string[], id: string, text: string) {
 
 export function engineeringBlockers(count: number) {
   return `有 ${count} 项工程交接阻断`;
+}
+
+type Blocker = { gap_id?: string; rule_id?: string; description: string; target_object_refs: string[]; evidence_refs?: number[] };
+export function reviewGate(canSign: boolean, status?: {
+  signed: boolean; handoff_ready: boolean; report_id: string | null; blockers: Blocker[];
+}, failed = false) {
+  const unique = new Map<string, Blocker>();
+  for (const gap of status?.blockers ?? []) {
+    const key = gap.gap_id || JSON.stringify([gap.rule_id, [...gap.target_object_refs].sort(), [...gap.evidence_refs ?? []].sort()]);
+    unique.set(key, gap);
+  }
+  const signed = !!status?.signed;
+  const blockers = signed && status?.handoff_ready ? [] : [...unique.values()];
+  const checked = !!status?.report_id;
+  const only = !status?.signed && canSign && (blockers.length > 0 || failed);
+  const title = status?.signed ? status.handoff_ready ? '已签收 · 可交接' : '已签收 · 暂不可交接'
+    : !canSign ? '需要确认或修订'
+    : failed ? '检查未完成，可重试'
+    : blockers.length ? `规格可签收 · 工程交接受阻 ${blockers.length} 项`
+    : checked ? '规格可签收 · 工程预检通过' : '工程尚未检查';
+  const label = !canSign || status?.signed ? '' : only ? '仅签收规格' : checked ? '确认并签收' : '检查并签收';
+  return { blockers, title, label, only, failed, signed };
+}
+export type ReviewGate = ReturnType<typeof reviewGate>;
+
+export function semanticSummary(report?: {
+  semantic_status: string; semantic_error?: string | null; semantic_total?: number | null; semantic_reused?: number;
+  observations?: {scope: string; outcome: string; targets: string[]; rule: {detection_method: string}}[];
+}) {
+  if (!report || report.semantic_status === 'disabled') return '尚未进行 AI 风险复核';
+  if (report.semantic_status !== 'complete') {
+    const reasons: Record<string, string> = {timeout: '请求超时', input_too_large: '完整证据超出输入限额',
+      missing_evidence: '缺少可验证的来源', invalid_semantic_output: '模型结果或引用无效', impact_model_config: '模型未配置'};
+    const reason = reasons[report.semantic_error ?? ''] ?? (report.semantic_status === 'budget_exhausted' ? '预算不足' :
+      report.semantic_status === 'unavailable' ? '当前模式不可用' : '模型调用失败');
+    return `AI 风险复核未完成（${reason}），已保留规则检查结果`;
+  }
+  const checks = report.observations?.filter(item => item.rule.detection_method === 'semantic') ?? [];
+  const range = checks.find(item => item.scope === '@semantic');
+  if (range?.outcome === 'not_applicable') return '本次没有适用的复核对象';
+  if (range?.outcome !== 'pass' || report.semantic_total == null) return 'AI 风险复核覆盖范围未知';
+  const count = checks.filter(item => item.outcome === 'fail').length;
+  const reused = report.semantic_reused ? '沿用本版复核结果，本次未调用模型。' : '';
+  return `${reused}已复核 ${new Set(range.targets).size} / ${report.semantic_total} 个对象，` +
+    (count ? `所选范围内发现 ${count} 项风险` : '所选范围内未发现新风险');
 }

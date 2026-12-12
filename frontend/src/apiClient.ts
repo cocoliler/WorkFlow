@@ -8,10 +8,20 @@ export class ApiError extends Error {
   }
 }
 
+const preflights = new Map<string, Promise<unknown>>();
 const analyses = new Map<string, Promise<unknown>>();
 const uncertain = new Map<string, string>();
 
 export async function api<T>(path: string, body?: object, key?: string, signal?: AbortSignal, method?: 'DELETE' | 'PATCH', timeoutMs?: number): Promise<T> {
+  if (path.endsWith('/spec-gaps') && body && 'automatic' in body && body.automatic &&
+      'depth' in body && body.depth === 'handoff_ready' && 'semantic' in body && body.semantic === false) {
+    const id = JSON.stringify([path, body]);
+    const running = preflights.get(id);
+    if (running) return running as Promise<T>;
+    const task = request<T>(path, body, key, undefined, method, timeoutMs);
+    preflights.set(id, task);
+    try { return await task; } finally { preflights.delete(id); }
+  }
   const professional = path.endsWith('/spec-gaps') && body && 'semantic' in body && body.semantic;
   if (!body || method || !key || !(professional || path.endsWith('/impact'))) {
     return request<T>(path, body, key, signal, method, timeoutMs);

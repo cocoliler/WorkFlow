@@ -22,6 +22,8 @@ import { agentTeam, sessionTitle, teamStatuses } from './sidebarModel';
 import { ReviewConclusion, ReviewFindings } from './ReviewFindings';
 import { ArtifactCard, ProgressEvents, SpeechCard } from './DiscussionCards';
 import { WorkingDraftCard } from './WorkingDraftCard';
+import type { EngineeringStatus } from './EngineeringHandoff';
+import { reviewGate } from './designReview';
 import { SpecGapCard } from './SpecGapCard';
 import { ChangeImpactCard, type ImpactProposal, type ImpactReport } from './ChangeImpactCard';
 import { ExecutionFeedback } from './ExecutionFeedback';
@@ -208,6 +210,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [directedContext, setDirectedContext] = useWorkspaceState('discussion.context', () => emptyContext);
   const [interactionMode, setInteractionMode] = useWorkspaceState<UserInteractionType>('discussion.mode', () => 'question');
   const [changeScope, setChangeScope] = useWorkspaceState<ChangeScope>('discussion.scope', () => 'global');
+  const dirtyReview = useRef<{session: string; draft: string} | null>(null);
   const [checkingGaps, setCheckingGaps] = useState(false);
   const [gapStatus, setGapStatus] = useState('');
   const [engineeringCheck, setEngineeringCheck] = useState(0);
@@ -615,7 +618,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       if (status.submissions.some(row => row.status === 'SUCCEEDED')) { openPlanning(draftId); return; }
       if (!status.handoff_ready && !status.report_id) {
         await api(base + '/spec-gaps', {
-          kind: 'candidate', depth: 'handoff_ready', automatic: true, expected_state_version: status.state_version,
+          kind: 'candidate', depth: 'handoff_ready', automatic: true, semantic: false, expected_state_version: status.state_version,
         }, crypto.randomUUID(), signal);
         if (signal.aborted) return;
         status = await api<HandoffStatus>(path, undefined, undefined, signal);
@@ -1173,9 +1176,74 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       text: answer, reply_to_seq: clarificationSeq, substantive: true, input_version: session.input_version,
       ...(session.superseded_answer_seqs && clarificationSeq ? { clarification_answers: answers } : {}),
     })} />;
-  const confirmSpec = canConfirm ? () => command('/confirm', {
-    draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,
-  }) : undefined;
+  const versionKey = JSON.stringify([session?.id, activeDraft?.draft_id, session?.input_version, session?.state_version]);
+  const engineeringKey = versionKey + ':' + engineeringCheck;
+  const engineeringPath = session && activeDraft
+    ? discussionPath(session.id) + '/drafts/' + encodeURIComponent(activeDraft.draft_id) + '/engineering-handoff' : '';
+  const [snapshot, setSnapshot] = useState<{ key: string; status?: EngineeringStatus; failed?: boolean }>();
+  const [preflight, setPreflight] = useState('');
+  const latest = useRef('');
+  const inFlight = useRef('');
+  const eligible = !!canConfirm && !reviewConfirmation && !revisionDraft;
+  useLayoutEffect(() => {
+    latest.current = eligible ? engineeringKey : '';
+    return () => { latest.current = ''; };
+  }, [engineeringKey, eligible]);
+  const matches = (value: EngineeringStatus) => value.current && value.draft_id === activeDraft?.draft_id
+    && value.input_version === session?.input_version && value.state_version === session?.state_version;
+  useEffect(() => {
+    if (!engineeringPath || !['awaiting_confirmation', 'completed'].includes(session?.status ?? '')) return;
+    const controller = new AbortController();
+    void api<EngineeringStatus>(engineeringPath, undefined, undefined, controller.signal).then(status => {
+      if (!controller.signal.aborted && matches(status) && inFlight.current !== engineeringKey)
+        setSnapshot(old => old?.key === engineeringKey ? old : { key: engineeringKey, status });
+    }).catch(() => { /* The sign action retries the authoritative read before proceeding. */ });
+    return () => controller.abort();
+  }, [engineeringPath, engineeringKey, session?.status]);
+  const engineering = snapshot?.key === engineeringKey ? snapshot.status : undefined;
+  const gate = reviewGate(eligible, engineering, snapshot?.key === engineeringKey && !!snapshot.failed);
+  const inspecting = preflight === engineeringKey;
+  async function checkBeforeSign(sign: boolean) {
+    const signal = sessionRead.current?.signal;
+    if (!session || !activeDraft || !signal || signal.aborted || busy || checkingGaps || writing.current
+        || latest.current !== engineeringKey || inFlight.current === engineeringKey) return;
+    const valid = () => !signal.aborted && latest.current === engineeringKey;
+    inFlight.current = engineeringKey;
+    setPreflight(engineeringKey);
+    try {
+      let status = engineering;
+      if (!gate.only || !sign) {
+        if (!status?.report_id) {
+          const report = await api<{draft_id: string; input_version: number}>(discussionPath(session.id) + '/spec-gaps',
+            {kind: 'candidate', depth: 'handoff_ready', automatic: true, semantic: false,
+              expected_state_version: session.state_version}, crypto.randomUUID(), signal);
+          if (!valid()) return;
+          if (report.draft_id !== activeDraft.draft_id || report.input_version !== session.input_version) {
+            await refresh.current(); return;
+          }
+          status = await api<EngineeringStatus>(engineeringPath, undefined, undefined, signal);
+          if (!valid()) return;
+          if (!matches(status)) { await refresh.current(); return; }
+          if (!status.report_id) throw new Error('工程预检未完成');
+          setSnapshot({ key: engineeringKey, status });
+          setGapRefresh(n => n + 1);
+        }
+        if (!sign || status.blockers.length || status.signed) return;
+      } else if (!window.confirm((gate.failed ? '工程检查结果未知。' : '') +
+          '本次只冻结规格，修订并通过工程检查后才能交接。确认仅签收规格？')) return;
+      if (valid()) command('/confirm', {
+        draft_id: activeDraft.draft_id, input_version: session.input_version, spec_expected_revision: 0,
+      });
+    } catch (cause) {
+      if (!valid()) return;
+      if (cause instanceof ApiError && cause.status === 409) { await refresh.current(); return; }
+      setSnapshot({key: engineeringKey, failed: true});
+    } finally {
+      if (inFlight.current === engineeringKey) { inFlight.current = ''; setPreflight(''); }
+    }
+  }
+  const [gapRefresh, setGapRefresh] = useState(0);
+  const confirmSpec = eligible && gate.label ? () => void checkBeforeSign(true) : undefined;
   const hostWorking = session?.participants.some((person) => person.role === 'host' && person.status === 'running');
   const waitingForAgenda = session?.waiting_for === 'host_agenda' && !paused;
   const draftProgress = waitingForAgenda ? session?.adaptive_draft : null;
@@ -1521,9 +1589,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 return review ? [[review.review_id, message.text] as const] : [];
               }))}
               onChecking={setCheckingGaps} onChecked={() => setEngineeringCheck(value => value + 1)}
+              dirtyReview={dirtyReview} gate={impactDraft === 'candidate' ? gate : undefined} retryCheck={() => void checkBeforeSign(false)}
               onConfirm={impactDraft === 'candidate' ? confirmSpec : undefined}
-              onRevise={impactDraft === 'candidate' && canRevise ? () => openRevision() : undefined}
-              busy={busy} roleLabels={roleLabels} locate={locate} onStatus={setGapStatus} externalRefresh={engineeringCheck}
+              onRevise={impactDraft === 'candidate' && (canRevise || canReopen) ? () => openRevision() : undefined}
+              busy={busy || inspecting} roleLabels={roleLabels} locate={locate} onStatus={setGapStatus} externalRefresh={engineeringCheck + gapRefresh}
               onSelected={async proposal => {
                 setImpactRefresh(value => value + 1);
                 await runImpact(proposal.change_id, proposal.scope);
@@ -1769,7 +1838,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
         </footer>}
       </main>
       <DiscussionSpecInspector key={id} resize={inspectorSize.handle('调整规格检查器宽度')} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
-        checkRevision={engineeringCheck} checkingGaps={checkingGaps}
+        engineering={engineering} confirmLabel={gate.label} checkRevision={engineeringCheck} checkingGaps={checkingGaps || inspecting}
         onGapCheck={() => setEngineeringCheck(value => value + 1)}
         confirm={confirmSpec}
         messages={messages} roleLabels={roleLabels} historyErrorMessage={readError}

@@ -419,3 +419,53 @@ def test_project_acceptance_through_engineering_gate(delivery_room, monkeypatch,
     blockers = {gap["rule_id"] for gap in client.get(url).json()["blockers"]}
     assert blockers == ({"engineering.acceptance"} if blocked else set())
     assert act(client, url, state, report).status_code == (409 if blocked else 200)
+
+
+def test_shallow_check_cannot_clear_engineering_conflict(delivery_room, monkeypatch):
+    client, _ = delivery_room
+    path, state = room(client, monkeypatch, idea=IDEA.replace("EXE", "APK"))
+    url = endpoint(path, state)
+    for depth in ("structured", "handoff_ready", "structured"):
+        response = client.post(path + "/spec-gaps", headers=key(), json={
+            "kind": "candidate", "automatic": True, "semantic": False, "depth": depth,
+            "expected_state_version": state["state_version"]})
+        assert response.status_code == 200 and response.json()["model_calls"] == 0
+        if depth == "handoff_ready":
+            engineering = response.json()
+    view = client.get(url).json()
+    assert view["report_id"] == engineering["report_id"]
+    assert [item["rule_id"] for item in view["blockers"]] == ["engineering.compatibility"]
+    assert sign(client, path, state)["decision"]["ok"]
+    signed = client.get(path + "/export").content
+    view = client.get(url).json()
+    assert view["signed"] and not view["handoff_ready"]
+    assert act(client, url, client.get(path).json(), engineering).status_code == 409
+    assert client.get(path + "/export").content == signed
+    original = state["active_draft"]["draft_id"]
+    state = client.get(path).json()
+    current = check(client, path, state)
+    suggestion = next(row["suggestion_id"] for row in current["suggestions"]
+                      if view["blockers"][0]["gap_id"] in row["related_gap_ids"])
+    version = {"expected_state_version": state["state_version"]}
+    selected = client.post(path + f"/spec-gaps/{current['report_id']}/actions", headers=key(), json={
+        **version, "action": "select", "suggestion_ids": [suggestion],
+        "answers": {suggestion: "目标平台：Windows；交付形式：EXE"}})
+    assert selected.status_code == 201, selected.text
+    change = path + "/changes/" + selected.json()["change_id"]
+    impact = client.post(change + "/impact", headers=key(), json=version)
+    assert impact.status_code == 200, impact.text
+    approved = client.post(change + f"/impact/{impact.json()['report_id']}/actions", headers=key(),
+                           json={**version, "action": "confirm"})
+    assert approved.status_code == 200, approved.text
+    patch = generate(client, change, state)
+    assert apply(client, change, state, patch).status_code == 200
+    revised = client.get(path).json()
+    new_url = endpoint(path, revised)
+    assert client.get(new_url).json()["report_id"] is None
+    renewed = check(client, path, revised)
+    assert not client.get(new_url).json()["blockers"]
+    assert not client.get(new_url).json()["handoff_ready"]
+    assert sign(client, path, revised)["decision"]["ok"]
+    assert client.get(new_url).json()["handoff_ready"]
+    assert act(client, new_url, client.get(path).json(), renewed).status_code == 200
+    assert client.get(path + "/export", params={"draft_id": original}).content == signed

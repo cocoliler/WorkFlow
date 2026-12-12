@@ -105,3 +105,11 @@ test('超时核对已完成的专业报告，无需重发', async t => {
   assert.equal(result.report_id, 'stored');
   assert.deepEqual(calls, ['POST', 'GET']);
 });
+
+test('同一版本的工程预检共享请求，不合并下一版本', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => json(JSON.stringify({number: ++calls})));
+  const check = version => api('/discussions/mock/spec-gaps', {kind:'candidate', depth:'handoff_ready',
+    automatic:true, semantic:false, expected_state_version:version}, crypto.randomUUID());
+  assert.deepEqual(await Promise.all([check(1), check(1), check(2)]), [{number:1},{number:1},{number:2}]);
+});

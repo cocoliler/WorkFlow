@@ -204,6 +204,12 @@ def test_scope_conflict_and_defer_status_are_distinct(live):
     assert deferred.status_code == 200, deferred.text
     gap = next(item for item in deferred.json()["gaps"] if item["gap_id"] in advisory["related_gap_ids"])
     assert gap["status"] == "deferred" and deferred.json()["progress"] == "blocked"
+    paused = action(client, path, state, deferred.json(), "pause").json()
+    single = action(client, path, state, paused, "resume", [advisory["suggestion_id"]]).json()
+    assert single["paused"] and client.get(path).json()["status"] == state["status"]
+    resumed_all = action(client, path, state, single, "resume").json()
+    assert not resumed_all["paused"]
+    assert action(client, path, state, resumed_all, "defer", [advisory["suggestion_id"]]).status_code == 200
     repeated = analyze(client, path, state)
     assert next(item for item in repeated["gaps"] if item["gap_id"] == gap["gap_id"])["status"] == "deferred"
     resumed = action(client, path, state, repeated, "resume", [advisory["suggestion_id"]])
@@ -371,4 +377,43 @@ def test_semantic_parallel_replay_and_input_change(live, monkeypatch):
     service.agent_mode = "real"
     request = request.model_copy(update={"expected_state_version": service._load(state["id"])[1]["state_version"]})
     asyncio.run(analyze_gaps(service, state["id"], request, (scope, key()["Idempotency-Key"], "changed")))
+    assert len(calls) == 2
+
+
+def test_semantic_depth_round_trip_preserves_history_and_charges(live, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+    from backend.discussions.gap_service import GapAnalysisRequest, analyze_gaps
+    from backend.platform.config import ModelSettings
+    from backend.roles.provider import Completion
+    _, service, _, path, state, _ = live
+    service.agent_mode = "real"
+    service.model_settings = ModelSettings("real", "mock-a", "", "mock")
+    calls = []
+
+    async def complete(_, messages):
+        calls.append(1)
+        return Completion('{"findings":[]}', {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11})
+
+    from types import SimpleNamespace
+    monkeypatch.setattr(ModelSettings, "discussion_provider", lambda *a, **kw: SimpleNamespace(complete=complete))
+    sid = state["id"]
+    def run(depth, semantic):
+        body = GapAnalysisRequest(kind="candidate", depth=depth, semantic=semantic,
+                                  expected_state_version=state["state_version"])
+        return asyncio.run(analyze_gaps(service, sid, body, (path, key()["Idempotency-Key"], "hash")))[1]
+
+    before = service.repo.adaptive_session_reservations(sid)
+    reports = []
+    for depth, semantic in [("structured", True), ("handoff_ready", False), ("structured", True)]:
+        reports.append(run(depth, semantic))
+        assert len(calls) == 1
+    assert len({r["report_id"] for r in reports}) == 3
+    assert reports[-1]["semantic_reused"] and reports[-1]["model_calls"] == 0
+    assert service.repo.adaptive_session_reservations(sid) - before == 11
+    service.model_settings = replace(service.model_settings, model="mock-b")
+    assert run("structured", False)["model_calls"] == 0
+    assert run("structured", True)["model_calls"] == 1
+    service.model_settings = replace(service.model_settings, model="mock-a")
+    assert run("detailed", True)["semantic_reused"]
     assert len(calls) == 2

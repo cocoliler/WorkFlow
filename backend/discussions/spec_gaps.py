@@ -127,6 +127,7 @@ class GapReport(DraftModel):
     semantic_status: Literal["disabled", "complete", "failed", "budget_exhausted", "unavailable"] = "disabled"
     semantic_error: str | None = None
     semantic_reused: int = 0
+    semantic_total: int | None = None
     stale: bool = False
     created_at: str
 
@@ -477,6 +478,9 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
         if item.outcome != "fail":
             continue
         config = item.rule
+        if (config.detection_method == "semantic" and semantic_usage and semantic_usage.get("semantic_reused")
+                and gap_id in old_gaps and old_gaps[gap_id].status == "closed"):
+            continue
         prior = old_gaps.pop(gap_id, None)
         status = "deferred" if gap_id in deferred else (
             "reopened" if prior and prior.status in {"closed", "reopened"} else "open")

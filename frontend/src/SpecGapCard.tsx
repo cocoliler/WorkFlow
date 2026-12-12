@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, discussionPath, type Finding, type Session } from './discussions';
 import type { ImpactProposal } from './ChangeImpactCard';
-import { answerSelection, engineeringBlockers, needsAutomaticCheck, gapReviewItem, groupReviewItems, reviewOption, reviewQuestion, reviewSummary } from './designReview';
+import { answerSelection, semanticSummary, automaticDepth, type ReviewGate, needsAutomaticCheck, gapReviewItem, groupReviewItems, reviewOption, reviewQuestion, reviewSummary } from './designReview';
 import { ReviewFindings, verdictLabels } from './ReviewFindings';
 import './specGaps.css';
 
-const depths = { outline: '概念草稿', structured: '结构化设计', detailed: '详细规格', handoff_ready: '交付就绪' } as const;
+const depths = { outline: '概念草稿', structured: '结构化设计', detailed: '详细规格', handoff_ready: '工程交接检查' } as const;
 type Depth = keyof typeof depths;
 type Kind = 'working_draft' | 'candidate';
 const readiness = { discussion: '讨论中', review: '待评审或整改', decomposition_preview: '可预览任务分解', signoff_ready: '可签收' };
 const progress = { target_reached: '已达到目标深度', waiting_user: '等待业务确认', blocked: '存在阻断问题',
   budget_exhausted: '专业检查预算已用完', ready: '有待完善项', paused: '已暂停完善' };
+const gapStates: Record<string, string> = {open: '待处理', stale: '待复核', reopened: '再次出现', deferred: '已暂缓', closed: '已解决'};
 const dimensions: Record<string, string> = { goals: '产品目标', requirements: '核心需求', scenarios: '用户场景',
   flows: '业务流程', relations: '对象关系', constraints: '约束与边界', acceptance: '验收条件', traceability: '来源追溯',
   risks: '风险与未决问题', handoff: '交付条件' };
@@ -21,7 +22,9 @@ type Gap = { gap_id: string; rule_id: string; description: string; evidence_refs
   target_object_refs?: string[] };
 type Report = { report_id: string; draft_id: string; base_revision: number; depth: Depth; stale: boolean;
   signed: boolean; paused: boolean; readiness: keyof typeof readiness; progress: keyof typeof progress; semantic_status: string;
-  model_calls: number; prompt_tokens: number | null; completion_tokens: number | null; model_latency_ms: number | null;
+  semantic_total?: number | null; semantic_error?: string | null;
+  observations?: {scope: string; outcome: string; targets: string[]; rule: {detection_method: string}}[];
+  semantic_reused?: number; model_calls: number; prompt_tokens: number | null; completion_tokens: number | null; model_latency_ms: number | null;
   suggestions: Suggestion[]; gaps: Gap[]; questions: {
     question_id: string; question: string; reason?: string; suggested_options?: string[];
   }[];
@@ -31,8 +34,10 @@ type History = { items: Report[]; answers: Record<string, { text: string }>; rec
   linked_changes: { gap_ids: string[]; change_id: string; status: string; report_id: string; base_draft_id: string }[] };
 
 export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelected, onStatus, locate, externalRefresh,
-  onChecking, onChecked, version, confirmation, confirmationCount = 0, reviewText, onConfirm, onRevise }: {
+  onChecking, onChecked, gate, dirtyReview, retryCheck, version, confirmation, confirmationCount = 0, reviewText, onConfirm, onRevise }: {
   session: Session; kind: Kind; draftId: string; busy: boolean; roleLabels: Record<string, string>;
+  dirtyReview: { current: {session: string; draft: string} | null };
+  gate?: ReviewGate; retryCheck: () => void;
   onChecking: (pending: boolean) => void; onChecked: () => void;
   externalRefresh?: number; version?: number; confirmation?: ReactNode; confirmationCount?: number;
   reviewText?: ReadonlyMap<string, string>; onConfirm?: () => void; onRevise?: () => void;
@@ -40,11 +45,19 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
 }) {
   const path = discussionPath(session.id) + '/spec-gaps';
   const [history, setHistory] = useState<History>();
-  const [depth, setDepth] = useState<Depth>(kind === 'candidate' ? 'structured' : 'outline');
+  const [depth, setDepth] = useState<Depth | 'auto'>('auto');
+  const scope = depth === 'auto' ? automaticDepth(kind) : depth;
   const [selection, setSelection] = useState<string[]>([]);
   const [answer, setAnswer] = useState<Record<string, string>>({});
   const [guidance, setGuidance] = useState('');
-  const [pending, setPending] = useState(false);
+  const [operation, setOperation] = useState('');
+  const pending = !!operation;
+  const [versionNotice] = useState(() => dirtyReview.current?.session === session.id && dirtyReview.current.draft !== draftId);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    dirtyReview.current = selection.length || Object.values(answer).some(Boolean) || guidance.trim()
+      ? {session: session.id, draft: draftId} : null;
+  }, [selection, answer, guidance, session.id, draftId, dirtyReview]);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const automatic = useRef('');
@@ -55,10 +68,13 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   const signature = `${draftId}:${latestReviewId ?? ''}:${session.state_version}:${externalRefresh}`;
   const report = history?.items[0];
   const current = report && !report.stale && report.draft_id === draftId ? report : undefined;
-  const engineeringCount = current?.gaps.filter(gap => gap.rule_id.startsWith('engineering.')
-    && gap.severity === 'blocking' && ['open', 'reopened', 'deferred'].includes(gap.status)).length ?? 0;
-  const status = current ? (current.signed ? '已签收' : readiness[current.readiness]) : '';
-  const disabled = busy || pending;
+  const conflict = gate?.blockers[0];
+  const handoffIds = new Set(gate?.blockers.map(item => item.gap_id));
+  const delivery = String(session.active_draft?.content.delivery_requirements ?? '');
+  const conflictText = conflict?.rule_id === 'engineering.compatibility' && /Windows/i.test(delivery) && /APK/i.test(delivery)
+    ? 'Windows 桌面端无法直接使用 APK，请确认平台或交付形式。' : conflict?.description;
+  const status = gate?.label || gate?.signed ? gate.title : current ? (current.signed ? '已签收' : readiness[current.readiness]) : '';
+  const disabled = busy || pending || session.status === 'canceled' || session.status === 'paused' || session.status === 'reviewing' || (session.status === 'discussing' && session.round_kind === 'revision');
   const readOnly = ['canceled', 'completed'].includes(session.status) || !!current?.signed;
   const fixing = session.status === 'discussing' && session.round_kind === 'revision';
 
@@ -68,7 +84,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       if (ignore) return;
       setHistory(result);
       setLoaded(signature);
-      if (result.items[0] && !showHistory) setDepth(result.items[0].depth);
+
     }).catch(cause => { if (!ignore) setError(cause instanceof Error ? cause.message : '规格检查失败'); });
     return () => { ignore = true; };
   }, [path, kind, refresh, signature, showHistory]);
@@ -79,7 +95,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     automatic.current = signature;
     const prior = history.items[0];
     if (needsAutomaticCheck(prior, draftId)) {
-      void submit(path, { kind, depth: prior?.depth ?? depth, automatic: true });
+      void submit(path, { kind, depth: automaticDepth(kind), automatic: true, semantic: false });
     }
   });
 
@@ -114,16 +130,17 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   async function submit(endpoint: string, body: object, select = false) {
     if (disabled || writing.current) return;
     writing.current = true;
-    setPending(true);
+    setOperation(select ? '正在创建修订建议' : 'semantic' in body && body.semantic ? 'AI 风险复核中'
+      : endpoint === path ? '正在检查规则' : '正在更新建议状态');
     setError('');
     try {
       if (select) {
         const proposal = await api<ImpactProposal>(endpoint, { ...body, expected_state_version: session.state_version }, crypto.randomUUID());
-        setSelection([]);
+        setSelection([]); setAnswer({}); setGuidance('');
         await onSelected(proposal);
       } else {
         const result = await api<Report>(endpoint, { ...body, expected_state_version: session.state_version }, crypto.randomUUID());
-        setSelection([]);
+        if (endpoint === path) setDepth('auto');
         if (result.depth === 'handoff_ready') onChecked();
         setHistory(old => ({ items: [result, ...(old?.items ?? []).filter(row => row.report_id !== result.report_id)],
           answers: old?.items[0]?.draft_id === draftId ? old.answers : {},
@@ -135,7 +152,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       setRefresh(value => value + 1);
     } finally {
       writing.current = false;
-      setPending(false);
+      setOperation('');
     }
   }
 
@@ -198,19 +215,21 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     const presentation = group.category === 'confirm' && question ? reviewQuestion(question.question) : undefined;
     const context = presentation?.context || (question?.reason ? reviewSummary(question.reason) : '');
     const choices = [...new Set([...(recommended ? [recommended] : []), ...(question?.suggested_options ?? [])])];
-    const label = presentation?.title || presentation?.prompt || group.label;
+    const engineering = !!gap && handoffIds.has(gap.gap_id);
+    const label = engineering && gap.gap_id === conflict?.gap_id ? conflictText! : presentation?.title || presentation?.prompt || group.label;
     const isBlocking = group.items.some(item => item.gap?.severity === 'blocking' || item.finding?.severity === 'blocking');
     const hasLinkedRepair = group.items.some(item => item.gap && isLinked(item.gap.gap_id));
     return <li key={group.key}>
       <div className="gap-title">
         {selectable && selectionControl(item, label)}
         <span>{label}</span>
-        {isBlocking && <small className="gap-blocking">阻断</small>}
+        {isBlocking && <small className="gap-blocking">{engineering ? '影响交接' : group.items.some(entry => entry.finding) ? '影响签收' : '必须处理'}</small>}
         {hasLinkedRepair && <small className="room-meta">已关联修复</small>}
         {group.items.length > 1 && <small className="room-meta">{group.items.length} 处</small>}
       </div>
-      {presentation?.title && presentation.prompt && <p className="review-question">{presentation.prompt}</p>}
-      {context && <p className="review-context">{context}</p>}
+      {!!gap?.evidence_refs.length && <button type="button" className="quiet-control" onClick={() => locate(gap.evidence_refs[0])}>定位来源</button>}
+      {!engineering && presentation?.title && presentation.prompt && <p className="review-question">{presentation.prompt}</p>}
+      {!engineering && context && <p className="review-context">{context}</p>}
       {selectable && group.category === 'confirm' && item && <div className="gap-answer">
         {choices.map((choice, index) => <label key={choice}><input type="radio" name={id} disabled={disabled || (selected.length >= 12 && !selected.includes(id!))}
           checked={currentAnswer(item) === choice && selected.includes(id!)}
@@ -260,85 +279,102 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     : confirmation ? '待确认' : blocked ? '存在未解决的阻断项' : onConfirm ? '待签收' : review ? '待处理评审问题'
     : current ? progress[current.progress] : '待检查';
   const confirmationTotal = confirming.length + (confirmation ? confirmationCount : reviewBlockers.length);
-  const repairBlockers = repairs.filter(group =>
-    group.items.some(item => item.gap?.severity === 'blocking' || item.finding?.severity === 'blocking')).length;
-  return <section className="spec-gap-card" aria-label="规格审查">
+  const primary = conflict ? groups.find(group => group.items.some(item => item.gap?.gap_id === conflict.gap_id))
+    : confirmation ? undefined : reviewBlockers[0] ?? confirming[0] ?? repairs[0];
+  const others = [...confirming, ...(!confirmation ? reviewBlockers : []), ...repairs, ...advice].filter(group => group !== primary);
+  const missing = gate?.blockers.filter(blocker => !groups.some(group => group.items.some(
+    entry => entry.gap && entry.gap.gap_id === blocker.gap_id))) ?? [];
+  const revise = !!onRevise && (!!conflict || !onConfirm && !readOnly);
+  const title = gate && (onConfirm || gate.signed) ? gate.title : reviewStatus;
+  const detached = current && selection.some(id => !current.suggestions.some(item => item.suggestion_id === id));
+  return <section className="spec-gap-card" aria-label="规格审查" aria-busy={pending}>
     <header className="gap-header">
-      <div className="gap-heading"><h2>规格审查</h2>
-        {(current?.base_revision ?? version) != null && <span className="room-meta">v{current?.base_revision ?? version}</span>}
-      </div>
-      <span className="gap-status room-meta" data-attention={!!(blocked || confirmation) || undefined}
-        role="status">{reviewStatus}{engineeringCount > 0 && ` · ${engineeringBlockers(engineeringCount)}`}</span>
-      <div className="gap-counts room-meta">
-        <span data-attention={confirmationTotal > 0 || undefined}>需要确认 {confirmationTotal}</span>
-        <span>待处理 {repairs.length}</span><span>一般建议 {advice.length}</span>
-      </div>
+      <h2>规格审查{version != null && ` · v${version}`}</h2>
+      <span className="gap-status" data-attention={!!(conflict || blocked || confirmation) || undefined}
+        role="status">{operation || title}</span>
     </header>
+    <div className="gap-counts room-meta">
+      {repairs.length > 0 && <span>必须修复 {repairs.length}</span>}
+      {confirmationTotal + missing.length > 0 && <span>需要确认 {confirmationTotal + missing.length}</span>}
+      {advice.length > 0 && <span>一般建议 {advice.length}</span>}
+      {current?.paused && <span>已暂停应用建议 {!readOnly && <button disabled={disabled} onClick={() => action('resume')}>恢复应用</button>}</span>}
+    </div>
     {error && <p role="alert">{error}</p>}
-    {confirmationTotal > 0 && <section className="gap-confirmation" aria-label="需要你的决定">
-      <h3>需要你的决定</h3>
-      {confirmation}
-      {(confirming.length > 0 || !confirmation && reviewBlockers.length > 0) && <ul className="gap-items">
-        {[...confirming, ...(!confirmation ? reviewBlockers : [])].map(renderGroup)}
-      </ul>}
-      {!!confirmation && reviewBlockers.length > 0 && <details className="review-original">
-        <summary>审查依据与关联需求</summary>
-        <ReviewFindings findings={reviewBlockers.flatMap(group => group.items.flatMap(item => item.finding ? [item.finding] : []))}
-          locate={locate} detailed />
-      </details>}
-    </section>}
-    {repairs.length > 0 && <details className="gap-disclosure"><summary>待处理 <small>{repairs.length} 项</small>
-      {repairBlockers > 0 && <small className="gap-blocking">{repairBlockers} 项阻断</small>}</summary>
-      <ul className="gap-items">{repairs.map(renderGroup)}</ul></details>}
-    {advice.length > 0 && <details className="gap-disclosure"><summary>一般建议 <small>{advice.length} 项 · 非阻断</small></summary>
-      <ul className="gap-items">{advice.map(renderGroup)}</ul></details>}
-    <details className="gap-disclosure" onToggle={event => setShowHistory(event.currentTarget.open)}><summary>审查记录与技术详情</summary>
-      {kind === 'candidate' && session.reviews.slice().reverse().map(item => <details key={item.review_id}>
-        <summary>v{session.drafts.find(draft => draft.draft_id === item.draft_id)?.version ?? '—'} · {verdictLabels[item.verdict]}</summary>
-        <p className="room-meta">{item.review_id}</p>
-        {reviewText?.get(item.review_id) && <p className="review-raw">{reviewText.get(item.review_id)}</p>}
-        <ReviewFindings findings={item.findings} locate={locate} detailed />
-        {!!item.verified_findings?.length && <details><summary>已复核关闭</summary>
-          <ReviewFindings findings={item.verified_findings} locate={locate} detailed />
-        </details>}
-      </details>)}
-      {history?.items.map(item => <details key={item.report_id}>
-        <summary>v{item.base_revision} · {depths[item.depth]} · {progress[item.progress]}</summary>
-        <p>检查 {item.evaluated} 项 · 复用 {item.reused} 项 · {item.report_id}</p>
-        <ul>{Object.entries(item.quality).map(([name, q]) => <li key={name}>
-          {dimensions[name] ?? name} · 通过 {q.passed} · 未通过 {q.failed} · 待评估 {q.pending} · {q.basis.join(' · ')}
-        </li>)}</ul>
-        {item.gaps.map(gap => <p key={gap.gap_id}>{gap.description} · {gap.status} · {gap.gap_id}</p>)}
-        {item.semantic_status !== 'disabled' && <p>专业检查 {item.semantic_status} · 调用 {item.model_calls} 次
-          {item.prompt_tokens !== null && ` · 输入 ${item.prompt_tokens} Token`}
-          {item.completion_tokens !== null && ` · 输出 ${item.completion_tokens} Token`}
-          {item.model_latency_ms !== null && ` · ${item.model_latency_ms} ms`}</p>}
-      </details>)}
-      {current?.suggestions.filter(item => current.gaps.some(gap => gap.gap_id === item.related_gap_ids[0]
-        && gap.status === 'deferred')).map(item => <p key={item.suggestion_id}>{item.objective}
-        {!readOnly && <button type="button" disabled={disabled} onClick={() => action('resume', [item.suggestion_id])}>恢复</button>}</p>)}
-    </details>
+    {(versionNotice || detached) && <p role="status">版本或检查范围已变更，请重新核对未提交的回答和选择。</p>}
+    {confirmation}
+    {!!missing.length && <ul className="gap-items">{missing.map(item => <li key={item.gap_id ?? item.description}>
+      <small className="gap-blocking">影响交接 · </small>{item === conflict ? conflictText : item.description}
+      {!!item.evidence_refs?.length && <button onClick={() => locate(item.evidence_refs![0])}>定位来源</button>}
+    </li>)}</ul>}
+    {primary && <ul className="gap-items gap-lead">{renderGroup(primary)}</ul>}
+    {confirmation && !!reviewBlockers.length && <details className="review-original">
+      <summary>审查依据与关联需求</summary>
+      <ReviewFindings findings={reviewBlockers.flatMap(group => group.items.flatMap(item => item.finding ? [item.finding] : []))}
+        locate={locate} detailed />
+    </details>}
+    {expanded && !!others.length && <ul className="gap-items">{others.map(renderGroup)}</ul>}
+    {current && current.semantic_status !== 'disabled' && <p className="room-meta" role="status">{semanticSummary(current)}</p>}
     <footer className="gap-footer">
-      <details className="review-original"><summary>审查设置</summary>
-        <label>检查深度 <select value={depth} disabled={disabled} onChange={event => setDepth(event.target.value as Depth)}>
-          {Object.entries(depths).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select></label>
-        {session.agent_mode === 'real' && <button type="button" disabled={disabled}
-          onClick={() => void submit(path, { kind, depth, semantic: true })}>运行专业检查</button>}
-        {current && !readOnly && <button type="button" disabled={disabled} onClick={() => action(current.paused ? 'resume' : 'pause')}>
-          {current.paused ? '继续完善' : '暂停完善'}</button>}
-        {!!selected.length && <label>完善范围指导（可选）<input value={guidance} maxLength={650}
-          onChange={event => setGuidance(event.target.value)} /></label>}
-      </details>
       <div className="gap-actions">
-        <button type="button" disabled={disabled} onClick={() => void submit(path, { kind, depth })}>
-          {pending ? '处理中…' : current ? '重新审查' : '检查规格'}</button>
-        {onRevise && <button type="button" disabled={disabled} onClick={onRevise}>退回修订</button>}
-        {!!selected.length && <button type="button" className="primary" disabled={disabled || missingAnswer}
+        {selected.length > 0 ? <button type="button" className="primary" disabled={disabled || missingAnswer || detached}
           onClick={() => action('select', selected, Object.fromEntries(needsAnswer.map(item =>
-            [item.suggestion_id, currentAnswer(item)])))}>应用所选 {selected.length} 项</button>}
-        {onConfirm && <button type="button" className="primary" disabled={disabled} onClick={onConfirm}>确认并签收</button>}
+            [item.suggestion_id, currentAnswer(item)])))}>应用所选 {selected.length} 项</button>
+          : gate?.failed && onConfirm ? <button className="primary" disabled={disabled} onClick={retryCheck}>重试工程预检</button>
+          : revise ? <button className="primary" disabled={disabled} onClick={onRevise}>{conflict ? '处理问题' : '退回修订'}</button>
+          : onConfirm && <button className="primary" disabled={disabled} onClick={onConfirm}>{gate?.label}</button>}
+        {onConfirm && gate?.only && !selected.length
+          ? <button disabled={disabled} onClick={onConfirm}>仅签收规格</button>
+          : !!others.length && <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起建议' : '查看建议'}</button>}
       </div>
+      <details className="gap-more"><summary>更多</summary>
+        <div className="gap-settings">
+          {onConfirm && gate?.only && !!others.length && <button aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}>{expanded ? '收起建议' : '查看建议'}</button>}
+          {onRevise && !revise && <button disabled={disabled} onClick={onRevise}>{readOnly ? '创建修订' : '退回修订'}</button>}
+          <p>当前范围 · {current ? depths[current.depth] : '待检查'}</p>
+          <label>本次检查范围 <select value={depth} disabled={disabled} onChange={event => setDepth(event.target.value as Depth | 'auto')}>
+            <option value="auto">自动</option>
+            {Object.entries(depths).filter(([value]) => kind === 'candidate' || value !== 'handoff_ready').map(([value, label]) =>
+              <option key={value} value={value}>{label}</option>)}
+          </select></label>
+          <button disabled={disabled} onClick={() => void submit(path, {kind, depth: scope, semantic: false})}>重新检查（仅规则）</button>
+          {(!current || current.semantic_status === 'disabled') && <p>{semanticSummary(current)}</p>}
+          {session.agent_mode === 'real' && <button disabled={disabled} onClick={() => void submit(path,
+            {kind, depth: scope, semantic: true})}>AI 风险复核（可能消耗模型额度）</button>}
+          {current && !readOnly && !current.paused && <div>
+            <button disabled={disabled} onClick={() => action('pause')}>暂停应用建议</button>
+            <p className="room-meta">不影响讨论、检查和签收。</p>
+          </div>}
+          {!!selected.length && <label>完善范围指导（可选）<input value={guidance} maxLength={650}
+            onChange={event => setGuidance(event.target.value)} /></label>}
+          <details className="gap-disclosure" onToggle={event => setShowHistory(event.currentTarget.open)}><summary>审查记录与技术详情</summary>
+            {kind === 'candidate' && session.reviews.slice().reverse().map(item => <details key={item.review_id}>
+              <summary>v{session.drafts.find(draft => draft.draft_id === item.draft_id)?.version ?? '—'} · {verdictLabels[item.verdict]}</summary>
+              <p className="room-meta">{item.review_id}</p>
+              {reviewText?.get(item.review_id) && <p className="review-raw">{reviewText.get(item.review_id)}</p>}
+              <ReviewFindings findings={item.findings} locate={locate} detailed />
+              {!!item.verified_findings?.length && <details><summary>已复核关闭</summary>
+                <ReviewFindings findings={item.verified_findings} locate={locate} detailed />
+              </details>}
+            </details>)}
+            {history?.items.map(item => <details key={item.report_id}>
+              <summary>v{item.base_revision} · {depths[item.depth]} · {progress[item.progress]}</summary>
+              <p>检查 {item.evaluated} 项 · 复用 {item.reused} 项 · {item.report_id}</p>
+              <ul>{Object.entries(item.quality).map(([name, q]) => <li key={name}>
+                {dimensions[name] ?? name} · 通过 {q.passed} · 未通过 {q.failed} · 待评估 {q.pending} · {q.basis.join(' · ')}
+              </li>)}</ul>
+              {item.gaps.map(gap => <p key={gap.gap_id}>{gap.description} · {gapStates[gap.status] ?? '待复核'} · {gap.gap_id}</p>)}
+              {item.semantic_status !== 'disabled' && <p>{semanticSummary(item)} · 调用 {item.model_calls} 次
+                {item.prompt_tokens !== null && ` · 输入 ${item.prompt_tokens} Token`}
+                {item.completion_tokens !== null && ` · 输出 ${item.completion_tokens} Token`}
+                {item.model_latency_ms !== null && ` · ${item.model_latency_ms} ms`}</p>}
+            </details>)}
+            {current?.suggestions.filter(item => current.gaps.some(gap => gap.gap_id === item.related_gap_ids[0]
+              && gap.status === 'deferred')).map(item => <p key={item.suggestion_id}>{item.objective}
+              {!readOnly && <button type="button" disabled={disabled} onClick={() => action('resume', [item.suggestion_id])}>恢复此建议</button>}</p>)}
+          </details>
+        </div>
+      </details>
     </footer>
   </section>;
 }

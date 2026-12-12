@@ -300,3 +300,77 @@ def test_physical_call_limit_refunds_reservation(workspace, monkeypatch):
     assert report["semantic_status"] == "budget_exhausted" and report["model_calls"] == 0
     assert service.repo.adaptive_session_reservations(sid) == before
     assert service.repo.charged_model_calls(sid) == 1
+
+
+def test_bounded_risk_selection_with_late_conflict(live, monkeypatch):
+    import json
+    from backend.discussions.design_objects import DesignObjectIndex
+    from backend.discussions.gap_service import _semantic
+    _, service, _, _, state, _ = live
+    session, _ = service._load(state["id"])
+    draft = session.current_draft
+    captured = []
+
+    async def model(_, sid, messages, size, **kwargs):
+        assert size <= 12500 and kwargs["output_tokens"] == 900
+        captured.append(json.loads(messages[1]["content"]))
+        return Completion('{"findings":[]}')
+
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    def review(order, long=False, missing=False):
+        index = DesignObjectIndex(draft, 1)
+        for n in order:
+            text = "不得跨区" if n == 28 else "操作"
+            index.add(f"R{n:02}", "requirement", text * (5000 if long else 1), seqs=(99999 if missing else 1,))
+        for n in range(10):
+            index.add(f"C{n}", "constraint", f"保护条件{n}", protected=True, seqs=(1,))
+        if index.objects.get("R29"):
+            index.edge("R29", "C9", "constraint")
+        index.finish()
+        gap = SimpleNamespace(severity="blocking", gap_type="CONFLICT", status="open", target_object_refs=["R29"])
+        previous = SimpleNamespace(draft_id=draft.draft_id, gaps=[gap], semantic_status="disabled")
+        return asyncio.run(_semantic(service, session, draft, "candidate", "structured", previous,
+                                     "real", index, True, {}))
+
+    for order in (range(1, 31), range(30, 0, -1)):
+        observations, usage = review(order)
+        assert "R29" in observations[0].targets and "R28" in observations[0].targets
+        assert len(observations[0].targets) == 10 and usage["semantic_total"] == 30
+        assert len(captured[-1]["constraints"]) == 8 and "保护条件9" in str(captured[-1]["constraints"])
+    assert captured[0] == captured[1]
+    assert review([])[0][0].outcome == "not_applicable"
+    assert review([29], long=True)[1]["semantic_status"] == "budget_exhausted"
+    assert review([29], missing=True)[1]["semantic_status"] == "failed"
+    assert len(captured) == 2
+
+
+def test_partial_coverage_never_closes_unsampled_issue(live, monkeypatch):
+    import json
+    from backend.discussions import gap_service
+    from backend.discussions.design_objects import build_index
+    _, service, _, path, state, _ = live
+    service.agent_mode = "real"
+    session, _ = service._load(state["id"])
+    draft = session.current_draft
+    index = build_index(session, draft, draft.version)
+    calls = []
+
+    async def complete(_, sid, messages, size, **kwargs):
+        first = json.loads(messages[1]["content"])["objects"][0]["id"]
+        findings = [] if calls else [{"object_id": first, "kind": "AMBIGUOUS", "description": "范围不清", "action": "核对"}]
+        calls.append(first)
+        return Completion(json.dumps({"findings": findings}))
+
+    monkeypatch.setattr(gap_service, "_model_call", complete)
+    monkeypatch.setattr(gap_service, "build_index", lambda *a: index)
+    body = GapAnalysisRequest(kind="candidate", semantic=True, expected_state_version=state["state_version"])
+    def run(key):
+        return asyncio.run(analyze_gaps(service, state["id"], body, (path, key, "hash")))[1]
+    original = run("first")
+    gap = next(g for g in original["gaps"] if g["rule_id"].startswith("semantic."))
+    for n in range(12):
+        index.add(f"A{n:02}", "requirement", "禁止重复提交", seqs=(1,))
+    revised = run("next")
+    targets = next(item["targets"] for item in revised["observations"] if item["scope"] == "@semantic")
+    assert len(targets) == 10 and calls[0] not in targets
+    assert next(g for g in revised["gaps"] if g["gap_id"] == gap["gap_id"])["status"] != "closed"

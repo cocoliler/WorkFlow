@@ -53,3 +53,33 @@ test('清空回答只取消对应项目', () => {
   assert.deepEqual(answerSelection(selected, 'b', '  '), ['a']);
   assert.deepEqual(answerSelection(selected, 'b', '更改'), ['a', 'b']);
 });
+
+import { reviewGate } from '../src/designReview.ts';
+test('工程报告独立于浅检查，不能绕过签收门禁', () => {
+  const gap = {gap_id: 'g', description: 'Windows + APK', target_object_refs: ['delivery_requirements']};
+  const status = {report_id: 'r', signed: false, blockers: [gap, gap], handoff_ready: false};
+  assert.equal(reviewGate(true, status).blockers.length, 1);
+  assert.equal(reviewGate(true, status).label, '仅签收规格');
+  assert.equal(reviewGate(false, status).label, '');
+  assert.equal(reviewGate(true, undefined, true).title, '检查未完成，可重试');
+  assert.equal(reviewGate(true, {...status, signed: true}).label, '');
+  assert.equal(reviewGate(true, {...status, blockers: []}).title, '规格可签收 · 工程预检通过');
+  assert.equal(reviewGate(false, {...status, signed: true, handoff_ready: true}).title, '已签收 · 可交接');
+  assert.deepEqual(reviewGate(false, {...status, signed: true, handoff_ready: true}).blockers, []);
+});
+
+import { automaticDepth } from '../src/designReview.ts';
+test('自动检查只使用当前版本的前端策略', () => {
+  assert.equal(automaticDepth('working_draft'), 'outline');
+  assert.equal(automaticDepth('candidate'), 'structured');
+});
+
+import { semanticSummary } from '../src/designReview.ts';
+test('复核描述区分抽查、无适用对象、未完成与旧报告', () => {
+  const obs = {scope:'@semantic', outcome:'pass', targets:['a','b'], rule:{detection_method:'semantic'}};
+  const result = {semantic_status:'complete', observations:[obs]};
+  assert.match(semanticSummary(result), /覆盖范围未知/);
+  assert.match(semanticSummary({...result,semantic_total:30,semantic_reused:1}), /未调用模型。已复核 2 \/ 30 个对象，所选范围内未发现新风险/);
+  assert.match(semanticSummary({...result,observations:[{...obs,outcome:'not_applicable'}]}), /没有适用/);
+  assert.match(semanticSummary({semantic_status:'failed',semantic_error:'timeout'}), /未完成.*超时/);
+});
