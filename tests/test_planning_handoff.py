@@ -137,3 +137,48 @@ def test_web_delivery_survives_planning_without_apk(tmp_path, monkeypatch):
         assert spec == client.get(path + "/export").json()
         targets = " ".join(spec["delivery_requirements"] + spec["technical_constraints"])
         assert "Web" in targets and "APK" not in targets
+
+
+@pytest.mark.parametrize("phase", ["sign", "submit"])
+def test_delete_race_never_orphans_a_revision(tmp_path, monkeypatch, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "0")
+    with TestClient(create_app(tmp_path / "race.sqlite3")) as client:
+        pid = client.post("/api/v1/projects", json={"name": "并发验收"}, headers=key()).json()["id"]
+        path, state = room(client, monkeypatch, project_id=pid)
+        report = check(client, path, state)
+        if phase == "submit":
+            assert sign(client, path, state)["decision"]["ok"]
+            state = client.get(path).json()
+        barrier = Barrier(2)
+
+        def advance():
+            barrier.wait(timeout=10)
+            if phase == "submit":
+                return act(client, endpoint(path, state), state, report, "submit", expected_revision=0)
+            return client.post(path + "/confirm", headers=key(), json={
+                "draft_id": state["active_draft"]["draft_id"], "input_version": state["input_version"],
+                "expected_state_version": state["state_version"],
+            })
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(advance)
+            barrier.wait(timeout=10)
+            deleted = client.delete(path)
+            result = future.result(timeout=20)
+        revisions = client.get(f"/api/v1/projects/{pid}/spec-revisions").json()
+        assert deleted.status_code in (200, 409)
+        if phase == "sign" and deleted.status_code == 200:
+            assert result.status_code in (404, 409) and not revisions
+            return
+        assert result.status_code == 200 and len(revisions) == 1
+        if phase == "sign":
+            assert deleted.status_code == 409 and client.get(path).status_code == 200
+        else:
+            planning = client.get(result.json()["submission"]["planning"]["input_path"])
+            assert planning.status_code == 200
+            assert planning.json()["revision"]["content_hash"] == revisions[0]["content_hash"]
