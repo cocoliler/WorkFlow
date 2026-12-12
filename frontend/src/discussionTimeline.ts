@@ -109,5 +109,5 @@ export function workingDraftStatus(session: Session) {
     if (failed) return '后续讨论有执行失败，草稿已保留';
     if (['statements', 'challenge', 'responses', 'stances', 'integration'].includes(session.phase ?? '')) return '专业审查中';
   }
-  return '已生成';
+  return '';
 }

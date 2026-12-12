@@ -115,8 +115,27 @@
   --menu-radius: 10px;
 }
 .spec-working-content .workbench-artifact { width: 100%; margin: 0; border: 0; padding: 0; background: transparent; }
-.spec-working-content .workbench-artifact > details > summary { display: none; }
-.spec-working-content .initial-outline-body { margin-top: 0; }
+.spec-working-content .workbench-artifact > details.working-draft-current > summary { display: none; }
+.spec-working-content .review-heading { padding: 0; }
+.spec-working-content .review-heading h3 { white-space: normal; overflow: visible; }
+.spec-working-content .initial-outline { min-width: 0; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
+.spec-working-content .initial-outline-body { margin-top: 0; font-size: inherit; }
+.spec-working-content .initial-outline p { margin: 6px 0; }
+.spec-working-content .initial-outline :is(small, .spec-meta) { font-size: 12px; color: var(--muted); }
+.spec-working-content small:is([data-status="assumed"], [data-status="open"]) { color: var(--ink); }
+.spec-working-content .initial-outline-body > details, .spec-working-content .draft-history {
+  margin-top: 12px; border-top: 1px solid var(--border); padding: 0;
+}
+.spec-working-content .initial-outline summary {
+  cursor: pointer; min-height: 40px; padding-block: 8px; font-size: 14px; font-weight: 600;
+  color: var(--ink); white-space: normal;
+}
+.spec-working-content summary::marker { color: var(--muted); }
+.spec-working-content summary:focus-visible { outline: 2px solid var(--accent); }
+.spec-working-content .initial-outline li + li { margin-top: 6px; }
+.spec-working-content .references { display: flex; flex-wrap: wrap; gap: 6px; }
+.spec-working-content :is(button, select, textarea) { min-width: 0; max-width: 100%; }
+.spec-working-content button { white-space: normal; overflow-wrap: anywhere; }
 .composer-collected-notes { font-size: 12px; padding: 4px; }
 .composer-collected-notes ul { margin: 5px 0; padding-inline-start: 20px; }
 .composer-collected-notes li { white-space: pre-wrap; overflow-wrap: anywhere; }

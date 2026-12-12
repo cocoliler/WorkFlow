@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, discussionPath } from './discussions';
 import type { InitialDraft, WorkingDraftCheckpoint, WorkingDraftHistoryItem } from './discussions';
+import { workingDraftPresentation } from './workingDraftPresentation';
 import { SidebarIcon } from './SidebarIcon';
 import { WorkingDraftStructure } from './WorkingDraftStructure';
 
@@ -29,18 +30,20 @@ export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, sta
   useEffect(() => {
     if (!itemRef || itemRef === handledRef.current || !card.current) return;
     const container = card.current;
-    if (itemRef.id && !expanded) {
-      const details = container.querySelector('details');
-      if (details) details.open = true;
+    const current = container.querySelector<HTMLDetailsElement>('.working-draft-current');
+    if (itemRef.id && current && !expanded) {
+      current.open = true;
       return;
     }
-    const item = itemRef.id ? container.querySelector<HTMLElement>(
+    const item = itemRef.id ? current?.querySelector<HTMLElement>(
       `[data-working-draft-item="${CSS.escape(itemRef.id)}"]`) : null;
     handledRef.current = itemRef;
-    const target = item ?? container;
+    const target = item ?? container.querySelector<HTMLElement>('.review-heading h3') ?? container;
     for (let ancestor = target.parentElement; ancestor && ancestor.id !== 'discussion-thread'; ancestor = ancestor.parentElement) {
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
     }
+    const moduleDetails = item?.querySelector<HTMLDetailsElement>(':scope > details');
+    if (moduleDetails) moduleDetails.open = true;
     target.focus({ preventScroll: true });
     target.scrollIntoView({ block: 'nearest' });
   }, [itemRef, expanded]);
@@ -105,15 +108,16 @@ export function WorkingDraftCard({ sessionId, draft, locate, modify, enrich, sta
   if (open) return null;
   return <div ref={card} id={inPanel ? "working-draft-preview" : "working-draft-card"} tabIndex={-1} className="workbench-artifact initial-outline" aria-label="工作草稿成果">
     {inPanel && draft && <div className="review-heading">
-      <h3>{draft.content.product_name}</h3><p className="spec-meta">v{draft.revision ?? 1} · {status}</p>
+      <h3 tabIndex={-1}>{draft.content.product_name} · v{draft.revision ?? 1}</h3>
       <p className="spec-meta">{draft.professional_reviewed ? '已完成专业审查' : '等待专业审查'}
         {draft.formal_review && ` · ${formalLabels[draft.formal_review]}`}</p>
+      {status && <p role="status">{status}</p>}
     </div>}
-    {draft ? <details open={inPanel || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
+    {draft ? <details className="working-draft-current" open={inPanel || undefined} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         <strong>{draft.content.product_name}</strong>
         <span className="working-draft-meta">{draftLabel}
-          {' · '}v{draft.revision ?? 1} · {status}</span>
+          {' · '}v{draft.revision ?? 1}{status && ` · ${status}`}</span>
         <span className="working-draft-meta">{content?.modules.length ?? draft.content.core_modules.length} 个核心模块
           {important !== undefined && ` · ${important} 项重要待确认`}
           {' · '}{draft.professional_reviewed ? '已完成一轮专业审查' : '尚无专业审查完成记录'}
@@ -136,12 +140,20 @@ function DraftDetails({ draft, locate, discussModule, editModule, busy }: {
   draft: InitialDraft; locate: (seq: number) => void; discussModule?: (id: string) => void;
   editModule?: (id: string, text: string) => void; busy?: boolean;
 }) {
+  const { positioning, assumption, questions, remaining, sources } = workingDraftPresentation(draft);
+  const findings = draft.quality_gate_result?.findings ?? [];
+  const blocked = findings.some(item => item.blocks_publication);
   return <div className="initial-outline-body">
-      <p tabIndex={-1} data-working-draft-item={draft.working_draft?.content.positioning?.id}>{draft.content.positioning}</p>
-      {!!draft.quality_gate_result?.findings.length && <details className="draft-view">
-        <summary>结构检查提醒（{draft.quality_gate_result.findings.length}）</summary>
-        <ul>{draft.quality_gate_result.findings.map((finding, index) =>
-          <li key={`${finding.rule_id}:${finding.path}:${index}`}>{finding.message}</li>)}</ul>
+      <p tabIndex={-1} data-working-draft-item={draft.working_draft?.content.positioning?.id}>{positioning}</p>
+      {assumption && <p><strong>暂定假设</strong>　{assumption.text}</p>}
+      {questions.map(item => <p key={item.question_id}>
+        <strong>{item.category === 'blocking' ? '待确认（阻断）' : '待确认'}</strong>　{item.question}
+      </p>)}
+      {remaining > 0 && <small>另有 {remaining} 项重要问题，见「约束、风险与待确认事项」。</small>}
+      {!!findings.length && <details className="draft-view" open={blocked || undefined}>
+        <summary>结构检查提醒<span>（{findings.length}）</span></summary>
+        <ul>{findings.map((finding, index) =>
+          <li key={`${finding.rule_id}:${finding.path}:${index}`}>{finding.blocks_publication && <strong>阻断　</strong>}{finding.message}</li>)}</ul>
       </details>}
       <WorkingDraftStructure draft={draft} locate={locate} discussModule={discussModule} editModule={editModule} busy={busy} />
       {draft.working_changes && <details>
@@ -153,9 +165,12 @@ function DraftDetails({ draft, locate, discussModule, editModule, busy }: {
             <button type="button" onClick={() => locate(message_seq)}>查看发言 #{message_seq}</button>
           </li>)}</ul>
       </details>}
-      <div className="references">
-        {draft.source_seqs.map((seq) => <button type="button" key={seq} onClick={() => locate(seq)}>来源 #{seq}</button>)}
-      </div>
+      {!!sources.length && <details>
+        <summary>讨论来源<span>（{sources.length}）</span></summary>
+        <div className="references">
+          {sources.map(seq => <button type="button" key={seq} onClick={() => locate(seq)}>来源 #{seq}</button>)}
+        </div>
+      </details>}
   </div>;
 }
 

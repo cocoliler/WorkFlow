@@ -65,16 +65,23 @@ try {
   }
   await command('Page.enable');
   await command('Emulation.setDeviceMetricsOverride', { width: 1560, height: 1020, deviceScaleFactor: 1, mobile: false });
+  async function openPreview() {
+    await evaluate("[...document.querySelectorAll('#working-draft-card button')].find(b => b.textContent === '查看完整结构').click()");
+    await waitFor(() => evaluate("!!document.querySelector('#working-draft-preview')"));
+  }
   const results = [];
-  let campusSession;
+  let campusUrl;
   for (const [scenario, input] of inputs) {
     for (const [workflow, url] of [['discussion_first', before], ['draft_first', after]]) {
       await command('Page.navigate', { url });
-      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(url)} && document.readyState === 'complete' && !!document.querySelector('.discussion')`));
-      await evaluate("localStorage.removeItem('design-room.discussion')");
-      await command('Page.reload');
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(url)} && document.readyState === 'complete'`));
+      const projectId = await evaluate(`fetch('/api/v1/projects', {
+        method: 'POST', headers: {'Content-Type':'application/json', 'Idempotency-Key':crypto.randomUUID()},
+        body: JSON.stringify({name:'初稿回归项目'})
+      }).then(r => r.json()).then(p => p.id)`);
+      await command('Page.navigate', { url: url + '/projects/' + projectId + '/discussion' });
       await waitFor(() => evaluate("!!document.querySelector('form.welcome textarea')"));
-      const selector = workflow === 'draft_first' ? '#working-draft-card > details > summary' : 'section[aria-label="规格成果"]';
+      const selector = workflow === 'draft_first' ? '#working-draft-card' : 'section[aria-label="规格成果"]';
       await evaluate(`(() => {
         const form = document.querySelector('form.welcome');
         const project = form.querySelector('input[required]');
@@ -111,7 +118,7 @@ try {
         await waitFor(() => evaluate("!!document.querySelector('.clarification-card') || window.firstDraftVisibleMs"));
         await evaluate(`(async () => {
           if (window.firstDraftVisibleMs !== null) return;
-          const id = localStorage.getItem('design-room.discussion');
+          const id = localStorage.getItem('design-room.discussion.' + location.pathname.split('/')[2]);
           const path = '/api/v1/discussions/' + id;
           const state = await (await fetch(path)).json();
           if (state.waiting_for !== 'user_input') return;
@@ -136,7 +143,7 @@ try {
       console.log(scenario, workflow, Math.round(visibleMs));
 
       if (scenario === 'campus' && workflow === 'draft_first') {
-        campusSession = await evaluate("localStorage.getItem('design-room.discussion')");
+        campusUrl = await evaluate("location.href");
         await delay(400);
         await evaluate("document.getElementById('working-draft-card').scrollIntoView({ block: 'center' })");
         await waitFor(() => evaluate(`(() => {
@@ -150,28 +157,48 @@ try {
           await writeFile(join(output, filename), Buffer.from(data, 'base64'));
         };
         await capture('working-draft-card.png');
-        await evaluate("document.querySelector('#working-draft-card > details').open = true");
-        await waitFor(() => evaluate("!!document.querySelector('#working-draft-card .draft-view')"));
+        await openPreview();
+        await waitFor(() => evaluate("!!document.querySelector('#working-draft-preview .draft-view')"));
         await evaluate(`(() => {
-          const card = document.getElementById('working-draft-card');
+          const card = document.getElementById('working-draft-preview');
           const views = card.querySelectorAll('.draft-view');
           for (const view of views) if (view.querySelector('summary').textContent.includes('业务流程')) view.open = true;
           card.scrollIntoView({ block: 'start' });
         })()`);
         await delay(180);
         await capture('working-draft-structure.png');
+        for (const width of [320, 400, 520, 'full']) {
+          await evaluate(`(() => {
+            const panel = document.querySelector('#live-spec-panel');
+            if ('${width}' === 'full') panel.querySelector('[aria-label=专注审阅]').click();
+            else panel.closest('.live-workspace').style.setProperty('--spec-width', '${width}px');
+          })()`);
+          await delay(250);
+          const actual = await evaluate(`(() => {
+            const body = document.querySelector('.spec-working-content');
+            const heading = body.querySelector('h3');
+            const original = heading.textContent;
+            heading.textContent = '网页计数器' + 'https://example.com/' + 'x'.repeat(200);
+            body.scrollTop = 0;
+            const fits = body.scrollWidth <= body.clientWidth + 1 && heading.getBoundingClientRect().top >= body.getBoundingClientRect().top;
+            heading.textContent = original;
+            if (!fits) throw Error('Working draft overflow or hidden title');
+            return body.closest('aside').getBoundingClientRect().width;
+          })()`);
+          if (width === 'full' && actual <= 520) throw Error('Focus mode did not expand');
+          if (width !== 'full' && Math.abs(actual - width) > 1) throw Error('Unexpected width ' + actual);
+          console.log('working draft', width, actual);
+          await capture('working-draft-' + width + '.png');
+        }
       }
     }
   }
-  if (campusSession) {
+  if (campusUrl) {
         // Test recovery after collecting timing so the offline emulation cannot affect later samples.
-        await command('Page.navigate', { url: after });
-        await waitFor(() => evaluate(`location.origin === ${JSON.stringify(after)} && document.readyState === 'complete'`));
-        await evaluate(`localStorage.setItem('design-room.discussion', ${JSON.stringify(campusSession)})`);
-        await command('Page.reload');
-        await waitFor(() => evaluate("!!document.querySelector('#working-draft-card > details > summary')"));
+        await command('Page.navigate', { url: campusUrl });
+        await waitFor(() => evaluate("!!document.querySelector('#working-draft-card')"));
         await evaluate(`(async () => {
-          const id = localStorage.getItem('design-room.discussion');
+          const id = localStorage.getItem('design-room.discussion.' + location.pathname.split('/')[2]);
           const path = '/api/v1/discussions/' + id;
           const state = await (await fetch(path)).json();
           const result = await fetch(path + '/messages', { method: 'POST', headers: {
@@ -180,7 +207,8 @@ try {
             expected_state_version: state.state_version, input_version: state.input_version }) });
           if (!result.ok) throw new Error('Revision request failed: ' + result.status);
         })()`);
-        await waitFor(() => evaluate("!!document.querySelector('.draft-history > summary')"));
+        await openPreview();
+        await waitFor(() => evaluate("document.querySelector('#working-draft-preview .draft-history > summary')?.offsetHeight > 0"));
         await evaluate("document.querySelector('.draft-history > summary').click()");
         await waitFor(() => evaluate("document.querySelector('.draft-history select')?.options.length > 1"));
         await evaluate(`(() => {
@@ -190,6 +218,7 @@ try {
           select.dispatchEvent(new Event('change', { bubbles: true }));
         })()`);
         await waitFor(() => evaluate("!!document.querySelector('.draft-history .initial-outline-body')"));
+        if (await evaluate("!!document.querySelector('.draft-history .action-row')")) throw Error('History must be read-only');
         await command('Network.enable');
         await command('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
         await waitFor(() => evaluate("!!document.querySelector('.workbench-error') && !!document.querySelector('#working-draft-card')"));

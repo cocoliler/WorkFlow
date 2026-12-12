@@ -741,6 +741,15 @@ ROLE_READING_GUIDANCE = {
 }
 
 
+DRAFT_WRITING = (
+    "工作草稿正文用自然中文，定位写用途，目标写可观察结果，用户写角色与行为，范围写本版边界。"
+    "保留前提、数值、否定、例外、验收条件及用户指定的技术名、接口名和原文。"
+    "不写讨论经过、内部调度或重复争论。允许继续推进不等于确认假设。只改本次涉及的条目。"
+    "按现有契约把消息序号放 source_seqs、条目标识放引用字段、状态放 status，暂定判断归 assumptions，待决问题归 open_questions。"
+    "交付建议和假设分别以「交付建议：」「交付假设：」开头。"
+)
+
+
 def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None = None) -> list[dict[str, str]]:
     """服务端设定角色；用户和 Agent 原文只出现在 JSON 数据消息中。"""
     role = request.role
@@ -836,7 +845,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "议题简单时可只邀请一位专业角色；只有能提供不同决策依据的角色才加入首轮。"
             "复杂项目优先讨论会影响用户价值、系统边界或多个模块的取舍。"
             "用户明确给出的业务规则、设计细节和验收条件以有来源的条目记录，没有给出的详细设计留空。",
-            "交付方案的建议和假设在现有 suggestions 或 assumptions 中以「交付建议：」或「交付假设：」开头。交付方向未定且可以继续时，用非阻断问题或留待讨论。",
+            DRAFT_WRITING,
+            "交付方向未定且可以继续时，用非阻断问题或留待讨论。",
             "同时遵循 _task_constraints.initial_requirements。",
         ]
         if request.initial_task.strategy == "staged":
@@ -861,6 +871,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "仅允许引用 _task_constraints.draft_target_ids，缺少 working_review 时省略 draft_refs。topic_refs 仅用于议题定位。"
         )
         if request.kind == "statement":
+            if request.working_review and not request.focus:
+                instructions.append("仅对 draft_suggestions 的正文适用，不增加契约字段。" + DRAFT_WRITING)
             instructions.append(
                 "仅当提供 working_review、没有 focus 且有具体改动时填写 draft_suggestions，包含 target_id、operation、proposed_change、rationale、"
                 "severity 和有依据的 source_seqs。update 给出该条目的替换文字，add 给出该条目的补充建议。"

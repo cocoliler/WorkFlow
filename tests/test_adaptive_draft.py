@@ -38,6 +38,10 @@ class DraftModel:
     async def complete_draft(self, messages, budget, *, prose=False, prefix=None, thinking=False):
         data = json.loads(messages[1]["content"])
         unit = data.get("unit", "whole")
+        if unit != "plan" and not unit.endswith("@index"):
+            system = messages[0]["content"]
+            assert system.count("允许继续推进不等于确认假设") == 1
+            assert "交付建议：" in system and "交付假设：" in system
         self.count[unit] += 1
         self.calls.append((unit, budget, prose, prefix, thinking))
         assert budget <= 8046
@@ -100,6 +104,14 @@ def run(model, service, request, owner):
 
 def progress(service, request):
     return service.repo.adaptive_draft_progress(request.session_id, request.input_version)
+
+
+def test_draft_prompt_preserves_literal_identifiers_and_negative_constraints(draft_setup):
+    evidence = "API 字段 open 和 seq7 必须保留原文。计数不得共享。"
+    _, job, *_ = draft_setup(idea=IDEA + "\n" + evidence)
+    system, task = build_messages(job.request)
+    assert "用户指定的技术名、接口名和原文" in system["content"]
+    assert evidence in json.loads(task["content"])["messages"][0]["text"]
 
 
 def test_simple_keeps_one_call_and_replay_has_no_additional_cost(draft_setup):

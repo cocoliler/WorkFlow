@@ -15,7 +15,7 @@ from backend.initial_drafts.generation import (
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
-from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
+from .contracts import DRAFT_WRITING, InitialRoutingError, _json_object, validate_initial_routing, validate_output
 from .prompt_builder import CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, required_context_seqs, retry_messages
 from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
@@ -521,6 +521,8 @@ class AdaptiveDraftEngine:
                 "独立完成本次分配范围，保留用户明确给出的异常路径、边界和依据。"
                 "其他细节先留空，等待后续完善。\n" + directive
             )
+            if unit != "plan" and not unit.endswith("@index"):
+                system += "\n" + DRAFT_WRITING
             if not unit.endswith("@index"):
                 if unit == "plan":
                     schema = InitialDraftModelOutput.model_json_schema()

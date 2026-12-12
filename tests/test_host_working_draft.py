@@ -286,6 +286,10 @@ class HostWorkingDraftTests(unittest.TestCase):
         seen = []
 
         async def inspect_stages(provider, request, messages):
+            writes = request.kind == "initial_outline" or (
+                request.kind == "statement" and request.working_review and not request.focus and not request.directed
+            )
+            self.assertEqual(messages[0]["content"].count("允许继续推进不等于确认假设"), int(bool(writes)))
             if request.kind == "initial_outline":
                 self.assertEqual(request.initial_task.strategy, "staged")
                 self.assertEqual(request.initial_task.policy.output_token_budget, 3500)
@@ -316,6 +320,7 @@ class HostWorkingDraftTests(unittest.TestCase):
             if request.kind != "initial_outline":
                 return await original(provider, request, messages)
             self.assertEqual(request.initial_task.strategy, "incremental")
+            self.assertEqual(messages[0]["content"].count("允许继续推进不等于确认假设"), 1)
             self.assertEqual(request.initial_task.base_draft.draft_id, base["draft_id"])
             prompt = json.loads(messages[1]["content"])
             self.assertIn("related_items", prompt["initial_task"]["base_draft"])

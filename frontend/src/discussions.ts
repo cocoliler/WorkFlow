@@ -121,7 +121,7 @@ export type InitialDraft = {
   revision?: number;
   template_ref?: string | null;
   policy_ref?: string | null;
-  quality_gate_result?: { findings: { rule_id: string; path: string; message: string }[] } | null;
+  quality_gate_result?: { findings: { rule_id: string; path: string; message: string; blocks_publication?: boolean }[] } | null;
   discussion_seq?: number | null;
   working_draft?: { created_at: string; content: WorkingDraftContent } | null;
   generation_strategy?: 'single' | 'staged' | 'incremental';

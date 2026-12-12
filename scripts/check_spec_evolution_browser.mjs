@@ -74,8 +74,8 @@ try {
   }
   await size(1440);
   await call('Page.navigate',{url:base});
-  await until(() => evaluate("!!document.querySelector('.discussion')"), 'Workbench did not load');
-  const session = await evaluate(`(async () => {
+  await until(() => evaluate("document.readyState === 'complete' && location.origin === '" + base + "'"), 'Workbench did not load');
+  const {session, project_id} = await evaluate(`(async () => {
     const created = await fetch('/api/v1/projects',{
       method:'POST', headers:{'Content-Type':'application/json','Idempotency-Key':crypto.randomUUID()},
       body: JSON.stringify({name:'规格修订回归项目'})
@@ -88,10 +88,11 @@ try {
     });
     if (!response.ok) throw Error(await response.text());
     const data = await response.json();
-    localStorage.setItem('design-room.discussion',data.id);
-    return data.id;
+    localStorage.setItem('design-room.discussion.' + project_id,data.id);
+    return {session:data.id, project_id};
   })()`);
-  await call('Page.reload');
+  await call('Page.navigate', {url:base + '/projects/' + project_id + '/discussion'});
+  await until(() => evaluate("!!document.querySelector('.workbench-shell')"), 'Discussion did not load');
   const root = '/api/v1/discussions/' + session;
   const getState = `fetch(${JSON.stringify(root)}).then(r=>r.json())`;
   const initial = await until(() => evaluate(`${getState}.then(s=>s.initial_draft ? s : null)`), 'Working draft was not generated');
@@ -143,7 +144,8 @@ try {
   await button('查看规格', '.workbench-artifact');
   await until(() => evaluate("!!document.querySelector('#live-spec-panel:not([hidden]) .spec-tabs')"), 'Specification panel did not open');
   await button('变更', '#live-spec-panel');
-  await until(() => evaluate("document.querySelector('#live-spec-panel .spec-changes')?.textContent.includes('v1')"), 'Version comparison was not loaded');
+  const comparison = `v${before.active_draft.version} → v${after.active_draft.version}`;
+  await until(() => evaluate(`document.querySelector('#live-spec-panel div.spec-changes')?.textContent.includes('${comparison}')`), 'Version comparison was not loaded');
   await capture('diff-light');
   await evaluate("document.querySelector('button[aria-label=选择规格版本]').click()");
   await until(() => evaluate("!![...document.querySelectorAll(':popover-open button')].find(el => el.textContent.trim()==='v1')"), 'Historical version missing');
