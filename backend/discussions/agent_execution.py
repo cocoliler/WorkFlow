@@ -1110,12 +1110,12 @@ class AgentExecution:
         notes = {key: value for key in ("basis", "verification")
                  if (value := getattr(message, key, None)) and len(value) <= 600}
         if pending and message.kind == MessageKind.STATEMENT:
-            questions = {
-                key: issue.user_question for key in message.issue_ids
+            questions = list(dict.fromkeys(
+                issue.user_question for key in message.issue_ids
                 if (issue := pending.get(key)) and issue.user_question
                 and issue.status == IssueStatus.OPEN and issue.input_version == message.input_version
                 and issue.topic_id == message.topic_id and message.seq in issue.source_seqs
-            }
+            ))
             if questions:
                 notes["open_user_questions"] = questions
         if (reply_target and message.kind == MessageKind.USER_INPUT

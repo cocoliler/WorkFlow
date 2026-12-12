@@ -590,7 +590,14 @@ def test_challenger_sees_only_unresolved_questions_from_the_selected_statement()
                               input_version=s.input_version, source_seqs=(1, m.seq), user_question="允许跨部门吗？")
     s.issues["old"].status = IssueStatus.CLOSED
     notes = AgentExecution._message_analysis(m, pending=s.issues)
-    assert notes["open_user_questions"] == {"Q": "允许跨部门吗？"}
+    from backend.roles.contracts import build_messages
+    s.messages[-1] = m
+    job = AgentExecution._job(s, list(s.messages), s.messages[0].text, "challenger", "challenge", "time")
+    prompt = build_messages(job.request)
+    selected = next(row for row in job.request.messages if row.seq == m.seq)
+    assert selected.analysis == notes
+    assert notes["open_user_questions"] == ["允许跨部门吗？"]
+    assert "允许跨部门吗？" in prompt[-1]["content"]
     assert "open_user_questions" not in (AgentExecution._message_analysis(m) or {})
     s.issues["Q"].input_version += 1
     assert "open_user_questions" not in (AgentExecution._message_analysis(m, pending=s.issues) or {})
