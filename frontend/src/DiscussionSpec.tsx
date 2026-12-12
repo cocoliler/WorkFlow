@@ -47,6 +47,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, engineering, confi
   revisionLength: number;
   requestChanges?: () => void;
 }) {
+  const [designSelection, setDesignSelection] = useState<{ session: string; draft: string; id: string }>();
   const [selection, select] = useState<string | null>(null);
   const [history, setHistory] = useState<Record<string, Draft>>({});
   const [linkedWorking, setLinkedWorking] = useState<Record<string, InitialDraft>>({});
@@ -255,7 +256,9 @@ export function DiscussionSpec({ inactive = false, gapStatus, engineering, confi
     <div className="spec-content">
       {receipt?.content_hash && <details className="draft-context"><summary>签收记录</summary><code>{receipt.content_hash}</code></details>}
       {view === 'design' && draft && session && !collapsed && !inactive && <ProjectDesignPanel
-        key={draft.draft_id} sessionId={session.id} draftId={draft.draft_id}
+        key={JSON.stringify([session.id, draft.draft_id])} sessionId={session.id} draftId={draft.draft_id}
+        selectedModule={designSelection?.session === session.id && designSelection.draft === draft.draft_id ? designSelection.id : ''}
+        selectModule={id => setDesignSelection({ session: session.id, draft: draft.draft_id, id })}
         refresh={`${latestReview?.review_id ?? ''}:${signed}`} busy={busy}
         approvalVersion={current && !signed && session.status === 'awaiting_confirmation' ? session.state_version : undefined}
         onApproved={() => select(null)}

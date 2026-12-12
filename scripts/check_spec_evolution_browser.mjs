@@ -152,6 +152,38 @@ try {
   await evaluate("[...document.querySelectorAll(':popover-open button')].find(el => el.textContent.trim()==='v1').click()");
   await until(() => evaluate("document.querySelector('#live-spec-panel .spec-meta')?.textContent.includes('历史版本')"), 'Historical view was not labelled');
   await capture('history-light');
+  if (phase === 'after') {
+    await button('设计包', '.spec-tabs');
+    await until(() => evaluate("!!document.querySelector('.design-module-index button')"), 'Module index missing');
+    await evaluate("document.querySelector('.design-module-index button').click()");
+    const moduleName = await until(() => evaluate("document.querySelector('.design-module-heading h3')?.textContent"), 'Module did not load');
+    await evaluate("[...document.querySelectorAll('.spec-tabs button')].find(el=>el.textContent.startsWith('需求')).click()");
+    await until(() => evaluate("!!document.querySelector('.spec-row-actions .composer-command')"), 'Requirement actions missing');
+    await evaluate(`(() => {
+      const trigger = document.querySelector('.spec-row-actions .composer-command');
+      trigger.scrollIntoView({block:'center'});
+      trigger.click();
+    })()`);
+    await until(() => evaluate("!!document.querySelector('.spec-row-actions :popover-open')"), 'Row menu missing');
+    const contained = await evaluate(`(() => {
+      const menu = document.querySelector('.spec-row-actions :popover-open');
+      const pane = menu.closest('.spec-content');
+      const box = pane.getBoundingClientRect(), rect = menu.getBoundingClientRect();
+      pane.scrollTop = pane.scrollHeight;
+      return rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1 &&
+        rect.left >= box.left - 1 && rect.right <= box.right + 1;
+    })()`);
+    if (!contained) throw Error('Row menu escaped the specification pane');
+    await until(() => evaluate(`(() => {
+      const menu = document.querySelector('.spec-row-actions :popover-open');
+      if (!menu) return true;
+      const trigger = menu.parentElement.querySelector('.composer-command');
+      return trigger.getBoundingClientRect().bottom > menu.closest('.spec-content').getBoundingClientRect().top;
+    })()`), 'Menu remained open after its trigger scrolled out');
+    await button('设计包', '.spec-tabs');
+    await until(async () => (await evaluate("document.querySelector('.design-module-heading h3')?.textContent")) === moduleName,
+      'Returning from requirements lost the selected module');
+  }
   if ((await evaluate(getState)).active_draft.draft_id !== after.active_draft.draft_id) throw Error('Version browsing changed the active candidate');
   await evaluate("document.querySelector('button[aria-label=收起共识规格]').click()");
   await capture('discussion-light', '.workbench-artifact');

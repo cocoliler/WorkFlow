@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, discussionPath } from './discussions';
 import type { DraftEntry, Requirement, WorkingDraftContent } from './discussions';
 
@@ -125,7 +125,8 @@ export function ModuleActions({ name, onDiscuss, onEdit, busy }: {
   </>;
 }
 
-export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRequirement, onDiscuss, onEdit, busy, approvalVersion, onApproved }: {
+export function ProjectDesignPanel({ sessionId, draftId, selectedModule, selectModule, refresh, locate, showRequirement, onDiscuss, onEdit, busy, approvalVersion, onApproved }: {
+  selectedModule: string; selectModule: (id: string) => void;
   sessionId: string; draftId: string; refresh?: string; locate: (seq: number) => void;
   showRequirement: (id: string) => void; onDiscuss?: (moduleId: string) => void;
   onEdit?: (moduleId: string, text: string) => void; busy: boolean; approvalVersion?: number;
@@ -139,7 +140,11 @@ export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRe
     onApproved?.();
   };
   const [summary, setSummary] = useState<DesignSummary | { status: 'legacy' }>();
-  const [id, select] = useState('');
+  const id = summary && summary.status !== 'legacy' && summary.modules.some(item => item.id === selectedModule)
+    ? selectedModule : '';
+  const heading = useRef<HTMLHeadingElement>(null);
+  const index = useRef<HTMLDetailsElement>(null);
+  const [moduleRetry, retryModule] = useState(0);
   const [detail, setDetail] = useState<ModuleDetail>();
   const [error, setError] = useState('');
   const [moduleError, setModuleError] = useState(false);
@@ -160,9 +165,26 @@ export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRe
       .then(data => { if (!controller.signal.aborted) setDetail(data); })
       .catch(() => { if (!controller.signal.aborted) setModuleError(true); });
     return () => controller.abort();
-  }, [path, id, refresh, retry]);
+  }, [path, id, refresh, moduleRetry]);
   const module = detail?.module.id === id ? detail : undefined;
 
+  function revealModule() {
+    const title = heading.current;
+    const pane = title?.closest('.spec-content');
+    if (!title || !pane) return;
+    const bounds = pane.getBoundingClientRect();
+    const rect = title.getBoundingClientRect();
+    if (rect.top < bounds.top || rect.bottom + 100 > bounds.bottom) {
+      pane.scrollTop += rect.top - bounds.top - 12;
+    }
+  }
+  useEffect(revealModule, [module?.module.id]);
+  function select(key: string) {
+    if (key === id) return revealModule();
+    setDetail(undefined);
+    setModuleError(false);
+    selectModule(key);
+  }
   if (error) return <p className="draft-context" role="alert">{error} <button type="button" onClick={() => setRetry(retry + 1)}>重试</button></p>;
   if (!summary) return <p className="draft-context" role="status">正在读取项目设计包…</p>;
   if (summary.status === 'legacy') return <p className="draft-context">此版本保留签收 JSON，可在工具栏下载。</p>;
@@ -188,15 +210,24 @@ export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRe
       <p>{summary.modules.length} 个模块 · {summary.requirement_counts.functional} 项功能需求 · {summary.requirement_counts.nonfunctional} 项非功能需求</p>
       {summary.status === 'signed' && <a href={`/api/v1${path}/archive`} download>导出设计包 ZIP</a>}
     </div>
-    {!!summary.modules.length && <details className="draft-context design-module-index" open>
+    {!!summary.modules.length && <details ref={index} className="draft-context design-module-index" open>
       <summary>模块索引</summary>{moduleTree(null)}
     </details>}
     {id && !module && <p role={moduleError ? 'alert' : 'status'} className="draft-context">
-      {moduleError ? <>暂时无法读取模块。 <button type="button" onClick={() => setRetry(retry + 1)}>重试</button></>
+      {moduleError ? <>暂时无法读取模块。 <button type="button" onClick={() => retryModule(value => value + 1)}>重试</button></>
         : '正在读取模块…'}
     </p>}
     {module && <section className="draft-context" key={module.module.id}>
-      <h3>{module.module.name}</h3>
+      <div className="design-module-heading">
+        <h3 ref={heading}>{module.module.name}</h3>
+        <button type="button" className="quiet-control" onClick={() => {
+          if (!index.current) return;
+          index.current.open = true;
+          const active = index.current.querySelector<HTMLButtonElement>('button[aria-pressed=true]');
+          active?.focus({ preventScroll: true });
+          active?.scrollIntoView({ block: 'nearest' });
+        }}>返回索引</button>
+      </div>
       {module.module.text !== module.module.name && <p>{module.module.text}</p>}
       {module.module.objective && <p>{module.module.objective}</p>}
       <Sources seqs={module.module.source_seqs} locate={locate} />
@@ -215,10 +246,17 @@ export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRe
       <Lines title="场景" items={module.scenarios.map(item => `${item.trigger} → ${item.outcome}`)} />
       {module.module.depends_on.length > 0 && <p>依赖 {module.module.depends_on.map(navigateModule)}</p>}
       {module.module.interacts_with.length > 0 && <p>业务交互 {module.module.interacts_with.map(navigateModule)}</p>}
-      {!!module.requirements.length && <section><h4>关联需求与验收</h4><ul>{module.requirements.map(item => <li key={item.id}>
-        <button type="button" className="quiet-control" onClick={() => showRequirement(item.id)}>{item.id}</button> {item.text}
-        <ul>{item.acceptance_criteria?.map((check, index) => <li key={index}>{check}</li>)}</ul>
-      </li>)}</ul></section>}
+      {!!module.requirements.length && <details className="design-requirements">
+        <summary>关联需求与验收（{module.requirements.length}）</summary>
+        {module.requirements.map(item => <section key={item.id}>
+          <p>{item.text}</p>
+          {!!item.acceptance_criteria?.length && <details>
+            <summary>验收条件（{item.acceptance_criteria.length}）</summary>
+            <ul>{item.acceptance_criteria.map((check, i) => <li key={i}>{check}</li>)}</ul>
+          </details>}
+          <button type="button" className="quiet-control" onClick={() => showRequirement(item.id)}>查看需求 {item.id}</button>
+        </section>)}
+      </details>}
       {module.flows.map(flow => <section key={flow.id}><h4>{flow.text}</h4>
         <ol>{flow.steps.map(step => <li key={step.id}>{names.get(step.module_id)} · {step.text} → {step.outcome}</li>)}</ol>
       </section>)}
@@ -238,7 +276,7 @@ export function ProjectDesignPanel({ sessionId, draftId, refresh, locate, showRe
       <ModuleActions name={module.module.name} busy={busy}
         onDiscuss={onDiscuss && (() => onDiscuss(id))} onEdit={onEdit && (text => onEdit(id, text))} />
     </section>}
-    {(summary.design.scope_in.length + summary.design.scope_out.length + summary.design.boundaries.length > 0) &&
+    {(summary.design.scope_in.length + summary.design.scope_out.length + summary.design.boundaries.length + summary.design.external_dependencies.length > 0) &&
       <details className="draft-context"><summary>范围与架构边界</summary>
         <Lines title="首版范围" items={summary.design.scope_in.map(item => item.text)} />
         <Lines title="范围外" items={summary.design.scope_out.map(item => item.text)} />

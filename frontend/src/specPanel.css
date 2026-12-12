@@ -29,13 +29,30 @@
 .spec-overview section + section, .spec-req-list > section { border-top: 1px solid var(--border); }
 .spec-overview section, .spec-req-list > section { padding: 12px 0; overflow-wrap: anywhere; }
 .spec-overview h4 { margin: 0 0 5px; color: var(--muted); font-size: 12px; }
-.design-package { overflow-wrap: anywhere; }
-.design-package :is(h3, h4) { margin: 12px 0 6px; }
+.design-package { overflow-wrap: anywhere; line-height: 1.65; }
+.design-package :is(h3, h4) { margin: 12px 0 6px; color: var(--ink); }
 .design-package p { margin: 6px 0; }
-.design-module-index ul { padding-inline-start: 16px; list-style: none; }
+.design-package :is(ul, ol) { margin-block: 5px; padding-inline-start: 20px; }
+.design-package button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.design-package summary { padding-block: 6px; }
+.design-module-index { padding-block: 4px; border-block: 1px solid var(--border); }
+.design-module-index ul { padding-inline-start: min(16px, 5%); list-style: none; }
 .design-module-index > ul { padding-inline-start: 0; }
-.design-module-index button { border: 0; border-radius: 6px; text-align: start; }
-.design-module-index button[aria-pressed=true] { background: var(--raised); color: var(--ink); font-weight: 650; }
+.design-module-index button {
+  width: 100%; padding: 6px 10px; border: 0; border-radius: 6px; text-align: start;
+  background: transparent; color: var(--muted);
+}
+.design-module-index button:hover { background: var(--hover); color: var(--ink); }
+.design-module-index button[aria-pressed=true] {
+  box-shadow: inset 3px 0 var(--accent); background: var(--raised); color: var(--ink); font-weight: 650;
+}
+.design-module-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.design-module-heading h3 { margin: 0; min-width: 0; }
+.design-module-heading button { flex: none; }
+.design-requirements { margin-block: 10px; border-block: 1px solid var(--border); }
+.design-requirements section { padding: 8px 0; border-top: 1px solid var(--border); }
+.design-requirements section p { color: var(--ink); }
+.design-requirements section button { text-align: start; }
 .design-module-change textarea { width: 100%; }
 .spec-overview p, .spec-req-list section p { margin: 5px 0 8px; white-space: pre-line; font-size: 14px; line-height: 1.65; }
 .spec-overview ul, .spec-req-list ul { margin: 4px 0; padding-left: 20px; font-size: 14px; line-height: 1.65; }
@@ -110,6 +127,7 @@
 .spec-changes [data-diff='modified'] { color: var(--warning); }
 .spec-review-severity { color: var(--muted); }
 #live-spec-panel .spec-row-actions .composer-pop {
+  width: 156px;
   --composer-menu: var(--surface);
   --composer-border: var(--border);
   --menu-radius: 10px;

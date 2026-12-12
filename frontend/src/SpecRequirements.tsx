@@ -85,7 +85,7 @@ export function SpecRequirements({ items, findings, highlighted, locate, scope, 
           }} />
         {query && <button type="button" aria-label="清除搜索" title="清除搜索" onClick={clearSearch}><SidebarIcon kind="close" /></button>}
       </div>
-      <ComposerMenu label={activeFilters ? `筛选需求，已选 ${activeFilters} 项` : '筛选需求'} title="筛选需求"
+      <ComposerMenu boundary=".spec-content" label={activeFilters ? `筛选需求，已选 ${activeFilters} 项` : '筛选需求'} title="筛选需求"
         placement="auto" className="spec-filter-trigger" trigger={<><SidebarIcon kind="filter" />筛选{activeFilters > 0 && <span>{activeFilters}</span>}</>}
         commands={[
           { id: 'priority-all', group: '优先级', label: '全部优先级', selected: !priority, run: () => setPriority('') },
@@ -124,7 +124,7 @@ export function SpecRequirements({ items, findings, highlighted, locate, scope, 
 
           <div className="spec-row-actions">
             {current && ask && <button type="button" onClick={() => ask(item.id)}>追问</button>}
-            <ComposerMenu label={`需求 ${item.id} 的更多操作`} trigger={<SidebarIcon kind="more" />} placement="auto" commands={[
+            <ComposerMenu boundary=".spec-content" label={`需求 ${item.id} 的更多操作`} trigger={<SidebarIcon kind="more" />} placement="auto" commands={[
               ...(current && ask ? [{ id: 'analyze', label: '专业分析', run: () => ask(item.id, 'focused_analysis') }] : []),
               ...(current ? [{ id: 'note', label: '修订意见', run: () => startNote(item.id) }] : []),
               { id: 'copy', label: '复制需求', run: async () => {

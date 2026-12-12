@@ -16,9 +16,9 @@ export function ComposerIcon({ kind }: { kind: Icon }) {
 
 export type Command = { id: string; label: string; note?: string; group?: string; icon?: Icon; selected?: boolean; danger?: boolean; run: () => void };
 
-export function ComposerMenu({ label, trigger, commands, disabled, searchable, categorized, triggerRef, placement = 'above', className, title }: {
+export function ComposerMenu({ label, trigger, commands, disabled, searchable, categorized, triggerRef, placement = 'above', className, title, boundary }: {
   label: string; trigger: ReactNode; commands: Command[]; disabled?: boolean; searchable?: boolean; categorized?: boolean;
-  triggerRef?: React.RefObject<HTMLButtonElement | null>; placement?: 'above' | 'auto'; className?: string; title?: string;
+  triggerRef?: React.RefObject<HTMLButtonElement | null>; placement?: 'above' | 'auto'; boundary?: string; className?: string; title?: string;
 }) {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
@@ -48,7 +48,28 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable, c
   function place() {
     const box = anchor.current?.getBoundingClientRect();
     const list = panel.current;
-    if (!box || !list) return;
+    if (!box || !list || !list.matches(':popover-open')) return;
+    const bounds = boundary && anchor.current?.closest(boundary)?.getBoundingClientRect();
+    if (bounds) {
+      // A native popover escapes overflow clipping. Keep it inside its scroll pane.
+      const top = Math.max(0, bounds.top);
+      const bottom = Math.min(window.innerHeight, bounds.bottom);
+      const left = Math.max(0, bounds.left) + 8;
+      const right = Math.min(window.innerWidth, bounds.right) - 8;
+      const below = bottom - box.bottom - 6;
+      const above = box.top - top - 6;
+      if (!box.height || box.top < top || box.bottom > bottom || box.right <= left ||
+          box.left >= right || right <= left || Math.max(above, below) < 36) {
+        list.hidePopover();
+        return;
+      }
+      list.style.maxWidth = (right - left) + 'px';
+      const down = below >= list.scrollHeight + 2 || below >= above;
+      list.style.maxHeight = Math.min(380, down ? below : above) + 'px';
+      list.style.left = Math.max(left, Math.min(box.right, right) - list.offsetWidth) + 'px';
+      list.style.top = (down ? box.bottom + 6 : box.top - 6 - list.offsetHeight) + 'px';
+      return;
+    }
     const left = placement === 'auto' ? box.right - list.offsetWidth : box.left;
     const top = placement === 'auto' && box.bottom + list.offsetHeight + 8 <= window.innerHeight
       ? box.bottom + 6 : box.top - list.offsetHeight - 8;
@@ -60,6 +81,11 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable, c
     if (!open) return;
     const observer = new ResizeObserver(place);
     if (panel.current) observer.observe(panel.current);
+    const pane = boundary && anchor.current?.closest(boundary);
+    if (pane && anchor.current) {
+      observer.observe(pane);
+      observer.observe(anchor.current);
+    }
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
     return () => {
@@ -67,7 +93,7 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable, c
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
     };
-  }, [open]);
+  }, [open, boundary]);
 
   function toggle() {
     const list = panel.current;
@@ -75,6 +101,7 @@ export function ComposerMenu({ label, trigger, commands, disabled, searchable, c
     if (list.matches(':popover-open')) return close();
     list.showPopover();
     place();
+    if (!list.matches(':popover-open')) return;
     (list.querySelector<HTMLInputElement>('input') ?? list.querySelector<HTMLButtonElement>('button[aria-checked=true]') ??
       list.querySelector<HTMLButtonElement>('button'))?.focus();
   }
