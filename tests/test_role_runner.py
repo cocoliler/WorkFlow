@@ -499,6 +499,20 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result.attempts), 2)
         self.assertIn("17", result.attempts[0].diagnostic)
 
+    async def test_sparse_recovery_retries_only_with_visible_source_ids(self):
+        task = request(role="architect", kind="statement", adaptive_convergence=True, messages=[
+            dict(seq=i, role="user", text="只读原文", session_id="s", input_version=1)
+            for i in (1, 13, 24, 49)])
+        bad = {"text": "已核实", "basis": "evidence", "source_seqs": [48]}
+        provider = Fake(Completion(json.dumps(bad)), Completion(json.dumps(dict(bad, source_seqs=[49]))))
+        result = await RoleRunner("s", provider, mode="real").run(task)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.output["source_seqs"], [49])
+        for prompt in provider.prompts:
+            data = json.loads(prompt[1]["content"])
+            self.assertEqual(data["_task_constraints"]["citable_seqs"], [1, 13, 24, 49])
+        self.assertIn("citable_seqs", json.loads(provider.prompts[1][-1]["content"])["format_instruction"])
+
     async def test_invalid_source_is_diagnosable_with_usage(self):
         output = {"text": "test", "source_seqs": [999], "basis": "evidence"}
         runner = RoleRunner("s", Fake(Completion(json.dumps(output), {"total_tokens": 7})), mode="real", call_limit=1)

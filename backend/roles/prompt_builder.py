@@ -100,6 +100,12 @@ def _wire_draft(draft):
     return draft
 
 
+def show_citations(request):
+    return request.adaptive_convergence and request.kind in {
+        "statement", "challenge", "response", "integration", "scoring", "stance", "draft", "review",
+    }
+
+
 def fit_role_prompt(request, messages, limit=None, reserved_output=0):
     """核对实际序列化请求的快照与证据，只有可选历史允许从请求中移除。"""
     data = read_prompt_data(messages)
@@ -156,6 +162,8 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
     constraints = data.get("_task_constraints", {})
     if not isinstance(constraints, dict):
         raise ContextProblem("context_evidence_missing", "请求缺少任务限制")
+    if show_citations(request) and constraints.get("citable_seqs") != list(included):
+        raise ContextProblem("context_evidence_missing", "可引用消息范围与实际请求不一致")
     if request.kind == "scoring" and constraints.get("scored_tradeoff_ids") != scored_tradeoff_ids(request):
         raise ContextProblem("context_evidence_missing", "请求缺少本轮评分问题范围")
     if request.kind in {"stance", "scoring"} and constraints.get("user_source_seqs") != user_source_seqs(request):
@@ -203,6 +211,8 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
             if row["seq"] in required:
                 continue
             included.pop(row["seq"])
+            if show_citations(request):
+                constraints["citable_seqs"] = list(included)
             data["messages"] = list(included.values())
             messages = [messages[0], {**messages[1], "content": _encode(envelope or data)}, *messages[2:]]
             estimated = estimate_prompt_tokens(messages)
@@ -308,6 +318,8 @@ def encode_task(request, *, review_targets=None):
         _wire_draft(data["draft"])
     data["allowed_roles"] = sorted(data["allowed_roles"])
     constraints = {}
+    if show_citations(request):
+        constraints["citable_seqs"] = [message.seq for message in request.messages]
     if request.kind == "scoring":
         constraints["scored_tradeoff_ids"] = scored_tradeoff_ids(request)
     if request.kind in {"stance", "scoring"}:
@@ -439,6 +451,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "重新返回完整 JSON 对象，核对诊断所指方案。source_seqs 引用实际考量的可见消息。"
             "确实违反明确硬约束时，用 oppose 或 conditional，并在 constraint_source_seqs 引用"
             "_task_constraints.user_source_seqs 中实际表达该约束的消息。保留每个选项的依据和理由。"
+        )
+    elif ("outside the task snapshot" in diagnostic
+          and "citable_seqs" in read_prompt_data(messages).get("_task_constraints", {})):
+        feedback["format_instruction"] = (
+            "返回完整 JSON。逐条核对 source_seqs，只能引用 _task_constraints.citable_seqs 中"
+            "实际支持结论的消息。不要推算连续编号，也不要照抄历史消息正文中的旧引用。"
         )
     elif diagnostic.startswith("a value objection needs ") or re.fullmatch(
         r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification)",

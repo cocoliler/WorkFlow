@@ -13,7 +13,7 @@ from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE
 
 from .prompt_builder import (
     CANDIDATE_EVIDENCE_RULES, DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
-    user_source_seqs,
+    show_citations, user_source_seqs,
 )
 
 from backend.initial_drafts.generation import (
@@ -793,6 +793,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         "需要用户确认的情形包括会改变产品目标、首版范围、业务规则或硬约束的决定，缺失且只有用户知道的关键事实，以及用户明确保留的选择。",
     ]
     instructions = [role_instruction]
+    if show_citations(request):
+        instructions.append("source_seqs 只能取自 _task_constraints.citable_seqs，编号可不连续。核对消息正文，不沿用旧引用。")
     if request.adaptive_convergence and not request.focus:
         if request.kind == "agenda":
             instructions.append("同一对象和条件下仍有效的用户硬约束互相排斥时，引用各方依据，用 ASK_USER 请用户裁决。")
