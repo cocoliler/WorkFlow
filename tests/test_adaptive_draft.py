@@ -998,3 +998,37 @@ def test_compacted_incremental_unit_keeps_long_explicitly_targeted_item(incremen
     model = DraftModel(request, faults)
     validate_output(request, run(model, service, request, "second").content)
     assert model.count["flows"] == 2
+
+
+@pytest.mark.parametrize("reported,successes", [(8500, 3), (None, 1), (35500, 1)])
+def test_parallel_roles_wait_for_settlement_without_refunding_unknown_usage(draft_setup, reported, successes):
+    service, job, owner, _, _ = draft_setup()
+    sent = []
+
+    class SlowRole:
+        model = "deepseek-flash"
+
+        def output_budget(self, request):
+            return 8192
+
+        async def complete(self, request, messages):
+            sent.append(request.role)
+            await asyncio.sleep(0)
+            return Completion("{}", {"total_tokens": reported} if reported is not None else None)
+
+    async def batch():
+        provider = adaptive.DiscussionBudgetProvider(SlowRole(), service.repo, owner, token_limit=61_014)
+        calls = [provider.complete(job.request.model_copy(update={"role": role}),
+                                   [{"role": "user", "content": "x" * 28_000}])
+                 for role in ("architect", "designer", "product")]
+        return await asyncio.wait_for(asyncio.gather(*calls, return_exceptions=True), timeout=2)
+
+    outcomes = asyncio.run(batch())
+    assert len(sent) == successes
+    assert len(set(sent)) == successes
+    assert sum(isinstance(item, Completion) for item in outcomes) == successes
+    for item in outcomes:
+        if not isinstance(item, Completion):
+            assert isinstance(item, ProviderError) and item.code == "discussion_budget_exhausted"
+    charged = service.repo.adaptive_session_reservations(job.request.session_id)
+    assert charged == (reported or 36_216) * successes

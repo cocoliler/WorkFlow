@@ -191,6 +191,10 @@ class DiscussionBudgetProvider:
         self.owner = owner
         self.model = provider.model
         self.token_limit = token_limit
+        # One provider per leased run. Never wait on a reservation whose owner
+        # may be gone (interrupted work stays charged in the database).
+        self._in_flight = 0
+        self._settled = asyncio.Event()
 
     async def complete(self, request, messages):
         return await self._complete(request, messages, self.provider.output_budget(request),
@@ -210,8 +214,14 @@ class DiscussionBudgetProvider:
     async def _complete(self, request, messages, budget, call):
         reservation = _tokens(messages) + budget
         session_id = request.session_id
-        if not self.repo.reserve_role_tokens(session_id, self.owner, reservation, self.token_limit or SESSION_TOKENS):
-            raise ProviderError("discussion_budget_exhausted")
+        limit = self.token_limit or SESSION_TOKENS
+        while not self.repo.reserve_role_tokens(session_id, self.owner, reservation, limit):
+            if not self._in_flight or reservation > limit:
+                raise ProviderError("discussion_budget_exhausted")
+            # Only concurrent requests on this event loop can free capacity.
+            # Recheck the lease and the atomic ceiling after every settlement.
+            await self._settled.wait()
+        self._in_flight += 1
         usage = None
         try:
             response = await call()
@@ -222,9 +232,14 @@ class DiscussionBudgetProvider:
             usage = {"total_tokens": 0} if exc.code == "discussion_call_budget_exhausted" else exc.usage
             raise
         finally:
-            total = reported_total(usage)
-            if total is not None:
-                self.repo.settle_role_tokens(session_id, self.owner, reservation, total)
+            try:
+                total = reported_total(usage)
+                if total is not None:
+                    self.repo.settle_role_tokens(session_id, self.owner, reservation, total)
+            finally:
+                self._in_flight -= 1
+                self._settled.set()
+                self._settled = asyncio.Event()
 
 
 class AdaptiveDraftEngine:
