@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from time import time
@@ -43,6 +44,10 @@ def _utc_timestamp(value: datetime) -> str:
 
 def utcnow() -> str:
     return _utc_timestamp(datetime.now(timezone.utc))
+
+
+class PendingHandoff(RuntimeError):
+    pass
 
 
 class NotFound(LookupError):
@@ -80,13 +85,14 @@ class DiscussionRepository(SQLiteStore):
 
     def __init__(
         self, db_path: str | Path, *, busy_timeout_ms: int = 5000,
-        dumper: Any = None, loader: Any = None, register_discussion=None, register_signed=None, register_handoff=None,
+        dumper: Any = None, loader: Any = None, register_discussion=None, register_signed=None, register_handoff=None, planning_ready=None,
     ) -> None:
         super().__init__(db_path, busy_timeout_ms=busy_timeout_ms)
         self._dump = dumper or dump_session
         self._load = loader or load_session
         self._register_discussion = register_discussion
         self._register_signed = register_signed
+        self._planning_ready = planning_ready
         self._register_handoff = register_handoff
 
     @staticmethod
@@ -218,15 +224,20 @@ class DiscussionRepository(SQLiteStore):
         """Hide the discussion and revoke its execution lease in the same transaction."""
         now = utcnow()
         with self._write() as conn:
-            gone = conn.execute(
+            session = conn.execute("SELECT project_id, deleted_at FROM discussion_sessions WHERE id=?",
+                                   (session_id,)).fetchone()
+            if not session:
+                raise NotFound(session_id)
+            if session["deleted_at"] is not None:
+                return
+            for draft_id in self.signed_draft_ids(session_id, conn=conn):
+                if not self._planning_ready or not self._planning_ready(conn, session["project_id"], session_id, draft_id):
+                    raise PendingHandoff(session_id)
+            conn.execute(
                 "UPDATE discussion_sessions SET deleted_at = ?, state_version = state_version + 1"
                 " WHERE id = ? AND deleted_at IS NULL",
                 (now, session_id),
             )
-            if not gone.rowcount:
-                if conn.execute("SELECT 1 FROM discussion_sessions WHERE id = ?", (session_id,)).fetchone() is None:
-                    raise NotFound(session_id)
-                return
             conn.execute("DELETE FROM discussion_runs WHERE session_id = ?", (session_id,))
             conn.execute(
                 "UPDATE role_attempts SET status = 'CANCELLED', finished_at = ?"
@@ -1012,8 +1023,8 @@ class DiscussionRepository(SQLiteStore):
             row = conn.execute("SELECT * FROM spec_handoffs WHERE session_id = ?", (session_id,)).fetchone()
         return dict(row) if row else None
 
-    def get_signed_draft(self, session_id: str, draft_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+    def get_signed_draft(self, session_id: str, draft_id: str, *, conn=None) -> dict[str, Any] | None:
+        with (nullcontext(conn) if conn is not None else self.connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM spec_handoff_versions WHERE session_id = ? AND draft_id = ?",
                 (session_id, draft_id),
@@ -1023,14 +1034,14 @@ class DiscussionRepository(SQLiteStore):
                                    (session_id, draft_id)).fetchone()
         return dict(row) if row else None
 
-    def read_design_package(self, session_id: str, draft_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+    def read_design_package(self, session_id: str, draft_id: str, *, conn=None) -> dict[str, Any] | None:
+        with (nullcontext(conn) if conn is not None else self.connect()) as conn:
             row = conn.execute("SELECT content, content_hash FROM project_design_packages WHERE session_id=? AND draft_id=?",
                                (session_id, draft_id)).fetchone()
         return dict(row) if row else None
 
-    def signed_draft_ids(self, session_id: str) -> set[str]:
-        with self.connect() as conn:
+    def signed_draft_ids(self, session_id: str, *, conn=None) -> set[str]:
+        with (nullcontext(conn) if conn is not None else self.connect()) as conn:
             return {row[0] for row in conn.execute(
                 "SELECT draft_id FROM spec_handoff_versions WHERE session_id = ?"
                 " UNION SELECT draft_id FROM spec_handoffs WHERE session_id = ?", (session_id, session_id),
@@ -1103,8 +1114,8 @@ class DiscussionRepository(SQLiteStore):
         ).fetchone()
         return json.loads(row["record"]) if row else None
 
-    def engineering_state(self, session_id, draft_id):
-        with self.connect() as conn:
+    def engineering_state(self, session_id, draft_id, *, conn=None):
+        with (nullcontext(conn) if conn is not None else self.connect()) as conn:
             report = self._engineering_report(conn, session_id, draft_id)
             bundle = conn.execute("SELECT bundle FROM engineering_handoff_bundles WHERE session_id=? AND draft_id=?",
                                   (session_id, draft_id)).fetchone()

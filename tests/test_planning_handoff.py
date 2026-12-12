@@ -1,4 +1,5 @@
 import copy
+import sqlite3
 import json
 from pathlib import Path
 
@@ -63,6 +64,8 @@ def test_gate_idempotence_history_and_project_isolation(tmp_path, monkeypatch):
         original = client.get(specs).json()[0]
         read = specs + f"/{original['id']}/planning-input"
         assert client.get(read).status_code == 409
+        assert client.delete(path).status_code == 409
+        assert client.get(path).json() == state
         assert act(client, url, state, report, "submit", project_id=other, expected_revision=0).status_code == 422
         assert client.get(url + "/bundle").status_code == 404
         first = act(client, url, state, report, "submit", expected_revision=0)
@@ -93,5 +96,17 @@ def test_gate_idempotence_history_and_project_isolation(tmp_path, monkeypatch):
         assert response.json()["submission"]["spec_revision"] == 2
         assert client.get(specs).json()[0] == original
         assert client.get(read).json() == planning_input
+        # A newer receipt cannot compensate for missing evidence on the first revision.
+        with sqlite3.connect(db) as conn:
+            sql = "UPDATE engineering_handoff_bundles SET bundle=? WHERE draft_id=?"
+            draft = original["draft_id"]
+            bundle = conn.execute("SELECT bundle FROM engineering_handoff_bundles WHERE draft_id=?", (draft,)).fetchone()[0]
+            conn.execute(sql, ("{}", draft))
+            conn.commit()
+            assert client.delete(path).status_code == 409
+            assert client.get(specs).json()[0] == original
+            conn.execute(sql, (bundle, draft))
+        assert client.delete(path).status_code == 200
+        assert client.delete(path).status_code == 200
     with TestClient(create_app(db)) as client:
         assert client.get(read).json() == planning_input

@@ -284,9 +284,9 @@ def frozen(service, session_id, draft_id):
     return read_frozen(service.repo, session_id, draft_id)
 
 
-def read_frozen(repository, session_id, draft_id):
-    signed = repository.get_signed_draft(session_id, draft_id)
-    saved = repository.read_design_package(session_id, draft_id)
+def read_frozen(repository, session_id, draft_id, *, conn=None):
+    signed = repository.get_signed_draft(session_id, draft_id, conn=conn)
+    saved = repository.read_design_package(session_id, draft_id, conn=conn)
     if saved is None:
         return None
     try:

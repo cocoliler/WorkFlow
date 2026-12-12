@@ -49,12 +49,17 @@ class SpecHandoffService:
 
     def prepare(self, project_id, revision_id):
         revision = self.specs.get(project_id, revision_id)
+        return self.prepare_revision(revision, self.evidence)
+
+    @staticmethod
+    def prepare_revision(revision, evidence):
+        project_id = revision["project_id"]
         content = revision["content"]
         digest = revision["content_hash"]
         if content_hash(content) != digest:
             raise ApiError("REVISION_CONFLICT", "已签收正文与存储摘要不一致")
         model = validate_content(content, digest)
-        _, frozen, receipts = self.evidence(revision["session_id"], revision["draft_id"])
+        _, frozen, receipts = evidence(revision["session_id"], revision["draft_id"])
         if not frozen:
             raise ApiError("ENGINEERING_NOT_READY", "规格需要通过现有工程门禁并生成交接包", status=409)
         try:
@@ -88,7 +93,12 @@ class SpecHandoffService:
 
     def read(self, project_id, revision_id):
         prepared, receipts = self.prepare(project_id, revision_id)
+        return self.validate_receipts(prepared, receipts)
+
+    @staticmethod
+    def validate_receipts(prepared, receipts):
         revision = prepared["revision"]
+        project_id, revision_id = revision["project_id"], revision["id"]
         local_path = f"/api/v1/projects/{project_id}/spec-revisions/{revision_id}/planning-input"
         for receipt in receipts:
             paths = receipt.get("planning", {})
@@ -105,6 +115,12 @@ class SpecHandoffService:
         prepared = self.read(project_id, revision_id)
         revision = prepared["revision"]
         package = self.frozen_design(revision["session_id"], revision["draft_id"])
+        return self.validate_design(prepared, package)
+
+    @staticmethod
+    def validate_design(prepared, package):
+        revision = prepared["revision"]
+        project_id = revision["project_id"]
         expected_hash = prepared["manifest"].get("design_package_hash")
         package_hash = content_hash(package) if package is not None else None
         if (expected_hash and expected_hash != package_hash) or (package and (
