@@ -751,3 +751,58 @@ def test_provider_stream_partial_and_native_prefix():
 
     asyncio.run(scenario())
     assert calls[1][1]["messages"][-1] == {"role": "assistant", "content": "已有正文，", "prefix": True}
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_update_plan_schema_and_empty_placeholders(incremental_setup, wrapped):
+    service, job, _, _ = incremental_setup
+    request = job.request
+    schemas = []
+
+    class PlanModel(DraftModel):
+        async def complete_draft(self, messages, budget):
+            if json.loads(messages[1]["content"]).get("unit") == "plan":
+                schemas.append(json.loads(messages[0]["content"].split("JSON Schema: ")[1]))
+            return await super().complete_draft(messages, budget)
+
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit == "plan":
+            plan = {**seed, "changes": [], "content": None, "plain_summary": ""}
+            return Completion(json.dumps({"plan": plan} if wrapped else plan))
+
+    model = PlanModel(request, faults)
+    output = validate_output(request, run(model, service, request, "second").content)
+    assert output.action == "UPDATE_OUTLINE" and output.changes
+    assert model.count["plan"] == 1
+    schema, = schemas
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]["action"]["enum"]) == {"ASK_USER", "UPDATE_OUTLINE"}
+    assert {"action", "text", "source_seqs"} <= set(schema["required"])
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ({"action": "UPDATE_OUTLINE"}, "CREATE_OUTLINE"),
+    ({"action": ["invalid"]}, "action"),
+    ({"changes": [{"operation": "delete"}]}, "changes"),
+    ({"untrusted-key": "private"}, "顶层"),
+])
+def test_plan_rejects_conflicting_fields_and_resumes(draft_setup, extra, expected):
+    service, job, owner, _, _ = draft_setup(long=True)
+    request = job.request
+
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit == "plan" and attempt <= adaptive.UNIT_TRIES:
+            plan = {k: v for k, v in seed.items() if k in adaptive.ENVELOPE_FIELDS}
+            return Completion(json.dumps({**plan, **extra}))
+
+    model = DraftModel(request, faults)
+    with pytest.raises(ProviderError) as error:
+        run(model, service, request, owner)
+    assert expected in error.value.diagnostic
+    assert "untrusted-key" not in error.value.diagnostic
+    assert model.count == {"plan": adaptive.UNIT_TRIES}
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert output.action == "CREATE_OUTLINE"
+    assert model.count["plan"] == adaptive.UNIT_TRIES + 1

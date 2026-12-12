@@ -122,6 +122,10 @@ function describeAgentDiagnostic(role: string, diagnostic: string) {
   if (role === 'host' && (diagnostic === 'extra_forbidden at content' || diagnostic.startsWith('extra_forbidden at content/'))) {
     return '主持人的草稿包含当前格式不支持的字段。重试会要求按草稿格式重新生成。';
   }
+  if (diagnostic.startsWith('plan:')) {
+    if (diagnostic.startsWith('plan: action:')) return '模型选择的初稿操作与当前阶段不符。继续生成时会重新核对新建或更新操作。';
+    return '模型返回的初稿计划格式不正确。继续生成时会重新校验计划，保留已完成的内容。';
+  }
   if (diagnostic.includes('initial_outline')) return '主持人未能生成可用的初始设计框架。重试会根据当前需求重新开题。';
   if (diagnostic.startsWith('delivery preflight:')) return `稿件未通过导入预检，重试会修正规格。${diagnostic.replace('delivery preflight: ', '')}`;
   if (diagnostic.includes('scorecard')) return '方案评分未通过校验，重试会检查方案编号和五个评分维度。';

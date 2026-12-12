@@ -54,6 +54,28 @@ class SectionShapeError(ValueError):
     """Chapter field feedback with no model-provided field names or values."""
 
 
+def _plan_action(mode):
+    return "UPDATE_OUTLINE" if mode == "changes" else "CREATE_OUTLINE"
+
+
+def _plan_fields(payload, mode):
+    # Some providers fill unused fields from the whole-draft schema. Only
+    # discard empty placeholders, never real changes or a contradictory action.
+    if set(payload) == {"plan"} and isinstance(payload["plan"], dict):
+        payload = payload["plan"]
+    allowed = _plan_action(mode)
+    if payload.get("action") not in ("ASK_USER", allowed):
+        raise SectionShapeError(f"action: 必须为 {allowed}，仅在需要用户澄清时使用 ASK_USER")
+    for field, empty in (("content", None), ("changes", []), ("plain_summary", "")):
+        value = payload.pop(field, None)
+        if value is not None and value != empty:
+            raise SectionShapeError(f"{field}: 规划阶段请省略此字段，只返回路由信息和 chapter_plan")
+    briefs = payload.pop("chapter_plan", {})
+    if payload.keys() - ENVELOPE_FIELDS:
+        raise SectionShapeError("顶层包含未定义字段，请严格按规划阶段的 JSON Schema 返回")
+    return payload, briefs
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -117,7 +139,6 @@ def _unit_diagnostic(error):
         "UPDATE_OUTLINE item.id must match item_id": "changes/item/id: must match item_id",
         "unknown template section": "template.unknown_field at custom_sections: use only template-declared keys",
         "unit requires an object": "return a single JSON object",
-        "invalid plan envelope": "return the planned action and allowed top-level routing fields",
         "invalid chapter plan": "chapter_plan: use the listed chapter names and arrays of short strings",
     }.get(str(error), "schema")
 
@@ -431,10 +452,12 @@ class AdaptiveDraftEngine:
                 )
                 base_context["related_items"] = section_context["related_items"]
             if unit == "plan":
-                action = "UPDATE_OUTLINE" if mode == "changes" else "CREATE_OUTLINE"
+                action = _plan_action(mode)
+                base_rule = f"UPDATE_OUTLINE 必须填写 base_draft_id={task.base_draft.draft_id}。" if mode == "changes" else ""
                 directive = (
                     f"规划任务与路由，只返回 JSON 对象，字段限于 {sorted(ENVELOPE_FIELDS | {'chapter_plan'})}。"
-                    f"可选 ASK_USER（仅限真正阻断）或 {action}。不要生成 content、changes 或 plain_summary。"
+                    f"直接在顶层填写 action={action}，仅有阻断问题时才用 ASK_USER。不要嵌套 plan 对象。"
+                    f"不要生成 content、changes 或 plain_summary。{base_rule}"
                     "在 discussion_focus 说明已确定的边界、主题及需要覆盖的关键流程。保留来源和已有澄清决议。"
                     "同一场景下仍有效的用户硬约束互相排斥时返回 ASK_USER，写明冲突及需要用户裁决的选项。"
                     f"生成草稿时，target_roles 只选择 {request.allowed_roles} 中的角色，每个最多一次，questions 返回空数组。"
@@ -510,6 +533,7 @@ class AdaptiveDraftEngine:
                     schema_fields = fields
                 properties = {field: schema["properties"][field] for field in schema_fields}
                 if unit == "plan":
+                    properties["action"] = {"type": "string", "enum": [action, "ASK_USER"]}
                     properties["chapter_plan"] = {"type": "object", "properties": {
                         name: {"type": "array", "items": {"type": "string"}} for name in GROUPS}}
                     properties["target_roles"] = {"type": "array", "items": {"enum": request.allowed_roles}, "uniqueItems": True}
@@ -523,7 +547,15 @@ class AdaptiveDraftEngine:
                 definitions = {}
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
-                system += "\nJSON Schema: " + _json({"properties": properties, "$defs": definitions})
+                response_schema = {"properties": properties, "$defs": definitions}
+                if unit == "plan":
+                    response_schema.update(type="object", additionalProperties=False,
+                                           required=["action", "text", "source_seqs"])
+                    if mode == "changes":
+                        response_schema["if"] = {"properties": {"action": {"const": action}}}
+                        response_schema["then"] = {"required": ["base_draft_id"], "properties": {
+                            "base_draft_id": {"const": task.base_draft.draft_id}}}
+                system += "\nJSON Schema: " + _json(response_schema)
                 if mode == "changes" and unit != "plan":
                     chapter = WorkingDraftContent.model_json_schema()
                     item_types = {field: chapter["properties"][field].get("items", chapter["properties"][field])
@@ -565,10 +597,7 @@ class AdaptiveDraftEngine:
                     raise ValueError("invalid item plan")
                 return payload
             if unit == "plan":
-                briefs = payload.pop("chapter_plan", {})
-                allowed = "UPDATE_OUTLINE" if state["mode"] == "changes" else "CREATE_OUTLINE"
-                if set(payload) - ENVELOPE_FIELDS or payload.get("action") not in {"ASK_USER", allowed}:
-                    raise ValueError("invalid plan envelope")
+                payload, briefs = _plan_fields(payload, state["mode"])
                 parsed = InitialDraftOutput.model_validate(payload)
                 if parsed.action == "ASK_USER":
                     return _validated(request, payload)
