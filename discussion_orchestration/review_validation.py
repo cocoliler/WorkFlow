@@ -4,7 +4,9 @@ from collections.abc import Mapping
 
 from .candidate_references import bound_design, candidate_review_targets
 from .enums import IssueStatus, ReasonCode, Role, Severity, Verdict
-from .validation import blocking_issue_ids, citation_problem, normalize_issue_text
+from .validation import (
+    blocking_issue_ids, candidate_uses_replaced_answer, citation_problem, normalize_issue_text, replaced_answer_seqs,
+)
 
 
 def review_parent(session, draft):
@@ -75,7 +77,9 @@ def review_problem(session, draft, review):
     ):
         return mismatch, "每条评审发现必须具备唯一标识、目标、说明和关闭条件"
 
-    superseded = {message.replaces_answer_seq for message in session.messages if message.replaces_answer_seq is not None}
+    superseded = replaced_answer_seqs(session)
+    if candidate_uses_replaced_answer(draft.content, superseded, draft.source_seqs):
+        return ReasonCode.CROSS_SESSION_REFERENCE, "当前冻结稿仍引用已替换的回答"
     citations = (*review.source_seqs, *(seq for item in findings for seq in item.source_seqs))
     if problem := citation_problem(session, citations, None):
         return problem

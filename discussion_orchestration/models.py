@@ -230,6 +230,11 @@ class SpeakerTask:
     working_draft_id: str | None = None
     focus_draft_id: str | None = None
     peer_review_refs: tuple[str, ...] = ()
+    cutoff_seq: int | None = None
+
+    @property
+    def evidence_cutoff(self) -> int:
+        return self.cutoff_seq if self.cutoff_seq is not None else max(self.message_seqs, default=0)
 
 
 @dataclass(frozen=True)

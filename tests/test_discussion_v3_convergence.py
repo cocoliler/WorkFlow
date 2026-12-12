@@ -14,7 +14,7 @@ from backend.platform.config import ModelSettings
 from backend.roles.provider import DeepSeekProvider
 from discussion_orchestration import (
     Agenda, AgendaItem, DiscussionEngine, Issue, IssueStatus, MessageKind, Role, SessionStatus,
-    Severity, WaitingFor,
+    ReasonCode, RoundKind, Severity, SpeakerOutput, TaskKind, WaitingFor,
 )
 from discussion_orchestration.enums import DivergenceKind, Phase, Verdict
 from discussion_orchestration.models import DraftRevision, ReviewFinding, ReviewResult
@@ -33,6 +33,197 @@ def discussion_with_topics(*topics):
 def completed_checks(session, topic):
     session.covered_statements[topic.topic_id] = set(topic.required_roles)
     session.challenged_topics.add(topic.topic_id)
+
+
+
+def competing_reviews(engine, session, source):
+    batch = engine._begin_round(session, RoundKind.FIRST).tasks
+    for task in batch:
+        proposals = ()
+        if task.role != Role.DESIGNER:
+            proposals = ({
+                "target_id": "module-payment", "draft_id": "working", "source_seqs": (source,),
+                "operation": "update" if task.role == Role.PRODUCT else "delete",
+                "proposed_change": "保留收到付款的通知" if task.role == Role.PRODUCT else "删除付款通知",
+            },)
+        decision = engine.submit_output(session, SpeakerOutput(
+            task.task_id, session.session_id, task.role, task.kind, task.input_version,
+            task.snapshot_ref, task.round_no, task.topic_id, text="核对付款通知", source_seqs=(source,),
+            draft_suggestions=proposals, disposition="suggestion" if proposals else "no_new_input",
+        ))
+        assert decision.ok, decision.message
+    return decision.tasks
+
+
+def test_repeated_conflict_needs_new_effective_evidence_for_another_peer_check():
+    topic = AgendaItem("payment", "支付", "如何恢复")
+    engine, session = discussion_with_topics(topic)
+    session.focused_collaboration = True
+    session.initial_draft = DraftRevision("working", 1, session.input_version, {}, working_schema_version=2)
+
+    peer, = competing_reviews(engine, session, 1)
+    assert peer.peer_review_refs == ("module-payment",)
+    challenge, = engine.skip_peer_review(session, peer.task_id).tasks
+    assert challenge.kind == TaskKind.CHALLENGE
+    session.tasks.clear()
+    echo = engine._append(session, Role.PRODUCT, MessageKind.STATEMENT, "重复上一轮观察", source_seqs=(1,))
+    ordinary, = competing_reviews(engine, session, echo.seq)
+    assert ordinary.kind == TaskKind.CHALLENGE
+    session.tasks.clear()
+    new_evidence = engine._append(session, Role.USER, MessageKind.USER_INPUT, "确认回单须保留通知记录。")
+    recheck, = competing_reviews(engine, session, new_evidence.seq)
+    assert recheck.peer_review_refs == peer.peer_review_refs
+    assert recheck.role == peer.role
+
+
+def test_two_specialists_can_leave_competing_writes_to_the_challenger():
+    topic = AgendaItem("payment", "支付", "如何恢复", required_roles=(Role.PRODUCT, Role.ARCHITECT))
+    engine, session = discussion_with_topics(topic)
+    session.focused_collaboration = True
+    session.initial_draft = DraftRevision("working", 1, session.input_version, {}, working_schema_version=2)
+
+    task, = competing_reviews(engine, session, 1)
+
+    assert task.kind == TaskKind.CHALLENGE
+    assert not any(message.role == Role.DESIGNER for message in session.messages)
+
+
+def discussion_after_replacing_answer():
+    topic = AgendaItem("payment", "支付", "如何处理支付失败")
+    engine, session = discussion_with_topics(topic)
+    prompt = engine.ask_user(session, ("支付失败时怎么处理？",)).seq
+    assert engine.note_user_input(session, "支付失败时自动重试。", reply_to_seq=prompt).ok
+    replaced = next(message for message in session.messages if message.reply_to_seq == prompt)
+    assert engine.note_user_input(session, "支付失败时由用户重试。", reply_to_seq=prompt,
+                                  replaces_answer_seq=replaced.seq).ok
+    active = next(message for message in session.messages if message.replaces_answer_seq == replaced.seq)
+    statements = engine.submit_agenda(session, Agenda(summary="核对恢复约定", items=(topic,))).tasks
+    return engine, session, topic, replaced.seq, active.seq, statements
+
+
+@pytest.mark.parametrize("citation", ("output", "objection"))
+def test_challenge_cannot_cite_a_replaced_answer_as_evidence(citation):
+    engine, session, topic, replaced, active, statements = discussion_after_replacing_answer()
+    for statement in statements:
+        decision = engine.submit_output(session, SpeakerOutput(
+            statement.task_id, session.session_id, statement.role, statement.kind, statement.input_version,
+            statement.snapshot_ref, statement.round_no, statement.topic_id, text="核对失败后恢复流程",
+            disposition="no_new_input",
+        ))
+        assert decision.ok
+    challenge, = decision.tasks
+    refs = (1, active)
+    issue = Issue("recovery", topic.topic_id, Role.CHALLENGER, "银行重复扣款后需要谁发起退款？",
+                  Severity.BLOCKING, kind=DivergenceKind.VALUE,
+                  source_seqs=(replaced,) if citation == "objection" else refs,
+                  user_question="重复扣款后需要谁发起退款？")
+    output = SpeakerOutput(
+        challenge.task_id, session.session_id, challenge.role, challenge.kind, challenge.input_version,
+        challenge.snapshot_ref, challenge.round_no, challenge.topic_id, text="核对需要用户裁决的事项",
+        source_seqs=(replaced,) if citation == "output" else refs, raised_issues=(issue,),
+    )
+
+    rejected = engine.submit_output(session, output)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert challenge.task_id in session.tasks
+    assert issue.issue_id not in session.issues
+    assert any(message.seq == replaced for message in session.messages)
+
+    fresh = replace(output, source_seqs=refs, raised_issues=(replace(issue, source_seqs=refs),))
+    assert engine.submit_output(session, fresh).ok
+    saved = session.issues[issue.issue_id]
+    assert saved.needs_user
+    assert set(refs) <= set(saved.source_seqs)
+
+
+@pytest.mark.parametrize("section", ("requirements", "design_decisions"))
+def test_candidate_cannot_freeze_with_nested_replaced_evidence(section):
+    engine, session, topic, replaced, active, _ = discussion_after_replacing_answer()
+    session.tasks.clear()
+    session.waiting_for = WaitingFor.HOST_DECISION
+    completed_checks(session, topic)
+    relay = engine._append(session, Role.HOST, MessageKind.INTEGRATION, "落实用户发起支付重试",
+                           source_seqs=(1, active))
+    task, = engine.submit_candidate_draft(session).tasks
+    entry = {"id": "retry", "source_seqs": [replaced]}
+    output = SpeakerOutput(
+        task.task_id, session.session_id, task.role, task.kind, task.input_version,
+        task.snapshot_ref, task.round_no, task.topic_id, source_seqs=(active,),
+        draft_content={section: [entry]},
+    )
+
+    rejected = engine.submit_output(session, output)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert session.current_draft is None and task.task_id in session.tasks
+    entry["source_seqs"] = [1, relay.seq]
+    assert engine.submit_output(session, output).ok
+    assert session.current_draft.content[section][0]["source_seqs"] == [1, relay.seq]
+
+
+@pytest.mark.parametrize("section", ("requirements", "design_decisions"))
+def test_review_cannot_publish_on_a_legacy_candidate_with_replaced_evidence(section):
+    engine, session, _, replaced, active, _ = discussion_after_replacing_answer()
+    session.tasks.clear()
+    session.status = SessionStatus.REVIEWING
+    session.waiting_for = WaitingFor.REVIEW
+    historical = DraftRevision("historical", 1, session.input_version - 1, {},
+                               source_seqs=(replaced,), current=False, review_id="historical-review")
+    session.drafts.append(historical)
+    finding = ReviewFinding("retry-check", Severity.MINOR, "retry", "核对重试入口",
+                            "重试须由用户发起", source_seqs=(replaced,))
+    historical_review = ReviewResult(historical.review_id, session.session_id, historical.draft_id,
+                                     historical.input_version, Verdict.REVISE, findings=(finding,))
+    session.reviews.append(historical_review)
+    relay = engine._append(session, Role.HOST, MessageKind.INTEGRATION, "落实用户发起支付重试",
+                           source_seqs=(1, active))
+    entry = {"id": "retry", "source_seqs": [replaced]}
+    draft = DraftRevision("legacy-candidate", 2, session.input_version, {section: [entry]},
+                          source_seqs=(active,), parent_id=historical.draft_id)
+    session.drafts.append(draft)
+    review = ReviewResult("review", session.session_id, draft.draft_id, session.input_version,
+                          Verdict.PASS, source_seqs=(relay.seq,),
+                          verified_findings=(replace(finding, source_seqs=(relay.seq,)),))
+
+    rejected = engine.submit_review(session, review)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert session.status == SessionStatus.REVIEWING and session.reviews == [historical_review]
+    entry["source_seqs"] = [1, relay.seq]
+    for stale in (replace(review, findings=(finding,), verified_findings=()),
+                  replace(review, verified_findings=(finding,))):
+        assert engine.submit_review(session, stale).code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert engine.submit_review(session, review).ok
+    assert historical.source_seqs == (replaced,) and historical.review_id == historical_review.review_id
+    assert historical_review.findings[0].source_seqs == (replaced,)
+
+
+def test_signoff_rejects_an_already_reviewed_legacy_candidate_with_replaced_evidence():
+    engine, session, topic, replaced, active, _ = discussion_after_replacing_answer()
+    session.tasks.clear()
+    completed_checks(session, topic)
+    session.status = SessionStatus.AWAITING_CONFIRMATION
+    session.waiting_for = WaitingFor.USER_INPUT
+    historical = DraftRevision("signed-before-replacement", 1, session.input_version - 1, {},
+                               source_seqs=(replaced,), current=False, review_id="historic-review")
+    previous_signoff = engine._append(session, Role.USER, MessageKind.DECISION, "签收历史稿",
+                                     item_refs=(historical.draft_id, historical.review_id))
+    stale = DraftRevision("legacy-candidate", 2, session.input_version,
+                          {"requirements": [{"id": "retry", "source_seqs": [replaced]}]},
+                          parent_id=historical.draft_id, review_id="legacy-review")
+    session.drafts.extend((historical, stale))
+    session.reviews.append(ReviewResult(stale.review_id, session.session_id, stale.draft_id,
+                                        stale.input_version, Verdict.PASS, source_seqs=(active,)))
+
+    rejected = engine.confirm(session, draft_id=stale.draft_id, input_version=stale.input_version)
+
+    assert not rejected.ok and rejected.code == ReasonCode.CROSS_SESSION_REFERENCE
+    assert session.status == SessionStatus.AWAITING_CONFIRMATION
+    assert [message for message in session.messages if message.kind == MessageKind.DECISION] == [previous_signoff]
+    session.drafts[-1] = replace(stale, content={"requirements": [{"id": "retry", "source_seqs": [active]}]})
+    assert engine.confirm(session, draft_id=stale.draft_id, input_version=stale.input_version).ok
+    assert historical.source_seqs == (replaced,) and previous_signoff in session.messages
 
 
 def test_waiting_topics_do_not_move_back_and_forth(tmp_path):
@@ -162,21 +353,88 @@ def test_automatic_topic_switches_share_the_step_limit(tmp_path):
     assert saved.issues[dispute.issue_id].needs_user
 
 
-def test_optional_review_reserves_modules_drafting_and_review(tmp_path):
+def optional_review_fixture(tmp_path, module_count):
     topic = AgendaItem("payment", "支付", "如何恢复")
     _, session = discussion_with_topics(topic)
     service = build_service(tmp_path / "sections.sqlite3")
     execution = AgentExecution(ModelSettings("real", "deepseek-flash", "mock-key"))
     job = execution._job(session, session.messages, "保留退款依据", "architect", "statement", topic.topic_id)
-    modules = [{"id": f"module-{n}"} for n in range(4)]
+    modules = [{"id": f"module-{n}"} for n in range(module_count)]
     session.initial_draft = DraftRevision("working", 0, session.input_version, {"content": {"modules": modules}},
                                           current=False, working_schema_version=2)
     provider = DeepSeekProvider(api_key="mock-key", model="deepseek-flash")
-    session.call_budget = 17
+    return session, lambda: execution._can_review_optionally(service, session, job, provider)
 
-    assert not execution._can_review_optionally(service, session, job, provider)
+
+def test_optional_review_reserves_modules_drafting_and_review(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.call_budget = 17
+    assert not allowed()
     session.call_budget = 18
-    assert execution._can_review_optionally(service, session, job, provider)
+    assert not allowed()  # 17 mandatory calls and a continuation page.
+    session.call_budget = 20
+    assert not allowed()  # One recoverable retry in each segmented stage.
+    session.call_budget = 21
+    assert allowed()
+
+
+def test_optional_review_reserves_each_known_inherited_requirement_page(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.call_budget = 21
+    inherited = [{"id": f"REQ-{index}", "module_ids": ["module-0"]} for index in range(8)]
+    session.drafts.append(DraftRevision("candidate", 1, session.input_version, {"requirements": inherited}))
+    assert allowed()
+
+    inherited.append({"id": "REQ-8", "module_ids": ["module-0"]})
+    assert not allowed()  # The ninth inherited requirement needs its own page.
+    session.call_budget = 22
+    assert allowed()
+
+
+def test_optional_review_reserves_global_inherited_pages_without_a_parent(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    inherited = [
+        {"id": f"REQ-{index}", "module_ids": [f"module-{index // 8}"] if index < 32 else []}
+        for index in range(40)
+    ]
+    session.drafts.append(DraftRevision("previous", 1, session.input_version, {"requirements": inherited}))
+    session.call_budget = 24
+    assert not allowed()  # Without a selected parent, all 40 IDs can enter the global pages.
+    session.call_budget = 25
+    assert allowed()
+
+
+def test_optional_review_reserves_segmented_review_for_small_module_index(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 2)
+    session.call_budget = 16
+    inherited = [{"id": f"REQ-{index}"} for index in range(36)]
+    session.drafts.append(DraftRevision("candidate", 1, session.input_version, {"requirements": inherited}))
+    assert allowed()
+
+    inherited.append({"id": "REQ-36"})
+    assert not allowed()  # Same drafting page count, but two more module reviews and review retry headroom.
+    session.call_budget = 17
+    assert allowed()
+
+
+def test_optional_review_reserves_tokens_for_segmented_page_and_retry_headroom(tmp_path):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.token_budget = 210_000  # Above the old minimum and below the page/retry reserve.
+    assert not allowed()
+    session.token_budget = 300_000
+    assert allowed()
+
+
+@pytest.mark.parametrize("requirements", [
+    None,
+    [None, {}, {"id": "legacy", "module_ids": None}],
+    [{"id": "legacy", "module_ids": ["module-0"], "scope": []}],
+])
+def test_optional_review_can_estimate_legacy_candidate_without_scope_metadata(tmp_path, requirements):
+    session, allowed = optional_review_fixture(tmp_path, 4)
+    session.call_budget = 21
+    session.drafts.append(DraftRevision("legacy", 1, session.input_version, {"requirements": requirements}))
+    assert allowed()
 
 
 def test_optional_review_retry_cannot_spend_required_calls(tmp_path, monkeypatch):
@@ -216,3 +474,17 @@ def test_optional_review_retry_cannot_spend_required_calls(tmp_path, monkeypatch
     assert len(calls) == service.repo.charged_model_calls(session.session_id) == 1
     assert saved.phase == Phase.CHALLENGE
     assert task.task_id not in saved.tasks
+
+
+def test_legacy_scoring_does_not_claim_new_coverage_for_unassigned_tradeoffs():
+    engine, session = discussion_with_topics(AgendaItem("payment", "支付", "如何恢复"))
+    issue = Issue("open-tradeoff", "payment", Role.CHALLENGER, "恢复取舍", Severity.MAJOR,
+                  kind=DivergenceKind.TRADEOFF, source_seqs=(1,), closure_condition="比较恢复方案")
+    session.issues[issue.issue_id] = issue
+    task, = engine._dispatch_scoring(session, ()).tasks
+
+    job, = AgentExecution(ModelSettings("simulation", "deepseek-flash", ""))._jobs(session)
+
+    assert task.issue_ids == ()
+    assert job.kind == "scoring"
+    assert not job.request.issues

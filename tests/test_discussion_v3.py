@@ -1,6 +1,7 @@
 """v3.0 的复杂议题覆盖及跨模块分歧处置。"""
 
 import json
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -82,6 +83,77 @@ def test_complex_case_covers_module_topics_with_the_persisted_engine(tmp_path, m
         assert view["active_draft"]["review_verdict"] in {"pass", "revise"}
 
 
+
+@pytest.mark.parametrize("handling", ["unassigned", "assigned", "challenger", "indirect"])
+def test_direct_dependency_risk_uses_at_most_one_scoped_specialist(tmp_path, monkeypatch, handling):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "1")
+    monkeypatch.setenv("DISCUSSION_FOCUSED_COLLABORATION", "1")
+    complete = SimulationProvider.complete
+    targets, ordered = [], []
+
+    async def fixture(provider, request, messages):
+        response = await complete(provider, request, messages)
+        output = json.loads(response.content)
+        if request.kind == "initial_outline":
+            modules = output["content"]["modules"]
+            # Simulation generates a three-module dependency chain.
+            targets[:] = [modules[0]["id"], modules[2 if handling == "indirect" else 1]["id"]]
+            output.update(target_roles=["product", "architect"], discussion_targets=targets)
+        elif request.peer_review_refs:
+            ordered.append(request)
+            output.update(disposition="no_new_input", draft_suggestions=[], objections=[])
+        elif request.kind == "statement":
+            ordered.append(request)
+            if request.role == "product":
+                output.update(disposition="objection", objections=[{
+                    "description": "预约流程依赖通知状态，超时后可能显示错误结果。",
+                    "owner_role": "architect" if handling == "assigned" else None,
+                    "source_seqs": [1],
+                    "verification": "模拟通知超时并核对预约结果。",
+                    "divergence": "fact", "severity": "major", "draft_refs": targets,
+                }])
+        elif request.kind == "challenge":
+            ordered.append(request)
+            if len([call for call in ordered if call.kind == "challenge"]) == 1 and handling == "challenger":
+                source = next(m.seq for m in request.messages if m.role == "product")
+                output = {"text": "两个模块的状态需要定向核对。", "source_seqs": [source], "objections": [{
+                    "description": "请核对通知超时对应的预约状态。",
+                    "owner_role": "architect", "source_seqs": [source],
+                    "verification": "模拟通知超时并核对预约结果。",
+                    "divergence": "fact", "severity": "major", "draft_refs": targets,
+                }]}
+            else:
+                output = {"text": "常规审查没有新增异议。", "source_seqs": [1], "no_new_issues": True}
+        return Completion(json.dumps(output), response.usage)
+
+    monkeypatch.setattr(SimulationProvider, "complete", fixture)
+    service = build_service(tmp_path / "dependency-peer.sqlite3")
+    with TestClient(create_app(service, with_agents=True)) as client:
+        result = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={
+            "idea": "名称：会议室预约。用户：行政人员。目标：预约不得冲突。约束：首版只覆盖总部。",
+        }, headers={"Idempotency-Key": str(uuid4())})
+        result.raise_for_status()
+        state = client.get(f"/api/v1/discussions/{result.json()['id']}").json()
+    assert state["status"] == "awaiting_confirmation", state
+    checks = [request for request in ordered if request.peer_review_refs]
+    challenges = [request for request in ordered if request.kind == "challenge"]
+    assert len(challenges) == 1
+    if handling == "unassigned":
+        peer, = checks
+        assert peer.role == "architect"
+        assert set(peer.peer_review_refs) == set(targets)
+        assert set(peer.peer_review_refs) <= peer.working_review.target_ids
+        assert {message.role for message in peer.messages} >= {"product", "architect", "critic"}
+        issue, = peer.issues
+        assert set(issue.draft_refs) == set(targets)
+        assert set(issue.source_seqs) <= {message.seq for message in peer.messages}
+        assert ordered.index(challenges[0]) < ordered.index(peer)
+    else:
+        assert checks == []
+
+
 def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch):
     monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
     monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
@@ -96,20 +168,32 @@ def test_simple_case_uses_same_role_calls_with_v3_enabled(tmp_path, monkeypatch)
             response = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={"idea": idea},
                                    headers={"Idempotency-Key": str(uuid4())})
             response.raise_for_status()
-            view = client.get(f"/api/v1/discussions/{response.json()['id']}").json()
+            path = f"/api/v1/discussions/{response.json()['id']}"
+            view = client.get(path).json()
+            deadline = monotonic() + 12
+            # 后台评审可先触发修订，再评审新冻结的草稿。
+            while view["status"] in {"discussing", "reviewing"} and monotonic() < deadline:
+                sleep(0.05)
+                view = client.get(path).json()
             assert view["status"] == "awaiting_confirmation", view
             counts.append({kind: data["calls"] for kind, data in view["usage"]["by_task"].items()})
     assert counts[0] == counts[1] and counts[1]["review"] >= 1
 
 
-@pytest.mark.parametrize("missing_first_implementation", [False, True])
-def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeypatch, missing_first_implementation):
+@pytest.mark.parametrize(("missing_first_implementation", "challenger_failure"), [
+    (False, None), (True, None),
+    pytest.param(False, "resume", id="resume-failed-challenger"),
+    pytest.param(False, "malformed", id="recover-malformed-challenger"),
+])
+def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeypatch, missing_first_implementation,
+                                                              challenger_failure):
     monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
     monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
     monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "1")
     complete = SimulationProvider.complete
     criterion = "当第二次提交同一条登记时，显示重复提示并保留一条记录。"
     calls = []
+    rechecks = []
 
     async def fixture(provider, request, messages):
         calls.append(request)
@@ -124,6 +208,16 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
                     message.seq for message in request.messages if message.seq in issue.source_seqs
                     and message.role == "architect" and criterion in message.text
                 ])
+                if challenger_failure == "resume":
+                    rechecks.append((request, messages))
+                    raw = json.dumps({**output, "text": "核对整改原文。\n验收已覆盖重复登记。"}, ensure_ascii=False)
+                    # 先制造两次无法安全转义的返回，手动恢复后复现实际的裸换行问题。
+                    return Completion(raw.replace(r"\n", "\x00" if len(rechecks) <= 2 else "\n"), result.usage)
+                if challenger_failure == "malformed":
+                    # 模拟质疑输出漏分隔逗号并重复同值字段，正文及复核结论保持原样。
+                    output["text"] = "验收已覆盖重复登记。"
+                    raw = json.dumps(output, ensure_ascii=False)
+                    return Completion(raw[:-1] + ' "text": "验收已覆盖重复登记。"}', result.usage)
             else:
                 output["objections"] = [{
                     "description": "重复登记缺少处理规则。", "owner_role": "architect",
@@ -133,11 +227,11 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         if request.kind == "draft":
             output = json.loads(result.content)
             requirement = output["content"]["requirements"][0]
-            if missing_first_implementation and sum(call.kind == "draft" for call in calls) == 1:
-                requirement["acceptance_criteria"].append("当用户提交有效登记时，显示登记成功。")
-                return Completion(json.dumps(output), result.usage)
             issue = next(issue for issue in request.issues if issue.severity == "blocking")
-            requirement["acceptance_criteria"].append(criterion)
+            missing_treatment = missing_first_implementation and sum(call.kind == "draft" for call in calls) == 1
+            check = "当用户提交有效登记时，显示登记成功。" if missing_treatment else criterion
+            if check not in requirement["acceptance_criteria"]:
+                requirement["acceptance_criteria"].append(check)
             response_seqs = [message.seq for message in request.messages
                              if message.seq in issue.source_seqs and criterion in message.text
                              and message.role == "architect"]
@@ -156,9 +250,37 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         response.raise_for_status()
         path = f"/api/v1/discussions/{response.json()['id']}"
         state = client.get(path).json()
+        if challenger_failure == "resume":
+            assert state["waiting_for"] == "role_results"
+            task, = state["pending_tasks"]
+            assert task["kind"] == "challenge"
+            assert state["active_draft"] is None and state["reviews"] == []
+            previous, _ = service.repo.load_state(state["id"])
+            pending_issue, = previous.issues.values()
+            assert pending_issue.status.value == "answered"
+            assert pending_issue.response_seq is not None
+            before = len(calls)
+            retry = client.post(f"{path}/actions", headers={"Idempotency-Key": str(uuid4())}, json={
+                "type": "run_agents", "expected_state_version": state["state_version"],
+            })
+            retry.raise_for_status()
+            assert retry.json()["decision"]["ok"]
+            state = client.get(path).json()
+            assert [request.kind for request in calls[before:]] == ["challenge", "integration", "draft", "review"]
+            assert len(rechecks) == 3 and all(request == rechecks[0][0] for request, _ in rechecks)
+            assert "format_instruction" in json.loads(rechecks[2][1][-1]["content"])
+            assert r"\u0000" in json.loads(rechecks[2][1][-1]["content"])["format_instruction"]
+            attempts = [row for row in service.repo.list_attempts(state["id"])
+                        if row["logical_task_id"] == task["task_id"]]
+            assert [row["status"] for row in attempts] == ["FAILED", "FAILED", "SUCCEEDED"]
+            restored, _ = service.repo.load_state(state["id"])
+            assert restored.messages[:len(previous.messages)] == previous.messages
+            assert restored.issues[pending_issue.issue_id].response_seq == pending_issue.response_seq
         assert state["status"] == "awaiting_confirmation", ([request.kind for request in calls], state)
         stages = [request.kind for request in calls if request.kind in {"challenge", "response", "draft", "review"}]
         expected = ["challenge", "response", "challenge", "draft", "review"]
+        if challenger_failure == "resume":
+            expected[3:3] = ["challenge", "challenge"]
         if missing_first_implementation:
             expected.extend(["response", "draft", "review"])
         assert stages == expected
@@ -166,6 +288,10 @@ def test_answered_blocker_is_checked_before_and_after_freezing(tmp_path, monkeyp
         if missing_first_implementation:
             assert session.reviews[0].findings[0].severity.value == "blocking"
             assert session.current_draft.parent_id == session.reviews[0].draft_id
+            first_req = session.drafts[0].content["requirements"][0]
+            assert criterion not in first_req["acceptance_criteria"]
+            assert any(message.role.value == "architect" and criterion in message.text
+                       and message.seq in first_req["source_seqs"] for message in session.messages)
         issue, = session.issues.values()
         assert issue.status.value == "closed"
         finding, = session.reviews[-1].verified_findings
@@ -190,7 +316,7 @@ def test_conflicting_updates_need_user_choice_and_resume_after_explicit_correcti
             return {"Idempotency-Key": str(uuid4())}
 
         response = client.post(f"/api/v1/projects/{uuid4()}/discussions", headers=headers(), json={
-            "idea": "名称：访客记录。用户：前台。目标：登记来访信息并显示成功。约束：必须离线运行。",
+            "idea": "名称：访客记录。用户：前台。目标：登记来访信息并显示成功。约束：首版必须离线运行。",
         })
         response.raise_for_status()
         path = f"/api/v1/discussions/{response.json()['id']}"
@@ -215,3 +341,13 @@ def test_conflicting_updates_need_user_choice_and_resume_after_explicit_correcti
         assert repaired["active_draft"]["review_verdict"] in {"pass", "revise"}
         current, _ = service.repo.load_state(repaired["id"])
         assert not any("必须联网" in item["text"] for item in current.initial_draft.content["content"]["constraints"])
+
+
+def test_network_requirements_distinguish_global_launch_from_local_operations():
+    from backend.initial_drafts.delivery import delivery_values, network_requirements
+    from discussion_orchestration import Message, MessageKind, Role
+
+    text = "首次登录时必须联网；离线作业时禁止联网。"
+    message = Message(1, Role.USER, MessageKind.USER_INPUT, text, 1, 0)
+    assert network_requirements([message]) == (False, None)
+    assert "environment" not in delivery_values(text)

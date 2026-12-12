@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
+import re
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -21,6 +22,27 @@ ROLE_SECTIONS = {
     "critic": ("risks", "boundaries", "open_questions", "business_flows"),
 }
 ANCHOR_SECTIONS = ("modules", "business_flows", "boundaries", "assumptions", "risks", "open_questions", "constraints")
+
+_LOOPBACK = re.compile(r"\b(?:localhost|127\.0\.0\.1)\b", re.IGNORECASE)
+_STATIC_PAGE = re.compile(r"静态(?:页面|页|网页)|\bstatic (?:page|site)\b", re.IGNORECASE)
+_BROWSER = re.compile(r"浏览器|\bbrowser\b", re.IGNORECASE)
+_BROWSER_NATIVE = re.compile(
+    r"\b(?:localstorage|sessionstorage|indexeddb)\b|(?:重新加载|刷新)(?:页面|网页)|\breload (?:the )?page\b",
+    re.IGNORECASE,
+)
+_NO_EXTERNAL_NETWORK = re.compile(
+    r"(?:无|无需|禁止|排除|不(?:访问|依赖|连接))[^。；;]{0,16}(?:外网|外部网络)|"
+    r"不联网|\b(?:no|without) (?:public internet|internet|external network(?: access)?)\b",
+    re.IGNORECASE,
+)
+_OUTSIDE_RUNTIME = re.compile(
+    r"外网|外部|第三方|远程|云端|服务|联网|同步|认证|账号|登录|上传|代理|接口|数据库|网关|另需|还需|https?://|"
+    r"\b(?:cloud|remote|external|third[- ]party|api|server|service|oauth|sync|authentication|network|database|"
+    r"redis|mongodb|postgres(?:ql)?|mysql|proxy|gateway)\b",
+    re.IGNORECASE,
+)
+_DEPENDENCY_CLAUSES = re.compile(r"[。；;，,]|但(?:是)?|\b(?:but|however)\b", re.IGNORECASE)
+_EXCLUDED_DEPENDENCY = re.compile(r"^(?:不依赖|不使用|不调用|无需|无须|without\b|no\b)", re.IGNORECASE)
 
 
 class DraftSuggestion(DraftModel):
@@ -46,10 +68,21 @@ class DraftDecision(DraftModel):
     reason: Text
 
 
+def draft_entry_source_seqs(content) -> set[int]:
+    """业务流程步骤的引用与对象自身引用具有相同的证据要求。"""
+    return set(content.get("source_seqs", ())) | {
+        seq for step in content.get("steps", ()) for seq in step.get("source_seqs", ())
+    }
+
+
 class DraftEntry(DraftModel):
     target_id: Identifier
     section: str
     content: dict[str, Any]
+
+    @property
+    def source_seqs(self) -> set[int]:
+        return draft_entry_source_seqs(self.content)
 
 
 class WorkingDraftReview(DraftModel):
@@ -152,36 +185,197 @@ def build_review(draft, role, refs, pending=(), *, for_candidate=False, explicit
     )
 
 
-def plan_working_topics(content, opening, *, enabled):
-    """复杂工作稿按模块依赖分组；简单工作稿沿用单议题及角色配置。"""
+def _only_legacy_browser_dependencies(content, modules):
+    """用户原文约定本地部署时，兼容把浏览器自带能力记为外部依赖的旧稿。"""
+    trusted_texts = tuple(item.text for item in content.constraints if item.origin == "user")
+    if not any(_LOOPBACK.search(text) and _STATIC_PAGE.search(text) and _BROWSER.search(text)
+               for text in trusted_texts) or not any(_NO_EXTERNAL_NETWORK.search(text) for text in trusted_texts):
+        return False
+
+    # 老稿会把宿主能力列为外部依赖。只有明确的浏览器原生能力可以留在同一个议题。
+    dependency_ids = {item.id for item in content.external_dependencies}
+    if any(set(module.external_dependency_ids) - dependency_ids for module in modules.values()):
+        return False
+    for item in content.external_dependencies:
+        clauses = (clause.strip() for clause in _DEPENDENCY_CLAUSES.split(item.text))
+        active = " ".join(clause for clause in clauses if not _EXCLUDED_DEPENDENCY.match(clause))
+        if _OUTSIDE_RUNTIME.search(active) or not (_BROWSER_NATIVE.search(active) or _LOOPBACK.search(active)):
+            return False
+    return True
+
+
+def _has_confirmed_single_workflow(content, modules, priority):
+    """核对带有确认依据的单一角色、范围与流程，以及模块能否联合验收。"""
+    if (len(content.actors) != 1 or not content.business_flows
+            or not any(item.status == "confirmed" and item.source_seqs for item in content.scope_in)):
+        return False
+
+    actor_id = content.actors[0].id
+    steps = tuple(step for flow in content.business_flows for step in flow.steps)
+    if {step.actor_id for step in steps} != {actor_id} or {step.module_id for step in steps} != modules.keys():
+        return False
+    # 流程段落可以是模型整理的草稿，具体步骤仍需逐项具备确认依据。
+    if any(flow.status not in {"proposed", "confirmed"} for flow in content.business_flows):
+        return False
+    confirmed = (*content.actors, *content.modules, *content.scenarios, *steps)
+    if any(item.status != "confirmed" or not item.source_seqs for item in confirmed):
+        return False
+    confirmed_boundaries = tuple(item for item in content.boundaries
+                                 if item.status == "confirmed" and item.source_seqs)
+    scope = tuple(item for item in (*content.scope_in, *content.scope_out)
+                  if item.status == "confirmed" and item.source_seqs)
+    has_dependencies = content.external_dependencies or any(module.external_dependency_ids for module in modules.values())
+    if has_dependencies and not _only_legacy_browser_dependencies(content, modules):
+        return False
+    scenarios = {item.id for item in content.scenarios}
+    boundaries = {item.id for item in confirmed_boundaries}
+    if any(
+        not module.acceptance_criteria or not module.scenario_ids or set(module.scenario_ids) - scenarios
+        or set(module.boundary_ids) - boundaries
+        for module in (modules[key] for key in priority)
+    ):
+        return False
+    evidence = {seq for item in (*confirmed, *scope, *confirmed_boundaries) for seq in item.source_seqs}
+    if any(not risk.source_seqs or set(risk.source_seqs) - evidence for risk in content.risks):
+        return False
+
+    # 只有直接交互或共同的流程步骤能证明联合验收。共用前置不意味着流程相同。
+    neighbors = {key: set() for key in modules}
+    for module in modules.values():
+        for other in module.interacts_with:
+            neighbors[module.id].add(other)
+            neighbors[other].add(module.id)
+    for flow in content.business_flows:
+        lead = flow.steps[0].module_id
+        for step in flow.steps[1:]:
+            neighbors[lead].add(step.module_id)
+            neighbors[step.module_id].add(lead)
+
+    visited = set()
+    pending = [next(iter(neighbors))]
+    while pending:
+        key = pending.pop()
+        if key not in visited:
+            visited.add(key)
+            pending.extend(neighbors[key] - visited)
+    return visited == neighbors.keys()
+
+
+def plan_working_topics(content, opening, *, enabled, allowed_roles=None):
+    """优先覆盖当前工作稿的明确风险和目标，按可证明的关系安排前置议题。"""
     modules = {item.id: item for item in content.modules}
-    if not enabled or len(modules) < 4:
+    if not enabled or not modules:
         return [opening]
+
+    questions = {key: [] for key in modules}
+    flows = {key: [] for key in modules}
+    for flow in content.business_flows:
+        for key in dict.fromkeys(step.module_id for step in flow.steps):
+            if key in flows:
+                flows[key].append(flow.id)
+    blocking_questions = tuple(question for question in content.open_questions if question.category == "blocking")
+    for question in blocking_questions:
+        for key in question.affected_modules:
+            if key in questions:
+                questions[key].append(question.question_id)
+    shared = {key: set((*flows[key], *questions[key])) for key in modules}
+    priority = {
+        item.id for item in modules.values()
+        if item.risk_ids or questions[item.id] or (item.boundary_ids and (item.interfaces or item.depends_on))
+    }
+    links = {item.id: {*item.depends_on, *item.interacts_with, *([item.parent_id] if item.parent_id else [])}
+             for item in modules.values()}
+    refs = {
+        item.id: (item.id, *item.scenario_ids, *item.boundary_ids, *item.external_dependency_ids,
+                  *item.risk_ids, *questions[item.id], *flows[item.id])
+        for item in modules.values()
+    }
+    global_refs = dict.fromkeys((
+        *opening["draft_refs"], *(item.id for item in (*content.goals, *content.constraints, *content.risks)),
+        *(question.question_id for question in blocking_questions),
+    ))
+    all_refs = list(dict.fromkeys((*global_refs, *(ref for group in refs.values() for ref in group))))
+    if any(references - modules.keys() for references in links.values()):
+        return [{**opening, "question": f"{opening['question']}。请先确认缺失的模块依赖。", "draft_refs": all_refs}]
+
+    # 先走风险模块及其明确前置；交互关系仅限制议题切换，不解释为模块执行顺序。
+    focus = set(priority)
+    remaining = list(priority)
+    while remaining:
+        key = remaining.pop()
+        parents = set(modules[key].depends_on) - focus
+        focus.update(parents)
+        remaining.extend(parents)
     pending = dict(modules)
     ordered = []
     while pending:
         available = [item for item in pending.values() if not set(item.depends_on).intersection(pending)]
         if not available:
-            return [opening]
-        for item in available:
-            ordered.append(pending.pop(item.id))
+            return [{**opening, "question": f"{opening['question']}。请先澄清循环的模块依赖。", "draft_refs": all_refs}]
+        lead = min(available, key=lambda item: item.id not in focus)
+        ordered.append(pending.pop(lead.id))
+
+    if (not blocking_questions and (not (priority or content.external_dependencies) or "architect" in opening["required_roles"])
+            and _has_confirmed_single_workflow(content, modules, priority)):
+        # 沿用开题问题和角色范围，正常流程、异常、风险及仍待核对的问题一起交给后续评审。
+        return [{**opening, "draft_refs": list(dict.fromkeys((*opening["draft_refs"], *target_index(content))))}]
+    if len(modules) < 4 and not priority:
+        return [{**opening, "draft_refs": all_refs}] if content.risks or blocking_questions else [opening]
+
+    confirmed_scenarios = {scenario.id for scenario in content.scenarios if scenario.status == "confirmed"}
+    profiles = {frozenset(item.scenario_ids) for item in modules.values()}
+    if (not priority and not content.risks and not blocking_questions and not any(links.values()) and len(profiles) == 1
+            and all(profile and profile <= confirmed_scenarios for profile in profiles)
+            and not any(item.interfaces or item.boundary_ids or item.external_dependency_ids or item.local_constraints
+                        for item in modules.values())):
+        return [{**opening, "draft_refs": all_refs}]
+
     chunk = (len(ordered) + 2) // 3
-    opening = {**opening, "question": "明确首版目标、验收方向及适用的全局硬约束。",
-               "draft_refs": [ref for ref in opening["draft_refs"] if ref not in modules],
-               "depends_on": []}
-    topics = [opening]
+    groups = ([ordered[:len(focus)], ordered[len(focus):]] if len(ordered) < 4
+              else [ordered[start:start + chunk] for start in range(0, len(ordered), chunk)])
+    topic_only = {ref for group in refs.values() for ref in group}
+    goals_and_constraints = {item.id for item in (*content.goals, *content.constraints)}
+    topics = [{**opening, "question": "明确首版目标、验收方向及适用的全局硬约束。",
+               "draft_refs": [ref for ref in global_refs if ref not in topic_only or ref in goals_and_constraints],
+               "depends_on": []}]
+    roles = opening["required_roles"]
+    declared_scope = opening.get("role_scope")
+    scope = list(allowed_roles) if allowed_roles is not None else list(declared_scope or roles)
+    if declared_scope is not None:
+        scope = [role for role in scope if role in declared_scope]
+    candidates = dict.fromkeys((*roles, *scope))
     previous = {}
-    for start in range(0, len(ordered), chunk):
-        group = ordered[start:start + chunk]
+    for group in groups:
+        if not group:
+            continue
+        group_ids = {item.id for item in group}
         topic_id = f"{opening['topic_id']}-M{len(topics)}"
-        dependencies = {previous[key] for item in group for key in item.depends_on if key in previous}
+        related = {key for item in group for key in links[item.id]}
+        shared_targets = {target for key in group_ids for target in shared[key]}
+        related.update(key for key in previous if group_ids.intersection(links[key])
+                       or shared_targets.intersection(shared[key]))
+        dependencies = {previous[key] for key in related if key in previous}
+        necessary_roles = set()
+        if any(links[item.id] or item.interfaces or item.boundary_ids or item.external_dependency_ids
+               or item.risk_ids or item.local_constraints for item in group):
+            necessary_roles.add("architect")
+        if any(item.scenario_ids for item in group):
+            necessary_roles.add("designer")
+        if any(questions[item.id] for item in group):
+            necessary_roles.add("product")
+        # 业务流程包含角色与结果。用途不明确时保留开题专家共同核对。
+        if any(flows[item.id] for item in group):
+            necessary_roles.update(roles)
+        tailored = [role for role in candidates if role in necessary_roles and role in scope]
         topics.append({
             "topic_id": topic_id,
             "title": "、".join(item.name for item in group)[:80],
-            "question": "核对这些模块的业务场景、依赖、异常路径和可观察的验收条件。",
-            "required_roles": opening["required_roles"],
-            "draft_refs": [item.id for item in group],
+            "question": ("先核对关联风险、边界和可观察的验收条件。" if priority.intersection(group_ids)
+                         else "核对这些模块的业务场景、依赖、异常路径和可观察的验收条件。"),
+            "required_roles": tailored or roles,
+            "draft_refs": list(dict.fromkeys(ref for item in group for ref in refs[item.id])),
             "depends_on": [opening["topic_id"], *sorted(dependencies)],
+            **({"role_scope": scope} if allowed_roles is not None or declared_scope is not None else {}),
         })
         previous.update((item.id, topic_id) for item in group)
     return topics

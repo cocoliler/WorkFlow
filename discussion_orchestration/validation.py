@@ -30,6 +30,18 @@ def issue_fingerprint(issue: Issue) -> tuple:
             normalize_issue_text(issue.closure_condition), tuple(sorted(set(issue.draft_refs))))
 
 
+def competing_write_targets(writes: Iterable[tuple[str, str, str]]) -> set[str]:
+    """识别跨角色的保留更新与删除冲突。不同的更新正文留给语义判断。"""
+    by_target: dict[str, dict[str, set[str]]] = {}
+    for target, operation, author in writes:
+        by_target.setdefault(target, {}).setdefault(operation, set()).add(author)
+    return {
+        target for target, operations in by_target.items()
+        if "update" in operations and "delete" in operations
+        and len(operations["update"] | operations["delete"]) > 1
+    }
+
+
 def has_new_user_evidence(messages: Mapping[int, Message], sources: Iterable[int], after: int) -> bool:
     replaced = {message.replaces_answer_seq for message in messages.values() if message.replaces_answer_seq is not None}
 
@@ -50,6 +62,30 @@ def has_new_user_evidence(messages: Mapping[int, Message], sources: Iterable[int
 
 def known_seqs(session: DiscussionSession) -> set[int]:
     return {message.seq for message in session.messages}
+
+
+def replaced_answer_seqs(session: DiscussionSession) -> set[int]:
+    return {message.replaces_answer_seq for message in session.messages if message.replaces_answer_seq is not None}
+
+
+def candidate_uses_replaced_answer(
+    content: Mapping[str, object], replaced: set[int], source_seqs: Iterable[int] = (),
+) -> bool:
+    """核对候选稿及其需求和设计决策的证据引用。"""
+    return bool(replaced) and (
+        not replaced.isdisjoint(source_seqs) or not replaced.isdisjoint(_candidate_entry_sources(content))
+    )
+
+
+def _candidate_entry_sources(content: Mapping[str, object]) -> Iterable[int]:
+    for section in ("requirements", "design_decisions"):
+        entries = content.get(section)
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for entry in entries:
+            refs = entry.get("source_seqs") if isinstance(entry, Mapping) else None
+            if isinstance(refs, (list, tuple)):
+                yield from (seq for seq in refs if type(seq) is int)
 
 
 def citation_problem(

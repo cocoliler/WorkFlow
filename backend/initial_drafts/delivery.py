@@ -94,8 +94,12 @@ def quoted_mandate(quote, source):
 
 
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
+DELIVERY_CLARIFICATION = "首版唯一的交付形式应是哪一种？请填写「交付形式：…」。"
 _REVISION = re.compile(r"替换为|修改为|调整为|改为|改成")
-_COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|功能|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
+_COMPONENT_NETWORK = re.compile(
+    r"(?:客户端|服务端|服务器|后端|同步|功能|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))"
+    r"|(?:登录|认证|离线作业|连接恢复)(?:时|期间|的?时候)"
+)
 _NETWORK = {
     "offline": re.compile(r"必须离线|仅(?:可|能)?离线|不得联网|禁止联网|\b(?:must be offline|offline only|must not (?:go online|connect to the internet))\b", re.I),
     "online": re.compile(r"必须联网|禁止离线|不得离线|\b(?:must be online|online only|must connect to the internet)\b", re.I),
@@ -146,6 +150,39 @@ def network_requirements(messages) -> tuple[bool, int | None]:
     return len(active_modes) > 1, correction_seq
 
 
+def conflicting_delivery_formats(messages) -> bool:
+    """识别首版只允许一种交付形式却明确指定多个不同形式的情况。"""
+    replaced = {message.replaces_answer_seq for message in messages}
+    questions = {message.seq for message in messages if DELIVERY_CLARIFICATION in message.clarification_questions}
+    active = set()
+    for message in messages:
+        if message.kind.value != "user_input" or not message.substantive or message.seq in replaced:
+            continue
+        exclusive = set()
+        clarified = message.reply_to_seq in questions
+        decided = False
+        for clause in re.split(r"[。；;！!，,\n]", message.text):
+            if _EXPLORATORY.search(clause):
+                continue
+            match = re.fullmatch(
+                rf"\s*(?:{_LABELS['artifact']})\s*(?P<separator>[:：]|{_REVISION.pattern})\s*"
+                rf"(?P<exclusive>仅(?:限|交付|提供)?|只(?:能|交付|提供))?\s*(?P<artifact>{_ARTIFACT})\s*",
+                clause, re.I,
+            )
+            if not match:
+                continue
+            correction = clarified or match["separator"] not in (":", "：")
+            if match["exclusive"] or correction:
+                artifact = match["artifact"].casefold().strip(".")
+                exclusive.add("web" if artifact not in {"exe", "apk"} else artifact)
+                decided |= correction
+        if decided and len(exclusive) == 1:
+            active = exclusive
+        else:
+            active.update(exclusive)
+    return len(active) > 1
+
+
 def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
     """Return verbatim values. A labelled undecided answer retires an earlier value."""
     values = {}
@@ -194,7 +231,7 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
     def still_active(item):
         if not network_correction_seq or item.origin != "user" or max(item.source_seqs) >= network_correction_seq:
             return True
-        text = item.text.removesuffix("运行").strip()
+        text = re.sub(r"^(?:首版(?:软件|应用|系统)?|软件|应用|系统)\s*", "", item.text.removesuffix("运行")).strip()
         return not any(pattern.fullmatch(text) for pattern in _NETWORK.values())
 
     merged = {item.id: item for item in constraints if still_active(item)}

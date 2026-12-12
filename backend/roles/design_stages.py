@@ -6,12 +6,13 @@ from hashlib import sha256
 
 from pydantic import ValidationError
 
+from backend.initial_drafts.collaboration import draft_entry_source_seqs
 from backend.initial_drafts.contracts import DesignDecision
 from .contracts import (
     SPEC_SCHEMA, DirectedAnswer, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
-    check_source_map, check_sources, normalize_scribe, validate_output, _json_object,
+    check_source_map, check_sources, normalize_scribe, validate_output, _recover_role_json,
 )
-from .prompt_builder import ContextProblem, fit_role_prompt, retry_messages
+from .prompt_builder import CANDIDATE_EVIDENCE_RULES, ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .runner import _validation_diagnostic
 
@@ -21,7 +22,7 @@ def _json(value):
 
 
 def _decode(raw):
-    value = json.loads(raw, object_pairs_hook=_json_object)
+    value = _recover_role_json(raw, allow_identical=False)
     if not isinstance(value, dict):
         raise RoleRuleError("设计阶段必须返回 JSON 对象")
     return value
@@ -35,6 +36,14 @@ GLOBAL_FIELDS = {key: value for key, value in SPEC_SCHEMA["properties"].items() 
 FOUNDATION_SCHEMA = _encoded_schema(GLOBAL_FIELDS, [key for key in SPEC_SCHEMA["required"] if key != "requirements"])
 REQUIREMENTS_SCHEMA = _encoded_schema({"requirements": SPEC_SCHEMA["properties"]["requirements"]}, ["requirements"])
 RECOVERABLE = {*CONTEXT_ERRORS, "output_truncated", "timeout", "invalid_output"}
+SEGMENTED_MODULE_COUNT = 4
+SEGMENTED_DRAFT_REQUIREMENT_COUNT = 24
+REQUIREMENT_PAGE_SIZE = 8
+
+
+def needs_segmented_review(module_count, requirement_count):
+    """判断冻结稿是否需要在全局评审之外逐模块评审。"""
+    return module_count >= SEGMENTED_MODULE_COUNT or (module_count > 0 and requirement_count > 36)
 
 
 class DesignStages:
@@ -48,9 +57,10 @@ class DesignStages:
         modules = ([entry.content for entry in request.working_review.entries if entry.section == "modules"]
                    if drafting and request.working_review else
                    (request.draft.design_context or {}).get("module_index", ()) if request.draft else ())
-        complex_design = len(modules) >= 4 or bool(request.working_review and request.working_review.from_staged_outline)
+        complex_design = len(modules) >= SEGMENTED_MODULE_COUNT or bool(
+            request.working_review and request.working_review.from_staged_outline)
         known_requirements = (len(request.draft.source_map) if request.draft else len(request.previous_requirement_ids))
-        split_candidate = complex_design or known_requirements > 24
+        split_candidate = complex_design or known_requirements > SEGMENTED_DRAFT_REQUIREMENT_COUNT
         key = sha256(_json(["design/v1", getattr(self.provider, "model", None), messages, modules]).encode()).hexdigest()
         sid, task = request.session_id, request.logical_task_id
         stage = "candidate" if drafting else "module_review"
@@ -120,8 +130,11 @@ class DesignStages:
             return results
 
         async def section(contract, data, diagnostic, budget=4800):
+            payload = {"session_id": sid, "logical_task_id": task, "input_version": request.input_version,
+                       "topic_id": request.topic_id, **data, "上次校验反馈": diagnostic}
             prompt = [{"role": "system", "content": contract + "。只输出 JSON。来源只使用给定 seq。未知信息保留为空或待确认。"},
-                      {"role": "user", "content": _json({**data, "上次校验反馈": diagnostic})}]
+                      {"role": "user", "content": _json(payload)}]
+            read_prompt_data(prompt, expected=payload)
             return await self.provider.complete_section(request, prompt, budget)
 
         def evidence(seqs):
@@ -138,22 +151,28 @@ class DesignStages:
             return await self.provider.complete(valid_request, final_prompt)
 
         working = request.working_review
+        shared_entries = (*working.goals, *working.constraints, *working.assumptions) if working else ()
+        shared_context = {"working_draft_id": working.draft_id, "working_draft_revision": working.revision,
+                          "goals": [entry.content for entry in working.goals],
+                          "constraints": [entry.content for entry in working.constraints],
+                          "assumptions": [entry.content for entry in working.assumptions]} if working else {}
+        shared_context.update(issues=[issue.model_dump(mode="json", exclude_none=True) for issue in request.issues],
+                              host_feedback=list(request.host_feedback))
         globals_seqs = {m.seq for m in request.messages if m.role == "user"}
         globals_seqs.update(seq for issue in request.issues for seq in issue.source_seqs)
         globals_seqs.update(request.protected_source_seqs)
-        if working:
-            globals_seqs.update(seq for entry in (*working.goals, *working.constraints)
-                                for seq in entry.content.get("source_seqs", ()))
+        globals_seqs.update(seq for entry in shared_entries for seq in entry.source_seqs)
 
         def module_context(module):
             mid = module["id"]
             refs = {mid, module.get("parent_id"), *module.get("depends_on", ()), *module.get("interacts_with", ()),
                     *module.get("scenario_ids", ()), *module.get("risk_ids", ())}
-            entries = [item.content for item in working.entries if item.target_id in refs
+            entries = [item for item in working.entries if item.target_id in refs
                        or (item.section == "business_flows" and any(
-                           step.get("module_id") == mid for step in item.content.get("steps", ())))][:12] if working else []
-            seqs = globals_seqs | {seq for entry in entries for seq in entry.get("source_seqs", ())}
-            return {"module": module, "related_design": entries, "evidence": evidence(seqs)}
+                           step.get("module_id") == mid for step in item.content.get("steps", ())))] if working else []
+            seqs = globals_seqs | {seq for entry in entries for seq in entry.source_seqs}
+            return {**shared_context, "module": module, "related_design": [entry.content for entry in entries],
+                    "evidence": evidence(seqs)}
 
         async def module_topic(module):
             mid = module["id"]
@@ -201,8 +220,8 @@ class DesignStages:
                             raise
                         state["segmented"] = True
                         save()
-                return complete_result(await self._compose(request, modules, topics, module_context, globals_seqs,
-                                                           evidence, run_unit, section, parallel))
+                return complete_result(await self._compose(request, modules, topics, module_context, shared_context,
+                                                           globals_seqs, evidence, run_unit, section, parallel))
             return complete_result(await self._review(request, messages, modules, run_unit, parallel, send_role))
         except ContextProblem as exc:
             state["status"] = "paused"
@@ -218,13 +237,13 @@ class DesignStages:
             save()
             raise
 
-    async def _compose(self, request, modules, topics, module_context, global_seqs, evidence,
+    async def _compose(self, request, modules, topics, module_context, shared_context, global_seqs, evidence,
                        run_unit, section, parallel):
-        global_context = {"evidence": evidence(global_seqs), "consensus": request.consensus,
-                          "module_index": [{"id": item["id"], "name": item["name"]} for item in modules],
-                          "constraints": [item.content for item in request.working_review.constraints] if request.working_review else []}
+        global_context = {**shared_context, "evidence": evidence(global_seqs), "consensus": request.consensus,
+                          "module_index": [{"id": item["id"], "name": item["name"]} for item in modules]}
         foundation_prompt = ("撰写全局规格，不撰写需求条目。返回 text、source_seqs、content 和可选的 "
-                             "agreements、alternatives、disagreements、assumptions、risks。content 字段符合 " + FOUNDATION_SCHEMA)
+                             "agreements、alternatives、disagreements、assumptions、risks。"
+                             + CANDIDATE_EVIDENCE_RULES + "content 字段符合 " + FOUNDATION_SCHEMA)
         def foundation(raw):
             value = _decode(raw)
             normalize_scribe(value)
@@ -260,11 +279,11 @@ class DesignStages:
             context = module_context(module) if module else global_context
             allowed = {item["id"] for item in by_module[mid]}
             result = []
-            for offset in range(0, max(1, len(allowed)), 8):
-                previous_page = by_module[mid][offset:offset + 8]
+            for index, offset in enumerate(range(0, max(1, len(allowed)), REQUIREMENT_PAGE_SIZE)):
+                previous_page = by_module[mid][offset:offset + REQUIREMENT_PAGE_SIZE]
                 page_ids = {item["id"] for item in previous_page}
                 for page in range(24):
-                    name = f"requirements:{mid or 'global'}:{offset // 8}:{page}"
+                    name = f"requirements:{mid or 'global'}:{index}:{page}"
                     prompt = ("仅撰写当前范围的需求。返回 requirements、source_map（每条需求对应消息序号数组）、"
                               "requirement_changes（删除或合并时填写 previous_id、replacement_ids、reason）和布尔 more。"
                               "可用 design_decisions 保留带依据的建议，包含 id、topic、conclusion、rationale、"
@@ -280,6 +299,7 @@ class DesignStages:
                             "covered": [item["text"][:140] for part in result for item in part["requirements"]]}
                     page_sources = {row["seq"] for row in context["evidence"]}
                     if previous:
+                        data.update(base_draft_id=previous.id, base_draft_revision=previous.revision)
                         page_sources.update(seq for rid in page_ids for seq in previous.source_map.get(rid, ()))
                     page_sources.update((note or {}).get("source_seqs", ()))
                     data["evidence"] = evidence(page_sources)
@@ -288,7 +308,7 @@ class DesignStages:
                         items = candidate.get("requirements")
                         mapping = candidate.get("source_map")
                         if (not isinstance(items, list) or not isinstance(mapping, dict) or len(items) > 12
-                                or not isinstance(candidate.get("more", False), bool)
+                                or not isinstance(candidate.get("more"), bool)
                                 or (not items and candidate.get("more"))):
                             raise RoleRuleError("需求段数量、来源映射或分页状态无效")
                         if items:
@@ -355,14 +375,21 @@ class DesignStages:
         detail = {item["id"]: item for item in design.get("module_details", ())}
         async def module_review(module):
             mid = module["id"]
+            references = {mid, module.get("parent_id"), *module.get("depends_on", ()), *module.get("interacts_with", ())}
+            module_details = [entry for identifier, entry in detail.items() if identifier in references]
+            if mid not in detail:
+                module_details.insert(0, module)
             source_map = {rid: seqs for rid, seqs in request.draft.source_map.items() if mid in scopes.get(rid, {}).get("module_ids", ())}
-            context = {"module_index": [module], "module_details": [detail.get(mid, module)],
+            context = {"module_index": [module], "module_details": module_details,
+                       "requirement_scopes": {rid: scopes[rid] for rid in source_map},
+                       "flow_index": [item for item in design.get("flow_index", ()) if mid in item.get("module_ids", ())],
                        "design_decisions": [item for item in design.get("design_decisions", ()) if mid in item.get("module_ids", ())]}
             draft = request.draft.model_copy(update={"design_context": context, "source_map": source_map,
                 "content": {**request.draft.content, "requirements": [item for item in request.draft.content["requirements"]
                                                                     if item["id"] in source_map]}})
-            seqs = {seq for group in source_map.values() for seq in group} | set(detail.get(mid, {}).get("source_seqs", ()))
-            seqs.update(seq for item in context["design_decisions"] for seq in item.get("source_seqs", ()))
+            seqs = {seq for group in source_map.values() for seq in group}
+            seqs.update(seq for field in ("module_details", "design_decisions", "flow_index")
+                        for item in context[field] for seq in draft_entry_source_seqs(item))
             sub = request.model_copy(update={"draft": draft, "issues": [], "logical_task_id": f"{request.logical_task_id}:module:{mid}",
                 "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
                 "protected_source_seqs": sorted(seqs),
@@ -385,9 +412,15 @@ class DesignStages:
         overview = [{"module_id": mid, "verdict": review["verdict"],
                      "findings": [item["description"][:160] for item in review["findings"][:3]]}
                     for mid, review in local]
-        global_prompt = [*messages, {"role": "user", "content": _json({"独立模块评审摘要": overview})}]
-        global_result = await run_unit("review:global", lambda feedback: send_role(
-            request, retry_messages(global_prompt, feedback) if feedback else global_prompt), global_review)
+        async def send_global(feedback):
+            summary = {"独立模块评审摘要": overview}
+            prompt = [*messages, {"role": "user", "content": _json(summary)}]
+            if feedback:
+                prompt = retry_messages(prompt, feedback)
+            read_prompt_data(prompt, expected=summary, index=len(messages))
+            return await send_role(request, prompt)
+
+        global_result = await run_unit("review:global", send_global, global_review)
         combined = {**global_result, "findings": list(global_result["findings"]), "module_reviews": {}}
         tracked = {item["issue_id"]: index for index, item in enumerate(combined["findings"])}
         for mid, review in local:

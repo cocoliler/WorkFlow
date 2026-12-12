@@ -102,6 +102,30 @@ def progress(service, request):
     return service.repo.adaptive_draft_progress(request.session_id, request.input_version)
 
 
+@pytest.mark.parametrize("error, keeps_reservation", [
+    ("discussion_call_budget_exhausted", False),
+    ("stream_interrupted", True),
+])
+def test_role_budget_refunds_only_requests_rejected_before_sending(draft_setup, error, keeps_reservation):
+    service, job, owner, _, _ = draft_setup()
+    request = job.request
+    messages = build_messages(request)
+
+    class RejectedRoleProvider:
+        model = "deepseek-flash"
+
+        def output_budget(self, request):
+            return 800
+
+        async def complete(self, request, messages):
+            raise ProviderError(error)
+
+    provider = adaptive.DiscussionBudgetProvider(RejectedRoleProvider(), service.repo, owner)
+    with pytest.raises(ProviderError, match=error):
+        asyncio.run(provider.complete(request, messages))
+    assert bool(service.repo.adaptive_session_reservations(request.session_id)) == keeps_reservation
+
+
 def test_simple_keeps_one_call_and_replay_has_no_additional_cost(draft_setup):
     service, job, owner, _, _ = draft_setup()
     request = job.request
@@ -202,6 +226,43 @@ def test_malformed_whole_gets_one_diagnostic_retry(draft_setup):
     assert validate_output(job.request, output.content).action == "CREATE_OUTLINE"
     assert model.count == {"whole": 2}
     assert [entry[1] for entry in model.calls] == [3500, 6144]
+
+
+def test_working_outline_recovers_unambiguous_json_format_without_extra_calls(draft_setup):
+    service, job, owner, _, _ = draft_setup()
+    summary = "先核对预约范围。\n再保留不可冲突的约束。"
+
+    def malformed(unit, count, prefix, thinking, seed, data):
+        if unit == "whole" and count == 1:
+            seed.pop("plain_summary", None)
+            raw = json.dumps(seed, ensure_ascii=False)
+            body = json.dumps(summary, ensure_ascii=False).replace(r"\n", "\n")
+            return Completion(raw[:-1] + ' "plain_summary": ' + body + "}")
+
+    model = DraftModel(job.request, malformed)
+    output = run(model, service, job.request, owner)
+    validated = validate_output(job.request, output.content)
+    assert validated.plain_summary == summary
+    assert model.count == {"whole": 1}
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_outline_separates_runtime_capabilities_from_external_service_handoffs(draft_setup, staged):
+    service, job, owner, _, _ = draft_setup(long=staged)
+    prompts = {}
+
+    class InspectOutline(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            data = json.loads(messages[1]["content"])
+            prompts[data.get("unit", "whole")] = messages[0]["content"]
+            return await super().complete_draft(messages, budget, **options)
+
+    assert validate_output(job.request, run(InspectOutline(job.request), service, job.request, owner).content).action == "CREATE_OUTLINE"
+    units = ["plan", "foundation", "scope"] if staged else ["whole"]
+    for unit in units:
+        assert "独立运行或维护" in prompts[unit]
+        assert "浏览器内建存储" in prompts[unit]
+        assert "宿主和外部系统属于 external_dependencies" not in prompts[unit]
 
 
 def test_verification_restores_trusted_constraints_and_guides_unknown_section_repair(draft_setup):
@@ -529,6 +590,136 @@ def test_incremental_fallback_merges_only_section_changes(incremental_setup, mon
     assert progress(service, request)["strategy"] == "incremental"
 
 
+def test_incremental_verification_prompt_is_scoped_to_its_chapter(incremental_setup):
+    service, job, _, _ = incremental_setup
+    request = job.request
+
+    class ScopedModel(DraftModel):
+        async def complete_draft(self, messages, budget, **kwargs):
+            data = json.loads(messages[1]["content"])
+            if data.get("unit") == "verification":
+                schema_line = next(line for line in messages[0]["content"].splitlines()
+                                   if line.startswith("JSON Schema: "))
+                schema = json.loads(schema_line.removeprefix("JSON Schema: "))
+                section = schema["$defs"]["InitialDraftChange"]["properties"]["section"]
+                assert set(section["enum"]) == set(adaptive.GROUPS["verification"]) & adaptive.CHANGE_FIELDS
+                assert data["plan"]["chapter_plan"] == {"verification": ["复核读取失败时保留数据。"]}
+            return await super().complete_draft(messages, budget, **kwargs)
+
+    def model_output(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit == "plan":
+            return Completion(json.dumps({
+                key: value for key, value in seed.items() if key in adaptive.ENVELOPE_FIELDS
+            } | {"chapter_plan": {
+                "flows": ["更新本地读取失败流程。"],
+                "verification": ["复核读取失败时保留数据。"],
+            }}))
+        if unit == "verification" and attempt == 1:
+            # 即使上游返回误配章节，服务端仍要拒绝并只重试当前章节。
+            return Completion(json.dumps({"changes": seed["changes"]}))
+
+    model = ScopedModel(request, model_output)
+    result = validate_output(request, run(model, service, request, "second").content)
+    assert [change.section for change in result.changes] == ["scope_in"]
+    assert model.count["verification"] == 2
+    assert model.count["foundation"] == model.count["flows"] == model.count["scope"] == 1
+
+
+@pytest.mark.parametrize("bad_source", ["prior-answer", "outside-snapshot"])
+def test_second_clarification_repairs_only_scope_with_actionable_source_feedback(incremental_setup, bad_source):
+    service, job, generation, _ = incremental_setup
+    sid = job.request.session_id
+    previous_seq, = job.request.initial_task.new_source_seqs
+    output = validate_output(job.request, run(DraftModel(job.request), service, job.request, "second").content)
+    assert AgentExecution()._apply(service, job, output.model_dump(mode="json"), "second")
+    service.repo.release_run(sid, "second", generation, finished=True)
+    previous, meta = service._load(sid)
+    latest_text = "新增范围：允许管理员导出预约记录，包含取消状态和变更时间。"
+    code, _ = service.post_message(
+        sid, text=latest_text, reply_to_seq=None, substantive=True, input_version=previous.input_version,
+        expected_state_version=meta["state_version"], idempotency_key=None, request_hash="", scope="",
+    )
+    assert code == 200
+    current, _ = service._load(sid)
+    update, = AgentExecution()._jobs(current)
+    request = update.request
+    assert request.input_version == 3
+    fresh_seq, = request.initial_task.new_source_seqs
+    assert fresh_seq > previous_seq > 1
+    assert service.repo.claim_run(sid, "real", "third", 120) is not None
+    prompts = {}
+
+    class ClarificationModel(DraftModel):
+        async def complete_draft(self, messages, budget):
+            data = json.loads(messages[1]["content"])
+            unit = data.get("unit", "whole")
+            prompts.setdefault(unit, []).append(messages[0]["content"])
+            return await super().complete_draft(messages, budget)
+
+    invalid_seq = previous_seq if bad_source == "prior-answer" else fresh_seq + 500
+    invalid_sources = [previous_seq] if bad_source == "prior-answer" else [fresh_seq, invalid_seq]
+    old = next(item for item in request.initial_task.base_draft.content.scope_in if item.id == f"scope-{previous_seq}")
+
+    def stale_scope(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit == "scope":
+            rows = {message["seq"]: message for message in data["task"]["messages"]}
+            assert rows[fresh_seq]["text"] == latest_text and rows[fresh_seq]["role"] == "user"
+            assert previous_seq in rows
+            change, = seed["changes"]
+            revision = {
+                "operation": "update", "section": "scope_in", "item_id": old.id,
+                "source_seqs": [fresh_seq],
+                "item": {**old.model_dump(mode="json"), "text": "导出记录应包含取消状态。"},
+            }
+            system = prompts[unit][-1]
+            if attempt == 1 or "changes/1/source_seqs" not in system or f"[{fresh_seq}]" not in system:
+                change = {**change, "source_seqs": invalid_sources}
+            return Completion(json.dumps({"changes": [revision, change]}))
+
+    model = ClarificationModel(request, stale_scope)
+    result = validate_output(request, run(model, service, request, "third").content)
+    assert result.action == "UPDATE_OUTLINE"
+    assert all(fresh_seq in change.source_seqs for change in result.changes)
+    assert all(set(change.source_seqs) <= set(request.initial_task.evidence.visible_source_seqs) for change in result.changes)
+    assert model.count == {"whole": 1, "plan": 1, "foundation": 1, "flows": 1, "scope": 2, "verification": 1}
+    assert f"[{fresh_seq}]" in prompts["whole"][0]
+    change_schema, _ = prompts["scope"][0].split("\n按 section 选择 item 的完整类型: ")
+    schema = json.loads(change_schema.split("\nJSON Schema: ", 1)[1])
+    sources = schema["$defs"]["InitialDraftChange"]["properties"]["source_seqs"]
+    assert sources["items"]["enum"] == list(request.initial_task.evidence.visible_source_seqs)
+    assert sources["contains"]["enum"] == [fresh_seq]
+    retry = prompts["scope"][-1]
+    if bad_source == "prior-answer":
+        assert "cite at least one source from initial_task.new_source_seqs" in retry
+    else:
+        assert "keep only source IDs visible in the task snapshot" in retry
+        assert str(invalid_seq) not in retry
+    assert AgentExecution()._apply(service, update, result.model_dump(mode="json"), "third")
+    published, _ = service._load(sid)
+    scope = published.initial_draft.content["content"]["scope_in"]
+    assert next(item["source_seqs"] for item in scope if item["id"] == f"scope-{previous_seq}") == [previous_seq, fresh_seq]
+
+
+def test_incremental_request_cannot_send_without_fresh_evidence_text(incremental_setup):
+    service, job, _, _ = incremental_setup
+    request = job.request
+    fresh_seq, = request.initial_task.new_source_seqs
+    messages = build_messages(request)
+    data = json.loads(messages[1]["content"])
+    data["messages"] = [row for row in data["messages"] if row["seq"] != fresh_seq]
+    messages[1]["content"] = json.dumps(data)
+    model = DraftModel(request)
+    engine = adaptive.AdaptiveDraftEngine(model, service.repo, "second", 120)
+    with pytest.raises(ProviderError, match="context_evidence_missing"):
+        asyncio.run(engine.complete(request, messages))
+    assert model.calls == []
+    assert progress(service, request)["calls"] == 0
+
+
 @pytest.mark.parametrize("field", ["target_roles", "resolved_questions"])
 def test_incremental_plan_repairs_routing_before_section_calls(incremental_setup, field):
     service, job, _, _ = incremental_setup
@@ -751,3 +942,59 @@ def test_provider_stream_partial_and_native_prefix():
 
     asyncio.run(scenario())
     assert calls[1][1]["messages"][-1] == {"role": "assistant", "content": "已有正文，", "prefix": True}
+
+
+def test_adaptive_unit_fails_before_transport_when_encoded_plan_is_lost(draft_setup, monkeypatch):
+    service, job, owner, _, _ = draft_setup(long=True)
+    request = job.request
+
+    def planned(unit, attempt, prefix, thinking, seed, data):
+        if unit == "plan":
+            for key in ("content", "changes", "plain_summary"):
+                seed.pop(key, None)
+            seed["chapter_plan"] = {"foundation": ["保留总部预约的用户目标"]}
+            return Completion(json.dumps(seed))
+
+    model = DraftModel(request, planned)
+    encode = adaptive._json
+
+    def omit_plan(data):
+        if isinstance(data, dict) and data.get("unit") == "foundation":
+            data = {**data, "plan": {}}
+        return encode(data)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(adaptive, "_json", omit_plan)
+        with pytest.raises(ProviderError, match="context_evidence_missing"):
+            run(model, service, request, owner)
+    assert model.count == {"plan": 1}
+    assert progress(service, request)["completed"] == ["plan"]
+    validate_output(request, run(model, service, request, owner).content)
+    assert model.count["plan"] == model.count["foundation"] == 1
+
+
+def test_compacted_incremental_unit_keeps_long_explicitly_targeted_item(incremental_setup):
+    service, job, _, _ = incremental_setup
+    task = job.request.initial_task
+    base = task.base_draft
+    targeted = base.content.business_flows[0]
+    targeted = targeted.model_copy(update={"text": targeted.text + "完整流程细节。" * 900})
+    content = base.content.model_copy(update={"business_flows": (targeted, *base.content.business_flows[1:])})
+    request = job.request.model_copy(update={
+        "initial_task": task.model_copy(update={"base_draft": base.model_copy(update={"content": content})}),
+        "messages": [message.model_copy(update={"text": f"更新流程 {targeted.id}。新增范围：允许管理员导出预约记录。"})
+                     if message.seq in task.new_source_seqs else message for message in job.request.messages],
+    })
+
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole":
+            raise ProviderError("output_truncated")
+        if unit == "flows":
+            if attempt == 1:
+                raise ProviderError("context_exhausted")
+            items = data["task"]["initial_task"]["base_draft"]["related_items"]
+            assert next(row["item"]["text"] for row in items if row["item"]["id"] == targeted.id) == targeted.text
+
+    model = DraftModel(request, faults)
+    validate_output(request, run(model, service, request, "second").content)
+    assert model.count["flows"] == 2

@@ -10,13 +10,16 @@ from pydantic import ValidationError
 
 from backend.initial_drafts.contracts import DraftItem, WorkingDraftContent
 from backend.initial_drafts.generation import (
-    InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes, restore_trusted_constraints,
+    InitialChangeSourceError, InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes,
+    restore_trusted_constraints, validate_initial_change_sources,
 )
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
-from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE
+from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, EXTERNAL_DEPENDENCY_GUIDANCE
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
-from .contracts import InitialRoutingError, _json_object, validate_initial_routing, validate_output
-from .prompt_builder import CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, required_context_seqs, retry_messages
+from .contracts import InitialRoutingError, _recover_role_json, validate_initial_routing, validate_output
+from .prompt_builder import (
+    CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
+)
 from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import USAGE_FIELDS
@@ -81,6 +84,15 @@ def _diagnostic(error):
 
 
 def _unit_diagnostic(error):
+    if isinstance(error.__cause__, InitialChangeSourceError):
+        error = error.__cause__
+    if isinstance(error, InitialChangeSourceError):
+        repairs = []
+        if error.outside_snapshot:
+            repairs.append("keep only source IDs visible in the task snapshot")
+        if error.missing_fresh:
+            repairs.append("cite at least one source from initial_task.new_source_seqs that supports this change")
+        return f"changes/{error.index}/source_seqs: " + ". ".join(repairs)
     if isinstance(error, InitialRoutingError):
         return f"{error.field}: {error}"
     if isinstance(error, (FlowReferenceError, SectionShapeError)):
@@ -109,8 +121,6 @@ def _unit_diagnostic(error):
         "changes outside assigned section": "changes/section: use only the assigned sections",
         "invalid changes section": "changes: return only an array under the changes key",
         "UPDATE_OUTLINE item IDs must be unique": "changes/item_id: duplicate ID",
-        "UPDATE_OUTLINE changes require visible sources including new user evidence":
-            "changes/source_seqs: include a new visible user source in each change",
         "UPDATE_OUTLINE operation does not match the referenced item and section":
             "changes/operation: updates and deletes require an existing ID in the assigned section",
         "UPDATE_OUTLINE delete must omit item": "changes/item: delete must omit item",
@@ -134,6 +144,14 @@ def _known_schema_fields(value):
 
 
 DIAGNOSTIC_FIELDS = set(_known_schema_fields(InitialDraftOutput.model_json_schema()))
+
+
+def _change_evidence_instruction(fresh_sources):
+    return (
+        f"本次更新的用户证据序号为 {fresh_sources}。每条 changes[*].source_seqs 必须引用其中支持该变更的序号，"
+        "还可保留消息列表中相关的历史依据。答复明确确认且所有引用均为用户证据时，可将原稿提案更新为 confirmed。"
+        "省略仅由旧消息支持的变更和无需调整的条目。"
+    )
 
 
 def _affected_unit(state, field, path):
@@ -200,7 +218,8 @@ class DiscussionBudgetProvider:
             usage = response.usage
             return response
         except ProviderError as exc:
-            usage = exc.usage
+            # 调用额度在发送前拒绝时，没有请求需要计入 token。
+            usage = {"total_tokens": 0} if exc.code == "discussion_call_budget_exhausted" else exc.usage
             raise
         finally:
             total = reported_total(usage)
@@ -233,6 +252,10 @@ class AdaptiveDraftEngine:
         cap = min(OUTPUT_LIMIT, model_output, self.provider.max_tokens)
         task = request.initial_task
         confirmed_sources = set(task.evidence.confirmed_source_seqs)
+        fresh_sources = sorted(set(task.new_source_seqs))
+        if task.base_draft:
+            system = messages[0]["content"] + "\n" + _change_evidence_instruction(fresh_sources)
+            messages = [{**messages[0], "content": system}, *messages[1:]]
         budget = min(cap, task.policy.output_token_budget)
         phased = task.strategy == "staged" or _tokens(messages) + budget > context_limit
         initial = "incremental" if task.base_draft else "staged" if phased else "single"
@@ -348,7 +371,7 @@ class AdaptiveDraftEngine:
                 limit = min(cap, task.policy.retry_output_token_budget or budget) if attempt else budget
                 try:
                     raw = await call("whole", prompt, limit)
-                    output = _validated(request, json.loads(raw, object_pairs_hook=_json_object))
+                    output = _validated(request, _recover_role_json(raw, allow_identical=False))
                 except ProviderError as exc:
                     if exc.code in CONTEXT_ERRORS:
                         if "plan" not in state["compact"]:
@@ -403,9 +426,6 @@ class AdaptiveDraftEngine:
                     message.pop("analysis", None)
                     if message["seq"] not in trusted and len(message["text"]) > 240:
                         message["text"] = message["text"][:240] + "\n[历史发言节选]"
-                base = scoped["initial_task"].get("base_draft")
-                if base:
-                    base.pop("related_items", None)
             units = state["units"]
             # Carry the plan and IDs, with short descriptors. Full sections are
             # already durable and do not need to be sent to every subsequent call.
@@ -422,12 +442,19 @@ class AdaptiveDraftEngine:
                         )
             plan = units.get("plan", {})
             mode = state["mode"]
+            if mode == "changes" and unit != "plan":
+                briefs = plan.get("chapter_plan", {})
+                plan = {**plan, "chapter_plan": {
+                    name: briefs[name] for name, chapter_fields in GROUPS.items()
+                    if name in briefs and set(fields).intersection(chapter_fields)
+                }}
             references = None
-            if mode == "changes" and fields:
+            if mode == "changes" and (fields or compact):
                 base_context = scoped["initial_task"]["base_draft"]
                 section_context = _draft_context(
-                    task.base_draft.model_dump(mode="json"), scoped["user_input"], sections=fields,
-                    limit=2 if compact else 8, max_item_bytes=1200 if compact else 4500,
+                    task.base_draft.model_dump(mode="json", exclude_none=True), scoped["user_input"],
+                    sections=fields or None, limit=(2 if fields else 0) if compact else 8,
+                    max_item_bytes=1200 if compact else 4500,
                 )
                 base_context["related_items"] = section_context["related_items"]
             if unit == "plan":
@@ -442,6 +469,8 @@ class AdaptiveDraftEngine:
                     "previous_questions 为空时，resolved_questions 返回空数组。"
                     f"chapter_plan 是对象，按 {list(GROUPS)} 给出各章应覆盖的事实、流程及例外，用简短字符串数组表示。"
                 )
+                if mode == "changes":
+                    directive += "增量计划只列本次用户答复实际影响的内容。原稿已有内容无需重新安排。"
             elif unit.endswith("@index"):
                 directive = (
                     f"仅规划 {fields[0]} 的独立条目，返回 JSON 对象 "
@@ -451,9 +480,10 @@ class AdaptiveDraftEngine:
             elif mode == "changes":
                 directive = (
                     f"只输出 JSON 对象 {{\"changes\":[...]}}，仅生成 {fields} 中的变更。"
-                    "每条 source_seqs 至少包含一个 initial_task.new_source_seqs 中的序号。"
+                    f"{_change_evidence_instruction(fresh_sources)}"
                     "更新和删除使用原稿中对应章节的条目 ID。新增和更新的 item 是完整条目，保留未改字段、步骤和已有引用。"
-                    "删除时省略 item。无变更返回空列表。"
+                    "删除时省略 item。其他章节的已存变更仅作参考，不能重复输出。"
+                    '本章没有变更时返回 {"changes":[]}。'
                 )
                 if FLOW_FIELDS.intersection(fields):
                     references = reference_catalog()
@@ -476,7 +506,7 @@ class AdaptiveDraftEngine:
                     directive += (
                         " depends_on、interacts_with 和 parent_id 只引用本稿内部模块的 ID，"
                         "不得引用宿主、外部系统或本模块自身的 interacts_with。"
-                        "宿主和外部系统属于 external_dependencies；没有内部关系时填空数组或省略 parent_id。"
+                        "没有内部关系时填空数组或省略 parent_id。"
                     )
                 if "constraints" in fields:
                     directive += (
@@ -488,6 +518,13 @@ class AdaptiveDraftEngine:
                         f" custom_sections 只允许模板声明的键 {list(task.template.extension_fields)}，没有则返回空对象。"
                         "将不属于扩展模板的验收建议移入 suggestions，保留依据，不得声称已通过验收。"
                     )
+            if unit == "plan" or {"modules", "external_dependencies"}.intersection(fields):
+                directive += " " + EXTERNAL_DEPENDENCY_GUIDANCE
+            if "scope_in" in fields:
+                directive += (
+                    " scope_in 和 scope_out 只记录首版能力与明确排除项。"
+                    "目标、角色、流程步骤和测试执行状态沿原章节记录，避免为其他章节逐条创建范围条目。"
+                )
             previous = state["repairs"].get(unit)
             if previous:
                 directive += f" 修复服务端校验路径 {previous}。保留已分配字段和已有稳定 ID。"
@@ -523,6 +560,13 @@ class AdaptiveDraftEngine:
                 definitions = {}
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
+                if mode == "changes" and unit != "plan":
+                    visible_seqs = {message["seq"] for message in scoped["messages"]}
+                    change_fields = definitions["InitialDraftChange"]["properties"]
+                    change_fields["section"]["enum"] = fields
+                    sources = change_fields["source_seqs"]
+                    sources["items"]["enum"] = sorted(visible_seqs.intersection(task.evidence.visible_source_seqs))
+                    sources["contains"] = {"enum": fresh_sources}
                 system += "\nJSON Schema: " + _json({"properties": properties, "$defs": definitions})
                 if mode == "changes" and unit != "plan":
                     chapter = WorkingDraftContent.model_json_schema()
@@ -541,17 +585,20 @@ class AdaptiveDraftEngine:
                             item_defs["Scenario"]["properties"]["actor_ids"]["items"]["enum"] = actor_ids
                     system += "\n按 section 选择 item 的完整类型: " + _json(
                         {"item_by_section": item_types, "$defs": item_defs})
-            return [
-                {"role": "system", "content": system},
-                {"role": "user", "content": _json({"task": scoped, "unit": unit, "plan": plan, "prior_ids": prior,
-                                                   **({"reference_catalog": references} if references is not None else {}),
-                                                   "shard": state["shards"].get(unit),
-                                                   "planned_items": {name.split("@")[0]: [item["id"] for item in data["items"]]
-                                                                     for name, data in units.items() if name.endswith("@index")}})},
-            ]
+            payload = {"task": scoped, "unit": unit, "plan": plan, "prior_ids": prior,
+                       **({"reference_catalog": references} if references is not None else {}),
+                       "shard": state["shards"].get(unit),
+                       "planned_items": {name.split("@")[0]: [item["id"] for item in data["items"]]
+                                         for name, data in units.items() if name.endswith("@index")}}
+            prompt = [{"role": "system", "content": system}, {"role": "user", "content": _json(payload)}]
+            try:
+                read_prompt_data(prompt, expected=payload)
+            except ContextProblem as exc:
+                pause(exc.code, str(exc))
+            return prompt
 
         def parse_unit(unit, fields, raw):
-            payload = json.loads(raw, object_pairs_hook=_json_object)
+            payload = _recover_role_json(raw, allow_identical=False)
             if not isinstance(payload, dict):
                 raise ValueError("unit requires an object")
             if unit.endswith("@index"):
@@ -588,6 +635,8 @@ class AdaptiveDraftEngine:
                     raise ValueError("changes outside assigned section")
                 # 先校验局部变更能应用到固定原稿，再把该章节写入检查点。
                 if FLOW_FIELDS.intersection(fields):
+                    # 用本章索引提示修复，避免上游变更使位置偏移。
+                    validate_initial_change_sources(task, parsed.changes)
                     effective = merge_initial_changes(task, incremental_output(
                         {"changes": [*dependency_changes(), *payload["changes"]]}))
                     for refs, available, path in flow_reference_checks(effective):

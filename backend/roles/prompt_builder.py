@@ -4,16 +4,46 @@ from functools import lru_cache
 import json
 import re
 
+from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
-PROMPT_VERSION = "role-prompt/v13"
+
+PROMPT_VERSION = "role-prompt/v21"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
+DRAFT_SUGGESTION_LINK_RULES = (
+    "独立补充用 advisory。重大风险或必须由用户决定的事项先写顶层 objections，"
+    "处理建议直接写在该异议的 proposed_resolution，省略重复的 draft_suggestions。"
+    "如需保留单独的关联建议，把它的 target_id 原样写进对应 objections[].draft_refs。"
+    "major 建议需要同目标的 major 或 blocking 异议，blocking 建议需要同目标的 blocking 异议。"
+    "requires_user_confirmation=true 需要同目标的 divergence=value 异议。异议填写 description、"
+    "verification 和 source_seqs。value 异议还要填写 user_question、user_decision_scope，"
+    "并从 allowed_roles 中选择 owner_role。"
+)
+
+
+CANDIDATE_EVIDENCE_RULES = (
+    "confirmed_assumptions 仅记录用户明确确认的事实，以当前有效的用户原话为准。"
+    "角色提案、主持人的暂定默认及待验证事项在 supplemental_text 标注状态和验证条件，"
+    "不要写成已经确认的事实或强制验收口径。"
+    "同一操作在不同前置状态下有不同结果时，分别写明触发条件和可观察结果，"
+    "避免在全局与模块间定义互斥的行为。"
+)
 
 class ContextProblem(ValueError):
     def __init__(self, code, diagnostic):
         super().__init__(diagnostic)
         self.code = code
+
+
+def scored_tradeoff_ids(request):
+    """评分覆盖范围由本轮已分派的权衡问题决定。"""
+    return sorted({issue.issue_id for issue in request.issues if issue.kind == "tradeoff"})
+
+
+def user_source_seqs(request):
+    """可充当用户硬约束出处的消息编号。"""
+    return sorted(message.seq for message in request.messages if message.role == "user")
 
 
 def estimate_prompt_tokens(messages):
@@ -29,35 +59,86 @@ def required_context_seqs(request):
         required.add(request.focus_reference_seq)
     if request.draft:
         required.update(seq for group in request.draft.source_map.values() for seq in group)
+        design = request.draft.design_context or {}
+        required.update(seq for field in ("module_details", "design_decisions", "flow_index")
+                        for item in design.get(field, ()) for seq in draft_entry_source_seqs(item))
     if request.initial_task:
         evidence = request.initial_task.evidence
         required.update(evidence.confirmed_source_seqs)
+        required.update(request.initial_task.new_source_seqs)
+        required.update(seq for question in request.initial_task.previous_questions for seq in question.source_seqs)
         required.update(seq for item in (*evidence.required_constraints, *evidence.pending_questions)
                         for seq in item.source_seqs)
     if request.working_review:
         review = request.working_review
         required.update(seq for entry in (*review.constraints, *review.goals, *review.entries, *review.assumptions)
-                        for seq in entry.content.get("source_seqs", ()))
+                        for seq in entry.source_seqs)
         required.update(seq for suggestion in review.suggestions for seq in suggestion.source_seqs)
         required.update(review.suggestion_message_seqs.values())
     return required
 
 
+def read_prompt_data(messages, *, expected=None, index=1):
+    """回读最终发出的 JSON。分片可直接核对该单元构造的必要上下文。"""
+    try:
+        user = messages[index]
+        data = json.loads(user["content"]) if user["role"] == "user" else None
+    except (IndexError, KeyError, TypeError, ValueError):
+        data = None
+    if not isinstance(data, dict) or (expected is not None and data != expected):
+        raise ContextProblem("context_evidence_missing", "实际请求缺少必要的任务或分片数据")
+    return data
+
+
+def _wire_draft(draft):
+    # The public target list travels separately. The local index can contain
+    # generated aliases and ambiguity markers, but no module may be dropped.
+    context = draft.get("design_context")
+    if context:
+        for key in ("review_target_ids", "ambiguous_ids"):
+            context.pop(key, None)
+    return draft
+
+
 def fit_role_prompt(request, messages, limit=None, reserved_output=0):
     """核对实际序列化请求的快照与证据，只有可选历史允许从请求中移除。"""
-    data = json.loads(messages[1]["content"])
+    data = read_prompt_data(messages)
     envelope = data if request.initial_task and "task" in data else None
     if envelope is not None:
         data = envelope["task"]
+    if not isinstance(data, dict):
+        raise ContextProblem("context_evidence_missing", "请求缺少任务快照")
+
     expected = {message.seq: message for message in request.messages}
-    rows = data.get("messages", ())
+    rows = data.get("messages")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get("seq")) is not int for row in rows):
+        raise ContextProblem("context_evidence_missing", "请求缺少有效的消息记录")
     included = {row["seq"]: row for row in rows}
     required = required_context_seqs(request)
     if len(included) != len(rows) or not included.keys() <= expected.keys():
         raise ContextProblem("context_evidence_missing", "请求含重复或超出任务快照的消息")
-    for field in ("session_id", "logical_task_id", "input_version", "topic_id", "role"):
-        if data.get(field) != getattr(request, field):
+    fields = request.model_dump(mode="json", exclude_none=True)
+    fields["allowed_roles"] = sorted(request.allowed_roles)
+    if not request.peer_review_refs:
+        del fields["peer_review_refs"]
+    for field in (
+        "session_id", "logical_task_id", "input_version", "topic_id", "topic", "role", "kind", "round",
+        "allowed_roles", "focus", "focus_reference_seq", "directed", "peer_review_refs", "issues",
+        "initial_outline", "working_review", "host_feedback", "revision_focus", "previous_requirement_ids",
+        "candidate_options", "consensus", "agenda_only",
+    ):
+        if data.get(field) != fields.get(field):
             raise ContextProblem("context_evidence_missing", f"请求快照字段不一致：{field}")
+    if not request.initial_task:
+        if data.get("draft_excerpt") != fields["draft_excerpt"]:
+            raise ContextProblem("context_evidence_missing", "请求缺少指定分析对象正文")
+        user_input = [request.user_input]
+        if request.kind in {"statement", "challenge", "response", "integration", "scoring", "stance"}:
+            texts = [message.text for message in request.messages if message.role == "user"]
+            if len(request.user_input) > 320 and request.user_input == "\n".join(texts):
+                user_input.append(request.user_input[:320] + "\n[完整用户输入见 messages]")
+        if data.get("user_input") not in user_input:
+            raise ContextProblem("context_evidence_missing", "请求缺少当前用户输入")
     for seq in sorted(required):
         source, row = expected.get(seq), included.get(seq)
         if not source or not row or row.get("text") != source.text:
@@ -67,23 +148,52 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
         if (not row.get("text")
                 or any(row.get(field) != getattr(source, field) for field in ("session_id", "input_version", "role"))):
             raise ContextProblem("context_evidence_missing", f"请求消息范围不一致：#{seq}")
-    if data.get("issues", []) != [issue.model_dump(mode="json", exclude_none=True) for issue in request.issues]:
-        raise ContextProblem("context_evidence_missing", "请求缺少指定问题或处理依据")
     if request.draft:
-        frozen = data.get("draft", {})
-        if (frozen.get("id"), frozen.get("revision"), frozen.get("content")) != (
-                request.draft.id, request.draft.revision, request.draft.content):
-            raise ContextProblem("context_evidence_missing", "请求缺少当前候选稿正文或版本")
-    if request.working_review:
-        view = data.get("working_review", {})
-        expected_view = request.working_review.model_dump(mode="json", exclude_none=True)
-        for field in ("draft_id", "revision", "goals", "constraints", "entries"):
-            if view.get(field) != expected_view[field]:
-                raise ContextProblem("context_evidence_missing", f"请求缺少工作稿数据：{field}")
+        frozen = data.get("draft")
+        if not isinstance(frozen, dict) or any(frozen.get(field) != value
+                for field, value in _wire_draft(fields["draft"]).items() if field != "analysis"):
+            raise ContextProblem("context_evidence_missing", "请求缺少当前候选稿正文、设计依据或版本")
+    constraints = data.get("_task_constraints", {})
+    if not isinstance(constraints, dict):
+        raise ContextProblem("context_evidence_missing", "请求缺少任务限制")
+    if request.kind == "scoring" and constraints.get("scored_tradeoff_ids") != scored_tradeoff_ids(request):
+        raise ContextProblem("context_evidence_missing", "请求缺少本轮评分问题范围")
+    if request.kind in {"stance", "scoring"} and constraints.get("user_source_seqs") != user_source_seqs(request):
+        raise ContextProblem("context_evidence_missing", "请求缺少本轮用户依据范围")
+    if request.role == "reviewer" and request.draft:
+        from .contracts import review_target_ids
+
+        if constraints.get("review_target_ids") != sorted(key for key in review_target_ids(request.draft) if not key.startswith("@")):
+            raise ContextProblem("context_evidence_missing", "请求缺少冻结稿评审目标")
+    if request.working_review and constraints.get("draft_target_ids") != sorted(request.working_review.target_ids):
+        raise ContextProblem("context_evidence_missing", "请求缺少工作稿目标")
     if request.initial_task:
-        initial = data.get("initial_task", {})
-        if initial.get("evidence") != request.initial_task.evidence.model_dump(mode="json", exclude_none=True):
-            raise ContextProblem("context_evidence_missing", "请求缺少初稿约束或澄清依据")
+        task = request.initial_task
+        initial = data.get("initial_task")
+        if not isinstance(initial, dict) or any(initial.get(field) != value
+                for field, value in fields["initial_task"].items() if field not in {"template", "base_draft"}):
+            raise ContextProblem("context_evidence_missing", "请求缺少初稿约束、澄清依据或任务身份")
+        template = fields["initial_task"]["template"]
+        if task.base_draft is None and task.template.ref.version >= 2:
+            template = {"ref": template["ref"], "required_fields": [field.id for field in task.template.fields if field.required]}
+        if (initial.get("template") != template
+                or constraints.get("initial_requirements") != list(task.policy.plan(template=task.template).requirements)):
+            raise ContextProblem("context_evidence_missing", "请求缺少初稿模板或必填项")
+        if task.base_draft is None and task.template.ref.version < 2 and data.get("user_input") != request.user_input:
+            raise ContextProblem("context_evidence_missing", "请求缺少当前用户输入")
+        if task.base_draft:
+            base = initial.get("base_draft")
+            new_text = _initial_update_text(request)
+            expected_base = _draft_context(fields["initial_task"]["base_draft"], new_text, limit=0)
+            required_items = expected_base.pop("related_items")
+            if (not isinstance(base, dict) or data.get("user_input") != new_text
+                    or any(base.get(field) != value for field, value in expected_base.items())):
+                raise ContextProblem("context_evidence_missing", "请求缺少工作稿基线或版本")
+            # 分段另行按所分配章节核对正文，该处只核对整稿请求的显式目标。
+            if envelope is None:
+                related = base.get("related_items")
+                if not isinstance(related, list) or any(item not in related for item in required_items):
+                    raise ContextProblem("context_evidence_missing", "请求缺少用户指定的原稿条目正文")
 
     estimated = estimate_prompt_tokens(messages)
     if limit and estimated + reserved_output + CONTEXT_MARGIN > limit:
@@ -96,6 +206,7 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
             data["messages"] = list(included.values())
             messages = [messages[0], {**messages[1], "content": _encode(envelope or data)}, *messages[2:]]
             estimated = estimate_prompt_tokens(messages)
+        read_prompt_data(messages, expected=envelope or data)
         if estimated + reserved_output + CONTEXT_MARGIN > limit:
             raise ContextProblem("context_exhausted", "必需上下文和预留输出超过模型容量")
     visible = request.model_copy(update={"messages": [message for message in request.messages if message.seq in included]})
@@ -150,6 +261,11 @@ def _ordered_object(data, first=(), nested=None):
                           for key in keys) + "}"
 
 
+def _initial_update_text(request):
+    new_seqs = set(request.initial_task.new_source_seqs)
+    return "\n".join(message.text for message in request.messages if message.seq in new_seqs)
+
+
 def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=None):
     content = base["content"]
     new_text = new_text.casefold()
@@ -158,20 +274,28 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
         (section, item) for section, value in content.items()
         for item in (value if isinstance(value, list) else [value]) if isinstance(item, dict) and "id" in item
     ]
-    def score(entry):
-        _, item = entry
-        text = item.get("text", "")
-        return (item["id"].casefold() in new_text, sum(word in text.casefold() for word in focus))
+    scoped = [(section, item) for section, item in entries if sections is None or section in sections]
+    explicit = [item for _, item in scoped if re.search(
+        rf"(?<![a-z0-9_.:-]){re.escape(item['id'].casefold())}(?![a-z0-9_-]|[.:][a-z0-9])", new_text)]
+    # 显式修改对象及直接依赖需要正文。仅推测相关的条目受数量和长度限制。
+    required_ids = {item["id"] for item in explicit}
+    for item in explicit:
+        required_ids.update(ref for field in ("depends_on", "interacts_with", "scenario_ids", "risk_ids", "actor_ids", "module_ids")
+                            for ref in item.get(field, ()))
+        required_ids.add(item.get("parent_id"))
+        required_ids.update(step[key] for step in item.get("steps", ()) for key in ("module_id", "actor_id") if key in step)
+    required = [(section, item) for section, item in entries if item["id"] in required_ids]
+    optional = [(section, item) for section, item in scoped if limit and item["id"] not in required_ids
+                and (max_item_bytes is None or len(_encode(item).encode("utf-8")) <= max_item_bytes)]
+    optional.sort(key=lambda entry: sum(word in entry[1].get("text", "").casefold() for word in focus), reverse=True)
 
     return {
-        "draft_id": base["draft_id"], "product_name": content["product_name"],
+        "draft_id": base["draft_id"], "input_version": base["input_version"],
+        "revision": base["revision"], "product_name": content["product_name"],
         "index": [{"section": section, "id": item["id"], "hint": item.get("text", "")[:80]}
                   for section, item in entries],
-        "related_items": [{"section": section, "item": item} for section, item in sorted(
-            (entry for entry in entries if (sections is None or entry[0] in sections)
-             and (max_item_bytes is None or len(_encode(entry[1]).encode("utf-8")) <= max_item_bytes)),
-            key=score, reverse=True,
-        )[:limit]],
+        "related_items": [{"section": section, "item": item} for section, item in
+                          (*required, *optional[:max(0, limit - len(required))])],
     }
 
 
@@ -180,22 +304,19 @@ def encode_task(request, *, review_targets=None):
     for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence", "focused_collaboration"):
         if not data[field]:
             del data[field]
-    if request.draft and request.draft.design_context:
-        design = data["draft"]["design_context"]
-        design.pop("review_target_ids", None)
-        design.pop("ambiguous_ids", None)
-        if "module_details" in design:
-            design["module_details"] = design["module_details"][:6]
+    if request.draft:
+        _wire_draft(data["draft"])
     data["allowed_roles"] = sorted(data["allowed_roles"])
     constraints = {}
+    if request.kind == "scoring":
+        constraints["scored_tradeoff_ids"] = scored_tradeoff_ids(request)
+    if request.kind in {"stance", "scoring"}:
+        constraints["user_source_seqs"] = user_source_seqs(request)
     if review_targets is not None:
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
         frozen.pop("analysis", None)
         protected = required_context_seqs(request)
-        design = frozen.get("design_context", {})
-        protected.update(seq for field in ("module_details", "design_decisions")
-                         for item in design.get(field, ()) for seq in item.get("source_seqs", ()))
         for message in data["messages"]:
             if message["role"] == "user" or message["seq"] in protected:
                 continue
@@ -211,7 +332,7 @@ def encode_task(request, *, review_targets=None):
         if base := initial.get("base_draft"):
             new_seqs = set(task.new_source_seqs)
             protected = required_context_seqs(request)
-            new_text = "\n".join(message.text for message in request.messages if message.seq in new_seqs)
+            new_text = _initial_update_text(request)
             initial["base_draft"] = _draft_context(base, new_text)
             data["user_input"] = new_text
             for message in data["messages"]:
@@ -262,9 +383,17 @@ def compact_integration_messages(request, messages):
     return None
 
 
-def retry_messages(messages, diagnostic, *, simple_outline=False):
+def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
+    duplicate_key = diagnostic == "output contains a duplicate JSON key"
+    invalid_json = diagnostic.startswith("invalid_json at ")
+    empty_json = diagnostic == "empty_json_output"
+    invalid_format = invalid_json or duplicate_key or empty_json
+    stance_refs = re.match(r"stances/\d+/(?:source_seqs|constraint_source_seqs) ", diagnostic)
+    stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
+    scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
+    scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
     if diagnostic == "output_truncated" and simple_outline:
         feedback["format_instruction"] = (
             "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
@@ -282,6 +411,34 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "只用 minor（轻微）、major（实质）、blocking（必须先解决才能成稿）。"
             "routine 和 tradeoff 不用 blocking。保留异议原意、来源和关闭条件。"
         )
+    elif re.match(r"draft_suggestions/\d+/(?:requires_user_confirmation|severity) requires a linked ", diagnostic):
+        feedback["format_instruction"] = (
+            "针对诊断所指建议核对关联，同时检查所有建议的严重度和用户确认条件，然后返回完整 JSON 对象。"
+            + DRAFT_SUGGESTION_LINK_RULES
+            + "按 output_example 的结构表达待裁决异议，替换实际目标、来源和正文。"
+            "保留实质异议、严重度、证据和完整处理建议。"
+        )
+        feedback["output_example"] = {
+            "text": "保存规则待裁决", "source_seqs": [1], "basis": "evidence",
+            "disposition": "needs_clarification",
+            "objections": [{"description": "保存期限影响用户数据管理", "owner_role": "product",
+                            "source_seqs": [1], "severity": "major", "divergence": "value",
+                            "draft_refs": ["example"], "verification": "用户确认保存期限",
+                            "user_decision_scope": "business_policy", "user_question": "应保存多久？",
+                            "proposed_resolution": "按确认的时限自动清理"}],
+        }
+    elif scoring_coverage:
+        feedback["format_instruction"] = (
+            "重新检查每个方案的 covered_issue_ids。原样复制 _task_constraints.scored_tradeoff_ids 中"
+            "确实由该方案解决的 ID。无覆盖填 []。"
+            "保留五维评分和约束依据，返回完整评分对象。"
+        )
+    elif stance_refs or stance_conflict:
+        feedback["format_instruction"] = (
+            "重新返回完整 JSON 对象，核对诊断所指方案。source_seqs 引用实际考量的可见消息。"
+            "确实违反明确硬约束时，用 oppose 或 conditional，并在 constraint_source_seqs 引用"
+            "_task_constraints.user_source_seqs 中实际表达该约束的消息。保留每个选项的依据和理由。"
+        )
     elif diagnostic.startswith("a value objection needs ") or re.fullmatch(
         r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification)",
         diagnostic,
@@ -292,20 +449,72 @@ def retry_messages(messages, diagnostic, *, simple_outline=False):
             "其他类型省略这两个字段，将验证方法填入该条的 verification。"
             "保留有依据的风险；质疑任务确实无实质异议时，填写 no_new_issues=true 和 objections=[]。"
         )
-    elif diagnostic.startswith("invalid_json at "):
+    elif invalid_json:
         feedback["format_instruction"] = (
             "重新生成一个完整的 JSON 对象。正文全部放进字符串字段，转义字符串内的双引号、反斜杠和换行。"
             "对象外不写 Markdown 代码围栏、说明或第二个 JSON 对象，不使用尾随逗号。"
         )
+        if "Invalid control character" in diagnostic:
+            feedback["format_instruction"] += (
+                r"请把字符串中的实际换行、回车和制表符写成 \n、\r、\t，或用单行文字表达。"
+                r"去掉不属于正文的控制字符，例如 \u0000。保留正文及已有引用。"
+            )
         if simple_outline:
             feedback["format_instruction"] += (
                 "用简短的自然中文填写初稿，省略重复摘要与可选的 discussion_targets，"
                 "保留必填内容、用户约束、主要流程及必要的来源引用。"
             )
+    elif duplicate_key:
+        feedback["format_instruction"] = (
+            "重新返回完整 JSON 对象。每个对象内的字段键必须唯一。"
+            "依据当前消息和契约解决冲突值，保留实际证据，多个独立条目放在同一数组。"
+        )
+    elif empty_json:
+        feedback["format_instruction"] = "首次没有返回正文。按当前任务生成一个完整 JSON 对象，保留必填字段及实际引用。"
     elif diagnostic.startswith("extra_forbidden at "):
         feedback["format_instruction"] = (
             "诊断中的路径指向包含非法键的对象。按当前任务 JSON Schema 核对该对象及其子对象，"
             "删除未声明的键，将有依据的有效内容放入契约允许的字段。保留合法的父字段与必填字段，"
             "并返回完整 JSON 对象。不要把未知字段移到另一层。"
         )
+    if kind == "challenge" and invalid_format:
+        feedback["format_instruction"] += (
+            "检查每个对象的键唯一，键值对及数组项间有逗号。按 output_example 的结构返回，"
+            "替换所有示例内容和序号，保留实质异议、实际引用和关闭条件。"
+            "已核对且确实没有新增异议时，才填写 no_new_issues=true 和 objections=[]。"
+        )
+        feedback["output_example"] = {
+            "text": "本轮主要风险",
+            "source_seqs": [1],
+            "no_new_issues": False,
+            "objections": [{
+                "description": "有依据且影响推进的风险",
+                "source_seqs": [1],
+                "verification": "可观察的关闭条件",
+                "divergence": "fact",
+                "severity": "major",
+            }],
+        }
+    elif kind == "stance" and (invalid_format or stance_refs or stance_conflict):
+        task = read_prompt_data(messages)
+        feedback["format_instruction"] += (
+            "按 output_example 给每个候选项写一条，按任务证据重写示例内容。"
+            "有明确约束冲突时，从 _task_constraints.user_source_seqs 引用原话。"
+        )
+        feedback["output_example"] = {
+            "text": "比较适用条件", "basis": "assumption", "source_seqs": [],
+            "stances": [{"option_id": option["option_id"], "position": "conditional",
+                         "reason": "相关条件", "source_seqs": []} for option in task["candidate_options"]],
+        }
+    elif kind == "scoring" and (invalid_format or scoring_coverage or scoring_dimensions):
+        task = read_prompt_data(messages)
+        scores = dict(user_value=3, feasibility=3, cost=3, differentiation=3, risk=3)
+        feedback["format_instruction"] = feedback.get("format_instruction", "补齐五个评分维度。") + (
+            "按 output_example 的字段格式返回，重写方案、分值和依据。"
+        )
+        feedback["output_example"] = {
+            "text": "方案比较", "source_seqs": [], "action": "SCORE", "topic_id": task["topic_id"],
+            "scorecard": {"options": [{"option_id": key, "title": f"方案 {key}", "scores": scores,
+                                       "covered_issue_ids": []} for key in ("A", "B")]},
+        }
     return [*messages, {"role": "user", "content": _encode(feedback)}]

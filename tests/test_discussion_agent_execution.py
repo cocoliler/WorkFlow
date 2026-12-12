@@ -33,6 +33,15 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"DISCUSSION_INITIAL_DRAFT_MODE": "legacy_outline"}))
 
+    def wait_for_confirmation(self, client, path):
+        state = client.get(path).json()
+        deadline = monotonic() + 12
+        while state["status"] in {"discussing", "reviewing"} and monotonic() < deadline:
+            sleep(0.05)
+            state = client.get(path).json()
+        self.assertEqual(state["status"], "awaiting_confirmation", state)
+        return state
+
     def test_conflicting_mandatory_network_requirements_wait_without_model_calls(self):
         with TemporaryDirectory() as directory, patch.dict(os.environ, {
             "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_ADAPTIVE_CONVERGENCE": "1",
@@ -41,6 +50,21 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             with TestClient(create_app(service, with_agents=True)) as client:
                 created = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={
                     "idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。运行时必须离线，同时必须联网。",
+                }, headers={"Idempotency-Key": str(uuid4())})
+                created.raise_for_status()
+                state = client.get(f"/api/v1/discussions/{created.json()['id']}").json()
+                self.assertEqual(state["waiting_for"], "user_input")
+                self.assertEqual(state["usage"]["calls"], 0)
+                self.assertIsNone(state["active_draft"])
+
+    def test_mutually_exclusive_delivery_formats_wait_without_model_calls(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_ADAPTIVE_CONVERGENCE": "0",
+        }):
+            service = build_service(Path(directory) / "discussion.sqlite3")
+            with TestClient(create_app(service, with_agents=True)) as client:
+                created = client.post(f"/api/v1/projects/{uuid4()}/discussions", json={
+                    "idea": "名称：登记工具。用户：前台。目标：登记来访。交付形式：仅 EXE。交付形式：仅 APK。",
                 }, headers={"Idempotency-Key": str(uuid4())})
                 created.raise_for_status()
                 state = client.get(f"/api/v1/discussions/{created.json()['id']}").json()
@@ -86,6 +110,92 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
         self.assertLessEqual(sum(len(message.text) for message in messages
                                  if message.seq not in recovered.request.protected_source_seqs
                                  and message.role != "user"), 16000)
+
+    def test_adaptive_outline_reuses_original_root_after_clarifying_child_topic(self):
+        from discussion_orchestration import Agenda, AgendaItem
+
+        session = DiscussionSession("session", "project", input_version=2, topic_id="T1-M1",
+                                    status=SessionStatus.CLARIFYING, waiting_for=WaitingFor.HOST_AGENDA,
+                                    adaptive_convergence=True)
+        session.agenda = Agenda("预约议程", (AgendaItem("T1", "主流程", "核对主流程"),
+                                           AgendaItem("T1-M1", "冲突", "核对冲突范围")))
+        session.messages = [
+            Message(1, Role.USER, MessageKind.USER_INPUT, "预约会议室", 1, 0),
+            Message(2, Role.USER, MessageKind.USER_INPUT, "冲突只推荐当天候选。", 1, 1),
+        ]
+        with patch.dict(os.environ, {"DISCUSSION_INITIAL_DRAFT_MODE": "draft_first"}):
+            job, = AgentExecution()._jobs(session)
+        self.assertEqual(job.request.topic_id, "T1")
+
+    def test_adaptive_discussion_receives_questions_linked_to_effective_answers(self):
+        session = DiscussionSession("session", "project", input_version=3, round_no=3,
+                                    topic_id="T1", adaptive_convergence=True)
+        question = "确认页可否只展示编号、房间和日期？"
+        answer = "确认，只展示这三个字段，不展示身份。"
+        session.messages = [
+            Message(1, Role.USER, MessageKind.USER_INPUT, "总部会议室预约", 1, 0),
+            Message(2, Role.HOST, MessageKind.CLARIFICATION, question, 1, 1, "T1",
+                    clarification_questions=(question,)),
+            Message(3, Role.USER, MessageKind.USER_INPUT, "还要姓名", 1, 1, reply_to_seq=2),
+            Message(4, Role.USER, MessageKind.USER_INPUT, answer, 2, 2, reply_to_seq=2,
+                    replaces_answer_seq=3),
+            Message(5, Role.ARCHITECT, MessageKind.STATEMENT, "选择凭编号定位。", 3, 3, "T1"),
+        ]
+        active = [message for message in session.messages if message.seq != 3]
+        job = AgentExecution._job(session, active, "总部会议室预约", "challenger", "challenge", "T1")
+        role_messages = {item.seq: item for item in job.request.messages}
+        self.assertNotIn(3, role_messages)
+        self.assertEqual(role_messages[4].text, answer)
+        self.assertEqual(role_messages[4].analysis["clarification_questions"], [question])
+
+    def test_missing_required_issue_evidence_blocks_before_provider_contact(self):
+        for loss in ("selection", "superseded", "future"):
+            with self.subTest(loss=loss), TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}
+            ):
+                service = build_service(Path(directory) / "evidence.sqlite3")
+                session = DiscussionSession(str(uuid4()), str(uuid4()), input_version=2, round_no=3,
+                                            topic_id="T1", status=SessionStatus.DISCUSSING,
+                                            waiting_for=WaitingFor.ROLE_RESULTS)
+                session.messages = [
+                    Message(1, Role.USER, MessageKind.USER_INPUT, "预约时必须防止重复", 1, 0),
+                    Message(2, Role.ARCHITECT, MessageKind.STATEMENT, "校验旧记录", 2, 1, "T1"),
+                    Message(3, Role.USER, MessageKind.USER_INPUT, "旧约束原文", 1, 1),
+                    *(Message(seq, Role.HOST, MessageKind.SYSTEM, "进度", 2, 2, substantive=False)
+                      for seq in range(4, 12)),
+                    Message(12, Role.USER, MessageKind.USER_INPUT, "当前验收条件", 2, 2,
+                            replaces_answer_seq=3 if loss == "superseded" else None),
+                    *(Message(seq, Role.HOST, MessageKind.SYSTEM, "进度", 2, 2, substantive=False)
+                      for seq in range(13, 28)),
+                    Message(28, Role.CHALLENGER, MessageKind.CHALLENGE, "确保回滚", 2, 2, "T1"),
+                ]
+                session.issues["I1"] = Issue("I1", "T1", Role.CHALLENGER, "复核回滚", Severity.BLOCKING,
+                                             source_seqs=(3, 12, 28), assignee=Role.ARCHITECT, input_version=2)
+                session.tasks["response"] = SpeakerTask(
+                    "response", session.session_id, Role.ARCHITECT, TaskKind.RESPONSE, Phase.RESPONSES,
+                    RoundKind.DIRECTED, 3, "T1", session.snapshot_ref, 2, (1, 2, 3, 12) if loss == "future" else (28,),
+                    ("I1",),
+                )
+                service.repo.create_session(session, agent_mode="simulation")
+                execution = AgentExecution()
+                select = execution._select_context
+
+                def drop_required(*args, **kwargs):
+                    return [message for message in select(*args, **kwargs) if message.seq != 3]
+
+                with patch.object(SimulationProvider, "complete") as provider:
+                    if loss == "selection":
+                        with patch.object(AgentExecution, "_select_context", side_effect=drop_required):
+                            asyncio.run(execution.run(service, session.session_id))
+                    else:
+                        asyncio.run(execution.run(service, session.session_id))
+                provider.assert_not_called()
+                attempt = service.repo.latest_attempt(session.session_id, "response")
+                self.assertEqual(attempt["status"], "FAILED")
+                self.assertEqual(attempt["error"]["code"], "context_evidence_missing")
+                self.assertIn("28" if loss == "future" else "3", attempt["error"]["diagnostic"])
+                saved, _ = service.repo.load_state(session.session_id)
+                self.assertEqual(saved.issues["I1"].status, IssueStatus.OPEN)
 
     def test_challenge_sees_open_issue_and_peer_views_without_closed_problem_history(self):
         session = DiscussionSession("session", "project", round_no=2, topic_id="T1",
@@ -543,8 +653,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 }, headers={"Idempotency-Key": str(uuid4())})
                 created.raise_for_status()
                 path = f"/api/v1/discussions/{created.json()['id']}"
-                state = client.get(path).json()
-                self.assertEqual(state["status"], "awaiting_confirmation", state)
+                state = self.wait_for_confirmation(client, path)
                 messages = client.get(f"{path}/messages").json()["items"]
                 self.assertEqual([m["role"] for m in messages if m["kind"] == "statement"], ["product"])
                 first_review = next(index for index, request in enumerate(requests) if request.kind == "review")
@@ -606,6 +715,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                     "description": "预约冲突时需要明确用户反馈。", "owner_role": "designer",
                     "severity": "blocking", "source_seqs": [source], "user_decision_scope": "product_scope",
                     "verification": "当两个请求互斥时，第二个请求显示冲突提示。",
+                    "proposed_resolution": "冲突提示应给出可选的相邻时段。",
                 }])
             elif request.kind == "challenge":
                 output = {"text": "复核现有阻断项，无新增异议。", "no_new_issues": True, "source_seqs": [source]}
@@ -627,6 +737,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(response.role, "designer")
                 issue = response.issues[0]
                 self.assertEqual(issue.severity, "blocking")
+                self.assertEqual(issue.proposed_resolution, "冲突提示应给出可选的相邻时段。")
                 self.assertTrue(any(item.issue_id == issue.issue_id for item in review.issues))
                 self.assertIn(state["status"], {"awaiting_confirmation", "clarifying"})
                 routing = next(event["payload"]["routing"] for event in service.repo.list_events(state["id"])
@@ -663,8 +774,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                     "idea": "名称：会议室预约。用户：行政人员。目标：预约会议室。",
                 }, headers={"Idempotency-Key": str(uuid4())})
                 created.raise_for_status()
-                state = client.get(f"/api/v1/discussions/{created.json()['id']}").json()
-                self.assertEqual(state["status"], "awaiting_confirmation", state)
+                self.wait_for_confirmation(client, f"/api/v1/discussions/{created.json()['id']}")
                 self.assertEqual(peak, 2)
                 self.assertCountEqual([request.role for request in statements], ["product", "architect", "designer"])
                 self.assertTrue(all(request.messages == statements[0].messages for request in statements))

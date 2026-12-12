@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import asdict, dataclass, replace
 from typing import Mapping
@@ -57,11 +58,14 @@ from .validation import (
     has_new_user_evidence,
     issue_fingerprint,
     blocking_issue_ids,
+    candidate_uses_replaced_answer,
     citation_problem,
+    competing_write_targets,
     draft_blockers,
     known_seqs,
     missing_statements,
     normalize_issue_text,
+    replaced_answer_seqs,
     validate_agenda,
     validate_assignments,
 )
@@ -762,6 +766,17 @@ class DiscussionEngine:
         problem = citation_problem(session, output.source_seqs, output.reply_to_seq)
         if problem:
             return self._reject(session, problem[0], problem[1])
+        if superseded := replaced_answer_seqs(session):
+            evidence = (*output.source_seqs,
+                        *(seq for item in (*output.raised_issues, *output.responses, *output.stances)
+                          for seq in item.source_seqs))
+            if superseded.intersection(evidence):
+                return self._reject(session, ReasonCode.CROSS_SESSION_REFERENCE, "角色结果不能使用已被替换的回答作为依据")
+            if (task.kind == TaskKind.DRAFT and output.draft_content
+                    and candidate_uses_replaced_answer(output.draft_content, superseded)):
+                return self._reject(session, ReasonCode.CROSS_SESSION_REFERENCE, "冻结稿条目不能引用已替换的回答")
+        if task.cutoff_seq is not None and max((*output.source_seqs, output.reply_to_seq or 0)) > task.cutoff_seq:
+            return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "结果引用了任务派发后的消息")
         if focused and (set(output.source_seqs) - set(task.message_seqs) or output.reply_to_seq not in (None, task.focus_seq)):
             return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "分析结果引用了任务快照之外的消息")
         problem = self._validate_payload(session, task, output)
@@ -996,6 +1011,8 @@ class DiscussionEngine:
             return self._reject(
                 session, ReasonCode.STALE_INPUT_VERSION, "签收的输入版本不是当前版本"
             )
+        if candidate_uses_replaced_answer(draft.content, replaced_answer_seqs(session), draft.source_seqs):
+            return self._reject(session, ReasonCode.CROSS_SESSION_REFERENCE, "当前冻结稿仍引用已替换的回答")
         review = session.review_of(draft.draft_id)
         if draft.patch_metadata and (review is None
                                      or review.reviewed_content_hash != draft.patch_metadata.get("content_hash")):
@@ -1166,6 +1183,8 @@ class DiscussionEngine:
         session.tasks.pop(task_id)
         self._append(session, Role.HOST, MessageKind.DECISION, "略过额外核对，继续必要的讨论、成稿及评审。",
                      item_refs=task.peer_review_refs)
+        if task.phase == Phase.CHALLENGE:
+            return self._advance_or_wait(session, task.phase)
         return self._enter_phase(session, Phase.CHALLENGE)
 
     def cancel(self, session: DiscussionSession, reason: str = "") -> Decision:
@@ -1264,6 +1283,7 @@ class DiscussionEngine:
                     message_seqs=seqs,
                     issue_ids=issue_ids,
                     working_draft_id=self._working_draft_id(session),
+                    cutoff_seq=session.last_seq,
                 )
             )
         for task in tasks:
@@ -1295,11 +1315,12 @@ class DiscussionEngine:
     def _advance(self, session: DiscussionSession, phase: Phase) -> Decision:
         if phase == Phase.STANCES:
             return self._complete_scoring(session)
-        if phase == Phase.STATEMENTS:
-            if task := self._focused_peer_review(session):
+        if phase in {Phase.STATEMENTS, Phase.CHALLENGE}:
+            if task := self._focused_peer_review(session, phase):
                 session.tasks[task.task_id] = task
                 session.dispatch_units += 1
                 return self._result(session, ReasonCode.OK, tasks=(task,))
+        if phase == Phase.STATEMENTS:
             return self._enter_phase(session, Phase.CHALLENGE)
         if phase == Phase.RESPONSES:
             if not session.round_challenged:
@@ -1321,35 +1342,137 @@ class DiscussionEngine:
             return self._enter_phase(session, Phase.INTEGRATION)
         return self._await_host(session)
 
-    def _focused_peer_review(self, session: DiscussionSession) -> SpeakerTask | None:
-        """首批并行提交后，给有冲突的同一设计对象至多追加一次独立核对。"""
+    def _focused_peer_review(self, session: DiscussionSession, phase: Phase) -> SpeakerTask | None:
+        """显式竞争写入先核对。直接依赖上的未决事实留给 Challenger 先检查。"""
         item, draft_id = session.current_item(), self._working_draft_id(session)
-        if not session.focused_collaboration or not item or not draft_id:
+        if not session.focused_collaboration or session.round_kind != RoundKind.FIRST or not item or not draft_id:
             return None
-        task_id = f"{session.session_id}:r{session.round_no}:peer-review"
-        if task_id in session.round_results:
+        prefix = f"{session.session_id}:r{session.round_no}:"
+        attempts = {
+            message.task_id for message in session.messages
+            if message.input_version == session.input_version and message.topic_id == item.topic_id
+            and message.role == Role.HOST and message.kind == MessageKind.DECISION
+            and message.task_id and message.task_id.endswith(":peer-review")
+        }
+        if any(task_id.startswith(prefix) for task_id in attempts | session.round_results.keys()
+               if task_id.endswith(":peer-review")):
             return None
+
+        replaced = {message.replaces_answer_seq for message in session.messages}
+        evidence = {message.seq: message for message in session.messages
+                    if message.substantive and message.seq not in replaced}
+        roles = tuple(role for role in item.required_roles if role in item.role_scope)
+        candidates = (
+            self._write_conflicts(session, draft_id, evidence, roles)
+            if phase == Phase.STATEMENTS else self._dependency_risks(session, evidence, roles)
+        )
+        for role, refs, sources, issue_ids, basis in candidates:
+            digest = hashlib.sha256(repr((session.input_version, item.topic_id, refs, basis)).encode()).hexdigest()[:24]
+            if any(task_id.endswith(f":{digest}:peer-review") for task_id in attempts):
+                continue
+            task_id = f"{prefix}{digest}:peer-review"
+            self._append(
+                session, Role.HOST, MessageKind.DECISION,
+                f"请 {role.value} 核对 {'、'.join(refs)} 的设计分歧。",
+                item_refs=refs, source_seqs=sources, issue_ids=issue_ids, task_id=task_id,
+            )
+            return SpeakerTask(task_id, session.session_id, role, TaskKind.STATEMENT, phase,
+                               session.round_kind, session.round_no, item.topic_id,
+                               session.snapshot_ref, session.input_version, self._context_seqs(session),
+                               issue_ids=issue_ids, working_draft_id=draft_id,
+                               peer_review_refs=refs, cutoff_seq=session.last_seq)
+        return None
+
+    @staticmethod
+    def _peer_evidence_roots(evidence, sources):
+        roots, seen, pending = set(), set(), list(sources)
+        while pending:
+            seq = pending.pop()
+            if seq in seen or seq not in evidence:
+                continue
+            seen.add(seq)
+            message = evidence[seq]
+            if message.role in {Role.USER, Role.REVIEWER} or not message.source_seqs:
+                roots.add(seq)
+            else:
+                pending.extend(message.source_seqs)
+        return tuple(sorted(roots))
+
+    def _write_conflicts(self, session, draft_id, evidence, roles):
         targets = {}
-        for message in session.messages:
+        for message in evidence.values():
             if (message.round_no != session.round_no or message.input_version != session.input_version
-                    or message.topic_id != item.topic_id or message.kind != MessageKind.STATEMENT):
+                    or message.topic_id != session.topic_id or message.kind != MessageKind.STATEMENT
+                    or message.role not in roles):
                 continue
             for suggestion in message.draft_suggestions:
-                if suggestion["draft_id"] == draft_id and suggestion["operation"] in {"update", "delete"}:
-                    targets.setdefault(suggestion["target_id"], []).append((message, suggestion))
+                if suggestion["draft_id"] != draft_id or suggestion["operation"] not in {"update", "delete"}:
+                    continue
+                if suggestion.get("requires_user_confirmation") or set(suggestion.get("source_seqs", ())) - evidence.keys():
+                    continue
+                targets.setdefault(suggestion["target_id"], []).append((message, suggestion))
+
+        content = session.initial_draft.content.get("content", {})
+        objects = {entry.get("id"): {key: value for key, value in entry.items() if key != "source_seqs"}
+                   for section in content.values() for entry in (section if isinstance(section, (list, tuple)) else (section,))
+                   if isinstance(entry, Mapping) and entry.get("id") in targets}
+        user_decisions = {ref for issue in session.open_issues(session.topic_id)
+                          if issue.kind == DivergenceKind.VALUE for ref in issue.draft_refs}
         for target, suggestions in targets.items():
             authors = {message.role for message, _ in suggestions}
-            changes = {(entry["operation"], entry["proposed_change"]) for _, entry in suggestions}
-            role = next((role for role in item.required_roles if role not in authors), None)
-            if len(authors) < 2 or len(changes) < 2 or role is None:
+            role = next((role for role in roles if role not in authors), None)
+            writes = {(message.role, suggestion["operation"]) for message, suggestion in suggestions}
+            if target in user_decisions or role is None or not competing_write_targets(
+                (target, operation, author) for author, operation in writes
+            ):
                 continue
-            self._append(session, Role.HOST, MessageKind.DECISION, f"请 {role.value} 交叉核对 {target} 的冲突修改。",
-                         item_refs=(target,), source_seqs=tuple(dict.fromkeys(msg.seq for msg, _ in suggestions)))
-            return SpeakerTask(task_id, session.session_id, role, TaskKind.STATEMENT, Phase.STATEMENTS,
-                               session.round_kind or RoundKind.FIRST, session.round_no, item.topic_id,
-                               session.snapshot_ref, session.input_version, self._context_seqs(session),
-                               working_draft_id=draft_id, peer_review_refs=(target,))
-        return None
+            roots = self._peer_evidence_roots(
+                evidence, (seq for _, suggestion in suggestions for seq in suggestion.get("source_seqs", ())),
+            )
+            basis = ("writes", tuple(sorted(writes)), roots, json.dumps(objects.get(target), sort_keys=True))
+            yield role, (target,), tuple(dict.fromkeys(message.seq for message, _ in suggestions)), (), basis
+
+    def _dependency_risks(self, session, evidence, roles):
+        if Role.ARCHITECT not in roles:
+            return
+        content = session.initial_draft.content.get("content", {})
+        modules = {entry["id"]: entry for entry in content.get("modules", ())}
+        scope = session.current_item().role_scope
+        topic_refs = session.current_item().draft_refs
+        current = [issue for issue in session.issues.values()
+                   if issue.topic_id == session.topic_id and issue.input_version == session.input_version]
+        for issue in current:
+            if (issue.status != IssueStatus.OPEN or issue.kind != DivergenceKind.FACT or issue.needs_user
+                    or issue.severity == Severity.MINOR or issue.raised_by == Role.ARCHITECT
+                    or issue.assignee in scope or not (issue.closure_condition or "").strip()):
+                continue
+            refs = tuple(sorted(set(issue.draft_refs)))
+            if len(refs) != 2 or set(refs) - modules.keys() or topic_refs and not set(refs).intersection(topic_refs):
+                continue
+            first, second = refs
+            if second not in modules[first].get("depends_on", ()) and first not in modules[second].get("depends_on", ()):
+                continue
+            sources = tuple(seq for seq in issue.source_seqs if seq in evidence)
+            if set(sources) != set(issue.source_seqs) or not any(
+                issue.issue_id not in evidence[seq].issue_ids for seq in sources
+            ):
+                continue
+            basis = self._response_evidence(session, {Role.ARCHITECT: (issue.issue_id,)})
+            if any(
+                related.issue_id != issue.issue_id and related.kind == DivergenceKind.FACT
+                and set(related.draft_refs) == set(refs)
+                and normalize_issue_text(related.closure_condition) == normalize_issue_text(issue.closure_condition)
+                and ((related.status == IssueStatus.OPEN and related.assignee in scope)
+                     or related.status in {IssueStatus.ANSWERED, IssueStatus.CLOSED})
+                and self._response_evidence(session, {Role.ARCHITECT: (related.issue_id,)}) == basis
+                for related in current
+            ):
+                continue
+            challenge = next((m.seq for m in reversed(evidence.values()) if m.kind == MessageKind.CHALLENGE
+                              and m.round_no == session.round_no and m.topic_id == session.topic_id), None)
+            if challenge and challenge not in sources:
+                sources = (*sources, challenge)
+            yield Role.ARCHITECT, refs, sources, (issue.issue_id,), ("dependency", basis)
 
     def _await_host(self, session: DiscussionSession) -> Decision:
         session.waiting_for = WaitingFor.HOST_DECISION
@@ -1387,6 +1510,8 @@ class DiscussionEngine:
         self, session: DiscussionSession, task: SpeakerTask, output: SpeakerOutput
     ) -> tuple[ReasonCode, str] | None:
         if task.kind == TaskKind.STATEMENT:
+            if task.peer_review_refs and output.draft_suggestions:
+                return (ReasonCode.CONTRACT_MISMATCH, "交叉核对只登记意见与异议，不提交草稿修改")
             if output.not_applicable is not None:
                 if task.role != Role.BUSINESS:
                     return (
@@ -1415,7 +1540,7 @@ class DiscussionEngine:
                 return (ReasonCode.EMPTY_OUTPUT, "质疑发言正文不能为空")
             if output.no_new_issues:
                 # 快照可含本轮派发前的整合摘要与历史依据，但不能引用派发后的发言。
-                cutoff = max(task.message_seqs, default=0)
+                cutoff = task.evidence_cutoff
                 if output.raised_issues or output.issue_ids or not output.source_seqs or max(output.source_seqs) > cutoff:
                     return (ReasonCode.CONTRACT_MISMATCH, "无新增异议须引用本次任务中的发言，且不能同时提交问题")
                 return None
@@ -1437,8 +1562,9 @@ class DiscussionEngine:
                     return (ReasonCode.INVALID_ISSUE, "质疑点名角色不在当前议题范围内")
                 if issue.topic_id != task.topic_id:
                     return (ReasonCode.INVALID_ISSUE, "问题所属议题与当前议题不一致")
-                if task.kind != TaskKind.CHALLENGE and (issue.raised_by != task.role
-                        or max(issue.source_seqs, default=0) > max(task.message_seqs, default=0)):
+                if ((task.kind != TaskKind.CHALLENGE and issue.raised_by != task.role)
+                        or (task.cutoff_seq is not None or task.kind != TaskKind.CHALLENGE)
+                        and max(issue.source_seqs, default=0) > task.evidence_cutoff):
                     return (ReasonCode.CONTRACT_MISMATCH, "专业异议必须归属当前角色且引用派发快照")
                 if task.peer_review_refs and (
                     not issue.draft_refs or not set(issue.draft_refs) <= set(task.peer_review_refs)
@@ -1568,7 +1694,7 @@ class DiscussionEngine:
     @staticmethod
     def _visible_user_sources(session: DiscussionSession, task: SpeakerTask) -> set[int]:
         # 仍有效的早期约束可供评分读取，派发时间点之后的用户消息不属于本次快照。
-        cutoff = max(task.message_seqs, default=0)
+        cutoff = task.evidence_cutoff
         return {message.seq for message in session.messages
                 if message.role == Role.USER and message.substantive and message.seq <= cutoff} - {
                     message.replaces_answer_seq for message in session.messages
@@ -1650,6 +1776,7 @@ class DiscussionEngine:
             message_seqs=self._context_seqs(session),
             issue_ids=tuple(issue.issue_id for issue in issues),
             working_draft_id=self._working_draft_id(session),
+            cutoff_seq=session.last_seq,
         )
         session.tasks[task.task_id] = task
         session.dispatch_units += 1
@@ -1705,6 +1832,7 @@ class DiscussionEngine:
                 input_version=session.input_version, message_seqs=message_seqs,
                 issue_ids=task.issue_ids,
                 working_draft_id=task.working_draft_id,
+                cutoff_seq=seq - 1,
             )
             for role in stance_roles
         )
