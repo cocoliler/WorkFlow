@@ -168,6 +168,8 @@ class DraftSnapshot(Contract):
     source_map: dict[Text, Seqs]
     analysis: dict[str, str | list[Text]] | None = None
     design_context: dict[str, Any] | None = None
+    # Internal provenance, never included in the model prompt.
+    review_parent: dict[str, Any] | None = Field(default=None, exclude=True)
 
 
 class CandidateOption(Contract):

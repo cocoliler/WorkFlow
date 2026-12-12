@@ -855,6 +855,11 @@ class AgentExecution:
                                      design_context=review_context(session, draft) if kind == "review" else
                                      {"requirement_scopes": review_context(session, draft)["requirement_scopes"]}
                                      if kind == "draft" else None)
+            if kind == "review" and draft.parent_id and (draft.patch_metadata or {}).get("review_scope") == "targeted":
+                previous = session.review_of(draft.parent_id)
+                if previous and previous.session_id == session.session_id and previous.module_reviews:
+                    snapshot.review_parent = {"task": previous.review_id, "draft": draft.parent_id,
+                                              "reports": previous.module_reviews}
             if (kind == "draft" and session.round_kind == RoundKind.REVISION
                     and draft.input_version == session.input_version and not draft.patch_metadata
                     and draft.based_on_working_draft_id == (

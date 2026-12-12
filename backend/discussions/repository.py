@@ -276,6 +276,18 @@ class DiscussionRepository(SQLiteStore):
             ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def completed_review(self, session_id, task_id):
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state FROM adaptive_drafts WHERE session_id=? AND task_id=? ORDER BY changed_at DESC LIMIT 1",
+                (session_id, task_id),
+            ).fetchone()
+        if row:
+            state = json.loads(row[0])
+            if state.get("status") == "complete" and state.get("design_stage") == "module_review":
+                return state
+        return None
+
     def adaptive_session_reservations(self, session_id) -> int:
         with self.connect() as conn:
             return self._session_token_charge(conn, session_id)

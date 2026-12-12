@@ -667,3 +667,53 @@ def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(
         assert state["active_draft"]["review_verdict"] == "revise"
         response = sign(client, path, state)
         assert not response["decision"]["ok"]
+
+
+@pytest.mark.parametrize("change_kind, expected", [
+    ("rename", 1), ("isolated", 2), ("broken", 5), ("model", 5), ("missing", 5),
+])
+def test_rename_reuses_verified_modules(database, monkeypatch, change_kind, expected):
+    from backend.roles.design_stages import DesignStages
+    from test_spec_patch import app_plan, generate
+    name, names, criterion = CASES[1]
+    use_fixture_provider(monkeypatch, names, criterion)
+    original = SimulationProvider.complete
+    calls = []
+
+    async def counted(self, request, messages):
+        if request.kind == "review":
+            calls.append(request.logical_task_id)
+        return await original(self, request, messages)
+
+    # Inject changes at the frozen review boundary, without mutating the parent.
+    run = DesignStages.complete
+
+    async def revise(self, request, messages):
+        if request.kind == "review" and request.draft.review_parent:
+            module = request.draft.design_context["module_details"][-1]
+            if change_kind == "isolated":
+                module["text"] += "核对出处。"
+            elif change_kind == "broken":
+                module["depends_on"] = ["unknown"]
+            elif change_kind == "model":
+                self.provider.model = "different-model"
+            elif change_kind == "missing":
+                module["source_seqs"] = []
+        return await run(self, request, messages)
+
+    monkeypatch.setattr(DesignStages, "complete", revise)
+    monkeypatch.setattr(SimulationProvider, "complete", counted)
+    with TestClient(create_app(database)) as client:
+        path, state = open_design(client, create_project(client, name), name, names, criterion)
+        state = start_discussion(client, path, state)
+        assert len(calls) == 5
+        calls.clear()
+        change = app_plan(client, path, state, "将产品名称改为知识助手")
+        patch = generate(client, change, state)
+        assert not calls
+        assert apply(client, change, state, patch).status_code == 200
+        revised = client.get(path).json()
+        assert revised["status"] == "awaiting_confirmation"
+        assert len(calls) == expected and calls[-1].endswith(":agent:review")
+        url = path + "/drafts/" + revised["active_draft"]["draft_id"] + "/design-package"
+        assert len(client.get(url).json()["review"]["module_reviews"]) == 4

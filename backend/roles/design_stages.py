@@ -13,6 +13,7 @@ from .contracts import (
 )
 from .prompt_builder import ContextProblem, fit_role_prompt, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
+from .review_reuse import digest, seed_reviews
 from .runner import _validation_diagnostic
 
 
@@ -203,7 +204,10 @@ class DesignStages:
                         save()
                 return complete_result(await self._compose(request, modules, topics, module_context, globals_seqs,
                                                            evidence, run_unit, section, parallel))
-            return complete_result(await self._review(request, messages, modules, run_unit, parallel, send_role))
+            seed_reviews(request, self.provider, self.repo, state)
+            result = await self._review(request, messages, modules, run_unit, parallel, send_role)
+            state["review_hashes"] = {m["id"]: digest(units["review:" + m["id"]]) for m in modules}
+            return complete_result(result)
         except ContextProblem as exc:
             state["status"] = "paused"
             save()
@@ -382,8 +386,12 @@ class DesignStages:
         local = await parallel(module_review(module) for module in modules)
         def global_review(raw):
             return validate_output(request, raw).model_dump(mode="json")
-        overview = [{"module_id": mid, "verdict": review["verdict"],
-                     "findings": [item["description"][:160] for item in review["findings"][:3]]}
+        def issue_key(mid, finding):
+            return f"module-{sha256(_json([mid, finding['issue_id']]).encode()).hexdigest()[:24]}"
+
+        overview = [{"module_id": mid, "verdict": review["verdict"], "source_seqs": review["source_seqs"],
+                     "findings": [{**item, "issue_id": issue_key(mid, item)} for item in review["findings"]
+                                  if item["status"] == "open"]}
                     for mid, review in local]
         global_prompt = [*messages, {"role": "user", "content": _json({"独立模块评审摘要": overview})}]
         global_result = await run_unit("review:global", lambda feedback: send_role(
@@ -394,18 +402,15 @@ class DesignStages:
             finding_ids = []
             new_blocker = False
             for finding in review["findings"]:
-                key = f"module-{sha256(_json([mid, finding['issue_id']]).encode()).hexdigest()[:24]}"
+                key = issue_key(mid, finding)
                 finding_ids.append(key)
                 blocking = finding["severity"] == "blocking" and finding["status"] == "open"
                 if key not in tracked:
                     combined["findings"].append({**finding, "issue_id": key})
                     new_blocker |= blocking
                 elif blocking:
-                    previous = combined["findings"][tracked[key]]
-                    if previous["severity"] == "blocking":
-                        combined["findings"][tracked[key]] = {**previous, "status": "open",
-                            "description": finding["description"], "source_seqs": finding["source_seqs"]}
-                        new_blocker = True
+                    combined["findings"][tracked[key]] = {**finding, "issue_id": key}
+                    new_blocker = True
             combined["module_reviews"][mid] = {"verdict": review["verdict"], "finding_ids": finding_ids,
                                                "source_seqs": review["source_seqs"]}
             if review["verdict"] == "NEEDS_INPUT" and new_blocker:
