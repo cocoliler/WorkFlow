@@ -105,8 +105,35 @@ def test_gate_idempotence_history_and_project_isolation(tmp_path, monkeypatch):
             conn.commit()
             assert client.delete(path).status_code == 409
             assert client.get(specs).json()[0] == original
+            from scripts.audit_pending_signoffs import audit
+            conn.execute("UPDATE discussion_sessions SET deleted_at='legacy' WHERE id=?", (state["id"],))
+            conn.commit()
+            assert list(audit(db)) == [{"project_id": pid, "session_id": state["id"], "draft_id": draft}]
+            conn.execute("UPDATE discussion_sessions SET deleted_at=NULL WHERE id=?", (state["id"],))
             conn.execute(sql, (bundle, draft))
         assert client.delete(path).status_code == 200
         assert client.delete(path).status_code == 200
     with TestClient(create_app(db)) as client:
         assert client.get(read).json() == planning_input
+
+
+def test_web_delivery_survives_planning_without_apk(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "0")
+    with TestClient(create_app(tmp_path / "web.sqlite3")) as client:
+        pid = client.post("/api/v1/projects", json={"name": "Web 记账"}, headers=key()).json()["id"]
+        idea = ("名称：在线记账。用户：个人用户。目标：保存有效金额并显示当前余额。"
+                "首版不生成 APK，只交付 Web 应用。交付形式：可部署的 Web 应用。")
+        path, state = room(client, monkeypatch, project_id=pid, idea=idea)
+        report = check(client, path, state)
+        assert sign(client, path, state)["decision"]["ok"]
+        state = client.get(path).json()
+        result = act(client, endpoint(path, state), state, report, "submit", expected_revision=0)
+        assert result.status_code == 200, result.text
+        planning = client.get(result.json()["submission"]["planning"]["input_path"])
+        assert planning.status_code == 200
+        spec = planning.json()["revision"]["content"]
+        assert spec == client.get(path + "/export").json()
+        targets = " ".join(spec["delivery_requirements"] + spec["technical_constraints"])
+        assert "Web" in targets and "APK" not in targets

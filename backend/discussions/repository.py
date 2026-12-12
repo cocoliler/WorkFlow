@@ -220,6 +220,11 @@ class DiscussionRepository(SQLiteStore):
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def pending_signoffs(self, conn, project_id, session_id):
+        for draft_id in sorted(self.signed_draft_ids(session_id, conn=conn)):
+            if not self._planning_ready or not self._planning_ready(conn, project_id, session_id, draft_id):
+                yield draft_id
+
     def delete_discussion(self, session_id: str) -> None:
         """Hide the discussion and revoke its execution lease in the same transaction."""
         now = utcnow()
@@ -230,9 +235,8 @@ class DiscussionRepository(SQLiteStore):
                 raise NotFound(session_id)
             if session["deleted_at"] is not None:
                 return
-            for draft_id in self.signed_draft_ids(session_id, conn=conn):
-                if not self._planning_ready or not self._planning_ready(conn, session["project_id"], session_id, draft_id):
-                    raise PendingHandoff(session_id)
+            if next(self.pending_signoffs(conn, session["project_id"], session_id), None) is not None:
+                raise PendingHandoff(session_id)
             conn.execute(
                 "UPDATE discussion_sessions SET deleted_at = ?, state_version = state_version + 1"
                 " WHERE id = ? AND deleted_at IS NULL",
