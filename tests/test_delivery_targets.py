@@ -166,3 +166,5 @@ def test_targeted_withdrawal_and_context_reset():
         assert merge_delivery_constraints([SimpleNamespace(seq=2, text=text)], old) == old
     result = merge_delivery_constraints([SimpleNamespace(seq=2, text="生成 APK 的要求已取消。")], old)
     assert [c.text for c in result] == ["Android"]
+    assert not delivery_values("必须生成 APK。生成 APK 的要求已取消。")
+    assert delivery_values("生成 APK 的要求已取消。当前必须生成 APK。") == {"artifact": "APK"}

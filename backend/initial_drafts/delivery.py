@@ -39,7 +39,7 @@ _NEGATED = re.compile(r"(?:不|不得|禁止|无需|避免|没有|非)(?:再|需
 
 # Keep the premise with its consequences. Commas alone do not end a condition.
 _CONTEXT = re.compile(
-    r"备选|候选方案|不打算|不排除|不计划|取消|撤销|作废|(?:确认|批准|同意|通过)(?:之)?后|"
+    r"备选|候选方案|不打算|不排除|不计划|(?:要求|需求|已)(?:取消|撤销|作废)|(?:确认|批准|同意|通过)(?:之)?后|"
     r"如果|假如|若|除非|只有|除[^，。；\n]{1,40}外|(?:当|在)[^，。；\n]{1,30}时|才(?:能|可|允许)|"
     r"未来|后续|以后|下一版|二期|届时|原(?:先|计划)|曾经|之前|将来|"
     r"并非|不是不|不(?:能|删除|新增|修改|变更|要求|强制|一定|必|考虑)|没有确定|(?:^|[：:，,])\s*(?:它|该项|前者|后者|上述|这项)|"
@@ -169,6 +169,26 @@ def network_requirements(messages) -> tuple[bool, int | None]:
     return len(active_modes) > 1, correction_seq
 
 
+def withdrawn_artifacts(text):
+    """Only an explicit, unconditional withdrawal can retire a named artifact."""
+    retired = set()
+    for sentence, alternative in scoped_sentences(text):
+        if alternative:
+            continue
+        if match := _WITHDRAW.fullmatch(sentence):
+            retired.add(match[1].casefold().lstrip("."))
+        elif retired:
+            for part in positive_delivery_clauses([sentence]):
+                if match := _NATURAL["artifact"].search(part):
+                    retired.discard(match[1].casefold().lstrip("."))
+    return retired
+
+
+def standalone_artifact(text):
+    match = re.fullmatch(rf"(?:必须)?(?:生成|交付|输出|提供)\s*({_ARTIFACT})", text, re.I)
+    return match[1].casefold().lstrip(".") if match else None
+
+
 def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
     """Return verbatim values. A labelled undecided answer retires an earlier value."""
     values = {}
@@ -208,6 +228,8 @@ def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
                 match = pattern.search(clause)
                 if match:
                     record(kind.removeprefix("exclusive_"), match[1] if match.lastindex else match[0], revision)
+    if values.get("artifact") and values["artifact"].casefold().lstrip(".") in withdrawn_artifacts(text):
+        del values["artifact"]
     if conflicts is not None:
         conflicts.update(ambiguous)
     return {key: value for key, value in values.items() if key not in ambiguous}
@@ -227,17 +249,13 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
     merged = {item.id: item for item in constraints if still_active(item)}
     for message in messages:
         values = delivery_values(message.text)
-        for sentence, alternative in scoped_sentences(message.text):
-            if alternative or not (match := _WITHDRAW.fullmatch(sentence)):
-                continue
-            target = match[1].casefold().lstrip(".")
+        retired = withdrawn_artifacts(message.text)
+        if retired:
             for key, item in list(merged.items()):
-                if item.origin != "user" or not item.source_seqs or message.seq <= max(item.source_seqs):
+                if item.origin != "user" or not item.source_seqs or message.seq < max(item.source_seqs):
                     continue
-                artifact = item.text if key == "delivery-artifact" else delivery_values(item.text).get("artifact")
-                if artifact and artifact.casefold().lstrip(".") == target and (
-                    key == "delivery-artifact" or re.fullmatch(r"(?:必须)?(?:生成|交付|输出|提供)\s*" + _ARTIFACT, item.text, re.I)
-                ):
+                artifact = item.text.casefold().lstrip(".") if key == "delivery-artifact" else standalone_artifact(item.text)
+                if artifact in retired:
                     del merged[key]
         for kind, value in values.items():
             key = f"{_PREFIX}{kind}"

@@ -7,7 +7,10 @@ from typing import Any, Literal, get_args
 from pydantic import Field, model_validator
 
 from .contracts import Assumption, ClarificationQuestion, DraftItem, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
-from .delivery import delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate, scoped_sentences
+from .delivery import (
+    delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate,
+    scoped_sentences, standalone_artifact, withdrawn_artifacts,
+)
 from .policy import DraftPolicy
 from .template import DraftTemplate
 from .validation import EvidenceContext, InitialDraftQualityGate, content_evidence_nodes
@@ -189,8 +192,14 @@ def prepare_working_draft(request, output: InitialDraftOutput):
     # quotation from the stated user evidence can enter the trusted input set.
     trusted = {item.id: item for item in context.required_constraints}
     user_texts = {message.seq: message.text for message in request.messages if message.role == "user"}
+    retired = {}
+    for seq, text in sorted(user_texts.items()):
+        for artifact in withdrawn_artifacts(text):
+            retired[artifact] = seq
     for constraint in content.constraints:
         if (constraint.id not in trusted and not constraint.id.startswith("delivery-") and constraint.origin == "user"
+                and constraint.source_seqs
+                and max(constraint.source_seqs) > retired.get(standalone_artifact(constraint.text), 0)
                 and all(quoted_mandate(constraint.text, user_texts.get(seq, "")) for seq in constraint.source_seqs)
                 and not any(item.text == constraint.text for item in trusted.values())):
             trusted[constraint.id] = constraint
