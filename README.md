@@ -1,63 +1,84 @@
 # FlowStudio · 多 Agent 软件工程工作台
 
-FlowStudio 将需求讨论、设计规格签收和工作流规划放在同一个项目中。它以 muti-agent-discussion 的工作台为基础，复用 SE-lib 的 PM Agent 和确定性编排。当前版本可从需求讨论和计划冻结推进到工程执行、实时观测与软件交付。
+从一段产品需求开始，在同一个项目里完成**需求讨论、任务规划和开发执行**。你可以沿着需求 ID 找到对应的任务、运行记录和验收结果，也可以在签收规格、冻结计划和构建软件前检查并调整方案。
 
-![WorkFlow 项目首页](docs/integration/r3-screenshots/02-home.png)
+[快速开始](#快速开始) · [第一个项目](#第一个项目) · [离线验证](#离线验证) · [模型与执行配置](#模型与执行配置) · [开发文档](#开发文档)
 
-## 当前能力
+![FlowStudio 项目首页](docs/integration/r3-screenshots/02-home.png)
 
-| 工作区 | 当前功能 |
-| --- | --- |
-| 讨论 | 生成初稿，组织专业角色讨论、质疑与回应，支持定向修订、独立评审和用户签收。规格保留需求 ID、验收条件和来源 |
-| 规划 | 根据已交接的签收规格生成候选任务。规划活动、任务列表和工作流画布共享同一份计划。可审核、增删任务、调整依赖、保存布局、导出 PNG 和冻结版本 |
-| 观测 | 从项目左栏进入，查看运行总览、任务时间线、调用追踪与运行证据。历史运行继续通过已有适配器读取。 |
-| 执行与交付 | 当前已签收规格的最新 REAL 冻结计划可用于本机验证或 DeepSeek 原生工程运行。原生交付支持已登记的 Python Web 配置。 |
+| 阶段 | 你可以做什么 | 下一步需要什么 |
+| --- | --- | --- |
+| 需求讨论 | 查看工作草稿、区分暂定假设与待确认问题、追溯讨论来源、按模块修订 | 完成独立评审和用户签收，通过工程交接检查 |
+| 任务规划 | 在任务列表和画布上审核依赖、验收条件和需求覆盖，处理阻断项 | 冻结与当前签收规格对应的计划 |
+| 开发执行 | 跟踪任务和工具调用，处理审批、验证与修复，下载并验收交付包 | 执行需要最新有效的 `REAL` 冻结计划。生成 Web 包还需配置构建目标和用例 |
 
-编排器校验依赖、循环和需求覆盖，并计算拓扑顺序与并行批次。批次表示依赖允许的并行机会。新规格签收会将旧计划标为过期，可查看可能受影响的任务，并基于新规格重新规划。
+## 快速开始
 
-## 项目设计包
-
-候选稿的「设计包」视图提供按需读取的模块索引、业务流程、设计决策、风险与评审。打开模块可查看需求、验收和来源，也可基于当前稿发起专题讨论或提交局部变更提案。工作草稿的模块视图同样支持这些操作。
-
-用户签收时，服务端在同一事务内冻结 Project Design Package，保留版本、结构化模块、需求范围、评审和来源。新签收版本支持下载包含 JSON、Markdown、模块文件与完整性清单的 ZIP。原有导出继续提供 `DesignSpecContent 1.0`，适用于现有导入与历史签收版本。工程检查通过后，可生成扩展工程交接包。
-
-集成应用按项目登记 `SpecRevision`。规划侧可读取完整 v1.0 正文，也可使用 `planning-input?summary=true` 获取全局摘要和模块索引，再按模块读取细节。[规格 Schema](tech/artifacts/schema/design-spec.schema.json) · [设计包与接口](architecture/PROJECT_DESIGN_PACKAGE.md) · [实施与验收报告](docs/reports/collaborative-design-workspace-upgrade.md)
-
-## 运行本地原型
-
-需要 Python 3.11+ 和 Node.js 22.12+。在仓库根目录的 PowerShell 中执行。
+准备 **Python 3.11+** 和 **Node.js 22.12+**。以下命令适用于 Windows PowerShell，在仓库根目录执行。首次体验模拟讨论无需 API 密钥。
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run build
+$env:DISCUSSION_AGENT_MODE = 'simulation'
+$env:DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT = '0'
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
 打开 [本地工作台](http://127.0.0.1:8000/)。FastAPI 同时提供前端页面和 API，内部交接在同一进程完成。默认使用本地模拟 Agent 进行讨论。API 文档可在同一服务的 [Swagger UI](http://127.0.0.1:8000/docs) 查看。
 
+## 第一个项目
+
+在首页点击「新建项目」，输入项目名称和下面的示例需求。
+
+> 名称：离线待办。用户：办公人员。目标：保存待办并显示更新后列表。目标平台：Web；交付形式：可部署 Web 应用；运行环境：离线。验收条件：点击新增并保存「买牛奶」后，列表显示这条待办。
+
+1. **讨论并签收。** 点击「查看完整结构」，核对右侧工作草稿的产品定位、暂定假设和待确认问题。点击「开始完善」，等待专业讨论和独立评审完成。检查候选规格和验收条件，再签收。
+2. **交接并规划。** 从签收成果卡点击「进入规划」。如有阻断项，先在规格面板的「开发就绪与工程交接」中处理。选择已交接的规格版本，补充规划要求并发起规划。
+3. **审核并冻结。** 点击「打开候选并审核」，在任务列表或画布中检查任务依赖、需求覆盖和验收条件。处理阻断项、确认假设后冻结计划。新规格签收后，旧计划会标为过期。
+4. **执行并验收。** 在「工程规划交付包」中选择「打开开发执行」。在「观测」中查看同一次运行的事件和证据。配置 Python Web 交付后，审核源码与测试证据，批准构建，再到「软件交付」下载和验收。
+
+> **为什么无法开始执行？** 界面中的「固定样例」只适用于匹配的规格，生成的 `TEST` 计划仅供预览。要从界面继续执行，请[配置真实模型](#模型与执行配置)并冻结最新的 `REAL` 计划。只想在本机检查三部分的衔接，可以直接运行下面的离线测试。
+
+## 离线验证
+
+在完成快速开始的依赖安装后，运行仓库自带的交付回归。测试使用独立数据库和脚本模型，无需启动服务或提供在线密钥。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest
+.\.venv\Scripts\python.exe -m pytest -q tests/test_native_delivery.py::test_web_project_repairs_failed_test_then_builds_and_accepts
+```
+
+预期输出包含 `1 passed`。此测试预设评审通过和验收条件，使用测试提供方模拟正式规划，检查同项目的规格交接、计划冻结、执行修复、构建审批、下载校验和交付签收。详见[交付测试](tests/test_native_delivery.py)和[测试项目配置](tests/test_execution_control.py)。
+
+### 已验证的范围
+
+2026-12-12 在版本 `f5b302a` 上另用上述待办需求做了同项目 API 验证。讨论采用内置模拟模式，规划和执行采用离线测试模型。
+
+| 检查点 | 实测结果 |
+| --- | --- |
+| 签收与交接 | 候选规格 v2 通过独立评审，工程交接无阻断。规划读取的规格与签收导出一致 |
+| 规划与执行 | 需求 `FR-01` 关联任务 `T1`，冻结计划的规格摘要匹配。构建获批后运行状态为 `SUCCEEDED` |
+| 软件交付 | 交付状态为 `ACCEPTED`。下载包通过 SHA-256 和 ZIP 完整性检查，独立启动后可新增和查询待办，重启后记录仍在 |
+
+该样例只覆盖新增与列表查询。全程浏览器操作、复杂多模块交付和真实 DeepSeek 全流程仍待验证。[R5 历史验收报告](docs/reports/R5-end-to-end-acceptance.md)另列了三个正式案例及当时的限制。
+
+## 模型与执行配置
+
 ### 使用真实模型
+
+请在新开的 PowerShell 窗口中配置，避免快速开始设置的模拟模式覆盖 `.env`。已有 `.env` 时直接编辑，保留原有配置。
 
 首次配置时，将 `.env.example` 复制为本机的 `.env`，填入 `DEEPSEEK_API_KEY`。讨论通过 `DISCUSSION_AGENT_MODE=real` 启用 DeepSeek，模型由 `DISCUSSION_MODEL` 指定。可在 `DISCUSSION_AGENT_MODE=simulation` 下保留模拟讨论，同时在规划页选择「真实模型」。规划与讨论共用密钥，规划可通过 `FLOWSTUDIO_PM_MODEL` 单独指定模型。
 
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 # 编辑 .env 后再启动。修改配置后重启服务。
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port 8000
 ```
 
-真实模式会将任务所需的项目输入、规格或讨论上下文发送给 DeepSeek。`.env` 仅保存在本机。R5 验收使用离线模型夹具和实际交付包，真实 DeepSeek 工程闭环仍待验收。 [讨论角色与模型配置](backend/roles/README.md) · [R5 验收记录](docs/reports/R5-end-to-end-acceptance.md)
-
-## FlowStudio 交接
-
-1. 在首页点击「新建项目」，输入项目名称和初始需求。进入项目后，可用「新建协作」在同一项目下增加讨论。查看主持人生成的工作草稿，点击「开始完善」进入专业讨论，完成独立评审并签收规格。
-2. 签收后可从成果卡直接进入规划。系统核对工程交接门禁；如有阻断项，可在规格面板的「开发就绪与工程交接」处理后重试。
-3. 从签收成果卡点「进入规划」，也可通过顶部「规划」进入。选择已交接的规格版本，补充规划要求并发起规划。有密钥时可选择「真实模型」。内置「固定样例」用于匹配规格的回归测试，任务来自预置数据。
-4. 点击「打开候选并审核」，在任务列表或画布上编辑任务，查看编排诊断。解决阻断项、确认假设后，显式冻结计划。
-5. 在冻结版本的「工程规划交付包」中选择「打开开发执行」。当前 REAL 计划可用于本地执行绑定。TEST、过期及被替代计划仅可预览。
-
-规格继续使用 `DesignSpecContent` v1.0。需要跨工具交换时，可在规格面板下载「导出签收 JSON」。同项目规划直接读取已交接的规格版本。 [规格导出](spec_handoff/README.md) · [规划与执行准备契约](docs/integration/CONTRACTS.md)
+真实模式会将任务所需的项目输入、规格或讨论上下文发送给 DeepSeek。`.env` 仅保存在本机。[讨论角色与模型配置](backend/roles/README.md) · [R5 验收记录](docs/reports/R5-end-to-end-acceptance.md)
 
 ### 本机执行验证
 
@@ -76,6 +97,16 @@ Copy-Item .env.example .env
 普通工程执行从任务规划的冻结交付包进入「开发执行」，可直接使用冻结编排。采用 `python-web/v1` 交付类型时，在同一环境设置 `FLOWSTUDIO_ENABLE_PYTHON_DELIVERY=1`，使用已有的显式交付配置绑定签收的 Web 目标和冻结验收用例。正式构建需审批本次源码和测试证据，产物在「软件交付」中下载或验收。交付页会检查已登记文件的完整性，并在文件缺失或损坏时提示重新核对。 [Python Web 交付](docs/integration/S4_7_REPORT.md) · [R5 验收记录](docs/reports/R5-end-to-end-acceptance.md)
 
 将已下载的 Web 包解压到独立目录，按包内 README 使用 CPython 3.11 或以上运行 `python app.pyz --check verification-cases.json` 和 `python app.pyz --serve --port 8765`。启动后打开 `http://127.0.0.1:8765/`。程序将运行状态保存到启动目录的 `state.json`。
+
+## 项目设计包
+
+候选稿的「设计包」视图提供按需读取的模块索引、业务流程、设计决策、风险与评审。打开模块可查看需求、验收和来源，也可基于当前稿发起专题讨论或提交局部变更提案。工作草稿的模块视图同样支持这些操作。
+
+用户签收时，服务端在同一事务内冻结 Project Design Package，保留版本、结构化模块、需求范围、评审和来源。新签收版本支持下载包含 JSON、Markdown、模块文件与完整性清单的 ZIP。原有导出继续提供 `DesignSpecContent 1.0`，适用于现有导入与历史签收版本。工程检查通过后，可生成扩展工程交接包。
+
+集成应用按项目登记 `SpecRevision`。规划侧可读取完整 v1.0 正文，也可使用 `planning-input?summary=true` 获取全局摘要和模块索引，再按模块读取细节。[规格 Schema](tech/artifacts/schema/design-spec.schema.json) · [设计包与接口](architecture/PROJECT_DESIGN_PACKAGE.md) · [实施与验收报告](docs/reports/collaborative-design-workspace-upgrade.md)
+
+规格继续使用 `DesignSpecContent` v1.0。需要跨工具交换时，可在规格面板下载「导出签收 JSON」。同项目规划直接读取已交接的规格版本。 [规格导出](spec_handoff/README.md) · [规划与执行准备契约](docs/integration/CONTRACTS.md)
 
 ## 数据与升级
 
@@ -100,7 +131,7 @@ node --experimental-strip-types --test tests/*.test.mjs
 Pop-Location
 ```
 
-当前主线的闭环验收和限制见 R5 报告。S3.3 的测试数量和截图保留在当时的阶段记录中。 [R5 闭环验收](docs/reports/R5-end-to-end-acceptance.md) · [S3 历史测试与截图](docs/integration/S3_REPORT.md)
+[R5 闭环验收](docs/reports/R5-end-to-end-acceptance.md) · [S3 历史测试与截图](docs/integration/S3_REPORT.md)
 
 ## 观测工作台（作业三 E/F）
 
@@ -120,7 +151,9 @@ Pop-Location
 
 ## 开发文档
 
-- [R0–R5 工程阶段报告](docs/reports) · [当前闭环验收](docs/reports/R5-end-to-end-acceptance.md)
+FlowStudio 基于 muti-agent-discussion 的工作台，复用 SE-lib 的 PM Agent 和确定性编排。编排器校验依赖、循环和需求覆盖，并计算拓扑顺序与并行批次。
+
+- [R0–R5 工程阶段报告](docs/reports) · [R5 历史验收](docs/reports/R5-end-to-end-acceptance.md)
 - [观测功能专项开发交接](docs/integration/OBSERVABILITY_IMPLEMENTATION_SPEC.md) · [观测工作区设计与截图](docs/integration/OBSERVABILITY_UI_DESIGN.md) · [观测开发环境与截图复现](frontend/src/observation/README.md)
 - [S3-R3 左侧导航与专业工作区](docs/integration/S3_UI_ARCHITECTURE_REFINEMENT.md)
 - [S3-R2 项目工作区与截图](docs/integration/PROJECT_WORKSPACE_REDESIGN.md)
