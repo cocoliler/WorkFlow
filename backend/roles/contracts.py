@@ -12,7 +12,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE
 
 from .prompt_builder import (
-    CANDIDATE_EVIDENCE_RULES, DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
+    CANDIDATE_EVIDENCE_RULES, DRAFT_SUGGESTION_LINK_RULES, SCORE_EVIDENCE_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
     show_citations, user_source_seqs,
 )
 
@@ -1022,8 +1022,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         )
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
         instructions.append("covered_issue_ids 原样复制 _task_constraints.scored_tradeoff_ids 中由该方案实际解决的 ID，"
-                            "未覆盖任何分派问题时填空数组。若违反已明确的用户硬约束，"
-                            "constraint_source_seqs 仅填 _task_constraints.user_source_seqs 中实际陈述该约束的消息；程序将排除此方案。")
+                            "未覆盖任何分派问题时填空数组。" + SCORE_EVIDENCE_RULES)
     if request.kind == "integration":
         if request.working_review and request.adaptive_convergence:
             instructions.append("draft_decisions 只引用 _task_constraints.suggestion_ids 中的 ID，"

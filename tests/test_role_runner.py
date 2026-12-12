@@ -426,6 +426,11 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(provider.prompts[0][1]["content"])["_task_constraints"]["scored_tradeoff_ids"], ["TRADE-1"])
         feedback = json.loads(provider.prompts[1][-1]["content"])
         self.assertIn("scored_tradeoff_ids", feedback["format_instruction"])
+        for instruction in (provider.prompts[0][0]["content"], feedback["format_instruction"]):
+            self.assertIn("符合约束时 constraint_source_seqs 填 []", instruction)
+            self.assertIn("顶层 source_seqs", instruction)
+        self.assertTrue(all(o["constraint_source_seqs"] == []
+                            for o in feedback["output_example"]["scorecard"]["options"]))
         scoring_task = request(role="host", kind="scoring", issues=issues)
         self.assertEqual(len(validate_output(scoring_task, json.dumps(feedback["output_example"])).scorecard.options), 2)
 

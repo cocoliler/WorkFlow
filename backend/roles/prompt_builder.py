@@ -11,6 +11,11 @@ PROMPT_VERSION = "role-prompt/v23"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
+SCORE_EVIDENCE_RULES = (
+    "支持方案的依据写入顶层 source_seqs。逐项核对，符合约束时 constraint_source_seqs 填 []。"
+    "只有违反用户硬约束才从 _task_constraints.user_source_seqs 填入冲突原话编号，"
+    "并在 rationale 指明哪个方案违反哪条规则。此字段非空会直接排除该方案。"
+)
 DRAFT_SUGGESTION_LINK_RULES = (
     "独立补充用 advisory。重大风险或必须由用户决定的事项先写顶层 objections，"
     "处理建议直接写在该异议的 proposed_resolution，省略重复的 draft_suggestions。"
@@ -551,11 +556,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
         task = read_prompt_data(messages)
         scores = dict(user_value=3, feasibility=3, cost=3, differentiation=3, risk=3)
         feedback["format_instruction"] = feedback.get("format_instruction", "补齐五个评分维度。") + (
-            "按 output_example 的字段格式返回，重写方案、分值和依据。"
+            "按 output_example 的字段格式返回，重写方案、分值和依据。" + SCORE_EVIDENCE_RULES
         )
         feedback["output_example"] = {
             "text": "方案比较", "source_seqs": [], "action": "SCORE", "topic_id": task["topic_id"],
             "scorecard": {"options": [{"option_id": key, "title": f"方案 {key}", "scores": scores,
-                                       "covered_issue_ids": []} for key in ("A", "B")]},
+                                       "covered_issue_ids": [], "constraint_source_seqs": []} for key in ("A", "B")]},
         }
     return [*messages, {"role": "user", "content": _encode(feedback)}]
