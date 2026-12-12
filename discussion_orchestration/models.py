@@ -448,6 +448,7 @@ class DiscussionSession:
     covered_statements: dict[str, set[Role]] = field(default_factory=dict)
     challenged_topics: set[str] = field(default_factory=set)
     closed_topics: set[str] = field(default_factory=set)
+    topic_evidence: dict[str, tuple[int, ...]] = field(default_factory=dict)
     drafts: list[DraftRevision] = field(default_factory=list)
     # Working artifact for this input version. Only frozen candidates belong in drafts.
     initial_draft: DraftRevision | None = None

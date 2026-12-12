@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Mapping
 
 from .models import question_key
+from .continuity import completed_evidence, reusable_topics
 from .enums import (
     NAMABLE_ROLES,
     DivergenceKind,
@@ -155,6 +156,7 @@ class DiscussionEngine:
                 detail={"input_version": session.input_version, "substantive": False},
             )
 
+        session.topic_evidence = completed_evidence(session, session.messages[-1])
         superseded = sorted(session.tasks)
         for task in session.tasks.values():
             session.stale_tasks[task.task_id] = task
@@ -238,8 +240,13 @@ class DiscussionEngine:
                 return self._reject(session, ReasonCode.INVALID_AGENDA, "增量草稿未基于当前会话的上一版工作草稿")
 
         # The artifact has a single copy in the session snapshot.
+        session.topic_evidence = reusable_topics(session, agenda)
         session.agenda = replace(agenda, working_draft=None) if working else agenda
-        lead = agenda.items[0]
+        for tid in session.topic_evidence:
+            session.closed_topics.add(tid)
+            session.challenged_topics.add(tid)
+            session.covered_statements[tid] = set(agenda.item(tid).required_roles)
+        lead = next((item for item in agenda.items if item.topic_id not in session.closed_topics), agenda.items[0])
         agenda_message = self._append(
             session, Role.HOST, MessageKind.AGENDA, agenda.summary, topic_id=lead.topic_id,
             plain_summary=agenda.plain_summary,

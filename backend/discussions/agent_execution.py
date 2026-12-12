@@ -961,6 +961,8 @@ class AgentExecution:
                                   explicit=bool(task.peer_review_refs))
         required = {message.seq for message in messages if message.kind == MessageKind.USER_INPUT}
         required.update(seq for issue in issues for seq in issue.source_seqs)
+        if kind == "draft":
+            required.update(seq for refs in session.topic_evidence.values() for seq in refs)
         if kind not in {"agenda", "initial_outline"}:
             feedback, feedback_sources = directed.host_feedback(session, task, messages) if task else ((), set())
             required.update(feedback_sources)

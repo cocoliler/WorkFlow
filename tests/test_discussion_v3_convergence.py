@@ -519,3 +519,64 @@ def test_repeated_question_keeps_both_issue_ids_and_decision_scope():
     assert saved.messages[-1].clarification_questions == ("是否允许跨日？", "是否允许跨房间？")
     assert saved.messages[-1].issue_ids == ("A", "B")
     assert saved.issues["B"].user_decision_scope == "product_scope"
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("local", {"A"}), ("interface", set()), ("global", set()), ("new_dependency", set()), ("unbound", set()),
+    ("evidence_changed", set()), ("missing_proof", set()), ("pending", set()), ("replaced", set()),
+])
+def test_local_answer_reuses_only_attested_unchanged_completed_topics(mode, expected):
+    from backend.discussions.codec import dump_session, load_session
+    items = tuple(AgendaItem(t, t, "检查模块", required_roles=(Role.PRODUCT,), draft_refs=(t,),
+                             depends_on=("B",) if t == "D" else ()) for t in "ABD")
+    engine, s = discussion_with_topics(*items)
+    def outline(version, modules, **fields):
+        return DraftRevision(f"work-{version}", 0, version, {
+            "content": {"modules": modules, **fields}, "session_id": s.session_id, "snapshot_ref": s.snapshot_ref,
+            "generation_strategy": "incremental"}, current=False, working_schema_version=2,
+            parent_id="work-1" if version == 2 else None, quality_gate_result={"can_publish": True})
+
+    modules = [{"id": t, "text": "初始要求", "source_seqs": [1]} for t in "ABD"]
+    s.initial_draft = outline(1, modules)
+    for item in items:
+        completed_checks(s, item)
+        if item.topic_id == "B":
+            continue
+        s.closed_topics.add(item.topic_id)
+        for role, kind in ((Role.PRODUCT, MessageKind.STATEMENT), (Role.CHALLENGER, MessageKind.CHALLENGE),
+                           (Role.HOST, MessageKind.INTEGRATION)):
+            if mode != "missing_proof" or kind != MessageKind.CHALLENGE:
+                engine._append(s, role, kind, "已检查", source_seqs=(1,), topic_id=item.topic_id)
+    s.topic_id = "B"
+    if mode == "pending":
+        s.issues["open"] = Issue("open", "A", Role.PRODUCT, "待核实", Severity.BLOCKING)
+    s.issues["choice"] = Issue("choice", "B", Role.PRODUCT, "文案", Severity.MAJOR, DivergenceKind.VALUE,
+                               source_seqs=(1,), draft_refs=() if mode == "unbound" else ("B",))
+    assert engine.ask_user(s, ("空状态用什么文案？",), ("choice",)).ok
+    prompt = s.last_seq
+    if mode == "replaced":
+        engine._append(s, Role.USER, MessageKind.USER_INPUT, "旧文案", reply_to_seq=prompt)
+    assert engine.note_user_input(s, "空状态展示暂无可用记录", reply_to_seq=prompt,
+                                  replaces_answer_seq=s.last_seq if mode == "replaced" else None).ok
+    s = load_session(dump_session(s))
+    changed = [dict(m) for m in modules]
+    changed[1].update(text="暂无可用记录", source_seqs=[1, s.last_seq-1])
+    if mode == "interface":
+        changed[1]["interfaces"] = ["公开完整用户信息"]
+    if mode == "new_dependency":
+        changed[0]["depends_on"] = ["B"]
+    if mode == "evidence_changed":
+        changed[0]["source_seqs"] = [s.last_seq-1]
+    new = outline(2, changed, **({"constraints": [{"id": "global"}]} if mode == "global" else {}))
+    result = engine.submit_agenda(s, Agenda(summary="更新", items=items, working_draft=new))
+    assert result.ok, result.message
+    assert s.closed_topics == expected
+    assert s.challenged_topics == expected
+    assert set(s.covered_statements) == expected
+    assert all(task.input_version == 2 and task.topic_id not in expected for task in result.tasks)
+    assert s.topic_id == ("B" if expected else "A")
+    if expected:
+        assert set(s.topic_evidence["A"]) == {m.seq for m in s.messages if m.topic_id=="A"
+                                              and m.kind in {MessageKind.STATEMENT, MessageKind.CHALLENGE,
+                                                             MessageKind.INTEGRATION}}
+        assert "D" not in s.closed_topics
