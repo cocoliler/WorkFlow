@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 from .contracts import Assumption, ClarificationQuestion, DraftItem, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
 from .delivery import (
     delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate,
-    scoped_sentences, standalone_artifact, withdrawn_artifacts,
+    outside_alternatives, scoped_sentences, standalone_artifact, withdrawn_artifacts,
 )
 from .policy import DraftPolicy
 from .template import DraftTemplate
@@ -103,13 +103,13 @@ def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:
         HardConstraint(id=f"USER-{message.seq}-{index}", text=match[1].strip(),
                        origin="user", source_seqs=(message.seq,))
         for message in messages
+        for active in (outside_alternatives(message.text),)
         for index, match in enumerate(re.finditer(
             r"(?:^|[。；;\n])\s*(?:硬性约束|约束|constraints?)\s*[:：]\s*([^。；;\n]+)",
             message.text, re.IGNORECASE,
         ), 1)
         if explicit_constraint(match[1].strip())
-        and any(not alt and match[0].lstrip("。；; ").strip() == sentence
-                for sentence, alt in scoped_sentences(message.text))
+        and active[match.start(1):match.end(1)] == match[1]
     ) + tuple(
         HardConstraint(id=f"USER-BAN-{message.seq}-{index}", text=text, origin="user", source_seqs=(message.seq,))
         for message in messages
@@ -241,11 +241,10 @@ def prepare_working_draft(request, output: InitialDraftOutput):
         for seq, text in user_texts.items():
             if seq not in relevant:
                 continue
+            active = outside_alternatives(text)
             for index, match in enumerate(_REQUIREMENT_ITEM.finditer(text), 1):
                 clause = match[0].strip()
-                if not explicit_constraint(match[1].strip()) or not any(
-                    not alt and clause in sentence for sentence, alt in scoped_sentences(text)
-                ):
+                if not explicit_constraint(match[1].strip()) or active[match.start(1):match.end(1)] != match[1]:
                     continue
                 if any(hasattr(item, "text") and clause in item.text and seq in item.source_seqs
                        for _, item in content_evidence_nodes(content)):

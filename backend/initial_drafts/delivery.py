@@ -63,6 +63,20 @@ def scoped_sentences(text):
         yield sentence, alternative
 
 
+def outside_alternatives(text):
+    """Mask optional sentences while keeping offsets, delimiters and original evidence intact."""
+    result = list(text)
+    offset = 0
+    for sentence, alternative in scoped_sentences(text):
+        if not sentence:
+            continue
+        start = text.index(sentence, offset)
+        offset = start + len(sentence)
+        if alternative:
+            result[start:offset] = " " * len(sentence)
+    return "".join(result)
+
+
 def current_clauses(text):
     for sentence, alternative in scoped_sentences(text):
         if alternative or re.search(r"(?:取消|撤销|作废)\s*$", sentence):
