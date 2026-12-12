@@ -7,7 +7,7 @@ from typing import Any, Literal, get_args
 from pydantic import Field, model_validator
 
 from .contracts import Assumption, ClarificationQuestion, DraftItem, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
-from .delivery import delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate
+from .delivery import delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate, scoped_sentences
 from .policy import DraftPolicy
 from .template import DraftTemplate
 from .validation import EvidenceContext, InitialDraftQualityGate, content_evidence_nodes
@@ -105,6 +105,8 @@ def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:
             message.text, re.IGNORECASE,
         ), 1)
         if explicit_constraint(match[1].strip())
+        and any(not alt and match[0].lstrip("。；; ").strip() == sentence
+                for sentence, alt in scoped_sentences(message.text))
     ) + tuple(
         HardConstraint(id=f"USER-BAN-{message.seq}-{index}", text=text, origin="user", source_seqs=(message.seq,))
         for message in messages
@@ -205,10 +207,10 @@ def prepare_working_draft(request, output: InitialDraftOutput):
         if conflicts and f"pending-delivery-{seq}" not in used_ids:
             assumptions.append(Assumption(id=f"pending-delivery-{seq}", text="同一交付字段存在不同取值，待确认当前版本目标。",
                                           source_seqs=(seq,)))
-        for number, sentence in enumerate(re.split(r"[。；;！!\n]", text), 1):
+        for number, (sentence, alternative) in enumerate(scoped_sentences(text), 1):
             sentence = sentence.strip()
             field = _REQUIREMENT_ITEM.match(sentence)
-            if not sentence or not (needs_context(sentence) or (field and not explicit_constraint(field[1].strip()))):
+            if not sentence or not (alternative or needs_context(sentence) or (field and not explicit_constraint(field[1].strip()))):
                 continue
             identifier = f"pending-context-{seq}-{number}"
             if identifier not in used_ids and not any(sentence in item.text and seq in item.source_seqs for item in assumptions):
@@ -232,7 +234,9 @@ def prepare_working_draft(request, output: InitialDraftOutput):
                 continue
             for index, match in enumerate(_REQUIREMENT_ITEM.finditer(text), 1):
                 clause = match[0].strip()
-                if not explicit_constraint(match[1].strip()):
+                if not explicit_constraint(match[1].strip()) or not any(
+                    not alt and clause in sentence for sentence, alt in scoped_sentences(text)
+                ):
                     continue
                 if any(hasattr(item, "text") and clause in item.text and seq in item.source_seqs
                        for _, item in content_evidence_nodes(content)):

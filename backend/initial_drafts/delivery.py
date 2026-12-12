@@ -39,6 +39,7 @@ _NEGATED = re.compile(r"(?:不|不得|禁止|无需|避免|没有|非)(?:再|需
 
 # Keep the premise with its consequences. Commas alone do not end a condition.
 _CONTEXT = re.compile(
+    r"备选|候选方案|不打算|不排除|不计划|取消|撤销|作废|(?:确认|批准|同意|通过)(?:之)?后|"
     r"如果|假如|若|除非|只有|除[^，。；\n]{1,40}外|(?:当|在)[^，。；\n]{1,30}时|才(?:能|可|允许)|"
     r"未来|后续|以后|下一版|二期|届时|原(?:先|计划)|曾经|之前|将来|"
     r"并非|不是不|不(?:能|删除|新增|修改|变更|要求|强制|一定|必|考虑)|没有确定|(?:^|[：:，,])\s*(?:它|该项|前者|后者|上述|这项)|"
@@ -51,8 +52,21 @@ def needs_context(text):
     return bool(_CONTEXT.search(text) or _EXPLORATORY.search(text) or _UNDECIDED.search(text))
 
 
-def current_clauses(text):
+def scoped_sentences(text):
+    alternative = False
     for sentence in re.split(r"[。；;！!\n]", text):
+        sentence = sentence.strip()
+        if _CURRENT.match(sentence):
+            alternative = False
+        if re.search(r"以下.*(?:备选|候选)|(?:备选|候选)方案\s*[:：]?$", sentence):
+            alternative = True
+        yield sentence, alternative
+
+
+def current_clauses(text):
+    for sentence, alternative in scoped_sentences(text):
+        if alternative or re.search(r"(?:取消|撤销|作废)\s*$", sentence):
+            continue
         pending = False
         for part in re.split(r"[，,]|但(?:是)?|而是", sentence):
             part = part.strip()
@@ -77,8 +91,8 @@ def explicit_constraint(text):
 
 
 def explicit_prohibitions(text):
-    for sentence in re.split(r"[。；;！!\n]", text):
-        if needs_context(sentence) or _REVISION.search(sentence):
+    for sentence, alternative in scoped_sentences(text):
+        if alternative or needs_context(sentence) or _REVISION.search(sentence):
             continue
         parts = re.split("[，,]", sentence)
         if len(parts) == 2 and _NATURAL["exclusive_stack"].fullmatch(parts[0].strip()):
@@ -90,7 +104,16 @@ def explicit_prohibitions(text):
 def quoted_mandate(quote, source):
     return any(sentence.strip() == quote.strip("。；;！! ") and explicit_constraint(sentence.strip())
                and re.search(r"必须|禁止|不得|仅限|只允许|\bmust\b", sentence, re.I)
-               for sentence in re.split(r"[。；;！!\n]", source))
+               for sentence, alternative in scoped_sentences(source) if not alternative)
+
+
+def contextual_quote(quote, source):
+    if not quote or quote not in source:
+        return False
+    if not delivery_values(quote):
+        return True
+    return any(not alternative and quote in sentence and delivery_values(quote).items() <= delivery_values(sentence).items()
+               for sentence, alternative in scoped_sentences(source))
 
 
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
@@ -190,6 +213,10 @@ def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
     return {key: value for key, value in values.items() if key not in ambiguous}
 
 
+_WITHDRAW = re.compile(
+    rf"(?:生成|交付|提供|输出|打包)\s*({_ARTIFACT})\s*(?:的)?(?:要求|需求)?(?:已经|已)?(?:取消|撤销|作废)", re.I)
+
+
 def merge_delivery_constraints(messages, constraints, *, network_correction_seq=None) -> tuple[HardConstraint, ...]:
     def still_active(item):
         if not network_correction_seq or item.origin != "user" or max(item.source_seqs) >= network_correction_seq:
@@ -199,7 +226,20 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
 
     merged = {item.id: item for item in constraints if still_active(item)}
     for message in messages:
-        for kind, value in delivery_values(message.text).items():
+        values = delivery_values(message.text)
+        for sentence, alternative in scoped_sentences(message.text):
+            if alternative or not (match := _WITHDRAW.fullmatch(sentence)):
+                continue
+            target = match[1].casefold().lstrip(".")
+            for key, item in list(merged.items()):
+                if item.origin != "user" or not item.source_seqs or message.seq <= max(item.source_seqs):
+                    continue
+                artifact = item.text if key == "delivery-artifact" else delivery_values(item.text).get("artifact")
+                if artifact and artifact.casefold().lstrip(".") == target and (
+                    key == "delivery-artifact" or re.fullmatch(r"(?:必须)?(?:生成|交付|输出|提供)\s*" + _ARTIFACT, item.text, re.I)
+                ):
+                    del merged[key]
+        for kind, value in values.items():
             key = f"{_PREFIX}{kind}"
             existing = merged.get(key)
             if existing and max(existing.source_seqs, default=0) > message.seq:
