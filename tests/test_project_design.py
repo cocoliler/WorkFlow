@@ -283,6 +283,20 @@ def test_design_freeze_export_planning_and_restart(database, monkeypatch, name, 
             Draft202012Validator(json.loads(schema.read_text(encoding="utf-8"))).validate(manifest)
             assert json.loads(files.read(prefix + "project-spec.json")) == spec
             md = files.read(prefix + "project-spec.md").decode()
+            from backend.discussions.project_design import markdown
+            package = {**candidate, "design": json.loads(files.read(prefix + "design.json"))}
+            modules = [json.loads(files.read(prefix + file))["module"] for file in manifest["module_paths"].values()]
+            assert md.splitlines().count("## 模块") == int(bool(modules))
+            for module in modules:
+                assert md.splitlines().count(f"### {module['name']} · {module['id']}") == 1
+            assert "## 模块" not in markdown({**package, "spec": spec, "modules": []}).splitlines()
+            if modules:
+                other = dict(modules[0], id="same-name", depends_on=[modules[0]["id"]])
+                sample = markdown({**package, "spec": spec, "modules": [modules[0], other]})
+                assert sample.splitlines().count("## 模块") == 1
+                assert f"### {other['name']} · same-name" in sample and f"依赖 · {modules[0]['id']}" in sample
+            with ZipFile(BytesIO(client.get(url + "/archive").content)) as repeated:
+                assert repeated.read(prefix + "project-spec.md").decode() == md
             assert all(item["text"] in md for item in spec["requirements"])
             assert all(sha256(files.read(prefix + file)).hexdigest() == digest for file, digest in manifest["files"].items())
             assert manifest["content_hash"] == content_hash(spec)
