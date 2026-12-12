@@ -2,20 +2,28 @@
 
 import re
 
+from discussion_orchestration.delivery_constraints import DELIVERY_LABELS
+
 from .contracts import HardConstraint
 
-
-DELIVERY_LABELS = {
-    "software": "软件类型",
-    "platform": "目标平台",
-    "artifact": "交付形式",
-    "environment": "运行环境",
-    "stack": "技术栈",
-    "build": "构建约束",
-}
 _PREFIX = "delivery-"
-_PLATFORM = r"(?:\bWindows\b|\bAndroid\b|安卓|\bWeb\b|网页|\biOS\b|\bmacOS\b|\bLinux\b)"
-_ARTIFACT = r"(?:\.?\bEXE\b|\.?\bAPK\b|可部署(?:的)?\s*(?:Web|网页)\s*应用)"
+
+
+def identifier(tokens):
+    return rf"(?<![A-Za-z0-9_])(?:{tokens})(?![A-Za-z0-9_])"
+
+
+PLATFORMS = {
+    "windows": identifier("Windows"), "android": identifier("Android") + "|安卓",
+    "web": identifier("Web") + "|网页|浏览器", "ios": identifier("iOS|iPhone"),
+    "macos": identifier("macOS"), "linux": identifier("Linux"),
+}
+ARTIFACTS = {
+    "windows": identifier("EXE|MSI"), "android": identifier("APK|AAB"),
+    "web": r"可部署(?:的)?\s*(?:Web|网页)\s*应用|deployable web",
+}
+_PLATFORM = "(?:" + "|".join(PLATFORMS.values()) + ")"
+_ARTIFACT = r"\.?(?:" + "|".join(ARTIFACTS.values()) + ")"
 _LABELS = {
     "software": r"软件类型|应用类型",
     "platform": r"(?:目标|运行|交付)平台|平台",
@@ -24,8 +32,18 @@ _LABELS = {
     "stack": r"技术栈|指定技术",
     "build": r"构建(?:约束|要求)|部署(?:约束|要求)",
 }
-_UNDECIDED = re.compile(r"暂未确定|尚未确定|待确认|待定|先讨论|由\s*Agent\s*推荐|\bTBD\b", re.I)
+_UNDECIDED = re.compile(r"暂未确定|未确定|未指定|尚不明确|待确认|待定|先讨论|由\s*Agent\s*推荐|(?<![A-Za-z0-9_])TBD(?![A-Za-z0-9_])", re.I)
 _EXPLORATORY = re.compile(r"比较|还是|或者|二选一|可否|是否|能否|考虑|例如|比如|推荐|建议|也许|不确定|不需要|不要|不想|\b(?:or|compare|maybe)\b|[？?]", re.I)
+_NEGATED = re.compile(r"(?:不|不得|禁止|无需|避免|没有|非)(?:再|需要)?\s*(?:生成|输出|提供|交付|支持|选择|使用|开发|采用|打包|导出|包含|是|做|要|用)|(?:不|非|无需|排除)\s*(?=[A-Za-z])|(?<![a-z])(?:no|not|without|never)(?![a-z])", re.I)
+
+
+def positive_delivery_clauses(lines):
+    for line in lines:
+        for part in re.split(r"[，,；;。\n]|但(?:是)?|而是", line):
+            if part.strip() and not (_EXPLORATORY.search(part) or _UNDECIDED.search(part) or _NEGATED.search(part)):
+                yield part.strip()
+
+
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
 _REVISION = re.compile(r"替换为|修改为|调整为|改为|改成")
 _COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
@@ -87,14 +105,17 @@ def delivery_values(text: str) -> dict[str, str | None]:
                 value = match[1].strip()
                 if _UNDECIDED.search(value):
                     values[kind] = None
-                elif not _EXPLORATORY.search(value) and len(value) <= 100:
+                elif (not _EXPLORATORY.search(value) and len(value) <= 100
+                      and (kind not in {"platform", "artifact"} or not _NEGATED.search(value))):
                     values[kind] = value
                 break
         else:
-            if _EXPLORATORY.search(clause):
+            if _EXPLORATORY.search(clause) or _UNDECIDED.search(clause):
                 continue
             clause = _REVISION.split(clause)[-1].strip()
             for kind, pattern in _NATURAL.items():
+                if kind in {"platform", "artifact"} and _NEGATED.search(clause):
+                    continue
                 match = pattern.search(clause)
                 if match:
                     values[kind] = match[1] if match.lastindex else match[0]

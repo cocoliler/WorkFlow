@@ -1,11 +1,10 @@
 """Read-only index of a single design baseline and its explicit relationships."""
 
-from collections import Counter, defaultdict
-from hashlib import sha256
+from collections import defaultdict
 from typing import Literal
 
 from backend.initial_drafts.contracts import DraftModel, Sources, WorkingDraftContent
-from spec_handoff import DraftSpec
+from discussion_orchestration.candidate_references import bound_design, candidate_objects, text_object_key
 
 
 class DesignObject(DraftModel):
@@ -33,11 +32,6 @@ def unique_seqs(*groups):
     return tuple(sorted({seq for group in groups for seq in group}))
 
 
-def text_object_key(parent, kind, value):
-    digest = sha256(value.strip().encode()).hexdigest()[:24]
-    return f"{parent}:{kind}:{digest}"
-
-
 class DesignObjectIndex:
     def __init__(self, draft, revision: int):
         self.draft = draft
@@ -45,10 +39,14 @@ class DesignObjectIndex:
         self.objects: dict[str, DesignObject] = {}
         self.links: list[DesignLink] = []
         self.unknown: set[str] = set()
+        self.read_only = set()
         self._pending = []
         self._duplicates = set()
-        self._occurrence = Counter()
         self.adjacency = defaultdict(list)
+
+    @property
+    def invalid_relations(self):
+        return sorted(error for error in self.unknown if not error.startswith("基线未记录"))
 
     def add(self, object_id, kind, title, description="", *, module_id=None, seqs=(), status="proposed", protected=False):
         if object_id in self.objects or object_id in self._duplicates:
@@ -63,15 +61,12 @@ class DesignObjectIndex:
             )
         return object_id
 
-    def text_object(self, parent, kind, value, **fields):
-        key = text_object_key(parent, kind, value)
-        self._occurrence[key] += 1
-        return self.add(f"@{key}:{self._occurrence[key]}", kind, value, **fields)
-
     def edge(self, source, target, kind, seqs=()):
         source = "@product_name" if source == "product_name" else source
         target = "@product_name" if target == "product_name" else target
-        if source != target:
+        if source == target:
+            self.unknown.add(f"{source} → {target}（{kind}）")
+        else:
             self._pending.append((source, target, kind, seqs))
 
     def finish(self):
@@ -96,11 +91,16 @@ def build_index(session, draft, revision):
     if draft.working_schema_version == 2:
         _working_objects(index, WorkingDraftContent.model_validate(draft.content["content"]))
     else:
-        _candidate_objects(index, draft.content)
+        try:
+            working = bound_design(session, draft)
+        except ValueError as exc:
+            index.unknown.add(str(exc))
+            working = {}
+        _candidate_objects(index, draft.content, working)
     _issue_objects(index, session, draft)
     # These edges can be supplied by a versioned artifact when the source
     # explicitly records them. Legacy contracts often have no such map.
-    captured = set()
+    captured = {kind for _, _, kind, _ in index._pending}
     kinds = {"permission", "scenario_flow", "constraint"}
     for raw in draft.content.get("design_links", ()):
         try:
@@ -161,41 +161,61 @@ def _working_objects(index, content):
             index.edge(item.question_id, module, "covers")
 
 
-def _candidate_objects(index, content):
-    spec = DraftSpec.parse(content)
-    if spec.product_name:
-        index.add("@product_name", "product_name", spec.product_name, seqs=index.draft.source_seqs)
-    for section, kind, protected in (
-        ("goals", "goal", False), ("target_users", "actor", False),
-        ("technical_constraints", "constraint", True), ("development_constraints", "constraint", True),
-        ("confirmed_assumptions", "assumption", False), ("acceptance_criteria", "acceptance", False),
-    ):
-        values = getattr(spec, section)
-        if values:
-            index.add(section, kind, section, seqs=index.draft.source_seqs, protected=protected)
-        for value in values:
-            key = index.text_object(section, kind, value, seqs=index.draft.source_seqs, protected=protected,
-                                    status="confirmed" if protected else "proposed")
-            index.edge(section, key, "contains")
-    for item in (*spec.pain_points, *spec.risks):
-        kind = "risk" if hasattr(item, "must_handle") else "pain_point"
-        index.add(item.item_id, kind, item.text, seqs=index.draft.source_seqs)
-    if spec.requirements:
-        index.add("requirements", "requirements", "需求", seqs=index.draft.source_seqs)
-    for item in spec.requirements:
-        kind = "nonfunctional_requirement" if item.kind == "nonfunctional" else "requirement"
-        index.add(item.requirement_id, kind, item.text, seqs=item.source_seqs)
-        for value in item.acceptance_criteria:
-            key = index.text_object(item.requirement_id, "acceptance", value, seqs=item.source_seqs)
-            index.edge(item.requirement_id, key, "acceptance")
-        for target in item.covers:
-            index.edge(item.requirement_id, target, "covers")
-    for key in ("background", "supplemental_text", "delivery_requirements"):
-        if key in content and key not in index.objects:
-            index.add(key, "positioning" if key == "background" else "section", str(content[key]), seqs=index.draft.source_seqs)
+def _candidate_objects(index, content, working):
+    modules = working.get("modules", ())
+    constraints = working.get("constraints", ())
+    bound = {item["id"]: item for item in (*modules, *constraints, *content.get("design_decisions", ()))}
+    for key, kind, title, evidence, parent in candidate_objects(content, modules, constraints):
+        protected = kind == "constraint"
+        row = bound.get(key, {})
+        index.add(key, kind, title, row.get("conclusion", row.get("text", "")),
+                  seqs=index.draft.source_seqs if evidence is None else evidence, protected=protected,
+                  module_id=key if kind == "module" else None,
+                  status="confirmed" if protected else row.get("status", "proposed"))
+        if key in bound or (kind == "section" and key not in {"supplemental_text", "delivery_requirements"}):
+            index.read_only.add(key)
+        if parent:
+            index.edge(parent, key, "acceptance" if kind == "acceptance" else "contains")
+    if "product_name" in index.objects:
+        index.unknown.add("对象 ID 重复：product_name")
+        index.objects.pop("product_name")
+        index.objects.pop("@product_name", None)
+
+    def related(source, ids, relation, kinds):
+        if len(ids) != len(set(ids)):
+            index.unknown.add(f"{source} 含重复引用（{relation}）")
+        for target in ids:
+            obj = index.objects.get(target)
+            if (not obj or obj.kind not in kinds or source == target
+                    or relation == "constraint" and target not in bound):
+                index.unknown.add(f"{source} → {target}（{relation}）")
+            else:
+                index.edge(source, target, relation)
+
+    for row in content.get("requirements", ()):
+        if not isinstance(row, dict) or not row.get("id"):
+            index.unknown.add("需求缺少有效 ID")
+            continue
+        related(row["id"], row.get("module_ids", ()), "covers", {"module"})
+        related(row["id"], row.get("constraint_ids", ()), "constraint", {"constraint"})
+        for target in row.get("covers", ()):
+            index.edge(row["id"], target, "covers")
+    for row in content.get("design_decisions", ()):
+        related(row["id"], row.get("module_ids", ()), "covers", {"module"})
+        related(row["id"], row.get("requirement_ids", ()), "covers", {"requirement", "nonfunctional_requirement"})
+    module_ids = {row["id"] for row in modules}
+    for row in modules:
+        if row.get("parent_id"):
+            if row["parent_id"] in module_ids:
+                index.edge(row["parent_id"], row["id"], "contains")
+            else:
+                index.unknown.add(f"{row['id']} → {row['parent_id']}（parent_id）")
+        for relation in ("depends_on", "interacts_with"):
+            related(row["id"], row.get(relation, ()), relation, {"module"})
 
 
 def _issue_objects(index, session, draft):
+    design_targets = set(index.objects)
     for issue in session.issues.values():
         if issue.input_version != draft.input_version or issue.status.value == "closed":
             continue
@@ -205,7 +225,14 @@ def _issue_objects(index, session, draft):
             index.edge(key, target, "review")
     review = session.review_of(draft.draft_id)
     if review:
+        if review.session_id != session.session_id or review.input_version != draft.input_version:
+            index.unknown.add("评审与候选版本不匹配")
+            return
         for finding in review.findings:
             key = index.add(f"@review:{finding.finding_id}", "review_finding", finding.summary,
                             finding.close_condition, seqs=finding.source_seqs, status="open")
-            index.edge(key, finding.target_item, "review")
+            target = "@product_name" if finding.target_item == "product_name" else finding.target_item
+            if target not in design_targets:
+                index.unknown.add(f"{key} → {target}（review）")
+            else:
+                index.edge(key, target, "review")

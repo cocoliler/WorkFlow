@@ -40,7 +40,7 @@ from .engineering_port import EngineeringModule
 from .execution_feedback import FeedbackDecision, decide as decide_feedback, read_feedback
 from .errors import ApiError, error_body
 from .impact import ImpactCommand, ImpactReport, ImpactRequest
-from .gap_service import GapAction, GapAnalysisRequest, analyze_gaps, handle_gap_action, read_gap_reports
+from .gap_service import analysis_lock, GapAction, GapAnalysisRequest, analyze_gaps, handle_gap_action, read_gap_reports
 from .spec_gaps import GapReport, Kind
 from .impact_service import command_report, read_reports, run_analysis
 from .observability import RunLinkAction, artifacts, event_page, link_run, metrics, run_links, snapshot
@@ -93,6 +93,8 @@ def get_service() -> DiscussionService:
 
 def _canonical_hash(payload: BaseModel, **legacy_fields: Any) -> str:
     fields = {**payload.model_dump(mode="json"), **legacy_fields}
+    if isinstance(payload, GapAnalysisRequest) and not payload.automatic:
+        fields.pop("automatic")
     raw = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -420,10 +422,21 @@ def create_router(
     def list_impacts(session_id: str, service: DiscussionService = service_dep) -> dict[str, list[ImpactReport]]:
         return read_reports(service, _uuid(session_id, "session_id"))
 
+    def analysis_result(service, sid, scope, key):
+        row = service.repo.get_idempotent(scope, _require_key(key))
+        if row:
+            if ref := json.loads(row["response_body"]).get("gap_report_ref"):
+                return JSONResponse(service.repo.get_gap_report(sid, ref)["report"])
+            return Response(row["response_body"], status_code=row["status_code"], media_type="application/json")
+        return JSONResponse({"pending": True}, status_code=202)
+
     @router.get("/discussions/{session_id}/changes/{change_id}/impact")
-    def read_impact(session_id: str, change_id: str,
+    def read_impact(session_id: str, change_id: str, x_analysis_key: str | None = Header(default=None),
                     service: DiscussionService = service_dep) -> dict[str, list[ImpactReport]]:
-        return read_reports(service, _uuid(session_id, "session_id"), _uuid(change_id, "change_id"))
+        sid, cid = _uuid(session_id, "session_id"), _uuid(change_id, "change_id")
+        if x_analysis_key:
+            return analysis_result(service, sid, f"POST /api/v1/discussions/{sid}/changes/{cid}/impact", x_analysis_key)
+        return read_reports(service, sid, cid)
 
     @router.get("/discussions/{session_id}/changes/{change_id}/patches")
     def list_patches(session_id: str, change_id: str,
@@ -488,8 +501,13 @@ def create_router(
         return JSONResponse(payload, status_code=status)
 
     @router.get("/discussions/{session_id}/spec-gaps")
-    def get_gap_reports(session_id: str, kind: Kind, service: DiscussionService = service_dep) -> Any:
-        return read_gap_reports(service, _uuid(session_id, "session_id"), kind)
+    def get_gap_reports(session_id: str, kind: Kind, latest_only: bool = False,
+                        x_analysis_key: str | None = Header(default=None),
+                        service: DiscussionService = service_dep) -> Any:
+        sid = _uuid(session_id, "session_id")
+        if x_analysis_key:
+            return analysis_result(service, sid, f"POST /api/v1/discussions/{sid}/spec-gaps", x_analysis_key)
+        return read_gap_reports(service, sid, kind, latest_only=latest_only)
 
     @router.get("/discussions/{session_id}/observability")
     def observation_snapshot(session_id: str, service: DiscussionService = service_dep):
@@ -584,7 +602,8 @@ def create_router(
     ) -> Any:
         sid, cid = _uuid(session_id, "session_id"), _uuid(change_id, "change_id")
         replay = (f"POST /api/v1/discussions/{sid}/changes/{cid}/impact", _require_key(idempotency_key), _canonical_hash(body))
-        status, payload = await run_analysis(service, sid, cid, body, replay, service.agent_mode)
+        async with analysis_lock(service, sid, ("impact", cid, replay[1])):
+            status, payload = await run_analysis(service, sid, cid, body, replay, service.agent_mode)
         return JSONResponse(payload, status_code=status)
 
     @router.post("/discussions/{session_id}/changes/{change_id}/impact/{report_id}/actions", response_model=ImpactReport)

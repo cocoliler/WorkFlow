@@ -1,7 +1,8 @@
 """Persistence, review controls and bounded semantic diagnostics for gap reports."""
 import asyncio
+from dataclasses import asdict
+from weakref import WeakValueDictionary
 import json
-import re
 from time import monotonic
 from typing import Annotated, Literal
 
@@ -11,6 +12,7 @@ from backend.initial_drafts.contracts import DraftModel, Positive
 from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_values
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
 from backend.roles.provider import ProviderError
+from backend.platform.config import ModelSettings
 from discussion_orchestration.models import ClarificationAnswer
 from spec_handoff.draft import DraftSpec
 
@@ -20,7 +22,7 @@ from .errors import ApiError
 from .impact_service import _model_call
 from .observation_store import provider_context
 from .repository import IdempotencyRecorded, utcnow
-from .spec_gaps import OBSERVABLE, VAGUE, Depth, GapReport, Kind, Observation, assess, engineering_acceptance, rule
+from .spec_gaps import RULESET, Depth, GapReport, Kind, Observation, assess, engineering_acceptance, rule
 from .spec_patch import content_hash
 
 Text = Annotated[str, StringConstraints(min_length=1, max_length=650)]
@@ -31,6 +33,7 @@ class GapAnalysisRequest(DraftModel):
     kind: Kind
     depth: Depth | None = None
     semantic: bool = False
+    automatic: bool = False
     max_questions: int = Field(default=DEFAULT_DRAFT_POLICY.max_initial_questions, ge=0, le=5)
 
 
@@ -63,10 +66,24 @@ def baseline(session, kind):
     return draft
 
 
+def context_fingerprint(session, draft):
+    review = session.review_of(draft.draft_id)
+    linked = session.working_base_of(draft)
+    return content_hash([
+        RULESET.version, asdict(review) if review else None, draft.review_id,
+        draft.source_seqs, draft.based_on_working_draft_id, linked.content if linked else None,
+        draft.patch_metadata, draft.scorecard_id,
+        [asdict(issue) for issue in session.issues.values() if issue.input_version == draft.input_version],
+        [(message.seq, message.replaces_answer_seq) for message in session.messages
+         if message.replaces_answer_seq or message.seq in draft.source_seqs],
+    ])
+
+
 def is_current(session, report):
     draft = baseline(session, report.kind)
-    return bool(draft and draft.draft_id == report.draft_id and draft_revision(draft) == report.base_revision
-                and draft.input_version == report.input_version and content_hash(draft.content) == report.content_hash)
+    return bool(report.ruleset == RULESET and draft and draft.draft_id == report.draft_id and draft_revision(draft) == report.base_revision
+                and draft.input_version == report.input_version and content_hash(draft.content) == report.content_hash
+                and context_fingerprint(session, draft) == report.context_hash)
 
 
 ACCEPTANCE_RULES = {"acceptance.observable", "engineering.acceptance"}
@@ -81,22 +98,15 @@ def _recommended_answers(draft, report):
         req = requirements.get(gap.target_object_refs[0])
         if not req:
             continue
-        text = req.text.strip()
-        if re.search(r"网页|页面|界面|首屏|按钮", text):
-            text = re.sub(r"(页面|界面|首屏)中?包含", r"\1显示", text)
-            text = re.sub(r"(点击(?:[一二两三四五六七八九十\d]+次)?|首屏|初始)\s*(?:为|[:：])?\s*(\d+)", r"\1显示 \2", text)
-            if "点击" in text and "逐次累加计数" in text:
-                text = text.replace("快速连续点击", "连续点击").replace("逐次累加计数", "每次点击后显示累加后的计数")
-        candidates = (*req.acceptance_criteria, text)
-        if answer := next((line for line in candidates if len(line) <= 650 and engineering_acceptance(line)
-                           and (req.kind != "nonfunctional" or re.search(r"\d", line))), None):
+        candidates = (*req.acceptance_criteria, req.text.strip())
+        if answer := next((line for line in candidates if len(line) <= 650 and engineering_acceptance(line)), None):
             recommendations[gap.gap_id] = answer
     return recommendations
 
 
-def read_gap_reports(service, sid, kind):
+def read_gap_reports(service, sid, kind, *, latest_only=False):
     session, _ = service._load(sid)
-    items = service.repo.read_gap_reports(sid, kind)
+    items = service.repo.read_gap_reports(sid, kind, limit=1 if latest_only else 25)
     reports = []
     handoff = service.repo.get_handoff(sid) if kind == "candidate" else None
     for index, item in enumerate(items):
@@ -106,12 +116,11 @@ def read_gap_reports(service, sid, kind):
         reports.append(report.model_copy(update={"stale": index > 0 or not is_current(session, report), "signed": signed}))
     current = reports[0] if reports and not reports[0].stale else None
     recommendations = _recommended_answers(baseline(session, kind), current) if current and kind == "candidate" else {}
-    return {"items": reports, "answers": items[0]["answers"] if items else {}, "recommended_answers": recommendations,
+    return {"items": reports, "answers": items[0]["answers"] if current else {}, "recommended_answers": recommendations,
             "linked_changes": service.repo.gap_links(sid, kind)}
 
 
-async def _semantic(service, sid, session, draft, kind, depth, previous, mode):
-    index = build_index(session, draft, draft_revision(draft))
+async def _semantic(service, sid, draft, kind, depth, previous, mode, index, requested):
     relevant = [obj for obj in index.objects.values()
                 if obj.kind in {"module", "flow", "requirement", "nonfunctional_requirement"} and not obj.protected][:10]
     data = [{"id": obj.object_id, "title": obj.title[:150], "description": obj.description[:300],
@@ -120,10 +129,15 @@ async def _semantic(service, sid, session, draft, kind, depth, previous, mode):
     role = "architect" if any(obj.kind == "nonfunctional_requirement" for obj in relevant) else "product"
     config = rule("semantic", "risks", ("module", "flow", "requirement"), "有界专业检查", depth,
                   "important", "UNDERSPECIFIED", "语义检查", "复核所列对象及依据。", (role,), "semantic")
-    fingerprint = content_hash(["gap-semantic/v1", kind, depth, role, data, constraints])
+    model = (service.model_settings or ModelSettings.from_environment()).model
+    fingerprint = content_hash(["gap-semantic/v2", RULESET.version, model, kind, depth, role, data, constraints,
+                                [edge.model_dump(mode="json") for edge in index.links],
+                                draft.content.get("requirements"), draft.content.get("design_decisions")])
     previous_checks = [item for item in previous.observations if item.rule.detection_method == "semantic"] if previous else []
     if previous_checks and previous_checks[0].fingerprint == fingerprint and previous.semantic_status == "complete":
         return previous_checks, {"semantic_status": "complete", "semantic_reused": len(previous_checks)}
+    if not requested:
+        return (), None
     check = Observation(rule=config, scope="@semantic", fingerprint=fingerprint, outcome="pending",
                         targets=tuple(obj.object_id for obj in relevant))
     if not relevant:
@@ -156,14 +170,14 @@ async def _semantic(service, sid, session, draft, kind, depth, previous, mode):
         results = [check.model_copy(update={"outcome": "pass"})]
         seen = set()
         for item in findings:
-            key = (item.object_id, item.kind)
+            key = (item.object_id, item.kind, " ".join(item.description.split()))
             if key in seen:
                 continue
             seen.add(key)
             obj = allowed[item.object_id]
             spec = config.model_copy(update={"rule_id": f"semantic.{item.kind.lower()}", "description": "专业检查建议",
                                              "gap_type": item.kind, "remediation_guidance": item.action})
-            results.append(Observation(rule=spec, scope=item.object_id, fingerprint=fingerprint, outcome="fail",
+            results.append(Observation(rule=spec, scope=content_hash(key), fingerprint=fingerprint, outcome="fail",
                                        targets=(obj.object_id,), evidence=obj.source_seqs, details=item.description))
         usage.update(semantic_status="complete")
     except (ProviderError, TimeoutError, ValidationError, ValueError) as exc:
@@ -179,18 +193,16 @@ async def _semantic(service, sid, session, draft, kind, depth, previous, mode):
     return results, usage
 
 
-def _record(service, session, draft, request, saved, report_id, semantic=(), usage=None):
+def _record(service, session, draft, request, saved, report_id, semantic=(), usage=None, index=None):
     previous = GapReport.model_validate(saved["report"]) if saved else None
-    default = DEFAULT_DRAFT_POLICY.design_depth()
-    depth = request.depth or (previous.depth if previous else
-                              "structured" if request.kind == "candidate" and default == "outline" else default)
+    depth = request.depth
     handoff = service.repo.get_handoff(session.session_id) if request.kind == "candidate" else None
     signed = bool(handoff and handoff["draft_id"] == draft.draft_id and handoff["input_version"] == draft.input_version)
-    state = saved or {"deferred": [], "answers": {}, "paused": False}
+    state = saved if previous and is_current(session, previous) else {"deferred": [], "answers": {}, "paused": False}
     report = assess(session, draft, kind=request.kind, depth=depth, previous=previous, report_id=report_id,
                     created_at=utcnow(), signed=signed, max_questions=request.max_questions,
                     deferred=state["deferred"], answered=state["answers"], paused=state["paused"],
-                    semantic=semantic, semantic_usage=usage)
+                    semantic=semantic, semantic_usage=usage, index=index, context_hash=context_fingerprint(session, draft))
     if request.kind == "candidate" and report.readiness == "signoff_ready" and not signed:
         if not service._sign_off(session, draft_id=draft.draft_id, input_version=draft.input_version).ok:
             report = report.model_copy(update={"readiness": "decomposition_preview"})
@@ -206,8 +218,24 @@ def _save(service, sid, prior, record, version, replay):
     return 200, record["report"]
 
 
+# Serialize concurrent tabs on the same baseline. The transaction still checks the report head.
+_analysis_locks = WeakValueDictionary()
+
+
+def analysis_lock(service, sid, kind):
+    key = (asyncio.get_running_loop(), service.repo.db_path, sid, kind)
+    return _analysis_locks.setdefault(key, asyncio.Lock())
+
+
 async def analyze_gaps(service, sid, request, replay):
+    async with analysis_lock(service, sid, request.kind):
+        return await _analyze_gaps(service, sid, request, replay)
+
+
+async def _analyze_gaps(service, sid, request, replay):
     if cached := service._replay(*replay):
+        if ref := cached[1].get("gap_report_ref"):
+            return 200, service.repo.get_gap_report(sid, ref)["report"]
         return cached
     session, meta = service._load(sid)
     if cached := service._check_version(sid, request.expected_state_version, meta, replay=replay):
@@ -217,11 +245,24 @@ async def analyze_gaps(service, sid, request, replay):
         raise ApiError("REVISION_CONFLICT", "当前没有可分析的设计版本", status=409)
     saved = service.repo.latest_gap_report(sid, request.kind)
     report_id = change_identity(sid, "gap-report", replay[1])
-    record = _record(service, session, draft, request, saved, report_id)
-    if request.semantic:
-        previous = GapReport.model_validate(saved["report"]) if saved else None
-        semantic, usage = await _semantic(service, sid, session, draft, request.kind, record["report"]["depth"], previous, service.agent_mode)
-        record = _record(service, session, draft, request, saved, report_id, semantic, usage)
+    previous = GapReport.model_validate(saved["report"]) if saved else None
+    default = DEFAULT_DRAFT_POLICY.design_depth()
+    depth = request.depth or (previous.depth if previous else
+                              "structured" if request.kind == "candidate" and default == "outline" else default)
+    reusable = (request.automatic and previous and previous.depth == depth and is_current(session, previous)
+                and saved["settings"]["max_questions"] == request.max_questions)
+    index = None
+    semantic, usage = (), None
+    if request.semantic or (not reusable and previous and previous.semantic_status == "complete"):
+        index = build_index(session, draft, draft_revision(draft))
+        semantic, usage = await _semantic(service, sid, draft, request.kind, depth, previous,
+                                          service.agent_mode, index, request.semantic)
+    if reusable and (not request.semantic or usage.get("semantic_reused")):
+        # Keep retries bound to this immutable report without another full response copy.
+        service.repo.put_idempotent(*replay, 200, json.dumps({"gap_report_ref": previous.report_id}))
+        return 200, saved["report"]
+    record = _record(service, session, draft, request.model_copy(update={"depth": depth}), saved,
+                     report_id, semantic, usage, index)
     prior = saved["report"]["report_id"] if saved else None
     return _save(service, sid, prior, record, meta["state_version"], replay)
 
@@ -278,8 +319,8 @@ def handle_gap_action(service, sid, report_id, body, replay):
     elif body.action == "pause":
         saved["paused"] = True
     request = GapAnalysisRequest.model_validate(saved["settings"]).model_copy(update={"depth": report.depth})
-    usage = {"semantic_status": report.semantic_status}
     semantic = [item for item in report.observations if item.rule.detection_method == "semantic"]
+    usage = {"semantic_status": report.semantic_status, "semantic_reused": len(semantic)}
     record = _record(service, session, baseline(session, report.kind), request, saved,
                      change_identity(sid, "gap-action", replay[1]), semantic, usage)
     return _save(service, sid, report_id, record, meta["state_version"], replay)
@@ -308,10 +349,7 @@ def _select(service, session, report, saved, selected, ids, body, replay):
     clauses = {gap.target_object_refs[0]: answers[gap.gap_id]["text"] for gap in gaps
                if gap.rule_id in ACCEPTANCE_RULES
                and gap.gap_id in answers and len(gap.target_object_refs) == 1}
-    strict_targets = {gap.target_object_refs[0] for gap in gaps
-                      if gap.rule_id == "engineering.acceptance" and gap.target_object_refs}
-    if any((not engineering_acceptance(value) if target in strict_targets
-            else not OBSERVABLE.search(value) or VAGUE.search(value)) for target, value in clauses.items()):
+    if any(not engineering_acceptance(value) for value in clauses.values()):
         raise ApiError("VALIDATION_FAILED", "验收条件需要包含可观察的结果", status=422)
     delivery = {}
     for gap in gaps:

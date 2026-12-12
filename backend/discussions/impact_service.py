@@ -70,6 +70,8 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
         raise ApiError("REVISION_CONFLICT", "此计划已确认，请创建新的变更提案", status=409)
     draft = _baseline(service, session, change)
     index = build_index(session, draft, change.base_revision)
+    if change.target.kind == "candidate" and index.invalid_relations:
+        raise ApiError("VALIDATION_FAILED", "候选稿包含无效引用：" + "、".join(index.invalid_relations), status=422)
     requested_scope = body.requested_scope or (previous.requested_scope if previous else change.scope)
     supplement = body.supplement or (previous.supplement if previous else "")
     description = change.description
@@ -100,7 +102,7 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
     try:
         if change.enrichment:
             targets = change.enrichment.target_ids
-            if any(key not in index.objects or index.objects[key].protected for key in targets):
+            if any(key not in index.objects or key in index.read_only or index.objects[key].protected for key in targets):
                 raise ApiError("REVISION_CONFLICT", "完善目标已失效", status=409)
             replacement = ("delivery_requirements",) if "delivery_requirements" in change.enrichment.clauses else ()
             intents = [DetectedIntent(type=kind, summary=change.description[:1000], target_ids=refs)
@@ -174,7 +176,7 @@ def command_report(service, session_id, change_id, report_id, body, replay):
         constrained = {item.object_id for item in previous.directly_affected if item.permission == "protected"}
         approval = set(body.approve_constraint_ids)
         # Only the explicit hard-constraint questions can be resolved at this gate.
-        constraint_approval = (status == "needs_clarification" and change.source == "requirement_change"
+        constraint_approval = (change.target.kind == "working_draft" and status == "needs_clarification" and change.source == "requirement_change"
                                and bool(approval) and approval == constrained
                                and all(intent.type == "CONSTRAINT_CHANGE" and intent.origin == "explicit"
                                        for intent in previous.detected_intents)

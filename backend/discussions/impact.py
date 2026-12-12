@@ -154,6 +154,9 @@ def _matches(text, index):
         other_key != key and left <= start and end <= right and right - left > end - start
         for left, right, other_key in named
     )]
+    # A named requirement may mention a constraint without authorizing a change to it.
+    if explicit and index.draft.working_schema_version != 2:
+        return explicit
     return list(dict.fromkeys((*explicit, *longest)))
 
 
@@ -362,7 +365,8 @@ def make_report(base, change, index, output, usage):
         if not intent.target_ids and intent.type not in {"ADD", "SCOPE_CHANGE"}:
             questions.append(f"请确认“{intent.summary[:90]}”的目标对象。")
         for key in intent.target_ids:
-            direct[key] = _affected(index.objects[key], intent.summary, change.source_seqs, permission="proposed_change")
+            permission = "check_only" if key in index.read_only else "proposed_change"
+            direct[key] = _affected(index.objects[key], intent.summary, change.source_seqs, permission=permission)
     indirect = {}
     for key in sorted(addition_anchors - direct.keys()):
         indirect[key] = _affected(index.objects[key], "新增项提及的现有对象，需要检查关联范围", change.source_seqs)
@@ -407,7 +411,8 @@ def make_report(base, change, index, output, usage):
     global_effect = bool(impacted_kinds & {"goal", "positioning", "boundary"} or kinds & {"SCOPE_CHANGE"})
     many_modules = len(modules) + sum(item.kind == "module" for item in additions) > 1
     high = bool(constraints or dependent_removals or global_effect)
-    if "UNKNOWN" in kinds or questions or constraints:
+    needs_constraint_approval = constraints if change.target.kind == "working_draft" else set(direct) & constraints
+    if "UNKNOWN" in kinds or questions or needs_constraint_approval:
         effective = "NEEDS_CLARIFICATION"
     elif not kinds:
         effective = "NO_OP"

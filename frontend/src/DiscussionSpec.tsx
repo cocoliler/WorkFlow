@@ -20,8 +20,8 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, discussModule, editModule, resize }: {
-  gapStatus?: string;
+export function DiscussionSpec({ inactive = false, gapStatus, checkRevision, checkingGaps, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, discussModule, editModule, resize }: {
+  gapStatus?: string; checkRevision?: number; checkingGaps?: boolean;
   onGapCheck?: () => void;
   resize?: ReactNode;
   session: Session | null;
@@ -296,7 +296,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
         : !priorId && <p className="draft-context">此版本未记录父版本，暂无可比较的差异。</p>)}
       {view === 'overview' && draft && <>
       {!collapsed && session && <EngineeringHandoff key={draft.draft_id} sessionId={session.id} draftId={draft.draft_id}
-        stateVersion={session.state_version} busy={busy} onRequirement={id => {
+        checkRevision={checkRevision} stateVersion={session.state_version} busy={busy || !!checkingGaps} onRequirement={id => {
           const field = document.getElementById(`spec-field-${id}`);
           if (field) { field.focus({ preventScroll: true }); field.scrollIntoView({ block: 'nearest' }); }
           else if (id === 'requirements') setView('requirements');
@@ -358,7 +358,7 @@ export function DiscussionSpec({ inactive = false, gapStatus, session, collapsed
     </div>
     {current && (confirm || requestChanges) && <footer className="spec-actions">
       <div className="action-row">
-        {confirm && <button className="primary" disabled={busy} onClick={() => inDiscussion(confirm)}>
+        {confirm && <button className="primary" disabled={busy || checkingGaps} onClick={() => inDiscussion(confirm)}>
           {canUseReviewReasons ? '直接签收' : '签收'} v{selected.version}
         </button>}
         {requestChanges && <button type="button" disabled={busy} onClick={() => inDiscussion(requestChanges)}>在讨论中填写修订意见</button>}

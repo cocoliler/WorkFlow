@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { engineeringBlockers } from './designReview';
 import { api, discussionPath } from './discussions';
 
 type Gap = { gap_id: string; description: string; target_object_refs: string[] };
@@ -22,8 +23,8 @@ const failure = (item: Submission) => ({
 }[item.status] ?? item.status);
 const sectionNames: Record<string, string> = { delivery_requirements: '交付要求', technical_constraints: '技术约束', requirements: '需求' };
 
-export function EngineeringHandoff({ sessionId, draftId, stateVersion, busy, onRequirement, onGapCheck }: {
-  sessionId: string; draftId: string; stateVersion: number; busy: boolean;
+export function EngineeringHandoff({ sessionId, draftId, stateVersion, checkRevision, busy, onRequirement, onGapCheck }: {
+  sessionId: string; draftId: string; stateVersion: number; checkRevision?: number; busy: boolean;
   onRequirement: (id: string) => void; onGapCheck?: () => void;
 }) {
   const base = discussionPath(sessionId);
@@ -43,7 +44,7 @@ export function EngineeringHandoff({ sessionId, draftId, stateVersion, busy, onR
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '获取交接状态失败');
     });
     return () => controller.abort();
-  }, [path, stateVersion, refresh]);
+  }, [path, stateVersion, refresh, checkRevision]);
 
   async function run(action: 'check' | 'prepare' | 'submit') {
     if (disabled || !status) return;
@@ -72,7 +73,7 @@ export function EngineeringHandoff({ sessionId, draftId, stateVersion, busy, onR
     {error && <p role="alert">{error} <button type="button" onClick={() => { setError(''); setRefresh(value => value + 1); }}>刷新</button></p>}
     {status && <>
       <p role="status">{status.handoff_ready ? '可正式交接'
-        : status.blockers.length ? `有 ${status.blockers.length} 项工程阻断`
+        : status.blockers.length ? engineeringBlockers(status.blockers.length)
         : !status.report_id ? '尚未检查此版本'
         : !status.review_accepted ? '待通过独立评审'
         : !status.signed ? '待签收' : '待核对工程交接条件'}</p>

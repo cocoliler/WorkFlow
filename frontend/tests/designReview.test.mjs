@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { gapReviewItem, groupReviewItems, reviewQuestion, reviewOption } from '../src/designReview.ts';
+import { needsAutomaticCheck, answerSelection, gapReviewItem, groupReviewItems, reviewQuestion, reviewOption } from '../src/designReview.ts';
 
 test('the counter review groups repeated invalid references and retains each source', () => {
   const rows = [
@@ -31,11 +31,25 @@ test('the confirmation preview keeps the decision, conflict and impact while rem
   const raw = '复核 v4：REQ-a9a8ad182de6-6 仍 priority=must。当前规格对刷新行为有两处不同描述。'
     + '刷新页面后，计数器应该恢复为 0，还是保留当前数值？此决定影响后续任务规划。';
   assert.deepEqual(reviewQuestion(raw), {
-    title: '确认刷新后的计数行为',
+    title: '',
     prompt: '刷新页面后，计数器应该恢复为 0，还是保留当前数值？',
     context: '当前规格对刷新行为有两处不同描述。',
     impact: '此决定影响后续任务规划。',
   });
   assert.equal(reviewOption('保留数值；source_map: [1]'), '保留数值；');
   assert.equal(reviewQuestion('content.requirements 仍需更新。').title, '确认待定事项');
+});
+
+test('重新进入时复用同版有效报告，换版和过期重新检查', () => {
+  const report = { draft_id: 'v1', stale: false };
+  assert.equal(needsAutomaticCheck(report, 'v1'), false);
+  assert.equal(needsAutomaticCheck(report, 'v2'), true);
+  assert.equal(needsAutomaticCheck({ ...report, stale: true }, 'v1'), true);
+  assert.equal(needsAutomaticCheck(undefined, 'v1'), true);
+});
+
+test('清空回答只取消对应项目', () => {
+  const selected = answerSelection(['a'], 'b', '明确结果');
+  assert.deepEqual(answerSelection(selected, 'b', '  '), ['a']);
+  assert.deepEqual(answerSelection(selected, 'b', '更改'), ['a', 'b']);
 });

@@ -182,6 +182,8 @@ def encode_task(request, *, review_targets=None):
             del data[field]
     if request.draft and request.draft.design_context:
         design = data["draft"]["design_context"]
+        design.pop("review_target_ids", None)
+        design.pop("ambiguous_ids", None)
         if "module_details" in design:
             design["module_details"] = design["module_details"][:6]
     data["allowed_roles"] = sorted(data["allowed_roles"])

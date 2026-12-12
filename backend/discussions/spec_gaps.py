@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from backend.initial_drafts.contracts import ClarificationQuestion, DraftModel, VersionRef
+from backend.initial_drafts.delivery import ARTIFACTS, PLATFORMS, positive_delivery_clauses
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, DesignDepth
 from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, MINIMAL_SOFTWARE_TEMPLATE
@@ -22,8 +23,8 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=1)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=1)
+RULESET = VersionRef(id="design-gaps", version=3)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=3)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -101,6 +102,7 @@ class GapReport(DraftModel):
     base_revision: int
     input_version: int
     content_hash: str
+    context_hash: str | None = None
     kind: Kind
     depth: Depth
     ruleset: VersionRef = RULESET
@@ -137,52 +139,63 @@ def rule(key, dimension, kinds, condition, depth, severity, gap_type, descriptio
                    capabilities=roles, detection_method=method)
 
 
-VAGUE = re.compile(r"尽快|适当|便捷|快速|高效|足够|友好|及时|易用|性能良好|as needed|user.friendly|and so on|fast enough", re.I)
+VAGUE = re.compile(r"尽快|适当|便捷|快速(?!连续|点击|输入|切换)|流畅|体验良好|高效|足够|友好|及时|易用|性能良好|as needed|user.friendly|and so on|fast enough", re.I)
 EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开|无效|拒绝|库存不足|error|fail|retry|reject|conflict|invalid", re.I)
-OBSERVABLE = re.compile(r"拒绝|提示|显示|保存|返回|更新|创建|记录|进入|保持|不[得会]|变为|恢复|阻止|清空|删除|≤|≥|\d|reject|display|save|return|show|remain|must not|prevent", re.I)
-_PLATFORMS = {
-    "windows": r"\bWindows\b", "android": r"\bAndroid\b|安卓", "web": r"\bWeb\b|网页|浏览器",
-    "ios": r"\biOS\b|iPhone", "macos": r"\bmacOS\b", "linux": r"\bLinux\b",
-}
-_ARTIFACTS = {"windows": r"\bEXE\b|\bMSI\b", "android": r"\bAPK\b|\bAAB\b",
-              "web": r"可部署(?:的)?\s*(?:Web|网页)\s*应用|deployable web"}
-_UNKNOWN_DELIVERY = re.compile(r"待定|未确定|待确认|尚未|未指定|\bTBD\b|尚不明确", re.I)
-_NEGATED_DELIVERY = re.compile(r"不支持|不提供|不交付|不得交付|\b(?:does not support|not delivered)\b", re.I)
 _GENERIC_ACCEPTANCE = re.compile(r"^(?:完成目标|满足需求|符合预期|测试通过|功能正常|正常运行)\s*[:：。\s]", re.I)
-_ENGINEERING_RESULT = re.compile(OBSERVABLE.pattern.replace(r"|\d", "") + r"|[<>=≤≥]\s*\d|成功率|耗时|延迟", re.I)
+_RESULT = re.compile(
+    r"(?:显示|提示|返回|拒绝|阻止|拦截|保留|保持|变为|恢复|进入|可见|可查看|不可见|隐藏|清空|不可访问|"
+    r"(?:逐次|依次|每次)(?:累加|递增|递减|增加|减少)|保存(?:在|到|至|成功)|写入|存储(?:在|于)|被(?:删除|创建|更新|拒绝)|(?:禁止|不得|不会|不再|无法|不允许)\S+|"
+    r"(?:页面|界面|列表|结果)中?包含|(?:为|等于|达到|不超过|至少|低于|高于|[<>=≤≥])\s*\d|"
+    r"\b(?:rejects?|displays?|returns?|shows?|remains?|must not|prevents?|is saved|is denied)\b)", re.I)
+_ACTION_ONLY = re.compile(r"(?:点击|按下|选择|单击|双击|click|press)\s*[^，,。；;后时为]{0,30}$", re.I)
 
 
 def engineering_acceptance(line):
-    return bool(_ENGINEERING_RESULT.search(line) and not VAGUE.search(line)
-                and not _GENERIC_ACCEPTANCE.match(line + " "))
+    """A concrete outcome, measured property or observable invariant supplies the test oracle."""
+    line = line.strip().rstrip("。.!！")
+    if not line or VAGUE.search(line) or _GENERIC_ACCEPTANCE.match(line + " "):
+        return False
+    if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
+        return False
+    for match in _RESULT.finditer(line):
+        after = line[match.end():].strip()
+        if match[0] in {"返回", "显示", "提示", "进入", "写入", "变为", "阻止", "保留", "保持"} and not after:
+            continue
+        if re.fullmatch(r"(?:正常|良好|正确|符合预期|正常结果|正确结果)", after):
+            continue
+        return True
+    return False
 
 
 def linked_working_draft(session, draft):
     return working_base(session, draft)
 
 
-def _engineering_checks(session, draft, raw, reqs, present):
+def _engineering_checks(session, draft, raw, reqs, present, check=None):
     linked = linked_working_draft(session, draft)
     working = linked.content["content"] if linked else {}
     delivery = raw.get("delivery_requirements", ())
     constraints = (*raw.get("technical_constraints", ()), *raw.get("development_constraints", ()))
     platform_lines = [line for line in delivery if re.match(r"^(?:目标|运行)平台\s*[:：]", line)]
     artifact_lines = [line for line in delivery if re.match(r"^交付形式\s*[:：]", line)]
-    def usable(lines):
-        return [line for line in lines if not _UNKNOWN_DELIVERY.search(line) and not _NEGATED_DELIVERY.search(line)]
-
-    text = " ".join(usable((*delivery, *constraints)))
-    platform_text = " ".join(usable(platform_lines)) if platform_lines else text
-    platforms = {kind for kind, pattern in _PLATFORMS.items() if re.search(pattern, platform_text, re.I)}
-    artifacts = {kind for kind, pattern in _ARTIFACTS.items() if re.search(pattern, text, re.I)}
+    text = " ".join(positive_delivery_clauses((*delivery, *constraints)))
+    platform_text = " ".join(positive_delivery_clauses(platform_lines)) if platform_lines else text
+    platforms = {kind for kind, pattern in PLATFORMS.items() if re.search(pattern, platform_text, re.I)}
+    artifacts = {kind for kind, pattern in ARTIFACTS.items() if re.search(pattern, text, re.I)}
 
     def labelled(lines):
-        return any(re.split("[:：]", line, maxsplit=1)[1].strip() for line in usable(lines))
+        return any(re.split("[:：]", line, maxsplit=1)[1].strip() for line in positive_delivery_clauses(lines) if re.search("[:：]", line))
 
     def verify(key, dimension, kind, condition, severity, title, action, *, value, target=(), evidence=(),
                active=True, scope="@draft", details="", gap_type="HANDOFF_GAP"):
         config = rule(f"engineering.{key}", dimension, (kind,), condition, "handoff_ready",
                       severity, gap_type, title, action, ("architect",) if dimension != "acceptance" else ("product",))
+        if key == "acceptance":
+            if check:
+                check(config, scope, value, lambda: "pass" if any(map(engineering_acceptance, value)) else "fail",
+                      active=active, targets=target, evidence=evidence, details=details)
+                return
+            value = any(map(engineering_acceptance, value))
         present(config, scope, value, active=active, targets=target, evidence=evidence, details=details)
 
     verify("platform", "handoff", "section", "正式软件交接", "blocking", "目标运行平台待确认",
@@ -192,17 +205,17 @@ def _engineering_checks(session, draft, raw, reqs, present):
            "在交付要求中写明可验收的制品形式。", value=bool(artifacts) or labelled(artifact_lines),
            target=("delivery_requirements",), evidence=draft.source_seqs, gap_type="AMBIGUOUS")
     constraint_platforms = {kind for kind in {"windows", "android", "ios", "macos", "linux"}
-                            if any(re.search(_PLATFORMS[kind], line, re.I)
+                            if any(re.search(PLATFORMS[kind], line, re.I)
                                    and re.search(r"仅限|只支持|\b(?:only|exclusive)\b", line, re.I)
-                                   for line in constraints)}
+                                   for line in positive_delivery_clauses(constraints))}
     verify("compatibility", "handoff", "section", "平台和制品明确或存在平台独占约束", "blocking",
            "交付形式或独占运行约束与目标平台冲突", "确认可在目标平台运行的制品和约束。",
            value=(not artifacts - platforms and not constraint_platforms - platforms),
            active=bool(platforms and (artifacts or constraint_platforms)), target=("delivery_requirements",),
            evidence=draft.source_seqs,
            details=" / ".join((*platform_lines, *artifact_lines, *sorted(constraint_platforms))), gap_type="CONFLICT")
-    offline = [line for line in constraints if re.search(r"^运行环境\s*[:：]\s*离线|必须离线|无需联网|断网可用", line)]
-    online = [line for line in constraints if re.search(r"必须联网|需要始终联网|仅在线运行", line)]
+    offline = [line for line in positive_delivery_clauses(constraints) if re.search(r"^运行环境\s*[:：]\s*离线|必须离线|无需联网|断网可用", line)]
+    online = [line for line in positive_delivery_clauses(constraints) if re.search(r"必须联网|需要始终联网|仅在线运行", line)]
     verify("network_conflict", "constraints", "constraint", "同版明确要求离线和持续联网", "blocking",
            "离线运行与持续联网约束冲突", "确认核心功能断网时的行为及真正需要联网的功能。",
            value=not (offline and online), active=bool(offline or online), target=("technical_constraints",),
@@ -212,7 +225,7 @@ def _engineering_checks(session, draft, raw, reqs, present):
            target=("requirements",), evidence=draft.source_seqs)
     for key, req in reqs.items():
         verify("acceptance", "acceptance", "requirement", "必需需求", "blocking", "必需需求缺少可观察验收",
-               "给出触发操作和实际可观察的预期结果。", value=tuple(line for line in req.acceptance_criteria if engineering_acceptance(line)),
+               "给出触发操作和实际可观察的预期结果。", value=req.acceptance_criteria,
                active=req.priority == "must", scope=key, target=(key,), evidence=req.source_seqs,
                details=req.text[:160], gap_type="UNTESTABLE")
     verify("runtime", "constraints", "section", "已选择平台", "important", "运行环境约束尚待补充",
@@ -249,10 +262,11 @@ TRAITS = {
 
 
 def assess(session, draft, *, kind, depth, previous, report_id, created_at, signed=False,
-           max_questions=3, deferred=(), answered=(), paused=False, semantic=(), semantic_usage=None):
+           max_questions=3, deferred=(), answered=(), paused=False, semantic=(), semantic_usage=None,
+           context_hash=None, index=None):
     revision = draft_revision(draft)
     digest = content_hash(draft.content)
-    index = build_index(session, draft, revision)
+    index = index or build_index(session, draft, revision)
     working = draft.working_schema_version == 2
     raw = draft.content.get("content", {}) if working else draft.content
     objects = index.objects
@@ -325,8 +339,7 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
             config = rule(f"candidate.{field}", dimension, ("candidate",), "候选规格",
                           "structured", "blocking", "MISSING", f"缺少{title}", f"明确{title}并引用已确认依据。")
             if field == "in_scope":
-                linked = next((item for item in (session.initial_draft, *session.previous_outlines)
-                               if item and item.draft_id == draft.based_on_working_draft_id), None)
+                linked = linked_working_draft(session, draft)
                 value = raw.get("scope") or raw.get("in_scope")
                 if linked and not value:
                     value = linked.content.get("content", {}).get("scope_in")
@@ -359,25 +372,20 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
                           "候选需求", "detailed", "important", "UNTESTABLE", "缺少可观察的验收条件",
                           "给出前置条件、触发操作和可观察结果；指标须由用户确认。", ("product", "reviewer"))
             def acceptance():
-                if not criteria or not any(OBSERVABLE.search(line) and not VAGUE.search(line) for line in criteria):
-                    return "fail"
-                if obj.kind == "nonfunctional_requirement" and not any(re.search(r"\d", line) for line in criteria):
-                    return "pending"
-                return "pass"
+                return "pass" if any(engineering_acceptance(line) for line in criteria) else "fail"
             check(config, key, [obj.kind, criteria], acceptance, targets=(key,), evidence=obj.source_seqs,
                   details=obj.title)
 
     if engineering_checked:
-        _engineering_checks(session, draft, raw, reqs, present)
+        _engineering_checks(session, draft, raw, reqs, present, check)
 
-    for relation in sorted(index.unknown):
-        if relation.startswith("基线未记录"):
-            continue
+    invalid_relations = index.invalid_relations
+    for relation in invalid_relations:
         config = rule("relations.invalid", "relations", ("draft",), "基线结构化引用",
                       "outline", "blocking", "INVALID_REFERENCE", "存在失效引用",
                       "核对关系两端的稳定 ID、类型及归属。", ("architect",))
         present(config, relation, False, details=relation)
-    if not any(not rel.startswith("基线未记录") for rel in index.unknown):
+    if not invalid_relations:
         config = rule("relations.invalid", "relations", ("draft",), "基线结构化引用",
                       "outline", "blocking", "INVALID_REFERENCE", "存在失效引用",
                       "核对关系两端的稳定 ID、类型及归属。", ("architect",))
@@ -493,7 +501,7 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
                 item.rule.rule_id == prior.rule_id and item.details == prior.description.split(" · ")[-1]
                 and item.outcome == "fail" for item in observations)
         if prior.rule_id == "risk.unresolved" and prior.target_object_refs:
-            resolved = prior.target_object_refs[0] not in objects
+            resolved = resolved or prior.target_object_refs[0] not in objects
         status = "closed" if resolved or prior.status == "closed" else "stale"
         gaps.append(prior.model_copy(update={"status": status}))
     gaps.sort(key=lambda item: (("blocking", "important", "optional").index(item.severity), item.rule_id, item.gap_id))
@@ -501,7 +509,7 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
     questions = []
     active = [gap for gap in gaps if gap.status in {"open", "deferred", "reopened"}]
     for gap in active:
-        editable = tuple(key for key in gap.target_object_refs if not objects[key].protected
+        editable = tuple(key for key in gap.target_object_refs if key not in index.read_only and not objects[key].protected
                          and (objects[key].kind in primary or gap.rule_id.startswith("engineering.")
                               and key == "delivery_requirements"))
         question = gap.gap_type in {"AMBIGUOUS", "CONFLICT"} or (
@@ -533,7 +541,7 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
             key_gaps=tuple(gap.gap_id for gap in active if gap.impact == dimension),
             basis=tuple(sorted({item.rule.rule_id for item in applicable})))
     blockers = any(gap.severity == "blocking" and not gap.rule_id.startswith("engineering.") for gap in active) or bool(open_blockers)
-    pending = any(item.outcome == "pending" for item in observations if not item.rule.rule_id.startswith("engineering."))
+    pending = any(item.outcome == "pending" for item in observations if item.rule.detection_method != "semantic" and not item.rule.rule_id.startswith("engineering."))
     fields_ready = not any(item.outcome == "fail" and item.rule.rule_id.startswith("candidate.") for item in observations)
     readiness = ("discussion" if delivery is None else "review" if not delivery.ok or blockers or not fields_ready
                  else "signoff_ready" if reviewed and not pending else "decomposition_preview")
@@ -547,7 +555,7 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
                 if not required and not pending and not any(gap.status == "deferred" for gap in active) else "ready")
     return GapReport(report_id=report_id, session_id=session.session_id, draft_id=draft.draft_id,
                      base_revision=revision, input_version=draft.input_version, content_hash=digest, kind=kind,
-                     depth=depth, traits=traits, observations=tuple(observations), gaps=tuple(gaps),
+                     depth=depth, context_hash=context_hash, traits=traits, observations=tuple(observations), gaps=tuple(gaps),
                      suggestions=tuple(suggestions), questions=displayed, quality=quality,
                      readiness=readiness, signed=signed, engineering_checked=engineering_checked,
                      engineering_ruleset=ENGINEERING_RULESET if engineering_checked else None, paused=paused,

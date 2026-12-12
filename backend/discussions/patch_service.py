@@ -18,7 +18,8 @@ from .errors import ApiError
 from .impact_service import _baseline
 from .impact import delivery_replacement
 from .repository import IdempotencyRecorded
-from .project_design import validate_design, working_content
+from discussion_orchestration.candidate_references import bound_design
+from .project_design import validate_design
 from .spec_patch import (
     PatchProblem, SpecPatch, base_content, bind_operations, content_hash, explicit_replacement, explicitly_revokes,
     merge_patch,
@@ -150,9 +151,10 @@ def _preview(session, change, report, draft, operations, challenger_issues=()):
             quality = build_report(DraftSpec.parse(result), session=session, parent=DraftSpec.parse(draft.content))
             yield from (f"{item.path}: {item.message}" for item in quality.errors)
             if quality.ok:
-                linked = working_content(session, draft)
                 try:
-                    validate_design(result, (item.id for item in linked.modules), (item.id for item in linked.constraints),
+                    linked = bound_design(session, draft)
+                    validate_design(result, (m["id"] for m in linked.get("modules", ())),
+                                    (c["id"] for c in linked.get("constraints", ())),
                                     visible, (item.seq for item in session.messages
                                               if item.kind.value == "decision" and item.role.value == "user"))
                 except ValueError as exc:

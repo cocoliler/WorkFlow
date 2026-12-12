@@ -122,3 +122,25 @@ def test_exploration_and_revised_evidence():
     assert [item.text for item in first] == ["Windows", "EXE"]
     policies = [DraftPolicy(target_depth=depth) for depth in ("outline", "structured", "detailed", "handoff_ready")]
     assert len({policy.plan().requirements for policy in policies}) == 4
+
+
+def test_delivery_change_requires_version_bound_approval(delivery_room):
+    from dataclasses import replace
+    from backend.discussions.errors import ApiError
+    from backend.discussions.project_design import assemble
+
+    client, service = delivery_room
+    path, state = open_room(client, "名称：离线记账。用户：个人用户。目标：保存有效金额并显示当前余额。目标平台：Android；交付形式：APK。")
+    state = start_discussion(client, path, state)
+    url = app_plan(client, path, state, "将 Android 应用改为 Web 应用，交付形式：网页应用")
+    assert apply(client, url, state, generate(client, url, state)).status_code == 200
+    session, _ = service._load(state["id"])
+    draft = session.current_draft
+    for override in ({"user_approval_seq": 1}, {"review_focus": ["product_name"]}):
+        altered = replace(draft, patch_metadata={**draft.patch_metadata, **override})
+        with pytest.raises(ApiError, match="delivery-platform"):
+            assemble(session, altered)
+    conflicting = replace(draft, content={**draft.content, "delivery_requirements": [
+        *draft.content["delivery_requirements"], "目标平台：Windows"]})
+    with pytest.raises(ApiError, match="delivery-platform"):
+        assemble(session, conflicting)

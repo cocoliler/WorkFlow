@@ -16,8 +16,7 @@ export function reviewQuestion(text: string) {
   const isImpact = (part: string) => /影响|后续.*(?:需要|依赖)/u.test(part);
   const prompt = parts.slice().reverse().find(part => /[？?]$/u.test(part))
     ?? parts.find(part => !isImpact(part)) ?? '';
-  const title = /刷新.*计数|计数.*刷新/u.test(prompt) ? '确认刷新后的计数行为'
-    : /交付形式|交付物|运行平台|目标平台/u.test(prompt) ? '确认交付目标' : '';
+  const title = /交付形式|交付物|运行平台|目标平台/u.test(prompt) ? '确认交付目标' : '';
   const impact = parts.find(part => part !== prompt && isImpact(part));
   return { title: title || (prompt ? '' : '确认待定事项'), prompt, impact,
     context: parts.find(part => part !== prompt && part !== impact) };
@@ -54,4 +53,18 @@ export function groupReviewItems<T extends { category: string; key: string; labe
     else groups.set(key, { category: item.category, key, label: item.label, items: [item] });
   }
   return [...groups.values()];
+}
+
+
+export function needsAutomaticCheck(report: { draft_id: string; stale: boolean } | undefined, draftId: string) {
+  return !report || report.stale || report.draft_id !== draftId;
+}
+
+export function answerSelection(previous: string[], id: string, text: string) {
+  if (!text.trim()) return previous.filter(key => key !== id);
+  return previous.includes(id) || previous.length >= 12 ? previous : [...previous, id];
+}
+
+export function engineeringBlockers(count: number) {
+  return `有 ${count} 项工程交接阻断`;
 }

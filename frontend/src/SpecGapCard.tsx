@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, discussionPath, type Finding, type Session } from './discussions';
 import type { ImpactProposal } from './ChangeImpactCard';
-import { gapReviewItem, groupReviewItems, reviewOption, reviewQuestion, reviewSummary } from './designReview';
+import { answerSelection, engineeringBlockers, needsAutomaticCheck, gapReviewItem, groupReviewItems, reviewOption, reviewQuestion, reviewSummary } from './designReview';
 import { ReviewFindings, verdictLabels } from './ReviewFindings';
 import './specGaps.css';
 
@@ -31,8 +31,9 @@ type History = { items: Report[]; answers: Record<string, { text: string }>; rec
   linked_changes: { gap_ids: string[]; change_id: string; status: string; report_id: string; base_draft_id: string }[] };
 
 export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelected, onStatus, locate, externalRefresh,
-  version, confirmation, confirmationCount = 0, reviewText, onConfirm, onRevise }: {
+  onChecking, onChecked, version, confirmation, confirmationCount = 0, reviewText, onConfirm, onRevise }: {
   session: Session; kind: Kind; draftId: string; busy: boolean; roleLabels: Record<string, string>;
+  onChecking: (pending: boolean) => void; onChecked: () => void;
   externalRefresh?: number; version?: number; confirmation?: ReactNode; confirmationCount?: number;
   reviewText?: ReadonlyMap<string, string>; onConfirm?: () => void; onRevise?: () => void;
   onSelected: (proposal: ImpactProposal) => Promise<void>; onStatus: (value: string) => void; locate: (seq: number) => void;
@@ -46,11 +47,16 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const automatic = useRef(new Set<string>());
+  const automatic = useRef('');
+  const [showHistory, setShowHistory] = useState(false);
+  const [loaded, setLoaded] = useState('');
+  const writing = useRef(false);
   const latestReviewId = kind === 'candidate' ? session.reviews.filter(item => item.draft_id === draftId).at(-1)?.review_id : undefined;
-  const signature = `${draftId}:${latestReviewId ?? ''}:${session.status === 'completed'}`;
+  const signature = `${draftId}:${latestReviewId ?? ''}:${session.state_version}:${externalRefresh}`;
   const report = history?.items[0];
   const current = report && !report.stale && report.draft_id === draftId ? report : undefined;
+  const engineeringCount = current?.gaps.filter(gap => gap.rule_id.startsWith('engineering.')
+    && gap.severity === 'blocking' && ['open', 'reopened', 'deferred'].includes(gap.status)).length ?? 0;
   const status = current ? (current.signed ? '已签收' : readiness[current.readiness]) : '';
   const disabled = busy || pending;
   const readOnly = ['canceled', 'completed'].includes(session.status) || !!current?.signed;
@@ -58,20 +64,22 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
 
   useEffect(() => {
     let ignore = false;
-    api<History>(`${path}?kind=${kind}`).then(result => {
+    api<History>(`${path}?kind=${kind}&latest_only=${!showHistory}`).then(result => {
       if (ignore) return;
       setHistory(result);
-      if (result.items[0]) setDepth(result.items[0].depth);
+      setLoaded(signature);
+      if (result.items[0] && !showHistory) setDepth(result.items[0].depth);
     }).catch(cause => { if (!ignore) setError(cause instanceof Error ? cause.message : '规格检查失败'); });
     return () => { ignore = true; };
-  }, [path, kind, refresh, externalRefresh, session.state_version]);
+  }, [path, kind, refresh, signature, showHistory]);
 
   useEffect(() => {
-    if (!history || disabled || readOnly || fixing || session.status === 'reviewing' || automatic.current.has(signature)) return;
-    automatic.current.add(signature);
+    if (!history || loaded !== signature || disabled || readOnly || fixing || session.status === 'reviewing'
+      || automatic.current === signature) return;
+    automatic.current = signature;
     const prior = history.items[0];
-    if (!prior || prior.stale || prior.draft_id !== draftId || latestReviewId) {
-      void submit(path, { kind, depth: prior?.depth ?? depth });
+    if (needsAutomaticCheck(prior, draftId)) {
+      void submit(path, { kind, depth: prior?.depth ?? depth, automatic: true });
     }
   });
 
@@ -79,6 +87,11 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     onStatus(status);
     return () => onStatus('');
   }, [onStatus, status]);
+
+  useEffect(() => {
+    onChecking(pending);
+    return () => onChecking(false);
+  }, [pending, onChecking]);
 
   function isLinked(gapId: string, data: History | undefined = history) {
     return !!data?.linked_changes.some(link => link.status !== 'withdrawn' && link.base_draft_id === draftId
@@ -99,7 +112,8 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   }
 
   async function submit(endpoint: string, body: object, select = false) {
-    if (disabled) return;
+    if (disabled || writing.current) return;
+    writing.current = true;
     setPending(true);
     setError('');
     try {
@@ -110,7 +124,9 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       } else {
         const result = await api<Report>(endpoint, { ...body, expected_state_version: session.state_version }, crypto.randomUUID());
         setSelection([]);
-        setHistory(old => ({ items: [result, ...(old?.items ?? [])], answers: old?.answers ?? {},
+        if (result.depth === 'handoff_ready') onChecked();
+        setHistory(old => ({ items: [result, ...(old?.items ?? []).filter(row => row.report_id !== result.report_id)],
+          answers: old?.items[0]?.draft_id === draftId ? old.answers : {},
           linked_changes: old?.linked_changes ?? [] }));
       }
       setRefresh(value => value + 1);
@@ -118,6 +134,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       setError(cause instanceof Error ? cause.message : '规格检查失败');
       setRefresh(value => value + 1);
     } finally {
+      writing.current = false;
       setPending(false);
     }
   }
@@ -137,10 +154,13 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   const needsAnswer = current?.suggestions.filter(item => selected.includes(item.suggestion_id) && item.priority === 'NEEDS_USER') ?? [];
   const missingAnswer = needsAnswer.some(item => !currentAnswer(item));
   const review = kind === 'candidate' ? session.reviews.filter(item => item.draft_id === draftId).at(-1) : undefined;
-  const blocked = review?.findings.some(item => item.severity === 'blocking') || current?.progress === 'blocked';
+  const blocked = review?.findings.some(item => item.severity === 'blocking') || current?.gaps.some(gap =>
+    gap.severity === 'blocking' && !gap.rule_id.startsWith('engineering.') && ['open', 'reopened'].includes(gap.status));
   const groups = groupReviewItems<{ category: string; key: string; label: string; suggestion?: Suggestion; gap?: Gap; finding?: Finding }>([
     ...(current?.suggestions ?? []).flatMap(item => {
       const gap = current?.gaps.find(entry => entry.gap_id === item.related_gap_ids[0]);
+      if (gap?.rule_id === 'risk.unresolved' && review?.findings.some(finding =>
+        gap.target_object_refs?.includes(`@review:${finding.finding_id}`))) return [];
       if (!gap || gap.status === 'deferred' || gap.severity !== 'blocking' && isLinked(gap.gap_id)) return [];
       return [{ ...gapReviewItem(gap.rule_id, item.priority, gap.description, gap.gap_id,
         gap.target_object_refs ?? item.target_object_refs), suggestion: item, gap }];
@@ -164,7 +184,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   function selectionControl(item: Suggestion, label: string) {
     const id = item.suggestion_id;
     return <input type="checkbox" aria-label={label} checked={selected.includes(id)}
-      disabled={disabled || (!selected.includes(id) && selected.length >= 12)}
+      disabled={disabled || (!selected.includes(id) && (selected.length >= 12 || item.priority === 'NEEDS_USER' && !currentAnswer(item)))}
       onChange={event => setSelection(previous => event.target.checked ? [...previous, id] : previous.filter(key => key !== id))} />;
   }
 
@@ -183,7 +203,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     const hasLinkedRepair = group.items.some(item => item.gap && isLinked(item.gap.gap_id));
     return <li key={group.key}>
       <div className="gap-title">
-        {selectable && group.category !== 'confirm' && selectionControl(item, label)}
+        {selectable && selectionControl(item, label)}
         <span>{label}</span>
         {isBlocking && <small className="gap-blocking">阻断</small>}
         {hasLinkedRepair && <small className="room-meta">已关联修复</small>}
@@ -192,7 +212,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       {presentation?.title && presentation.prompt && <p className="review-question">{presentation.prompt}</p>}
       {context && <p className="review-context">{context}</p>}
       {selectable && group.category === 'confirm' && item && <div className="gap-answer">
-        {choices.map((choice, index) => <label key={choice}><input type="radio" name={id} disabled={disabled}
+        {choices.map((choice, index) => <label key={choice}><input type="radio" name={id} disabled={disabled || (selected.length >= 12 && !selected.includes(id!))}
           checked={currentAnswer(item) === choice && selected.includes(id!)}
           onChange={() => chooseAnswer(item, choice)} /> {reviewOption(choice) || `选项 ${index + 1}（见原文）`}
           {choice === recommended && <small>推荐</small>}</label>)}
@@ -232,13 +252,12 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
 
   function chooseAnswer(item: Suggestion, text: string) {
     setAnswer(old => ({ ...old, [item.suggestion_id]: text }));
-    setSelection(previous => previous.includes(item.suggestion_id) || previous.length >= 12
-      ? previous : [...previous, item.suggestion_id]);
+    setSelection(previous => answerSelection(previous, item.suggestion_id, text));
   }
 
   const reviewStatus = readOnly && session.status === 'completed' ? '已签收' : session.status === 'canceled' ? '已取消'
     : session.status === 'paused' ? '已暂停' : fixing ? '修订中' : session.status === 'reviewing' ? '评审中'
-    : confirmation ? '待确认' : blocked ? '存在未解决的阻断项' : review ? '待签收'
+    : confirmation ? '待确认' : blocked ? '存在未解决的阻断项' : onConfirm ? '待签收' : review ? '待处理评审问题'
     : current ? progress[current.progress] : '待检查';
   const confirmationTotal = confirming.length + (confirmation ? confirmationCount : reviewBlockers.length);
   const repairBlockers = repairs.filter(group =>
@@ -249,10 +268,10 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
         {(current?.base_revision ?? version) != null && <span className="room-meta">v{current?.base_revision ?? version}</span>}
       </div>
       <span className="gap-status room-meta" data-attention={!!(blocked || confirmation) || undefined}
-        role="status">{reviewStatus}</span>
+        role="status">{reviewStatus}{engineeringCount > 0 && ` · ${engineeringBlockers(engineeringCount)}`}</span>
       <div className="gap-counts room-meta">
         <span data-attention={confirmationTotal > 0 || undefined}>需要确认 {confirmationTotal}</span>
-        <span>自动修复 {repairs.length}</span><span>一般建议 {advice.length}</span>
+        <span>待处理 {repairs.length}</span><span>一般建议 {advice.length}</span>
       </div>
     </header>
     {error && <p role="alert">{error}</p>}
@@ -268,12 +287,12 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
           locate={locate} detailed />
       </details>}
     </section>}
-    {repairs.length > 0 && <details className="gap-disclosure"><summary>自动修复 <small>{repairs.length} 项</small>
+    {repairs.length > 0 && <details className="gap-disclosure"><summary>待处理 <small>{repairs.length} 项</small>
       {repairBlockers > 0 && <small className="gap-blocking">{repairBlockers} 项阻断</small>}</summary>
       <ul className="gap-items">{repairs.map(renderGroup)}</ul></details>}
     {advice.length > 0 && <details className="gap-disclosure"><summary>一般建议 <small>{advice.length} 项 · 非阻断</small></summary>
       <ul className="gap-items">{advice.map(renderGroup)}</ul></details>}
-    <details className="gap-disclosure"><summary>审查记录与技术详情</summary>
+    <details className="gap-disclosure" onToggle={event => setShowHistory(event.currentTarget.open)}><summary>审查记录与技术详情</summary>
       {kind === 'candidate' && session.reviews.slice().reverse().map(item => <details key={item.review_id}>
         <summary>v{session.drafts.find(draft => draft.draft_id === item.draft_id)?.version ?? '—'} · {verdictLabels[item.verdict]}</summary>
         <p className="room-meta">{item.review_id}</p>
@@ -314,11 +333,11 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       <div className="gap-actions">
         <button type="button" disabled={disabled} onClick={() => void submit(path, { kind, depth })}>
           {pending ? '处理中…' : current ? '重新审查' : '检查规格'}</button>
-        {onRevise && <button type="button" disabled={busy} onClick={onRevise}>退回修订</button>}
+        {onRevise && <button type="button" disabled={disabled} onClick={onRevise}>退回修订</button>}
         {!!selected.length && <button type="button" className="primary" disabled={disabled || missingAnswer}
           onClick={() => action('select', selected, Object.fromEntries(needsAnswer.map(item =>
             [item.suggestion_id, currentAnswer(item)])))}>应用所选 {selected.length} 项</button>}
-        {onConfirm && <button type="button" className="primary" disabled={busy} onClick={onConfirm}>确认并签收</button>}
+        {onConfirm && <button type="button" className="primary" disabled={disabled} onClick={onConfirm}>确认并签收</button>}
       </div>
     </footer>
   </section>;

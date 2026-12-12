@@ -96,6 +96,7 @@ def test_select_answer_impact_patch_and_recheck(live):
     recheck = analyze(client, path, new_state, kind="candidate")
     assert next(item for item in recheck["gaps"] if item["gap_id"] == gap_id)["status"] == "closed"
     assert recheck["reused"] > 0
+    assert not client.get(path + "/spec-gaps?kind=candidate").json()["answers"]
     assert not any(gap_id in item["related_gap_ids"] for item in recheck["suggestions"])
 
 
@@ -226,3 +227,148 @@ def test_reject_foreign_report_and_stale_baseline(live):
     service.repo.save_after_decision(session, meta["state_version"])
     state = client.get(path).json()
     assert action(client, path, state, report, "pause").status_code == 409
+
+
+@pytest.mark.parametrize("project,criterion,valid", [
+    ("简单计数器", "快速连续点击两次后，页面显示数字 2", True),
+    ("个人记账系统", "用户点击保存按钮", False),
+    ("个人记账系统", "用户点击保存后，列表显示新增记录", True),
+    ("校园课程管理系统", "用户无权访问时，系统拒绝请求", True),
+    ("校园课程管理系统", "名额为 0 时，选课请求被拒绝", True),
+    ("RAG 知识库", "数据保存在本地，禁止上传至外部服务器", True),
+    ("RAG 知识库", "输入问题后返回原文出处", True),
+    ("即时通信系统", "系统运行流畅，操作体验良好", False),
+    ("即时通信系统", "断线重连后，未读消息显示在列表中", True),
+    ("即时通信系统", "用户点击删除记录", False),
+    ("即时通信系统", "响应延迟", False),
+])
+def test_acceptance_profiles(project, criterion, valid):
+    from backend.discussions.spec_gaps import engineering_acceptance
+    assert engineering_acceptance(criterion) is valid, project
+
+
+def test_delivery_language_and_engineering_rules(live):
+    from backend.initial_drafts.delivery import delivery_values
+    from backend.discussions.spec_gaps import _engineering_checks
+
+    assert delivery_values("开发Windows桌面软件，生成EXE文件。") == delivery_values("开发 Windows 桌面软件，生成 EXE 文件。") == {"platform": "Windows", "artifact": "EXE"}
+    for line in ("不生成APK", "交付形式：不生成 APK", "考虑生成APK文件？", "建议使用Windows桌面端", "不支持Android应用"):
+        assert not any(delivery_values(line).values())
+    _, service, _, _, state, _ = live
+    session, _ = service._load(state["id"])
+    draft = session.current_draft
+    for platform, artifact, expected in [
+        ("Windows桌面端", "APK", {"engineering.compatibility"}),
+        ("Windows 桌面端", "EXE", set()),
+        ("Web", "不生成 APK", {"engineering.artifact"}),
+        ("Web", "待定", {"engineering.artifact"}),
+        ("Web", "网页应用，不生成 APK", set()),
+        ("Android", "建议交付 EXE", {"engineering.artifact"}),
+    ]:
+        failed = set()
+        def capture(rule, scope, value, *, active, **kwargs):
+            if active and not value:
+                failed.add(rule.rule_id)
+        _engineering_checks(session, draft, {"delivery_requirements": [f"目标平台：{platform}", f"交付形式：{artifact}"]}, {}, capture)
+        assert failed & {"engineering.compatibility", "engineering.artifact", "engineering.platform"} == expected
+
+
+def test_semantic_survives_ordinary_check_and_deduplicates(live, monkeypatch):
+    from backend.roles.provider import Completion
+    import json
+    client, service, _, path, state, _ = live
+    service.agent_mode = "real"
+    calls = []
+    async def model(_, sid, messages, size, **kwargs):
+        calls.append(size)
+        target = json.loads(messages[1]["content"])["objects"][0]["id"]
+        rows = [{"object_id": target, "kind": "AMBIGUOUS", "description": reason, "action": "请核对"}
+                for reason in ("访问范围待确认", "访问范围待确认", "异常状态待确认")]
+        return Completion(json.dumps({"findings": rows}))
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    import asyncio
+    from backend.discussions.gap_service import GapAnalysisRequest, analyze_gaps
+    async def run():
+        reports = []
+        for flag in (True, True, False, True):
+            request = GapAnalysisRequest(kind="candidate", depth="detailed", semantic=flag,
+                                         expected_state_version=state["state_version"])
+            _, report = await analyze_gaps(service, state["id"], request, ("test", key()["Idempotency-Key"], "hash"))
+            reports.append(report)
+        return reports
+    reports = asyncio.run(run())
+    print("semantic calls, prompt bytes", calls)
+    assert len(calls) == 1
+    assert len({r["report_id"] for r in reports}) == 4
+    for report in reports:
+        assert len([g for g in report["gaps"] if g["rule_id"].startswith("semantic.") and g["status"] == "open"]) == 2
+    assert reports[2]["model_calls"] == 0 and reports[2]["semantic_reused"] == 3
+
+
+def test_automatic_check_reuses_current_manual_keeps_history(live):
+    client, service, _, path, state, _ = live
+    keys = [key() for _ in range(5)]
+    reports = [analyze(client, path, state, kind="candidate", depth="handoff_ready", automatic=True, headers=header)
+               for header in keys]
+    assert len({r["report_id"] for r in reports}) == 1
+    explicit = analyze(client, path, state, kind="candidate", depth="handoff_ready")
+    assert explicit["report_id"] != reports[0]["report_id"] and explicit["evaluated"] == 0
+    assert len(service.repo.read_gap_reports(state["id"], "candidate")) == 2
+    assert analyze(client, path, state, kind="candidate", depth="handoff_ready", automatic=True, headers=keys[-1]) == reports[0]
+    lookup = client.get(path + "/spec-gaps?kind=candidate", headers={"X-Analysis-Key": keys[-1]["Idempotency-Key"]})
+    assert lookup.json() == reports[0]
+    assert action(client, path, state, reports[0], "pause").status_code == 409
+
+def test_reentry_config_and_review_invalidation(live):
+    from dataclasses import replace
+    client, service, _, path, state, _ = live
+    first = analyze(client, path, state, kind="candidate", automatic=True)
+    url = path + "/spec-gaps?kind=candidate&latest_only=true"
+    assert client.get(url).json()["items"][0]["report_id"] == first["report_id"]
+    changed = analyze(client, path, state, kind="candidate", automatic=True, max_questions=1)
+    assert changed["report_id"] != first["report_id"]
+    session, meta = service._load(state["id"])
+    review = session.review_of(session.current_draft.draft_id)
+    session.reviews[session.reviews.index(review)] = replace(review, plain_summary="补充审核结果")
+    service.repo.save_after_decision(session, meta["state_version"])
+    assert client.get(url).json()["items"][0]["stale"]
+    refreshed = analyze(client, path, client.get(path).json(), kind="candidate", automatic=True, max_questions=1)
+    assert refreshed["report_id"] != changed["report_id"]
+    assert len(client.get(url).json()["items"]) == 1
+    assert len(client.get(path + "/spec-gaps?kind=candidate").json()["items"]) == 3
+
+
+def test_semantic_parallel_replay_and_input_change(live, monkeypatch):
+    import asyncio
+    import json
+    from backend.roles.provider import Completion
+    from backend.discussions.gap_service import GapAnalysisRequest, analyze_gaps
+    client, service, _, path, state, _ = live
+    service.agent_mode = "real"
+    calls = []
+    async def model(_, sid, messages, size, **kwargs):
+        calls.append(size)
+        await asyncio.sleep(0.05)
+        return Completion(json.dumps({"findings": []}))
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    request = GapAnalysisRequest(kind="candidate", depth="detailed", semantic=True,
+                                 expected_state_version=state["state_version"])
+    scope = "POST " + path + "/spec-gaps"
+    token = key()["Idempotency-Key"]
+    async def run():
+        def check(token):
+            return analyze_gaps(service, state["id"], request, (scope, token, "hash"))
+        first, replay, manual = await asyncio.gather(check(token), check(token), check(key()["Idempotency-Key"]))
+        assert first == replay and first[1]["report_id"] != manual[1]["report_id"]
+        assert len(calls) == 1
+    asyncio.run(run())
+    response = client.get(path + "/spec-gaps?kind=candidate", headers={"X-Analysis-Key": token})
+    assert response.json()["model_calls"] == 1
+    assert client.get(path + "/spec-gaps?kind=candidate", headers={"X-Analysis-Key": key()["Idempotency-Key"]}).status_code == 202
+    session, meta = service._load(state["id"])
+    session.current_draft.content["requirements"][0]["acceptance_criteria"] = ["提交后显示编号"]
+    service.repo.save_after_decision(session, meta["state_version"])
+    service.agent_mode = "real"
+    request = request.model_copy(update={"expected_state_version": service._load(state["id"])[1]["state_version"]})
+    asyncio.run(analyze_gaps(service, state["id"], request, (scope, key()["Idempotency-Key"], "changed")))
+    assert len(calls) == 2

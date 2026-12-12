@@ -222,8 +222,12 @@ def test_candidate_requirements_trace_acceptance_conditions(workspace):
     session, meta = service.repo.load_state(state["id"])
     session.drafts.append(DraftRevision(
         draft_id=f"{state['id']}-v1", version=1, input_version=1, source_seqs=(1,),
-        content={"product_name": "校园集市", "requirements": [
+        based_on_working_draft_id=session.initial_draft.draft_id,
+        content={"product_name": "校园集市", "design_decisions": [
+            {"id": "ADR-order", "topic": "预约结果", "conclusion": "显示结果", "rationale": "复核预约",
+             "module_ids": ["mod-orders"], "requirement_ids": ["FR-01"], "source_seqs": [1]}], "requirements": [
             {"id": "FR-01", "kind": "functional", "priority": "must", "text": "预约",
+             "module_ids": ["mod-orders"], "constraint_ids": ["USER-campus"],
              "acceptance_criteria": ["预约结果可见"], "source_seqs": [1]},
         ]},
     ))
@@ -233,7 +237,30 @@ def test_candidate_requirements_trace_acceptance_conditions(workspace):
     assert proposal.status_code == 201, proposal.text
     result = analyze(client, path, state, proposal.json()).json()
     assert result["directly_affected"][0]["object_id"] == "FR-01"
-    assert result["indirectly_affected"][0]["path"][0]["relation"] == "acceptance"
+    direct = {r["object_id"]: r["permission"] for r in result["directly_affected"]}
+    indirect = {r["object_id"]: r["permission"] for r in result["indirectly_affected"]}
+    assert direct == {"FR-01": "proposed_change"}
+    assert indirect.pop("mod-orders") == indirect.pop("ADR-order") == "check_only"
+    assert indirect.pop("USER-campus") == "protected"
+    assert len(indirect) == 1 and next(iter(indirect)).startswith("@FR-01:acceptance:")
+    assert result["analysis_status"] == "ready"
+    # A confirmed requirement change must never authorize writes to linked objects.
+    from backend.discussions.impact import ImpactReport
+    from backend.discussions.spec_patch import merge_patch
+    from test_spec_patch import operation
+    confirmed = command(client, path, state, result, "confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    report = ImpactReport.model_validate(confirmed.json())
+    original = session.drafts[-1].content
+    for target, kind in (("mod-orders", "module"), ("USER-campus", "constraint"), ("ADR-order", "requirement")):
+        op = operation("unauthorized", kind, "UPDATE_FIELD", target, field="text", expected="old", value="new")
+        preview, _ = merge_patch(original, "candidate", report, (op,))
+        assert not preview.can_merge and not preview.changes
+    for target, permission in (("mod-orders", "check_only"), ("ADR-order", "check_only"), ("USER-campus", "protected")):
+        proposal = propose(client, path, state, f"修改 `{target}`", source="candidate_revision", item_id=target)
+        assert proposal.status_code == 201, proposal.text
+        report = analyze(client, path, state, proposal.json()).json()
+        assert {r["object_id"]: r["permission"] for r in report["directly_affected"]}[target] == permission
 
 
 def test_withdrawing_during_model_call_discards_result(workspace, monkeypatch):
@@ -282,3 +309,25 @@ def test_real_model_impact_quality(workspace):
     assert usage.model_calls == 1
     assert {"REMOVE", "ADD", "SCOPE_CHANGE"} <= {intent.type for intent in output.intents}
     assert any("mod-messages" in intent.target_ids for intent in output.intents if intent.type == "REMOVE")
+
+def test_candidate_index_uses_bound_modules_and_typed_nonfunctional_links(workspace):
+    from dataclasses import replace
+
+    service, client, _ = workspace
+    _, state = prepare_session(service, client)
+    session, _ = service.repo.load_state(state["id"])
+    original = session.initial_draft
+    session.previous_outlines.append(original)
+    session.initial_draft = replace(original, draft_id="later", content={"content": {"modules": []}})
+    row = {"id": "NFR-01", "kind": "nonfunctional", "text": "仅限校内访问", "source_seqs": [1],
+           "module_ids": ["mod-orders"], "constraint_ids": ["USER-campus"], "acceptance_criteria": ["外部访问被拒绝"]}
+    draft = DraftRevision(draft_id="candidate", version=1, input_version=1, source_seqs=(1,),
+                          based_on_working_draft_id=original.draft_id, content={"requirements": [row]})
+    index = build_index(session, draft, 1)
+    assert index.objects["NFR-01"].kind == "nonfunctional_requirement"
+    assert {index.objects[key].kind for key, _ in index.adjacency["NFR-01"]} == {"module", "constraint", "acceptance"}
+    assert not [error for error in index.unknown if not error.startswith("基线未记录")]
+    for invalid in ({"module_ids": ["USER-campus"]}, {"constraint_ids": ["mod-orders"]},
+                    {"module_ids": ["mod-orders", "mod-orders"]}):
+        bad = replace(draft, content={"requirements": [{**row, **invalid}]})
+        assert any("NFR-01" in error for error in build_index(session, bad, 1).unknown)

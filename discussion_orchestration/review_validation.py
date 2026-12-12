@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 
+from .candidate_references import bound_design, candidate_review_targets
 from .enums import IssueStatus, ReasonCode, Role, Severity, Verdict
 from .validation import blocking_issue_ids, citation_problem, normalize_issue_text
 
@@ -91,11 +92,14 @@ def review_problem(session, draft, review):
         entry["id"]: entry for entry in draft.content.get("requirements", ())
         if isinstance(entry, Mapping) and isinstance(entry.get("id"), str)
     }
-    targets = draft.content.keys() | requirements.keys()
-    modules = set()
-    if working := session.working_base_of(draft):
-        modules = {item["id"] for item in working.content["content"].get("modules", ())}
-        targets |= modules
+    try:
+        working = bound_design(session, draft)
+    except ValueError as exc:
+        return mismatch, str(exc)
+    targets, ambiguous = candidate_review_targets(draft.content, working.get("modules", ()), working.get("constraints", ()))
+    if ambiguous:
+        return mismatch, "候选规格包含重复对象 ID：" + "、".join(sorted(ambiguous))
+    modules = {row["id"] for row in working.get("modules", ())}
     for module_id, report in review.module_reviews.items():
         if (module_id not in modules or not isinstance(report, Mapping)
                 or report.get("verdict") not in {"PASS", "REVISE", "NEEDS_INPUT"}
@@ -108,14 +112,14 @@ def review_problem(session, draft, review):
             return problem
         if superseded.intersection(report["source_seqs"]):
             return ReasonCode.CROSS_SESSION_REFERENCE, "模块评审不能引用已替换的回答"
-    targets |= {item["id"] for item in draft.content.get("design_decisions", ())}
     for item in findings:
         key = finding_key(item)
         original = historical.get(key)
         issue = answered.get(key)
         if key not in tracked and key in session.issues:
             return mismatch, "新评审发现不能复用其他讨论问题的 ID"
-        if key not in tracked and draft.content.get("schema_version") and (
+        historical_closure = key in tracked and item in review.verified_findings
+        if draft.content.get("schema_version") and not historical_closure and (
             item.target_item not in targets or not item.source_seqs
         ):
             return mismatch, "新评审发现必须引用冻结稿中的条目与可追溯依据"

@@ -59,3 +59,49 @@ test('公共请求保留 HTTP 错误，并区分无效响应、断网、取消�
       error => error.name === 'TimeoutError' && /请求超时/.test(error.message));
   });
 });
+
+test('专业检查等待十二秒，共享进行中的请求', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    calls++;
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 12000);
+      options.signal.addEventListener('abort', () => { clearTimeout(timer); reject(options.signal.reason); });
+    });
+    return json('{"report_id":"completed"}');
+  });
+  const body = { kind: 'candidate', semantic: true, expected_state_version: 1 };
+  const call = () => api('/discussions/slow/spec-gaps', body, crypto.randomUUID());
+  const [first, second] = await Promise.all([call(), call()]);
+  assert.equal(calls, 1);
+  assert.equal(first.report_id, second.report_id);
+});
+
+test('超时先核对原请求，用户重试沿用原幂等键和正文', async t => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    requests.push(options);
+    if (options.method === 'GET') return json('{"pending":true}', 202);
+    if (requests.length === 1) throw new DOMException('timeout', 'TimeoutError');
+    return json('{"report_id":"ok"}');
+  });
+  const call = () => api('/discussions/a/changes/b/impact', { expected_state_version: 1 }, crypto.randomUUID());
+  await assert.rejects(call(), /尚未确认/);
+  assert.equal((await call()).report_id, 'ok');
+  const writes = requests.filter(r => r.method === 'POST');
+  assert.equal(requests[1].method, 'GET');
+  assert.equal(writes[0].headers['Idempotency-Key'], writes[1].headers['Idempotency-Key']);
+  assert.equal(writes[0].body, writes[1].body);
+});
+
+test('超时核对已完成的专业报告，无需重发', async t => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    calls.push(options.method);
+    if (options.method === 'POST') throw new DOMException('timeout', 'TimeoutError');
+    return json('{"report_id":"stored"}');
+  });
+  const result = await api('/discussions/c/spec-gaps', { semantic: true }, 'same');
+  assert.equal(result.report_id, 'stored');
+  assert.deepEqual(calls, ['POST', 'GET']);
+});

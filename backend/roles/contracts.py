@@ -1062,7 +1062,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                                   tuple(global_rules), tuple(instructions), spec_schema_index)
     if system_sizes is not None:
         system_sizes.update(sizes)
-    targets = sorted(review_target_ids(request.draft)) if role == "reviewer" and request.draft else None
+    targets = None
+    if role == "reviewer" and request.draft:
+        # Generated per-line IDs stay resolvable locally without expanding the model prompt.
+        targets = sorted(key for key in review_target_ids(request.draft) if not key.startswith("@"))
     return [{"role": "system", "content": system}, {"role": "user", "content": encode_task(request, review_targets=targets)}]
 
 
@@ -1138,9 +1141,12 @@ def build_draft_content(output: dict) -> dict:
 
 def review_target_ids(draft):
     design = draft.design_context or {}
-    return draft.source_map.keys() | draft.content.keys() | {
-        item["id"] for item in (*design.get("module_index", ()), *design.get("design_decisions", ()))
-    }
+    if "review_target_ids" in design:
+        return set(design["review_target_ids"])
+    from discussion_orchestration.candidate_references import candidate_review_targets
+    targets, _ = candidate_review_targets(draft.content, design.get("module_index", ()),
+                                          decisions=design.get("design_decisions", ()))
+    return targets
 
 
 def check_review(request, output, visible):
@@ -1148,6 +1154,8 @@ def check_review(request, output, visible):
     if output.draft_id != draft.id:
         raise RoleRuleError("review must identify the frozen draft")
     design = draft.design_context or {}
+    if design.get("ambiguous_ids"):
+        raise RoleRuleError("candidate contains ambiguous object IDs")
     if output.module_reviews.keys() - {item["id"] for item in design.get("module_index", ())}:
         raise RoleRuleError("module_reviews contains an unknown module")
     for report in output.module_reviews.values():
@@ -1162,11 +1170,12 @@ def check_review(request, output, visible):
         raise RoleRuleError("review must account for all previous issues")
     for index, finding in enumerate(output.findings):
         check_sources(finding.source_seqs, visible, f"findings/{index}/source_seqs")
+        historical_closure = finding.issue_id in previous and finding.status == "closed"
+        if finding.target_item not in targets and not historical_closure:
+            raise RoleRuleError(f"findings/{index}/target_item: finding targets an unknown draft item")
         if finding.issue_id not in previous:
             if finding.owner_role not in request.allowed_roles:
                 raise RoleRuleError(f"findings/{index}/owner_role outside allowed_roles")
-            if finding.target_item not in targets:
-                raise RoleRuleError(f"findings/{index}/target_item: finding targets an unknown draft item")
             if finding.status == "closed":
                 raise RoleRuleError(f"findings/{index}/issue_id: closed findings must identify a previously tracked issue in issues")
         elif finding.status == "closed":

@@ -47,9 +47,8 @@ def test_acceptance_recommendations_preserve_existing_behavior_and_skip_missing_
     ])
     options = _recommended_answers(draft, report)
     assert set(options) == {"1", "2", "3"}
-    assert "页面显示一个数字" in options["1"]
-    assert "连续点击两次显示 2" in options["2"]
-    assert "每次点击后显示累加后的计数" in options["3"]
+    # Suggestions must preserve the original evidence, including how the action is performed.
+    assert options == {str(i): text for i, text in enumerate(requirements[:3], 1)}
     assert all(engineering_acceptance(text) for text in options.values())
 
 
@@ -71,7 +70,7 @@ def act(client, url, state, report, action="prepare", **kwargs):
     })
 
 
-def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=False, project_id=None,
+def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=False, review_target='requirement', project_id=None,
          criteria="输入有效金额 20 元并保存后，界面显示包含该笔金额的余额。"):
     raw = SimulationProvider.complete
 
@@ -79,6 +78,10 @@ def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=Fal
         result = await raw(self, request, messages)
         if request.kind == "draft" and acceptance:
             data = json.loads(result.content)
+            if review_target == "decision":
+                data["design_decisions"] = [{"id": "ADR-01", "topic": "记账结果", "conclusion": "显示余额",
+                    "rationale": "用户可核对金额", "module_ids": [], "requirement_ids": [data["content"]["requirements"][0]["id"]],
+                    "source_seqs": [1], "status": "proposed"}]
             for item in data["content"]["requirements"]:
                 item["acceptance_criteria"] = [criteria]
             return Completion(json.dumps(data, ensure_ascii=False), result.usage)
@@ -86,8 +89,13 @@ def room(client, monkeypatch, *, acceptance=True, idea=IDEA, advisory_review=Fal
             data = json.loads(result.content)
             data.update(verdict="PASS", findings=[], questions=[])
             if advisory_review:
+                target = next(iter(request.draft.source_map))
+                if review_target == "module":
+                    target = request.draft.design_context["module_index"][0]["id"]
+                if review_target == "decision":
+                    target = "ADR-01"
                 data.update(verdict="REVISE", findings=[{
-                    "issue_id": "ENGINEERING-ADVISORY", "target_item": next(iter(request.draft.source_map)),
+                    "issue_id": "ENGINEERING-ADVISORY", "target_item": target,
                     "severity": "advisory", "owner_role": "product", "status": "open", "description": "文案可更清楚",
                     "closure_condition": "核对文案后保留原流程", "source_seqs": [1],
                 }])
@@ -239,9 +247,10 @@ def test_downstream_failure_replay_and_version_conflict(delivery_room, monkeypat
     assert client.get(path + "/export").status_code == 200
 
 
-def test_advisory_revise_preserves_signoff_and_formal_handoff(delivery_room, monkeypatch):
+@pytest.mark.parametrize("review_target", ["requirement", "module", "decision"])
+def test_advisory_revise_preserves_signoff_and_formal_handoff(delivery_room, monkeypatch, review_target):
     client, _ = delivery_room
-    path, state = room(client, monkeypatch, advisory_review=True)
+    path, state = room(client, monkeypatch, advisory_review=True, review_target=review_target)
     report = check(client, path, state)
     assert sign(client, path, state)["decision"]["ok"]
     state = client.get(path).json()
@@ -281,3 +290,132 @@ def test_real_se_lib_round_trip(delivery_room, monkeypatch):
         (output / "engineering-handoff.json").write_bytes(client.get(url + "/bundle").content)
         (output / "design-spec.json").write_bytes(client.get(path + "/export").content)
         (output / "se-lib-receipt.json").write_text(json.dumps(first, indent=2), encoding="utf-8")
+
+def test_signed_delivery_targets_survive_rename_and_restart(delivery_room, monkeypatch):
+    from backend.discussions.project_design import frozen, markdown, module_view
+    from backend.discussions.routes import build_service
+    from backend.planning.context import PlanningContext
+
+    client, service = delivery_room
+    path, state = room(client, monkeypatch, idea=IDEA.replace("Windows", "Android").replace("EXE", "APK"))
+    assert sign(client, path, state)["decision"]["ok"]
+    sid = state["id"]
+    original = state["active_draft"]["draft_id"]
+    signed = client.get(path + "/export", params={"draft_id": original}).content
+    original_package = service.repo.read_design_package(sid, original)
+    approval = None
+    for description in ("将 Android 应用改为 Web 应用，交付形式：本机浏览器可打开的网页应用", "将产品名称改为新记账"):
+        state = client.get(path).json()
+        url = app_plan(client, path, state, description)
+        patch = generate(client, url, state)
+        assert patch["preview"]["can_merge"]
+        assert apply(client, url, state, patch).status_code == 200
+        state = client.get(path).json()
+        draft = state["active_draft"]
+        if approval is None:
+            approval = draft["patch_metadata"]["user_approval_seq"]
+        report = check(client, path, state)
+        assert sign(client, path, state)["decision"]["ok"]
+        state = client.get(path).json()
+        handoff = endpoint(path, state)
+        response = act(client, handoff, state, report)
+        assert response.status_code == 200, response.text
+        bundle = client.get(handoff + "/bundle").json()
+        restarted = build_service(service.repo.db_path)
+        package = frozen(restarted, sid, draft["draft_id"])
+        pm = PlanningContext({**bundle, "revision": {"id": draft["draft_id"], "content": bundle["spec_content"],
+                             "content_hash": bundle["manifest"]["content_hash"]}}, package, bundle["manifest"]["design_package_hash"])
+        for constraints in (pm.global_context()["design"]["constraints"],
+                            bundle["engineering_context"]["design_package"]["design"]["constraints"],
+                            *(module_view(package, m["id"])["global_constraints"] for m in package["modules"])):
+            rows = {r["id"]: (r["text"], r["source_seqs"]) for r in constraints}
+            assert rows["delivery-platform"] == ("Web 应用", [approval])
+            assert rows["delivery-artifact"] == ("本机浏览器可打开的网页应用", [approval])
+        targets = {r["kind"]: r["source_seqs"] for r in bundle["engineering_context"]["delivery_targets"]}
+        assert targets["platform"] == targets["artifact"] == [approval]
+        assert "目标平台：Web 应用" in pm.global_context()["spec_summary"]["delivery_requirements"]
+        assert "delivery-platform · Web 应用" in markdown(package)
+        assert "delivery-artifact · 本机浏览器可打开的网页应用" in markdown(package)
+        assert client.get(path + "/export", params={"draft_id": original}).content == signed
+        assert restarted.repo.read_design_package(sid, original) == original_package
+
+
+@pytest.mark.parametrize("case", ["missing", "other_session", "later_working", "blocking", "ambiguous"])
+def test_engineering_rejects_invalid_review_of_frozen_candidate(delivery_room, monkeypatch, case):
+    """Exercise the handoff gate on persisted bad review data from an older validator."""
+    from copy import deepcopy
+    from dataclasses import replace
+    from discussion_orchestration.enums import Severity
+    from discussion_orchestration.review_validation import review_problem
+
+    client, service = delivery_room
+    path, state = room(client, monkeypatch, advisory_review=True)
+    assert sign(client, path, state)["decision"]["ok"]
+    sid = state["id"]
+    session, meta = service.repo.load_state(sid)
+    draft = session.current_draft
+    signed = service.repo.get_signed_draft(sid, draft.draft_id)["content_json"]
+    package = service.repo.read_design_package(sid, draft.draft_id)
+    review = session.review_of(draft.draft_id)
+    finding = review.findings[0]
+    target = "missing-module"
+
+    if case == "other_session":
+        _, foreign = open_room(client, IDEA)
+        target = foreign["initial_draft"]["working_draft"]["content"]["modules"][0]["id"]
+        assert target not in {m["id"] for m in session.initial_draft.content["content"]["modules"]}
+    if case == "later_working":
+        old = session.initial_draft
+        session.previous_outlines.append(old)
+        content = deepcopy(old.content)
+        content["revision"] += 1
+        from backend.initial_drafts.contracts import working_draft_id
+        content["draft_id"] = working_draft_id(sid, draft.input_version, content["revision"])
+        target = "only-in-later-working"
+        content["content"]["modules"].append({**content["content"]["modules"][0], "id": target})
+        session.initial_draft = replace(old, draft_id=content["draft_id"], content=content)
+    if case == "ambiguous":
+        target = finding.target_item
+        linked = session.working_base_of(draft)
+        modules = linked.content["content"]["modules"]
+        modules.append({**modules[0], "id": target})
+    if case == "blocking":
+        changed = replace(finding, severity=Severity.BLOCKING)
+    else:
+        changed = replace(finding, target_item=target)
+        probe = replace(review, review_id="new-probe", findings=(changed,))
+        assert review_problem(session, draft, probe) is not None
+    session.reviews[session.reviews.index(review)] = replace(review, findings=(changed,))
+    service.repo.save_after_decision(session, meta["state_version"])
+    state = client.get(path).json()
+    report = check(client, path, state)
+    url = endpoint(path, state)
+    view = client.get(url).json()
+    if case == "blocking":
+        assert not view["review_accepted"]
+    else:
+        assert any(row["rule_id"] == "relations.invalid" for row in view["blockers"])
+    response = act(client, url, state, report)
+    assert response.status_code == 409 and "ENGINEERING_NOT_READY" in response.text
+    assert service.repo.get_signed_draft(sid, draft.draft_id)["content_json"] == signed
+    assert service.repo.read_design_package(sid, draft.draft_id) == package
+
+
+@pytest.mark.parametrize("name,criterion,blocked", [
+    ("简单计数器", "快速连续点击两次后，页面显示数字 2。", False),
+    ("个人记账系统", "用户点击保存按钮。", True),
+    ("校园课程管理系统", "名额为 0 时，系统拒绝选课请求。", False),
+    ("RAG 知识库", "数据保存在本地，禁止上传至外部服务器。", False),
+    ("即时通信系统", "断线重连后显示未读消息。", False),
+])
+def test_project_acceptance_through_engineering_gate(delivery_room, monkeypatch, name, criterion, blocked):
+    client, _ = delivery_room
+    idea = f"名称：{name}。用户：个人用户。目标：{criterion}开发Windows桌面软件，生成EXE文件。"
+    path, state = room(client, monkeypatch, idea=idea, criteria=criterion)
+    report = check(client, path, state)
+    assert sign(client, path, state)["decision"]["ok"]
+    state = client.get(path).json()
+    url = endpoint(path, state)
+    blockers = {gap["rule_id"] for gap in client.get(url).json()["blockers"]}
+    assert blockers == ({"engineering.acceptance"} if blocked else set())
+    assert act(client, url, state, report).status_code == (409 if blocked else 200)

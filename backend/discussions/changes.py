@@ -1,6 +1,6 @@
 """Versioned change proposals and their audit history."""
 
-from collections.abc import Mapping
+from discussion_orchestration.candidate_references import bound_design, candidate_review_targets
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -141,9 +141,16 @@ def validate_baseline(session, *, base_draft_id, base_revision, input_version, t
                 if content.product_name:
                     items.add("@product_name")
     else:
-        items = {item["id"] for item in current.content.get("requirements", ())
-                 if isinstance(item, Mapping) and isinstance(item.get("id"), str)}
-        items.update(current.content.keys() - {"schema_version", "removed_requirement_ids"})
+        try:
+            content = bound_design(session, current)
+        except ValueError as exc:
+            raise ApiError("VALIDATION_FAILED", str(exc), status=422) from exc
+        items, ambiguous = candidate_review_targets(current.content, content.get("modules", ()), content.get("constraints", ()))
+        if ambiguous:
+            raise ApiError("VALIDATION_FAILED", "候选稿包含重复对象 ID：" + "、".join(sorted(ambiguous)), status=422)
+        if not analysis_required:
+            items &= ({row["id"] for row in current.content.get("requirements", ())} | current.content.keys())
+        items -= {"schema_version", "removed_requirement_ids"}
     if target.item_id is not None and target.item_id not in items:
         raise ApiError("VALIDATION_FAILED", "目标条目不属于基线草稿", status=422)
     if source in {"candidate_revision", "review_remediation"} and working:

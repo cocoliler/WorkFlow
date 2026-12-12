@@ -11,7 +11,9 @@ from typing import Literal
 from pydantic import Field
 
 from backend.initial_drafts.contracts import DesignDecision, DraftModel, Positive, RequirementScope, Text, WorkingDraftContent
+from discussion_orchestration.delivery_constraints import effective_constraints as resolve_delivery_constraints
 from backend.initial_drafts.validation import InitialDraftQualityGate
+from discussion_orchestration.candidate_references import candidate_review_targets, bound_design
 from spec_handoff import DraftSpec, content_hash
 
 from .errors import ApiError
@@ -79,7 +81,11 @@ def review_context(session, draft):
         if item["id"] in focus:
             focus.update(parse_scope(item).module_ids)
     modules = sorted(working.modules, key=lambda item: item.id not in focus)
+    bound = bound_design(session, draft)
+    targets, ambiguous = candidate_review_targets(draft.content, bound.get("modules", ()), bound.get("constraints", ()))
     return {
+        "review_target_ids": sorted(targets),
+        "ambiguous_ids": sorted(ambiguous),
         "module_index": [{"id": item.id, "name": item.name, "parent_id": item.parent_id,
                           "interacts_with": list(item.interacts_with), "depends_on": list(item.depends_on)}
                          for item in modules],
@@ -108,8 +114,11 @@ def check_references(label, refs, valid):
 def validate_design(content, module_ids, constraint_ids, source_seqs, decision_seqs=()):
     requirements = content.get("requirements", ())
     requirement_ids = {item["id"] for item in requirements}
-    module_ids = set(module_ids)
-    constraint_ids = set(constraint_ids)
+    module_ids, constraint_ids = tuple(module_ids), tuple(constraint_ids)
+    _, ambiguous = candidate_review_targets(content, [{"id": key} for key in module_ids],
+                                            [{"id": key} for key in constraint_ids])
+    if ambiguous:
+        raise ValueError("对象 ID 重复：" + "、".join(sorted(ambiguous)))
     for item in requirements:
         scope = parse_scope(item)
         check_references(f"{item['id']}.module_ids", scope.module_ids, module_ids)
@@ -185,6 +194,13 @@ def module_changes(session, draft, linked, modules):
     return changes
 
 
+def effective_constraints(session, draft, constraints):
+    try:
+        return resolve_delivery_constraints(session, draft, constraints)
+    except ValueError as exc:
+        raise ApiError("VALIDATION_FAILED", str(exc), status=422) from exc
+
+
 def assemble(session, draft, spec=None, *, signed_at=None, secret=""):
     linked = working_base(session, draft)
     working = working_content(session, draft)
@@ -192,17 +208,18 @@ def assemble(session, draft, spec=None, *, signed_at=None, secret=""):
     InitialDraftQualityGate._check_graph(working, lambda rule, path, message, *_: reasons.append(f"{path} {message}"))
     if reasons:
         raise ApiError("VALIDATION_FAILED", "设计关系校验失败", status=422, issues=[{"message": text} for text in reasons])
+    working_json = working.model_dump(mode="json")
+    working_json["constraints"] = effective_constraints(session, draft, working_json["constraints"])
     decision_seqs = {item.seq for item in session.messages if item.kind.value == "decision" and item.role.value == "user"}
     try:
         decisions = validate_design(draft.content, {item.id for item in working.modules},
-                                    {item.id for item in working.constraints}, {item.seq for item in session.messages},
+                                    {item["id"] for item in working_json["constraints"]}, {item.seq for item in session.messages},
                                     decision_seqs)
     except (ValueError, TypeError, KeyError) as exc:
         message = "候选设计包含无效引用或决策来源"
         raise ApiError("VALIDATION_FAILED", message, status=422) from exc
     parsed = DraftSpec.parse(draft.content)
     spec = spec if spec is not None else parsed.to_content()
-    working_json = working.model_dump(mode="json")
     scopes = {item["id"]: parse_scope(item).model_dump(mode="json") for item in draft.content.get("requirements", ())}
     modules = {item["id"]: item for item in working_json.pop("modules")}
     for module in modules.values():

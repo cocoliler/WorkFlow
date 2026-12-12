@@ -196,6 +196,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [directedContext, setDirectedContext] = useWorkspaceState('discussion.context', () => emptyContext);
   const [interactionMode, setInteractionMode] = useWorkspaceState<UserInteractionType>('discussion.mode', () => 'question');
   const [changeScope, setChangeScope] = useWorkspaceState<ChangeScope>('discussion.scope', () => 'global');
+  const [checkingGaps, setCheckingGaps] = useState(false);
   const [gapStatus, setGapStatus] = useState('');
   const [engineeringCheck, setEngineeringCheck] = useState(0);
   const [impactRefresh, setImpactRefresh] = useState(0);
@@ -602,7 +603,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       if (status.submissions.some(row => row.status === 'SUCCEEDED')) { openPlanning(draftId); return; }
       if (!status.handoff_ready && !status.report_id) {
         await api(base + '/spec-gaps', {
-          kind: 'candidate', depth: 'handoff_ready', expected_state_version: status.state_version,
+          kind: 'candidate', depth: 'handoff_ready', automatic: true, expected_state_version: status.state_version,
         }, crypto.randomUUID(), signal);
         if (signal.aborted) return;
         status = await api<HandoffStatus>(path, undefined, undefined, signal);
@@ -1499,7 +1500,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
             {session && activeDraft && <ExecutionFeedback key={session.id} session={session} busy={busy}
               onLinked={() => setImpactRefresh(value => value + 1)} openDraft={id => showReference(null, id)} />}
             {session && impactDraft && (impactDraft === 'candidate' ? activeDraft?.draft_id : activeWork?.working_draft) && <SpecGapCard
-              key={`${session.id}:${impactDraft}`} session={session} kind={impactDraft}
+              key={`${session.id}:${impactDraft}:${impactDraft === 'candidate' ? activeDraft?.draft_id : activeWork?.draft_id}`} session={session} kind={impactDraft}
               draftId={(impactDraft === 'candidate' ? activeDraft : activeWork)!.draft_id}
               version={impactDraft === 'candidate' ? activeDraft?.version : activeWork?.revision}
               confirmation={reviewConfirmation ? clarificationForm : undefined} confirmationCount={clarificationQuestions.length}
@@ -1507,6 +1508,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 const review = reviewsByMessage.get(message.seq);
                 return review ? [[review.review_id, message.text] as const] : [];
               }))}
+              onChecking={setCheckingGaps} onChecked={() => setEngineeringCheck(value => value + 1)}
               onConfirm={impactDraft === 'candidate' ? confirmSpec : undefined}
               onRevise={impactDraft === 'candidate' && canRevise ? () => openRevision() : undefined}
               busy={busy} roleLabels={roleLabels} locate={locate} onStatus={setGapStatus} externalRefresh={engineeringCheck}
@@ -1755,6 +1757,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
         </footer>}
       </main>
       <DiscussionSpecInspector key={id} resize={inspectorSize.handle('调整规格检查器宽度')} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
+        checkRevision={engineeringCheck} checkingGaps={checkingGaps}
         onGapCheck={() => setEngineeringCheck(value => value + 1)}
         confirm={confirmSpec}
         messages={messages} roleLabels={roleLabels} historyErrorMessage={readError}

@@ -10,7 +10,6 @@ from uuid import UUID, uuid4
 from pydantic import Field
 
 from backend.initial_drafts.contracts import DraftModel, Positive
-from backend.initial_drafts.delivery import DELIVERY_LABELS
 from spec_handoff.draft import DraftSpec
 from spec_handoff.export import content_hash as signed_hash
 from spec_handoff.handoff import Attempt, SpecRevisionHandoff, SubmissionRecord, SubmissionStatus, urllib_transport
@@ -20,6 +19,8 @@ from .changes import change_identity
 from .errors import ApiError
 from .execution_feedback import lineage
 from .gap_service import is_current
+from discussion_orchestration.delivery_constraints import delivery_lines, normalized_delivery_value
+from .project_design import effective_constraints
 from .project_design import frozen as frozen_design
 from .repository import utcnow
 from .spec_gaps import ENGINEERING_RULESET, GapReport, linked_working_draft
@@ -118,19 +119,15 @@ def _build_bundle(service, session, draft, signed, report, review):
     )
     linked = linked_working_draft(session, draft)
     working = linked.content["content"] if linked else {}
-    constraints = {item["id"]: item for item in working.get("constraints", ())}
+    package = frozen_design(service, session.session_id, draft.draft_id)
+    rows = package["design"]["constraints"] if package else effective_constraints(session, draft, working.get("constraints", ()))
+    constraints = {item["id"]: item for item in rows}
     targets = []
-    for field in ("delivery_requirements", "technical_constraints"):
-        for index, line in enumerate(raw.get(field, ())):
-            for kind, label in DELIVERY_LABELS.items():
-                if not line.startswith(f"{label}："):
-                    continue
-                item = constraints.get(f"delivery-{kind}")
-                patch = draft.patch_metadata or {}
-                approval = patch.get("user_approval_seq") if field in patch.get("review_focus", ()) else None
-                sources = item["source_seqs"] if item and line == f"{label}：{item['text']}" else (
-                    [approval] if approval and field == "delivery_requirements" else [])
-                targets.append({"kind": kind, "spec_pointer": f"/{field}/{index}", "source_seqs": sources})
+    for kind, field, index, value in delivery_lines(raw):
+        item = constraints.get(f"delivery-{kind}")
+        if not item or normalized_delivery_value(item["text"]) != normalized_delivery_value(value):
+            raise ApiError("VALIDATION_FAILED", f"delivery-{kind} 与签收设计包不一致", status=422)
+        targets.append({"kind": kind, "spec_pointer": f"/{field}/{index}", "source_seqs": item["source_seqs"]})
     context = {
         "schema_version": "1.0",
         "delivery_targets": targets,
@@ -158,7 +155,7 @@ def _build_bundle(service, session, draft, signed, report, review):
         "checked_content_hash": report.content_hash,
         "requirement_sources": {item.requirement_id: list(item.source_seqs) for item in DraftSpec.parse(draft.content).requirements},
     }
-    if package := frozen_design(service, session.session_id, draft.draft_id):
+    if package:
         context["design_package"] = {key: value for key, value in package.items() if key != "spec"}
         manifest["design_package_hash"] = signed_hash(package)
         manifest["engineering_context_hash"] = signed_hash(context)
