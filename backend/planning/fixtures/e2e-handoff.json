@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "tasks": [
+    {
+      "task_id": "T1",
+      "name": "待办本地存储与去重",
+      "description": "实现待办的本地持久化，并按标题保证同一待办只存在一条。",
+      "category": "development",
+      "stage": "implementation",
+      "priority": "high",
+      "assigned_role": "backend",
+      "dependencies": [],
+      "inputs": [
+        { "kind": "spec", "requirement_id": "R1" }
+      ],
+      "deliverables": [
+        { "id": "store", "text": "本地待办存储模块与去重测试" }
+      ],
+      "acceptance_criteria": [
+        "断网新增后刷新仍可见",
+        "同一标题重复提交只保留一条"
+      ],
+      "source_requirement_ids": ["R1"],
+      "rationale": "先建立可依赖的本地数据层",
+      "assumptions": [],
+      "estimated_effort": null
+    },
+    {
+      "task_id": "T2",
+      "name": "完成状态与幂等同步",
+      "description": "实现完成状态记录与恢复网络后的幂等同步，失败时保留本地变更。",
+      "category": "development",
+      "stage": "implementation",
+      "priority": "high",
+      "assigned_role": "backend",
+      "dependencies": ["T1"],
+      "inputs": [
+        { "kind": "spec", "requirement_id": "R2" },
+        { "kind": "spec", "requirement_id": "R3" },
+        { "kind": "task", "task_id": "T1", "deliverable_id": "store" }
+      ],
+      "deliverables": [
+        { "id": "sync", "text": "完成状态与同步服务及重试测试" }
+      ],
+      "acceptance_criteria": [
+        "完成后重新打开仍为已完成",
+        "同步重试后服务端状态一致"
+      ],
+      "source_requirement_ids": ["R2", "R3"],
+      "rationale": "复用本地存储实现同步与失败提示",
+      "assumptions": [],
+      "estimated_effort": null
+    }
+  ],
+  "blocking_questions": []
+}

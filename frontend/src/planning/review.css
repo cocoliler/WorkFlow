@@ -1,0 +1,174 @@
+@scope (.planning-workspace-root) {
+  .project-page { inline-size: 100%; }
+  .planning-context-nav { display: flex !important; flex-wrap: wrap; gap: 4px; }
+  .planning-context-nav button { min-height: 28px; padding: 3px 5px; font-size: 13px; }
+  .planning-context-nav button[aria-current] { background: var(--selection); color: var(--accent-ink); }
+  .workflow-review .task-table > label { white-space: nowrap; }
+  .workflow-review .task-table > label input { flex: 1; min-width: 0; }
+  .project-columns[data-collapsed='false'] .context-sidebar .pane-resize { z-index: 4; }
+  @media (min-width: 1024px) {
+    .project-columns[data-collapsed='false'] { grid-template-columns: var(--planning-side-px, 298px) minmax(0, 1fr); }
+    .context-sidebar .pane-resize { inset-inline-end: 0; }
+  }
+  @media (max-width: 1023px) { .context-sidebar .pane-resize { display: none; } }
+  .signed-spec-fields { min-width: 0; margin: 0; border: none; padding: 0; }
+  .signed-spec-fields :is(input, textarea, select):disabled { opacity: 1; color: var(--text); }
+  .signed-spec-fields .spec-requirement:focus { outline: 2px solid var(--focus); }
+  .signed-spec-fields button:disabled { display: none; }
+  .workflow-review > :is(.backend-panel, .form-panel) { margin-block: 10px; }
+  .workflow-review .plan-version-bar > label { display: flex; align-items: center; gap: 8px; }
+  .workflow-review .plan-diagnostics { margin-block: 8px; }
+  .draft-node-graph { min-width: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .draft-node-graph .workflow-crumbs { padding: 8px 10px; }
+  .planning-activity ol { max-height: 240px; overflow: auto; padding-inline-start: 1.5rem; }
+  .planning-activity li { padding-block: 3px; }
+  .plan-impact p { margin-block: 4px; overflow-wrap: anywhere; }
+  .plan-checks { display: grid; gap: 8px; padding-inline-start: 22px; }
+  .plan-checks button { margin-inline-start: 6px; }
+  .engineering-package > summary { cursor: pointer; }
+  .engineering-package dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
+  .engineering-package dt { color: var(--muted); }
+  .engineering-package dd { margin: 0; overflow-wrap: anywhere; }
+  .change-panel textarea, .change-preview pre { inline-size: 100%; }
+  .change-field { display: grid; gap: 4px; margin-block: 9px; }
+  .change-field pre { margin: 0; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; border-inline-start: 3px solid var(--border); }
+  .change-field .change-before { border-inline-start-color: #be555f; }
+  .change-field .change-after { border-inline-start-color: #329172; }
+  .workflow-review .layer-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .workflow-review .layer-switch button { border: none; border-radius: 0; padding: 3px 9px; font-size: 12px; background: transparent; }
+  .workflow-review .layer-switch button[aria-pressed='true'] { background: var(--accent-surface); color: var(--ink); }
+  .workflow-review .flow { position: absolute; inset: 0; }
+  .workflow-review .task-card strong { line-height: 1.4; max-height: 2.8em; overflow: hidden; }
+  .workflow-review .node-meta { display: flex; justify-content: space-between; }
+  .workflow-review .task-table > label { display: flex; gap: 8px; align-items: center; padding: 8px 12px; }
+  .workflow-review .note-input { min-height: 0; }
+  .backend-panel :is(form, ul, pre) { margin-block: 8px; }
+  .backend-panel :is(form, ul) { display: grid; gap: 7px; }
+  .backend-panel ul { padding-inline-start: 1.2em; overflow-wrap: anywhere; }
+  .backend-panel pre { white-space: pre-wrap; max-height: 25rem; overflow: auto; }
+}
+
+@scope (.planning-workspace-root) {
+  :scope.application { height: 100%; min-height: 0;
+    --ink: var(--text); --muted: var(--text-muted); --raised: var(--surface); --accent: var(--accent-ink);
+    --accent-surface: var(--selection); --focus: var(--primary); }
+  .project-page { height: 100%; min-height: 0; padding: 0; }
+  .project-page .project-columns { height: 100%; min-height: 0; gap: 0; }
+  .project-page .project-content { height: 100%; min-height: 0; }
+  .spec-page .project-content { overflow: auto; padding: 16px; }
+  .project-page .context-sidebar { min-height: 0; height: 100%; border: 0; border-inline-end: 1px solid var(--border); border-radius: 0; }
+  .context-sidebar-body { min-height: 0; overflow: auto; padding: 8px 10px; }
+  .project-page .context-sidebar .sidebar-heading { padding-inline: 8px; }
+  .planning-context-nav { margin-block-end: 14px; }
+  .planning-context-nav button { padding-inline: 9px; background: transparent; border-color: transparent; }
+
+  .planning-review-host, .workflow-review { height: 100%; min-height: 0; min-width: 0; }
+  .workflow-review { display: flex; flex-direction: column; gap: 0; }
+  .planning-command { position: relative; z-index: 6; display: flex; align-items: center; justify-content: space-between;
+    gap: 8px 14px; flex-wrap: wrap; padding: 9px 14px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .planning-command-main, .planning-command-actions, .planning-view-tools {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .planning-command-main { flex: 1 1 420px; }
+  .planning-command h1 { margin: 0 6px 0 0; font-size: 15px; white-space: nowrap; }
+  .planning-command select { width: auto; max-width: 186px; }
+  .planning-command :is(button, select), .planning-view-tools button,
+  .workflow-review .workflow-source :is(button, select) { min-height: 30px; padding: 3px 9px; font-size: 12px; }
+  .planning-quiet, .planning-view-tools button, .workflow-review .workflow-source button:not(.primary) {
+    background: transparent; border-color: transparent; }
+  .planning-quiet:hover, .planning-view-tools button:hover { background: var(--hover); }
+  .planning-more { position: relative; }
+  .planning-more summary, .workflow-scope-details summary { cursor: pointer; }
+  .planning-more summary { list-style: none; min-width: 32px; min-height: 30px; display: grid; place-items: center; font-weight: 700; }
+  .planning-more summary::-webkit-details-marker { display: none; }
+  :is(.planning-more, .workflow-scope-details) > div { position: absolute; z-index: 7; inset-inline-end: 0;
+    width: max-content; max-width: min(334px, 80vw); border: 1px solid var(--border); border-radius: 8px;
+    background: var(--surface); padding: 6px; display: grid; gap: 3px; }
+  .planning-more button { text-align: start; background: transparent; border-color: transparent; }
+  .planning-view-tools { justify-content: flex-end; padding: 3px 10px; background: var(--surface); border-bottom: 1px solid var(--border); }
+  .planning-view-tools:empty { display: none; }
+  .planning-canvas-tools { margin-inline-end: auto; }
+  .planning-view-tools .canvas-toolbar { position: static; display: flex; gap: 2px; padding: 0; background: transparent; border: 0; box-shadow: none; }
+  .planning-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; min-height: 31px;
+    padding: 4px 14px; border-top: 1px solid var(--border); color: var(--muted); background: var(--surface); font-size: 12px; }
+  .planning-status .status-ok { color: var(--ink); font-weight: 600; }
+  .planning-status .status-error { color: var(--danger); }
+  .planning-empty { display: grid; align-content: center; justify-items: center; text-align: center; flex: 1; padding: 24px; }
+  .planning-empty h2 { margin: 0; font-size: 19px; }
+  .planning-empty p { color: var(--muted); }
+  .workflow-review > :is([role="status"], [role="alert"]) { padding: 3px 14px; margin: 0; font-size: 12px; }
+
+  .workflow-review .plan-grid, .workflow-review .workflow-body {
+    position: relative; align-items: stretch; grid-auto-rows: minmax(0, 1fr);
+    flex: 1; min-height: 0; min-width: 0; gap: 0; border: 0; border-radius: 0;
+    grid-template-columns: minmax(0, 1fr); overflow: hidden; }
+  .workflow-review .plan-grid.inspecting, .workflow-review .workflow-body.inspecting {
+    grid-template-columns: minmax(0, 1fr) clamp(240px, var(--task-inspector-px, 354px), 42%); }
+  .workflow-review :is(.graph, .draft-node-graph) { height: 100%; min-height: 0; border: 0; border-radius: 0; }
+  .workflow-review .draft-node-graph { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+  .workflow-review .workflow-drafts { display: flex; flex-direction: column; gap: 0; min-height: 0; min-width: 0; }
+  .workflow-review :is(.workflow-source, .workflow-crumbs) {
+    min-height: 32px; padding: 4px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .workflow-review .workflow-source label { white-space: nowrap; }
+  .workflow-review .workflow-source select { width: auto; max-width: 170px; }
+  .workflow-review .planning-view-tools .workflow-source { padding: 0; border: 0; background: transparent; }
+  .planning-view-tools .planning-quiet[aria-pressed="true"], .planning-view-tools button[aria-pressed="true"] {
+    background: var(--selection); color: var(--accent-ink); }
+  .workflow-scope-details { margin-inline-start: auto; position: relative; }
+  .workflow-scope-details > div { max-height: min(55vh, 320px); overflow: auto; padding: 10px; }
+  .workflow-review .workflow-flow { height: 100%; background: var(--board); }
+  .workflow-review .workflow-flow .react-flow { --xy-background-color: var(--board); }
+  .workflow-review .task-table { margin: 0; border: 0; border-radius: 0; }
+  .workflow-review .inspector-region { height: 100%; min-height: 0; min-width: 0; position: relative; overflow: auto;
+    padding: 0 10px 10px; border-inline-start: 1px solid var(--border); background: var(--surface); }
+  .workflow-review .inspector-region .workflow-inspector { border: 0; max-height: none; padding: 10px 2px; overflow: visible; }
+  .workflow-review .inspector-region .form-panel { border-radius: 6px; }
+  .workflow-review.is-expanded { position: fixed; z-index: 20; inset: 40px 0 0; height: auto; background: var(--bg); }
+
+  .planning-outline.task-navigator { display: grid; gap: 4px; overflow: visible; max-height: none; padding: 0; }
+  .planning-outline input { width: 100%; min-height: 30px; margin: 3px 0 7px; }
+  .planning-outline button { min-height: 28px; padding: 3px 6px; border: 1px solid transparent; background: transparent; }
+  .planning-outline button:hover { background: var(--hover); }
+  .planning-outline button[aria-pressed="true"] { background: var(--selection); color: var(--accent-ink); }
+  .planning-outline-root, .outline-scope { display: flex; min-width: 0; width: 100%; align-items: center;
+    justify-content: space-between; gap: 6px; text-align: start; }
+  .planning-outline-root, .outline-scope { font-weight: 650; }
+  .planning-outline-root span, .outline-scope span { color: var(--muted); font-size: 11px; font-weight: 500; }
+  .planning-outline-row { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; }
+  .planning-outline .outline-chevron { padding-inline: 0; }
+  .planning-outline-group ul { padding-inline-start: 25px; margin: 2px 0 4px; }
+  .planning-outline-group li button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .planning-dialog { padding: 0; width: min(720px, calc(100vw - 32px)); max-height: min(82dvh, 720px);
+    color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+  .planning-dialog::backdrop { background: color-mix(in srgb, #000 50%, transparent); }
+  .planning-dialog > header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center;
+    justify-content: space-between; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .planning-dialog h2 { margin: 0; font-size: 16px; }
+  .planning-dialog-body { padding: 14px 16px; }
+  .planning-run-panel :is(form, label, .planning-advanced[open]) { display: grid; gap: 8px; }
+  .planning-run-panel form { gap: 14px; }
+  .planning-run-panel form button[type="submit"] { justify-self: end; }
+  .planning-sample-install { display: grid; gap: 4px; padding: 10px 12px; margin-bottom: 14px;
+    border: 1px dashed var(--border); border-radius: 8px; background: color-mix(in srgb, var(--surface) 86%, var(--accent)); }
+  .planning-sample-install small { color: var(--text-muted); }
+  .planning-advanced { border-block: 1px solid var(--border); padding: 8px 0; }
+  .planning-advanced > summary { cursor: pointer; }
+  .planning-history-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 16px; }
+  .planning-history-grid ul { padding-inline-start: 16px; }
+  .planning-history-grid .planning-history { list-style: none; padding: 0; margin: 0; }
+  .planning-history-grid button { font-size: 13px; }
+  .planning-history-grid li button { width: 100%; text-align: start; overflow-wrap: anywhere; }
+  .planning-history-grid [aria-pressed="true"] { background: var(--selection); }
+  .planning-history-grid pre { max-height: 240px; white-space: pre-wrap; overflow: auto; }
+  @media (max-width: 1350px) {
+    .workflow-review .plan-grid.inspecting, .workflow-review .workflow-body.inspecting { grid-template-columns: minmax(0, 1fr); }
+    .workflow-review .inspector-region { position: absolute; z-index: 5; inset-block: 0; inset-inline-end: 0;
+      width: min(var(--task-inspector-px, 354px), 68%); }
+  }
+  @media (max-width: 720px) {
+    .project-page .project-columns { grid-template-columns: 38px minmax(0, 1fr); }
+    .project-page .context-sidebar[data-collapsed="false"] { width: min(240px, 65vw); z-index: 9; position: relative; }
+    .planning-command { padding: 6px 8px; }
+    .planning-history-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+}

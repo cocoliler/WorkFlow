@@ -1,0 +1,17 @@
+﻿[ok] workspace.js 需要的元素都在 index.html 里 · 14 个元素
+[ok] index.html 加载了 workspace.js
+[ok] workspace.js 复用的共享工具都在 app.js 中声明 · 13 个
+[ok] 脚本顺序为 app.js → workspace.js
+[ok] 首页可加载 · HTTP 200
+[ok] 项目页脚本可加载 · HTTP 200 24844 字节
+[ok] 项目页样式含三阶段网格
+[ok] 未传 plan 时计划为 PENDING · discussion=SIGNED_OFF
+[ok] 计划 AVAILABLE 且带分层批次 · tasks=6 batches=5
+[ok] 讨论阶段带 view_url 与签收稿 · http://127.0.0.1:49287/sessions/desktop-todo-001
+[ok] 计划阶段带 view_url 与 sha256 摘要 · sha256:8aa356173597ae62f…
+[ok] 初始运行列表为空 · 0 条
+[ok] 非法会话 ID 返回 400 INVALID_REQUEST 四字段信封 · HTTP 400
+[ok] 阶段 3 列出新 Run 且带 mode · runs=[('run_f9f8bf0d…', 'RUNNING', 'MOCK')]
+[ok] 上游不可读仍返回 200 且 availability=UNAVAILABLE · HTTP 200
+
+F1 WORKSPACE SMOKE OK · 15 项断言通过

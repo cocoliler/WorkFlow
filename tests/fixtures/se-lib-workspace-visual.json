@@ -1,0 +1,160 @@
+{
+  "spec": {
+    "schema_version": "1.0",
+    "product_name": "会议室预约工具",
+    "background": "团队目前通过群聊预约会议室，容易发生时段冲突。",
+    "goals": [
+      "让团队成员预约会议室，并阻止时段冲突"
+    ],
+    "target_users": [
+      "需要预约会议室的团队成员"
+    ],
+    "requirements": [
+      {
+        "id": "REQ-01",
+        "kind": "functional",
+        "text": "成员可以选择会议室和时段提交预约。同一会议室的预约时段不得重叠。",
+        "priority": "must",
+        "acceptance_criteria": [
+          "空闲时段可以成功预约",
+          "时段重叠时拒绝预约并显示原因"
+        ]
+      }
+    ],
+    "technical_constraints": [],
+    "development_constraints": [],
+    "delivery_requirements": [
+      "预约界面、时段冲突校验和测试报告"
+    ],
+    "acceptance_criteria": [
+      "成功预约与冲突拒绝两条流程均通过测试"
+    ],
+    "supplemental_text": "",
+    "confirmed_assumptions": []
+  },
+  "plan": {
+    "schema_version": "1.0",
+    "blocking_questions": [],
+    "tasks": [
+      {
+        "task_id": "RULES",
+        "name": "定义预约规则",
+        "description": "明确预约时段、重叠判定及冲突提示。",
+        "category": "design",
+        "stage": "design",
+        "assigned_role": "analyst",
+        "priority": "high",
+        "dependencies": [],
+        "inputs": [
+          {
+            "kind": "spec",
+            "requirement_id": "REQ-01"
+          }
+        ],
+        "deliverables": [
+          {
+            "id": "OUT-RULES",
+            "text": "预约规则说明"
+          }
+        ],
+        "acceptance_criteria": [
+          "说明重叠和首尾相邻时段的判定规则"
+        ],
+        "source_requirement_ids": [
+          "REQ-01"
+        ],
+        "rationale": "",
+        "assumptions": [],
+        "estimated_effort": null
+      },
+      {
+        "task_id": "FORM",
+        "name": "实现预约表单",
+        "description": "提供会议室和起止时间选择，并展示预约结果。",
+        "category": "development",
+        "stage": "build",
+        "assigned_role": "developer",
+        "priority": "high",
+        "dependencies": [
+          "RULES"
+        ],
+        "inputs": [
+          {
+            "kind": "task",
+            "task_id": "RULES",
+            "deliverable_id": "OUT-RULES"
+          }
+        ],
+        "deliverables": [
+          {
+            "id": "OUT-FORM",
+            "text": "可操作的预约表单"
+          }
+        ],
+        "acceptance_criteria": [
+          "可以填写完整预约信息，冲突结果可见"
+        ],
+        "source_requirement_ids": [
+          "REQ-01"
+        ],
+        "rationale": "",
+        "assumptions": [],
+        "estimated_effort": null
+      },
+      {
+        "task_id": "TESTS",
+        "name": "编写预约测试用例",
+        "description": "根据预约规则设计空闲、重叠和首尾相邻三类测试用例。",
+        "category": "testing",
+        "stage": "build",
+        "assigned_role": "tester",
+        "priority": "medium",
+        "dependencies": [
+          "RULES"
+        ],
+        "inputs": [
+          {
+            "kind": "task",
+            "task_id": "RULES",
+            "deliverable_id": "OUT-RULES"
+          }
+        ],
+        "deliverables": [
+          {
+            "id": "OUT-TESTS",
+            "text": "预约测试用例清单"
+          }
+        ],
+        "acceptance_criteria": [
+          "每条用例包含输入和预期结果"
+        ],
+        "source_requirement_ids": [
+          "REQ-01"
+        ],
+        "rationale": "",
+        "assumptions": [],
+        "estimated_effort": null
+      }
+    ]
+  },
+  "source": "PRESET",
+  "edited": false,
+  "orchestrated": false,
+  "layout": {
+    "notes": [],
+    "positions": {
+      "RULES": {
+        "x": 0,
+        "y": 64
+      },
+      "FORM": {
+        "x": 320,
+        "y": 0
+      },
+      "TESTS": {
+        "x": 320,
+        "y": 128
+      }
+    }
+  }
+}

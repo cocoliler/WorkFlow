@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Design Room Engineering Handoff Bundle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "handoff", "spec_content", "engineering_context", "manifest"],
+  "properties": {
+    "schema_version": { "const": "1.1" },
+    "handoff": {
+      "type": "object",
+      "required": ["session_id", "project_id", "draft_id", "draft_version", "input_version", "review_id", "review_verdict", "confirmed_at", "content_hash"]
+    },
+    "spec_content": {
+      "description": "Validate the unwrapped object with the existing design-spec.schema.json contract.",
+      "type": "object",
+      "required": ["schema_version", "requirements"],
+      "properties": { "schema_version": { "const": "1.0" } }
+    },
+    "engineering_context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "delivery_targets", "constraint_refs", "modules", "interface_refs", "decisions", "assumptions", "advisories"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "delivery_targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "spec_pointer", "source_seqs"],
+            "properties": {
+              "kind": { "enum": ["software", "platform", "artifact", "environment", "stack", "build"] },
+              "spec_pointer": { "type": "string", "pattern": "^/(delivery_requirements|technical_constraints)/[0-9]+$" },
+              "source_seqs": { "$ref": "#/$defs/sources" }
+            }
+          }
+        },
+        "constraint_refs": { "type": "array", "items": { "type": "string" } },
+        "modules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "description", "parent_id", "depends_on", "source_seqs"],
+            "properties": {
+              "id": { "type": "string" }, "name": { "type": "string" }, "description": { "type": "string" },
+              "parent_id": { "type": ["string", "null"] },
+              "depends_on": { "type": "array", "items": { "type": "string" } },
+              "source_seqs": { "$ref": "#/$defs/sources" }
+            }
+          }
+        },
+        "interface_refs": { "type": "array", "items": { "type": "object" } },
+        "design_package": {
+          "type": "object",
+          "required": ["schema_version", "source", "design", "modules", "decisions", "traceability", "review"],
+          "properties": { "schema_version": { "const": "1.0" } }
+        },
+        "decisions": {
+          "type": "object",
+          "required": ["agreements", "scorecard_id", "chosen_option_id", "source_seqs"],
+          "properties": {
+            "agreements": { "type": "array", "items": { "type": "string" } },
+            "scorecard_id": { "type": ["string", "null"] },
+            "chosen_option_id": { "type": ["string", "null"] },
+            "source_seqs": { "$ref": "#/$defs/sources" }
+          }
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["text", "source_seqs"],
+            "properties": { "text": { "type": "string" }, "source_seqs": { "$ref": "#/$defs/sources" } }
+          }
+        },
+        "advisories": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["gap_id", "status", "action"],
+            "properties": {
+              "gap_id": { "type": "string" }, "status": { "enum": ["open", "deferred", "reopened"] },
+              "action": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "bundle_id", "project_id", "discussion_id", "draft_id", "draft_version",
+        "input_version", "review_id", "signed_at", "created_at", "spec_schema_version", "content_hash",
+        "engineering_context_hash", "check_report_id", "checked_content_hash", "requirement_sources"],
+      "properties": {
+        "schema_version": { "const": "1.0" }, "spec_schema_version": { "const": "1.0" },
+        "bundle_id": { "type": "string", "format": "uuid" }, "project_id": { "type": "string", "format": "uuid" },
+        "discussion_id": { "type": "string", "format": "uuid" }, "draft_id": { "type": "string" },
+        "draft_version": { "type": "integer", "minimum": 1 }, "input_version": { "type": "integer", "minimum": 1 },
+        "review_id": { "type": "string" }, "signed_at": { "type": "string", "format": "date-time" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "content_hash": { "$ref": "#/$defs/hash" }, "engineering_context_hash": { "$ref": "#/$defs/hash" },
+        "design_package_hash": { "$ref": "#/$defs/hash" },
+        "checked_content_hash": { "$ref": "#/$defs/hash" }, "check_report_id": { "type": "string", "format": "uuid" },
+        "requirement_sources": { "type": "object", "additionalProperties": { "$ref": "#/$defs/sources" } },
+        "revision_feedback": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feedback_id", "change_id", "impact_report_id", "patch_id", "previous_draft_id",
+            "previous_spec_revision_id", "previous_content_hash", "source_workflow_run_id", "source_project_id",
+            "affected_object_ids", "diff"],
+          "properties": {
+            "feedback_id": { "type": "string", "format": "uuid" },
+            "change_id": { "type": "string", "format": "uuid" },
+            "impact_report_id": { "type": "string", "format": "uuid" },
+            "patch_id": { "type": "string", "format": "uuid" },
+            "previous_draft_id": { "type": "string" },
+            "previous_spec_revision_id": { "type": "string", "format": "uuid" },
+            "previous_content_hash": { "$ref": "#/$defs/hash" },
+            "source_workflow_run_id": { "type": "string", "format": "uuid" },
+            "source_project_id": { "type": "string", "format": "uuid" },
+            "affected_object_ids": { "type": "array", "items": { "type": "string" } },
+            "diff": {
+              "type": "array", "items": {
+                "type": "object", "additionalProperties": false, "required": ["target_id", "field_path", "category"],
+                "properties": {
+                  "target_id": { "type": "string" }, "field_path": { "type": "string" },
+                  "category": { "enum": ["added", "modified", "removed"] }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "sources": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+  }
+}

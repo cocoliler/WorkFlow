@@ -1,0 +1,9 @@
+﻿写出 input.json · 1643 字符
+写出 run-snapshot.json · 8960 字符
+写出 report.json · 5022 字符
+写出 workspace.json · 2855 字符
+写出 events.jsonl · 27753 字符
+写出 report.md · 2650 字符
+写出 environment.json · 722 字符
+RUN run_7400abdea4cd4af4bc202a3a8b5b8622 SUCCEEDED · 49 事件
+E2E EVIDENCE OK

@@ -1,0 +1,226 @@
+.observation-workspace-root .context-sidebar .observation-nav button:is([aria-current], :hover) {
+  color: var(--home-ink);
+  background: color-mix(in srgb, var(--home-ink) 12%, var(--home-bg));
+}
+
+.workflow-app[data-workbench-theme='light'] .observation-workspace-root {
+  --success: #067647;
+  --accent: var(--home-accent);
+  --warning: #92400e;
+  --danger: #b42318;
+}
+
+@scope (.observation-workspace-root) {
+  .observation-empty button, .observation-stream button, .observation-stream select,
+  .observation-stream input, .workspace-inspector button,
+  .observation-run-body button, .observation-run-body select, .observation-run-body input,
+  .observation-view-header button, .observation-view-header select {
+    color: var(--home-ink); background: var(--home-panel); border: 1px solid var(--home-border);
+    border-radius: 7px; padding: 6px 11px; font: inherit;
+  }
+  .observation-topology .react-flow__controls-button { padding: 0; border-radius: 4px; }
+  .observation-nav button { display: flex; align-items: center; gap: 9px; }
+  .observation-nav button > span {
+    width: 7px; height: 7px; border: 1px solid currentColor; border-radius: 50%;
+  }
+  .observation-nav button[aria-current] > span { background: currentColor; }
+  .observation-nav button:last-child { margin-block-start: 14px; }
+  .observation-run { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+  .observation-view-header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px;
+    padding: 12px clamp(16px, 3vw, 36px); border-bottom: 1px solid var(--home-border);
+  }
+  .observation-view-header h1 { margin: 0; font-size: 16px; white-space: nowrap; }
+  .observation-view-header span, .observation-run p, .observation-run dt { color: var(--home-muted); }
+  .observation-view-header span { font-size: 13px; }
+  .observation-run-body { flex: 1; min-height: 0; overflow: auto; padding: 20px clamp(16px, 3vw, 36px); }
+  .observation-run-layout { display: grid; flex: 1; min-height: 0; grid-template-columns: minmax(0, 1fr); }
+  .observation-run-layout[data-inspector-open='true'] {
+    grid-template-columns: minmax(0, 1fr) minmax(240px, var(--observation-inspector-width, 380px));
+  }
+  .observation-run-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
+  .observation-run-actions, .observation-run-picker { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .observation-run-actions { min-inline-size: 0; max-inline-size: 100%; margin-inline-start: auto; white-space: nowrap; }
+  .observation-run-picker { min-inline-size: 0; }
+  .observation-run-picker select { min-inline-size: 0; max-inline-size: min(42vw, 26rem); }
+  .observation-banner {
+    margin: 0; padding: 8px clamp(16px, 3vw, 36px); font-size: 13px;
+    color: var(--home-ink); background: color-mix(in srgb, #c98a2e 16%, var(--home-bg));
+    border-block-end: 1px solid var(--home-border);
+  }
+  .observation-note { margin: 0; font-size: 13px; }
+  .observation-muted { color: var(--home-muted); font-size: 12px; }
+  .observation-section-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .observation-section-header h2 { margin: 0; }
+  .observation-status {
+    display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; font-size: 12px;
+    border: 1px solid currentColor; border-radius: 999px; white-space: nowrap;
+  }
+  .observation-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .observation-status.tone-ok { color: var(--success); }
+  .observation-status.tone-busy { color: var(--accent); }
+  .observation-status.tone-warn { color: var(--warning); }
+  .observation-status.tone-bad { color: var(--danger); }
+  .observation-status.tone-idle { color: var(--home-muted); }
+  .observation-run-binding { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 16px; margin: 14px 0 0; }
+  .observation-run-binding dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+  .observation-distribution { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 10px 0 0; padding: 0; list-style: none; }
+  .observation-distribution li { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .observation-distribution strong { font-size: 16px; }
+  .observation-issues, .observation-mini-events, .observation-attempts, .observation-tools,
+  .observation-run-events, .observation-bars, .observation-findings { margin: 10px 0 0; padding: 0; list-style: none; }
+  .observation-issues li button, .observation-mini-events li button, .observation-attempts li button,
+  .observation-tools li button, .observation-run-events li button {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; min-width: 0;
+    padding: 7px 8px; text-align: start; border-color: transparent; background: transparent;
+  }
+  .observation-issues li button:is(:hover, :focus-visible), .observation-mini-events li button:is(:hover, :focus-visible),
+  .observation-attempts li button:is(:hover, :focus-visible), .observation-tools li button:is(:hover, :focus-visible),
+  .observation-run-events li button:is([aria-pressed='true'], :hover) { background: var(--home-panel); }
+  .observation-issues small, .observation-mini-events small, .observation-run-events small { color: var(--home-muted); }
+  .observation-mini-events time, .observation-run-events time { font-variant-numeric: tabular-nums; font-size: 12px; }
+  .observation-run-events li { border-block-end: 1px solid var(--home-border); }
+  .observation-event-seq { font-variant-numeric: tabular-nums; color: var(--home-muted); font-size: 12px; }
+  .observation-event-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; }
+  .observation-event-filters label { display: flex; align-items: center; gap: 6px; }
+  .observation-event-filters input { flex: 1 1 200px; min-width: 0; }
+  .observation-topology {
+    height: clamp(260px, 46vh, 520px); margin-block-start: 10px;
+    border: 1px solid var(--home-border); border-radius: 8px; overflow: hidden;
+  }
+  .observation-topology .react-flow__node.run-node {
+    padding: 9px 11px; font-size: 12px; line-height: 1.35; text-align: start;
+    color: var(--home-ink); background: var(--home-panel); border: 1px solid var(--home-border);
+    border-inline-start-width: 3px; border-radius: 8px; overflow-wrap: anywhere;
+  }
+  .observation-topology .react-flow__node.run-node.tone-ok { border-inline-start-color: #2f9e6f; }
+  .observation-topology .react-flow__node.run-node.tone-busy { border-inline-start-color: #4f83d6; }
+  .observation-topology .react-flow__node.run-node.tone-warn { border-inline-start-color: #c98a2e; }
+  .observation-topology .react-flow__node.run-node.tone-bad { border-inline-start-color: #cf5b5b; }
+  .observation-topology .react-flow__node.run-node.tone-idle { border-inline-start-color: var(--home-muted); }
+  .observation-topology .react-flow__node.run-node.is-selected { outline: 2px solid var(--home-ink); outline-offset: 1px; }
+  .observation-agents { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-block-start: 10px; }
+  .observation-agent {
+    display: grid; gap: 8px; padding: 12px; border: 1px solid var(--home-border);
+    border-radius: 8px; background: color-mix(in srgb, var(--home-panel) 60%, transparent);
+  }
+  .observation-agent > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .observation-agent > header button { padding: 0; border: 0; background: none; font: inherit; text-align: start; }
+  .observation-agent dl { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; font-size: 13px; }
+  .observation-agent dd { margin: 0; }
+  .observation-agent p { margin: 0; font-size: 13px; }
+  .observation-bars li { display: grid; align-items: center; gap: 10px; grid-template-columns: minmax(96px, 1fr) minmax(80px, 2fr) 92px; padding: 3px 0; }
+  .observation-bars li button { padding: 0; border: 0; background: none; font: inherit; text-align: start; overflow-wrap: anywhere; }
+  .observation-bars small { color: var(--home-muted); font-variant-numeric: tabular-nums; }
+  .observation-bar { height: 8px; border-radius: 999px; background: color-mix(in srgb, var(--home-ink) 10%, var(--home-bg)); overflow: hidden; }
+  .observation-bar i { display: block; height: 100%; background: #4f83d6; border-radius: inherit; }
+  .observation-replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-start: 8px; }
+  .observation-replay-controls form { display: flex; gap: 6px; align-items: center; }
+  .observation-replay-controls input { width: 110px; }
+  .observation-findings { display: grid; gap: 10px; }
+  .observation-findings > li { padding: 10px 12px; border: 1px solid var(--home-border); border-radius: 8px; }
+  .observation-findings header { display: flex; align-items: center; gap: 10px; }
+  .observation-findings p { margin: 4px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+  .observation-findings code { margin-inline-end: 6px; }
+  .observation-runs { width: 100%; margin-block-start: 10px; border-collapse: collapse; font-size: 13px; }
+  .observation-runs th, .observation-runs td { padding: 7px 8px; text-align: start; border-block-end: 1px solid var(--home-border); }
+  .observation-runs th { color: var(--home-muted); font-weight: 500; }
+  .observation-runs tr[data-current='true'] td { background: color-mix(in srgb, var(--home-ink) 7%, transparent); }
+  .observation-runs td button { padding: 0; border: 0; background: none; font: inherit; overflow-wrap: anywhere; }
+  .observation-run-empty { display: grid; gap: 10px; max-width: 620px; }
+  .observation-run-empty h2 { margin: 0; font-size: 19px; }
+  .observation-run-empty ul { margin: 0; padding-inline-start: 20px; color: var(--home-muted); font-size: 13px; }
+  .observation-run-links { display: flex; flex-wrap: wrap; gap: 8px; margin-block-start: 6px; }
+  .observation-run h2 { margin: 0 0 8px; font-size: 15px; }
+  .observation-run p { margin: 0; font-size: 14px; }
+  .observation-run-summary h2 { font-size: 19px; }
+  .observation-run-summary dl:not(.observation-run-binding) {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 12px; margin: 18px 0 12px;
+  }
+  .observation-run-summary dt { font-size: 13px; }
+  .observation-run-summary dd { font-variant-numeric: tabular-nums; }
+  .observation-run-summary dl:not(.observation-run-binding) dd { margin: 2px 0 0; font-size: 23px; }
+  .observation-run-summary .observation-run-binding { margin-block-end: 12px; }
+  .observation-run-summary .observation-run-binding dd { font-size: 13px; }
+  .observation-run-section { padding: 16px 0; border-top: 1px solid var(--home-border); }
+  .observation-canvas-slot {
+    display: grid; min-height: clamp(160px, 38vh, 360px); place-items: center; padding: 16px;
+    border: 1px solid var(--home-border); border-radius: 8px; text-align: center;
+    background-image: radial-gradient(var(--home-border) 1px, transparent 1px); background-size: 16px 16px;
+  }
+  .observation-canvas-slot p { padding: 8px 12px; background: var(--home-bg); border-radius: 6px; }
+  .observation-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .observation-activity { display: grid; align-items: stretch; min-height: 0; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+  .observation-activity[data-inspector-open='true'] {
+    grid-template-columns: minmax(0, 1fr) minmax(240px, var(--observation-inspector-width, 380px));
+  }
+  .observation-stream { min-width: 0; overflow: auto; padding: clamp(16px, 3vw, 42px); }
+  .observation-stream > header, .observation-stream footer, .observation-filter {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+  }
+  .observation-stream > header { justify-content: space-between; }
+  .observation-stream h1 { margin: 0; }
+  .observation-stream p, .observation-stream small, .observation-stream time { color: var(--home-muted); }
+  .observation-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-block-start: 20px; font-size: 13px; }
+  .observation-filters input { flex: 1 1 180px; min-width: 0; }
+  .observation-events { margin: 14px 0; list-style: none; padding: 0; border-block-start: 1px solid var(--home-border); }
+  .observation-events li { border-block-end: 1px solid var(--home-border); }
+  .observation-events button {
+    display: grid; grid-template-columns: 137px 8px minmax(0, 1fr); align-items: start; gap: 10px;
+    width: 100%; padding: 9px 8px; min-width: 0; border-color: transparent; background: transparent; text-align: start;
+  }
+  .observation-events button:is([aria-pressed='true'], :hover) { background: var(--home-panel); }
+  .observation-event-title { display: grid; gap: 2px; overflow-wrap: anywhere; }
+  .observation-events time { font-size: 12px; font-variant-numeric: tabular-nums; margin-block-start: 2px; }
+  .observation-marker {
+    width: 7px; height: 7px; margin-block-start: 6px; border-radius: 50%; background: var(--home-muted);
+  }
+  .observation-marker[data-source='planning'] { background: #658ad2; }
+  .observation-marker[data-source='specs'] { background: #459987; }
+  .workspace-inspector {
+    position: relative; min-width: 0; overflow: auto; border-inline-start: 1px solid var(--home-border);
+  }
+  .workspace-inspector > header { display: flex; align-items: center; justify-content: space-between; }
+  .workspace-inspector-body { padding: 10px 16px 22px; }
+  .workspace-inspector-body dl { display: grid; gap: 4px; }
+  .workspace-inspector-body dd { margin: 0 0 7px; overflow-wrap: anywhere; }
+  .workspace-inspector-body dt { color: var(--home-muted); }
+  .workspace-inspector-body pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  @media (max-width: 850px) {
+    .observation-activity[data-inspector-open='true'] { display: flex; flex-direction: column; overflow: auto; }
+    .observation-activity[data-inspector-open='true'] .observation-stream { max-height: 55%; }
+    .observation-run-layout[data-inspector-open='true'] { display: flex; flex-direction: column; overflow: auto; }
+    .observation-run-layout[data-inspector-open='true'] .observation-run-body { max-height: 55%; }
+    .workspace-inspector { border-inline-start: 0; border-block-start: 1px solid var(--home-border); }
+    .workspace-inspector .pane-resize { display: none; }
+  }
+  @media (max-width: 560px) {
+    .observation-events button { grid-template-columns: 8px minmax(0, 1fr); }
+    .observation-events time { grid-column: 2; }
+  }
+}
+.observation-review-links { margin-block-start: 10px; border-block-start: 1px solid var(--home-border); }
+.observation-review-links summary { cursor: pointer; padding: 10px 8px; color: var(--home-muted); }
+.observation-review-links button { width: 100%; text-align: start; }
+.observation-task-timeline, .observation-trace-branches, .observation-trace-branches ul {
+  list-style: none; margin: 6px 0; padding: 0;
+}
+.observation-task-timeline li { border-block-end: 1px solid var(--home-border); padding: 12px 0; }
+.observation-task-timeline small, .observation-trace-task small { color: var(--home-muted); overflow-wrap: anywhere; }
+.observation-time-track { height: 7px; background: var(--home-border); position: relative; margin: 10px 0; border-radius: 3px; }
+.observation-time-track i {
+  position: absolute; inset-block: 0; display: block; min-width: 2px;
+  border-radius: 3px; background: var(--home-accent);
+}
+.observation-time-track i[data-tone='bad'] { background: var(--danger); }
+.observation-time-track i[data-tone='ok'] { background: var(--success); }
+.observation-run-summary dl:first-of-type { grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); }
+.observation-run .observation-agents { display: block; }
+.observation-trace-task { padding: 11px 0; border-block-end: 1px solid var(--home-border); }
+.observation-trace-task summary { cursor: pointer; overflow-wrap: anywhere; }
+.observation-trace-task summary > * { margin-inline-end: 9px; }
+.observation-trace-task[open] > summary { margin-block-end: 9px; }
+.observation-trace-branches, .observation-trace-branches ul {
+  margin-inline-start: 8px; padding-inline-start: 12px; border-inline-start: 1px solid var(--home-border);
+}
+.observation-trace-branches li { padding-block: 3px; overflow-wrap: anywhere; }

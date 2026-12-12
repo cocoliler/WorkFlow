@@ -1,0 +1,149 @@
+"""Layered review over the authoritative task and workflow validators."""
+
+from uuid import NAMESPACE_URL, uuid5
+
+from backend.discussions.errors import ApiError
+from .orchestration import OrchestrationLimitError, build_plan
+from .orchestration.issues import normalize_text
+from .runtime_workflow import RuntimeSource, compile_runtime
+from .workflow_checks import inspect
+from .workflow_compiler import compile_frozen_plan
+
+
+def derive(proposal, spec, policy):
+    try:
+        result = build_plan(proposal.tasks, spec.content, policy).model_dump(mode="json", by_alias=True)
+    except OrchestrationLimitError as error:
+        raise ApiError("VALIDATION_FAILED", "依赖图超出编排上限", issues=[
+            {"path": "/tasks", "message": f"上限 {error.limit}，实际 {error.actual}"},
+        ]) from None
+    report = result["validation_report"]
+    if report["coverage"]["uncovered_ids"]:
+        report["valid"] = False
+        report["errors"].append({
+            "code": "REQUIREMENT_COVERAGE", "path": "/tasks", "severity": "error",
+            "message": "未覆盖需求：" + "、".join(report["coverage"]["uncovered_ids"]),
+        })
+    return result
+
+
+_SEMANTIC = {"REQUIRED_UNCOVERED", "REQUIREMENT_COVERAGE", "REQUIRED_CATEGORY", "ORPHAN"}
+_CONTRACT = {"INPUT_NOT_DEPENDENCY", "MISSING_INPUT"}
+_DELIVERY = {"UNCONFIRMED_ASSUMPTION", "CRITICAL_ASSUMPTION", "SOURCE_MISMATCH"}
+_LAYER_IDS = ("structure", "engineering_semantics", "engineering_contract", "delivery")
+
+
+def _finding(code, path, message, *, severity="error", task_ids=()):
+    return {"code": code, "path": path, "message": message, "severity": severity, "task_ids": list(task_ids)}
+
+
+def _semantic_findings(proposal, source, settings):
+    seen_modules = set()
+    requirements = source.package["traceability"]["requirements"] if source.package else {}
+    size_threshold = {"coarse": 12, "standard": 8, "fine": 5}[settings.granularity.value]
+    for i, task in enumerate(proposal.tasks):
+        path = f"/tasks/{i}"
+        modules = {mid for rid in task.source_requirement_ids
+                   for mid in requirements.get(rid, {}).get("module_ids", [])}
+        seen_modules.update(modules)
+        if len(task.source_requirement_ids) > size_threshold or len(modules) > 2:
+            yield _finding("TASK_SCOPE_REVIEW", path, "任务覆盖较广，请核对粒度和模块职责",
+                           severity="warning", task_ids=[task.task_id])
+        criteria = [normalize_text(line) for line in task.acceptance_criteria]
+        if len(criteria) != len(set(criteria)) or any(line in {"完成", "通过", "运行正常", "测试通过", "done", "works"} for line in criteria):
+            yield _finding("ACCEPTANCE_REVIEW", path + "/acceptance_criteria", "验收条件重复或缺少可观察的结果",
+                           severity="warning", task_ids=[task.task_id])
+    for module in (source.package or {}).get("modules", []):
+        if module["requirement_ids"] and module["id"] not in seen_modules:
+            yield _finding("MODULE_RESPONSIBILITY_REVIEW", "/design/modules/" + module["id"],
+                           f"模块 {module['id']} 的签收需求没有出现在任务范围内", severity="warning")
+
+
+def _workflow_findings(subject, source):
+    workflow_id = uuid5(NAMESPACE_URL, "flowstudio:layered-validation:" + subject["id"])
+    try:
+        definition = compile_frozen_plan(subject, source.revision["content"], workflow_id=workflow_id)
+    except ValueError:
+        try:
+            definition = compile_frozen_plan({**subject, "staged_plan": None}, source.revision["content"],
+                                             workflow_id=workflow_id)
+        except ValueError:
+            yield "engineering_contract", _finding("WORKFLOW_PROJECTION_UNAVAILABLE", "/workflow",
+                                                   "任务图未能生成节点投影，请使用任务 DAG 审核", severity="warning")
+            definition = None
+    if definition:
+        yield from _inspect_workflow(definition, "/workflow")
+    try:
+        runtime = RuntimeSource.from_context(source)
+        for flow_id in runtime.declarations:
+            definition = compile_runtime(runtime, flow_id, workflow_id=workflow_id, project_id=subject["project_id"],
+                                         plan_revision_id=subject["id"], spec_revision_id=subject["spec_revision_id"],
+                                         revision=0)
+            yield from _inspect_workflow(definition, "/design/runtime_workflows/" + flow_id, optional=True)
+    except ApiError as error:
+        yield "engineering_contract", _finding("RUNTIME_DECLARATION", "/design/runtime_workflows", error.message,
+                                               severity="warning")
+    except ValueError:
+        yield "engineering_contract", _finding("RUNTIME_DECLARATION", "/design/runtime_workflows",
+                                               "签收运行期声明超出节点形状或图规模限制", severity="warning")
+
+
+def _inspect_workflow(definition, prefix, *, optional=False):
+    report = inspect(definition)
+    for level in ("errors", "warnings"):
+        for issue in report[level]:
+            layer = "engineering_contract" if issue["code"].startswith(("BINDING_", "RESOURCE_", "OUTPUT_")) else "structure"
+            severity = "warning" if optional or level == "warnings" else "error"
+            yield layer, _finding(issue["code"], prefix + issue["path"], issue["message"], severity=severity)
+    for resource in report["required_resources"]:
+        yield "engineering_contract", _finding(
+            "RESOURCE_BINDING_PENDING", prefix + "/nodes/" + resource["node_id"],
+            f"需要下游绑定 {resource['kind']} · {resource['ref']}", severity="pending")
+
+
+def layered_report(subject, proposal, derivation, source, settings, *, frozen, current, reviewed, source_matches=True,
+                   superseded=False, archived=False):
+    legacy = derivation["validation_report"]
+    layers = {name: [] for name in _LAYER_IDS}
+    for issue in [*legacy["errors"], *legacy["warnings"]]:
+        code = issue["code"]
+        if code in _SEMANTIC or (code == "POSSIBLE_DUPLICATE" and "/deliverables/" not in issue["path"]):
+            layer = "engineering_semantics"
+        elif code in _CONTRACT or code == "POSSIBLE_DUPLICATE":
+            layer = "engineering_contract"
+        elif code in _DELIVERY:
+            layer = "delivery"
+        else:
+            layer = "structure"
+        layers[layer].append(issue)
+    layers["engineering_semantics"].extend(_semantic_findings(proposal, source, settings))
+    if legacy["valid"] and proposal.tasks:
+        for layer, issue in _workflow_findings(subject, source):
+            layers[layer].append(issue)
+    delivery = layers["delivery"]
+    if not current or superseded or archived or not source_matches:
+        delivery.append(_finding("SOURCE_VERSION", "/spec_revision_id", "当前项目、签收规格或冻结计划版本已变化"))
+    if proposal.blocking_questions:
+        delivery.append(_finding("BLOCKING_QUESTIONS", "/blocking_questions", "还有待处理的阻断问题"))
+    missing_assumptions = set(proposal.low_assumption_ids) - set(subject.get("confirmed_assumption_ids", []))
+    if frozen and missing_assumptions:
+        delivery.append(_finding("ASSUMPTIONS_UNREVIEWED", "/confirmed_assumption_ids", "冻结版本的假设确认不完整"))
+    if not proposal.tasks:
+        delivery.append(_finding("DELIVERY_EMPTY", "/tasks", "交接至少需要一项工程任务及验收产物"))
+    if not frozen or not reviewed:
+        delivery.append(_finding("REVIEW_PENDING", "/review", "等待冻结审核或确认最新版本差异", severity="pending"))
+    if proposal.tasks:
+        delivery.append(_finding("EXECUTION_BINDING_PENDING", "/execution_binding",
+                                 "执行能力和资源由第三部分绑定，将继续检查其可用性", severity="pending"))
+    blocked = any(issue["severity"] == "error" for issues in layers.values() for issue in issues)
+    result = []
+    for name, issues in layers.items():
+        levels = {issue["severity"] for issue in issues}
+        status = ("blocked" if "error" in levels else "pending" if "pending" in levels
+                  else "warnings" if levels else "passed")
+        if name in {"structure", "engineering_contract"} and not legacy["valid"] and status == "passed":
+            status = "pending"
+        result.append({"id": name, "status": status, "issues": issues})
+    return {"version": "planning-validation-1", "layers": result, "can_freeze": current and not frozen and not blocked,
+            "handoff_ready": frozen and reviewed and not blocked and subject["mode"] == "REAL",
+            "execution_ready": False}

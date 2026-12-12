@@ -1,0 +1,41 @@
+{
+  "recorded_at": "2026-12-03T12:48:14+00:00",
+  "scope": "EF baseline / P0",
+  "repositories": {
+    "wf-observability": {
+      "branch": "ef/integration",
+      "head": "c24bf83f2218cfe7bf2683af7fe3082bd5a973fb",
+      "head_short": "c24bf83",
+      "origin_main": "c24bf83f2218cfe7bf2683af7fe3082bd5a973fb",
+      "dirty": true
+    },
+    "muti-agent-discussion": {
+      "commit": "b4d2b33",
+      "note": "A 负责人仓库，本轮未克隆，仅记录接口核对基线"
+    },
+    "SE-lib": {
+      "commit": "1ff5a3b",
+      "note": "B 负责人仓库，本轮未克隆，仅记录接口核对基线"
+    }
+  },
+  "target_project": {
+    "target_id": "desktop-todo",
+    "base_commit": "d98312abdd9fcbbec0fb44f9e429f76dfd547f17",
+    "note": "Mock 上游使用 sha1('desktop-todo-base') 作为伪造基线；D 的真实目标项目尚未交付"
+  },
+  "runtime": {
+    "python": "3.12.10",
+    "python_executable": "D:\\Python312\\python.exe",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "node": "v22.22.2",
+    "pip": {
+      "jsonschema": "4.26.0",
+      "pyinstaller": null
+    }
+  },
+  "model_adapter": {
+    "coding": "none (MOCK only)",
+    "provider": null
+  },
+  "test_command": "D:\\Python312\\python.exe -B -m unittest discover -s prototype/tests -t ."
+}

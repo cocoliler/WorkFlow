@@ -1,0 +1,180 @@
+{
+  "schema_version": "1.1",
+  "run_id": "run_7400abdea4cd4af4bc202a3a8b5b8622",
+  "generated_at": "2026-12-03T13:15:23.748Z",
+  "mode": "MOCK",
+  "profile": {
+    "id": "desktop-software-v1",
+    "version": "1.0.0",
+    "hash": "sha256:f2ffd480bb93c921fe622b18c2661b4258cfb4178fa806d4e7fa2cd31f140637"
+  },
+  "execution": {
+    "max_concurrency": 2,
+    "max_attempts": 2,
+    "approval_required": true,
+    "max_agent_launches": 3
+  },
+  "plan": {
+    "revision_id": "plan-desktop-todo-full-1",
+    "hash": "sha256:8aa356173597ae62fffb498f56fc459659d0c04d29f8f987f4cdeed12a0c67cc"
+  },
+  "actual": {
+    "status": "SUCCEEDED",
+    "started_at": "2026-12-03T13:15:23.244Z",
+    "ended_at": "2026-12-03T13:15:23.610Z",
+    "duration_ms": 366,
+    "task_count": 6,
+    "completed": 6,
+    "failed": 0,
+    "retried": 0,
+    "human_interventions": 1
+  },
+  "metrics": {
+    "queue_wait_ms": 138,
+    "execution_ms": 0,
+    "approval_wait_ms": 120,
+    "token_input": 0,
+    "token_output": 0,
+    "estimated_cost": 0
+  },
+  "critical_path": [
+    "T01",
+    "T03",
+    "T04",
+    "T05",
+    "T06"
+  ],
+  "tasks": [
+    {
+      "task_id": "T01",
+      "name": "实现存储层及其独立测试",
+      "stage_id": "implement",
+      "status": "SUCCEEDED",
+      "attempt_count": 1,
+      "started_at": "2026-12-03T13:15:23.263Z",
+      "ended_at": "2026-12-03T13:15:23.300Z",
+      "duration_ms": 0
+    },
+    {
+      "task_id": "T02",
+      "name": "实现界面及其独立测试",
+      "stage_id": "implement",
+      "status": "SUCCEEDED",
+      "attempt_count": 1,
+      "started_at": "2026-12-03T13:15:23.279Z",
+      "ended_at": "2026-12-03T13:15:23.323Z",
+      "duration_ms": 0
+    },
+    {
+      "task_id": "T03",
+      "name": "按顺序集成两个补丁",
+      "stage_id": "integrate",
+      "status": "SUCCEEDED",
+      "attempt_count": 1,
+      "started_at": "2026-12-03T13:15:23.344Z",
+      "ended_at": "2026-12-03T13:15:23.363Z",
+      "duration_ms": 0
+    },
+    {
+      "task_id": "T04",
+      "name": "运行集成回归测试",
+      "stage_id": "verify",
+      "status": "SUCCEEDED",
+      "attempt_count": 1,
+      "started_at": "2026-12-03T13:15:23.384Z",
+      "ended_at": "2026-12-03T13:15:23.404Z",
+      "duration_ms": 0
+    },
+    {
+      "task_id": "T05",
+      "name": "根据测试结果批准构建",
+      "stage_id": "release",
+      "status": "SUCCEEDED",
+      "attempt_count": 1,
+      "started_at": "2026-12-03T13:15:23.424Z",
+      "ended_at": "2026-12-03T13:15:23.547Z",
+      "duration_ms": 0
+    },
+    {
+      "task_id": "T06",
+      "name": "打包 Windows EXE 并做启动检查",
+      "stage_id": "release",
+      "status": "SUCCEEDED",
+      "attempt_count": 1,
+      "started_at": "2026-12-03T13:15:23.569Z",
+      "ended_at": "2026-12-03T13:15:23.599Z",
+      "duration_ms": 0
+    }
+  ],
+  "decisions": [
+    {
+      "approval_id": "e371155c35504c3b978e9888c6277293",
+      "task_id": "T05",
+      "status": "APPROVED",
+      "requested_at": "2026-12-03T13:15:23.424Z",
+      "resolved_at": "2026-12-03T13:15:23.544Z",
+      "resolved_by": "local-user",
+      "reason": "证据归档：测试报告覆盖 T01–T06，构建通过",
+      "waited_ms": 120,
+      "evidence_event_ids": [
+        "c7317665-4292-48ac-b982-1fcaf7750ca4",
+        "1a6e8914-643b-414c-b9a4-88b5357d2da1"
+      ]
+    }
+  ],
+  "blocks": [],
+  "event_range": {
+    "first_seq": 1,
+    "last_seq": 49,
+    "count": 49
+  },
+  "findings": [
+    {
+      "id": "PM-APPROVAL",
+      "severity": "info",
+      "summary": "人工审批等待共 120 ms。",
+      "evidence_event_ids": [
+        "c7317665-4292-48ac-b982-1fcaf7750ca4",
+        "1a6e8914-643b-414c-b9a4-88b5357d2da1"
+      ],
+      "action": "评估审批 SLA，并确认门禁是否与风险等级匹配。"
+    }
+  ],
+  "artifact_lineage": [
+    {
+      "artifact_id": "69e264c8f4924760a6976a973a790ab4",
+      "producer_task_id": "T01",
+      "content_hash": "sha256:23493c1f96c310c3dea5e9575860ad6fc1f63e248bb4703385539cfd107f7c14"
+    },
+    {
+      "artifact_id": "ae1c040c5dbe425ca2dbc65240423ace",
+      "producer_task_id": "T02",
+      "content_hash": "sha256:939ceb08ca6f8f32077a70d42b5f7359d191ce7dd16b36a13d09ee1101a502a7"
+    },
+    {
+      "artifact_id": "c8bc3f9abf9942f5b793163075a909d0",
+      "producer_task_id": "T03",
+      "content_hash": "sha256:ea82da1a2e3ca362cb4b668672f838cdb884f135b943df07e3ad059738db21ca"
+    },
+    {
+      "artifact_id": "8915d404d4f949a1a51e0f75831013e4",
+      "producer_task_id": "T04",
+      "content_hash": "sha256:3239a3ca843eefc5e3587d9f576b57c7075d53b440d2479147c05bb5a70b2bed"
+    },
+    {
+      "artifact_id": "0af9bc0a05c24db78aa4350e4249b246",
+      "producer_task_id": "T05",
+      "content_hash": "sha256:32207869545be92547f2d3dda770803bb0a923bef38b8b0c52f9292763add252"
+    },
+    {
+      "artifact_id": "1a93d0e0acec4220bb43422d9a617819",
+      "producer_task_id": "T06",
+      "content_hash": "sha256:e00174933c8e8c85a313d2825cdc865c1ac7d62d9793a370ad36cd85ccd86ea3"
+    },
+    {
+      "artifact_id": "e6c8fd849c634503a40fdbf00a7e143b",
+      "producer_task_id": "T06",
+      "content_hash": "sha256:b9ee155df04b2aa1f2109f9608ef4cc311012c26a6b442a316b484b3faf807f7"
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+"""登记的 Python Web 构建配置和冻结验收数据。"""
+import re
+import sys
+from typing import Annotated, Literal
+
+from pydantic import Field, JsonValue, model_validator
+
+from backend.discussions.errors import ApiError
+from backend.initial_drafts.delivery import delivery_values
+from backend.planning.se_contracts.base import Identifier
+from backend.platform.contracts import Contract
+from .compiler import dump, invalid_graph
+
+PROFILE_ID = "python-web/v1"
+CHECK_TOOL = "python.web.test"
+BUILD_TOOL = "python.web.build"
+REPRODUCE = ["python app.pyz --check verification-cases.json", "python app.pyz --serve --port 8765"]
+SAFE_MODULE = re.compile(r"[a-z][a-z0-9_]{0,26}\.py\Z")
+
+
+class CheckStep(Contract):
+    request: dict[str, JsonValue] = Field(min_length=1, max_length=24)
+    expected: JsonValue
+
+
+class CheckCase(Contract):
+    id: Identifier
+    requirement_ids: list[Identifier] = Field(min_length=1, max_length=32)
+    steps: list[CheckStep] = Field(min_length=1, max_length=8)
+
+
+class DeliveryDefinition(Contract):
+    profile: Literal["python-web/v1"]
+    check_node_id: Identifier
+    build_node_id: Identifier
+    sources: dict[Identifier, str] = Field(min_length=1, max_length=8)
+    cases: list[CheckCase] = Field(min_length=1, max_length=16)
+
+    @model_validator(mode="after")
+    def validate_profile(self):
+        filenames = self.sources.values()
+        if "verification" in self.sources or "logic.py" not in filenames or any(
+            not SAFE_MODULE.fullmatch(name) or name.split(".")[0] in {"con", "prn", "aux", "nul"}
+            or re.fullmatch(r"(?:com|lpt)[0-9]\.py", name) for name in filenames
+        ):
+            raise ValueError("源码映射只允许受支持的 Python 文件名，需包含 logic.py")
+        if len({case.id for case in self.cases}) != len(self.cases):
+            raise ValueError("验收用例编号必须唯一")
+        if len(dump(self.model_dump()).encode("utf-8")) > 28_000:
+            raise ValueError("构建与验收配置超出限制")
+        return self
+
+
+def configure(ir, definition, spec, *, enabled, mode, check):
+    if not enabled or sys.implementation.name != "cpython" or sys.version_info < (3, 11):
+        raise ApiError("DELIVERY_BUILD_UNAVAILABLE", "本机未启用受控 Python Web 构建", status=409)
+    if mode != "DEEPSEEK" or check["kind"] != "python":
+        raise ApiError("DELIVERY_BUILD_MODE", "软件构建需要真实模型模式和 Python 源码校验", status=422)
+    signed = delivery_values("；".join(spec["delivery_requirements"]))
+    runtime = delivery_values("；".join(spec["technical_constraints"] + spec["development_constraints"]))
+    allowed = {"environment": r"离线(?:运行|使用)?|本机(?:离线)?|本地(?:离线)?|无需联网|断网可用",
+               "stack": r"Python(?: 3(?:\.\d+)?)?(?: 标准库)?",
+               "build": r"(?:Python(?: Web)? (?:ZIP|pyz)|Python 标准库|无需安装依赖)"}
+    if any(key in runtime and not re.fullmatch(pattern, str(runtime[key]), re.I) for key, pattern in allowed.items()):
+        raise ApiError("DELIVERY_TARGET_UNSUPPORTED", "签收规格的环境、技术栈或构建约束与已登记配置不符",
+                       status=422)
+    if (str(signed.get("platform", "")).casefold() not in {"web", "网页"}
+            or not re.fullmatch(r"可部署(?:的)?\s*(?:Web|网页)\s*应用", str(signed.get("artifact", "")), re.I)):
+        raise ApiError("DELIVERY_TARGET_UNSUPPORTED", "签收规格的目标平台及交付形式与 Python Web 构建不符",
+                       status=422)
+    ids = {row["id"] for row in spec["requirements"]}
+    required = {row["id"] for row in spec["requirements"] if row["priority"] == "must"}
+    covered = {key for case in definition.cases for key in case.requirement_ids}
+    if covered - ids or required - covered:
+        raise ApiError("DELIVERY_TEST_COVERAGE", "验收用例须引用签收需求并覆盖全部必需需求", status=422)
+
+    nodes = {node["node_id"]: node for node in ir["nodes"]}
+    check_node, build = definition.check_node_id, definition.build_node_id
+    if nodes.get(check_node, {}).get("kind") != "tool" or nodes.get(build, {}).get("kind") != "build":
+        raise invalid_graph("交付必须指定已声明的测试节点和构建节点")
+    bindings = ir["data_bindings"]
+    aligned = []
+    for node_id in (check_node, build):
+        incoming = {binding["to_port"]: (binding.get("from_node"), binding.get("from_port"))
+                    for binding in bindings if binding["to_node"] == node_id}
+        if node_id == build and incoming.pop("verification", None) != (check_node, "report"):
+            raise invalid_graph("正式构建必须绑定注册测试输出的报告")
+        if incoming.keys() != definition.sources.keys() or any(
+            nodes.get(producer, {}).get("kind") != "agent" for producer, _ in incoming.values()
+        ):
+            raise invalid_graph("测试与构建节点须绑定配置中的所有 Agent 源码端口")
+        aligned.append(incoming)
+    if aligned[0] != aligned[1]:
+        raise invalid_graph("测试与构建必须消费同一批已验证源码")
+    if len(set(aligned[0].values())) != len(aligned[0]):
+        raise invalid_graph("每个源文件端口须引用不同的 Agent 产物")
+    return {**definition.model_dump(mode="json"), "runtime": f"CPython {sys.version_info.major}.{sys.version_info.minor}"}
