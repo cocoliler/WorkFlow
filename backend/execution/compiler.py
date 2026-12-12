@@ -29,26 +29,35 @@ DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 32000,
                    "output_tokens": 8192, "duration_seconds": 90, "max_repairs": 2}
 
 
-DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 10, "tool_calls": 28,
-                     "total_tokens": 48000, "duration_seconds": 120}
+DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 16, "tool_calls": 44,
+                     "total_tokens": 72000, "duration_seconds": 150}
 
 MODEL_CALLS_PER_EXTRA_OUTPUT = 8
 TOOL_CALLS_PER_EXTRA_OUTPUT = 10
-TOKENS_PER_EXTRA_OUTPUT = 24_000
+TOKENS_PER_EXTRA_OUTPUT = 32_000
+TOKENS_PER_INPUT_ARTIFACT = 8_000
 
 
-def node_budget(output_count, *, allow_delegation=False):
-    """按节点产物数派生预算：多一个产物就要多几轮读写、修复与复验。
+def node_budget(output_count, input_count=0, *, allow_delegation=False):
+    """按节点产物数与输入数派生预算：多一个产物就要多几轮读写、修复与复验。
 
     固定预算会让「产物越多、越容易撞调用上限」的节点必然失败；预算必须跟着
     任务粒度走，否则规划层无论怎么拆都无法在执行器里收敛。
+
+    委派模式下父子会话各自持有上下文，同一产物会被处理两遍（子代理写、父代理
+    合并与复验），额度必须同时覆盖子会话预留和父会话等待/合并的轮次。
+
+    汇总类任务（如验收演示）要读完所有上游产物，每份都会进入上下文并随轮次累积；
+    只按产物数给额度会让它在最后一轮前耗尽。
     """
     base = DELEGATION_BUDGET if allow_delegation else DEEPSEEK_BUDGET
     extra = max(0, int(output_count) - 1)
+    inputs = max(0, int(input_count))
     return {**base,
             "model_calls": base["model_calls"] + MODEL_CALLS_PER_EXTRA_OUTPUT * extra,
             "tool_calls": base["tool_calls"] + TOOL_CALLS_PER_EXTRA_OUTPUT * extra,
-            "total_tokens": base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra}
+            "total_tokens": base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra
+            + TOKENS_PER_INPUT_ARTIFACT * inputs}
 
 
 RUN_MODEL_CALLS_FLOOR = 28
@@ -375,7 +384,8 @@ def compile_package(package, resource, *, workflow=None):
     delegation = resource["profile_revision"] == DELEGATION_PROFILE
     for node in ir["nodes"]:
         if node.get("kind") in {"agent", "llm"} and "model_budget" not in node:
-            node["model_budget"] = node_budget(len(node["output_ports"]), allow_delegation=delegation)
+            node["model_budget"] = node_budget(len(node["output_ports"]), len(node.get("input_ports", ())),
+                                               allow_delegation=delegation)
     modules_by_task = defaultdict(list)
     for module in sorted(content.modules, key=lambda row: row.id):
         for task_id in module.task_ids:

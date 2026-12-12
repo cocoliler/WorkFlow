@@ -18,14 +18,15 @@ for entry in (ROOT, ROOT / "backend"):
 
 from backend.discussions.errors import ApiError  # noqa: E402
 from backend.execution import model  # noqa: E402
-from backend.execution.compiler import (DEEPSEEK_BUDGET, DELEGATION_BUDGET, derive_batches,  # noqa: E402
-                                        granularity_issues, node_budget, run_budget_limits,
-                                        verify_parallel_batches)
+from backend.execution.compiler import (DEEPSEEK_BUDGET, DELEGATION_BUDGET, MODEL_CALLS_PER_EXTRA_OUTPUT,  # noqa: E402
+                                        TOKENS_PER_EXTRA_OUTPUT, TOKENS_PER_INPUT_ARTIFACT,
+                                        TOOL_CALLS_PER_EXTRA_OUTPUT, derive_batches, granularity_issues,
+                                        node_budget, run_budget_limits, verify_parallel_batches)
 from backend.execution import journal  # noqa: E402
 from backend.execution.delivery_manifest import case_results, create  # noqa: E402
 from backend.execution.graph_runner import MAX_PARALLEL_NODES, parallel_limit  # noqa: E402
 from backend.execution.runtime import ExecutionFailure  # noqa: E402
-from backend.execution.delegation import Budget  # noqa: E402
+from backend.execution.delegation import CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, Budget, _child_tokens  # noqa: E402
 from backend.execution.real_runtime import (  # noqa: E402
     BYTES_PER_TOKEN, CONTEXT_LIMIT_TOKENS, MAX_ARTIFACT_BYTES, MAX_CONTEXT_BYTES, _charge_unknown,
     _compact_context, _context_tokens, _output_token_cap, _over_context_limit, _run_tool)
@@ -165,6 +166,75 @@ class CandidateSizeRecoveryTest(unittest.TestCase):
         self.assertEqual(result["max_bytes"], MAX_ARTIFACT_BYTES)
 
 
+class ToolArgumentRecoveryTest(unittest.TestCase):
+    """模型写错工具参数时应拿到纠正信息继续，而不是让整个节点失败。"""
+
+    class Tools:
+        deliverables = {"D1"}
+        candidates = {}
+        secret = ""
+
+    @staticmethod
+    def _explode(**_kwargs):
+        raise AssertionError("参数错误时不应调用宿主工具")
+
+    @staticmethod
+    def _call(name, arguments):
+        from types import SimpleNamespace
+        return SimpleNamespace(id="c1", name=name, arguments=arguments)
+
+    def test_wrong_argument_keys_are_reported(self):
+        result = _run_tool(self.Tools(), self._call("read_content", {"deliverable_id": "D1"}),
+                           lambda *args, **kwargs: None, lambda: None,
+                           {"read_content": self._explode}, {"read_content": {"id"}})
+        self.assertEqual(result["code"], "TOOL_ARGUMENTS_INVALID")
+        self.assertEqual(result["expected"], ["id"])
+        self.assertEqual(result["received"], ["deliverable_id"])
+
+    def test_unknown_tool_lists_available_names(self):
+        result = _run_tool(self.Tools(), self._call("read_file", {}),
+                           lambda *args, **kwargs: None, lambda: None,
+                           {"read_content": self._explode}, {"read_content": {"id"}})
+        self.assertEqual(result["code"], "TOOL_UNKNOWN")
+        self.assertEqual(result["available"], ["read_content"])
+
+    def test_delegation_failure_carries_guidance(self):
+        def spawn(**_kwargs):
+            raise ExecutionFailure("DELEGATION_TEXT_INVALID")
+
+        result = _run_tool(self.Tools(), self._call("spawn_agent", {"profile": "implementation"}),
+                           lambda *args, **kwargs: None, lambda: None,
+                           {"spawn_agent": spawn}, {"spawn_agent": {"profile"}})
+        self.assertEqual(result["code"], "DELEGATION_TEXT_INVALID")
+        self.assertIn("4000", result["message"])
+
+    def test_missing_read_target_lists_available_ids(self):
+        from types import SimpleNamespace
+
+        def read(**_kwargs):
+            raise ExecutionFailure("READ_TARGET_NOT_FOUND")
+
+        tools = SimpleNamespace(inputs={"i1": object()}, candidates={"D9": object()},
+                                deliverables={"D1"}, secret="")
+        result = _run_tool(tools, self._call("read_content", {"source_kind": "candidate", "id": "D2"}),
+                           lambda *args, **kwargs: None, lambda: None,
+                           {"read_content": read}, {"read_content": {"source_kind", "id"}})
+        self.assertEqual(result["code"], "READ_TARGET_NOT_FOUND")
+        self.assertEqual(result["available_inputs"], ["i1"])
+        self.assertEqual(result["available_candidates"], ["D9"])
+
+    def test_denied_call_is_rejected_recoverably(self):
+        def write(**_kwargs):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+
+        result = _run_tool(self.Tools(), self._call(
+            "write_candidate", {"deliverable_id": "D1", "expected_sha256": None, "content": "x"}),
+            lambda *args, **kwargs: None, lambda: None,
+            {"write_candidate": write}, {"write_candidate": {"deliverable_id", "expected_sha256", "content"}})
+        self.assertEqual(result["code"], "TOOL_CALL_REJECTED")
+        self.assertEqual(result["available_outputs"], ["D1"])
+
+
 class NodeBudgetTest(unittest.TestCase):
     """节点预算必须随产物数量派生，否则多产物任务必然撞调用上限。"""
 
@@ -174,10 +244,21 @@ class NodeBudgetTest(unittest.TestCase):
 
     def test_extra_outputs_raise_calls_and_tokens(self):
         budget = node_budget(3)
-        self.assertEqual(budget["model_calls"], DEEPSEEK_BUDGET["model_calls"] + 16)
-        self.assertEqual(budget["tool_calls"], DEEPSEEK_BUDGET["tool_calls"] + 20)
-        self.assertEqual(budget["total_tokens"], DEEPSEEK_BUDGET["total_tokens"] + 48_000)
+        self.assertEqual(budget["model_calls"], DEEPSEEK_BUDGET["model_calls"] + 2 * MODEL_CALLS_PER_EXTRA_OUTPUT)
+        self.assertEqual(budget["tool_calls"], DEEPSEEK_BUDGET["tool_calls"] + 2 * TOOL_CALLS_PER_EXTRA_OUTPUT)
+        self.assertEqual(budget["total_tokens"], DEEPSEEK_BUDGET["total_tokens"] + 2 * TOKENS_PER_EXTRA_OUTPUT)
         self.assertEqual(budget["max_repairs"], DEEPSEEK_BUDGET["max_repairs"])
+
+    def test_inputs_add_context_budget(self):
+        # 汇总类任务要读完所有上游产物，额度必须随输入数增长。
+        self.assertEqual(node_budget(2, 5)["total_tokens"],
+                         node_budget(2)["total_tokens"] + 5 * TOKENS_PER_INPUT_ARTIFACT)
+
+    def test_delegation_budget_covers_child_sessions(self):
+        # 委派时父子各持上下文，同一产物处理两遍：额度必须容纳子会话预留。
+        budget = node_budget(2, allow_delegation=True)
+        self.assertGreaterEqual(budget["model_calls"], 2 * 5 + 8)
+        self.assertGreaterEqual(budget["total_tokens"], 2 * 24_000 + 32_000)
 
     def test_granularity_limit_flags_oversized_tasks(self):
         from types import SimpleNamespace
@@ -299,6 +380,38 @@ class RunReservationCeilingTest(unittest.TestCase):
             self._start(f"a{index}", 1, limits)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM execution_model_reservations").fetchone()[0],
                          budget["model_calls"])
+
+
+class ChildBudgetTest(unittest.TestCase):
+    """实现类子代理要独立写完文件；额度不够时输出上限被压到一千多 token，必然截断。"""
+
+    @staticmethod
+    def _parent():
+        return Budget({"total_tokens": 96_000, "model_calls": 26, "tool_calls": 48,
+                       "output_tokens": 8_192, "max_repairs": 2, "duration_seconds": 120})
+
+    def test_single_deliverable_gets_a_writable_budget(self):
+        self.assertGreaterEqual(_child_tokens("implementation", {"out"}, CHILD_MIN_TOKENS), 24_000)
+
+    def test_budget_scales_with_deliverables_and_caps(self):
+        self.assertEqual(_child_tokens("implementation", {"a", "b"}, CHILD_MIN_TOKENS), 48_000)
+        self.assertEqual(_child_tokens("implementation", {"a", "b", "c"}, CHILD_MIN_TOKENS), CHILD_MAX_TOKENS)
+
+    def test_review_child_keeps_requested_budget(self):
+        self.assertEqual(_child_tokens("review", set(), 4_000), 4_000)
+        self.assertEqual(_child_tokens("review", set(), 9_000), 7_000)
+
+    def test_implementation_child_gets_more_turns_and_tools(self):
+        parent = self._parent()
+        child = parent.reserve(24_000, implementation=True)
+        self.assertEqual(child.model_calls, 5)
+        self.assertEqual(child.tool_calls, 12)
+        self.assertEqual(parent.tokens, 72_000)
+
+    def test_reserve_rejects_budget_above_ceiling(self):
+        with self.assertRaises(ExecutionFailure) as caught:
+            self._parent().reserve(CHILD_MAX_TOKENS + 1)
+        self.assertEqual(caught.exception.code, "DELEGATION_BUDGET_EXCEEDED")
 
 
 class DeliveryManifestGateTest(unittest.TestCase):

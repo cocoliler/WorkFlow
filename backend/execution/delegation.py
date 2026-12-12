@@ -13,8 +13,14 @@ from .runtime import ExecutionFailure, _check_deadline
 
 _CHILDREN = 2
 _CHILD_MODEL_CALLS = 3
-_CHILD_TOOL_CALLS = 6
-_CHILD_SECONDS = 60
+_CHILD_IMPLEMENTATION_CALLS = 5
+_CHILD_TOOL_CALLS = 12
+_CHILD_SECONDS = 120
+CHILD_MIN_TOKENS = 3_500
+CHILD_MAX_TOKENS = 48_000
+CHILD_IMPLEMENTATION_TOKENS = 24_000
+OBJECTIVE_MAX_BYTES = 4_000
+MESSAGE_MAX_BYTES = 512
 _MAX_INBOX = 3
 _ACTIVE = {"QUEUED", "RUNNING"}
 _PROFILES = {"implementation", "review"}
@@ -22,6 +28,17 @@ _CREDENTIAL = re.compile(
     r"(?i)\bsk-[a-z0-9_-]{16,}|\bbearer\s+[a-z0-9_.-]{20,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"
 )
 _ARTIFACT_FIELDS = ("id", "deliverable_id", "sha256", "size_bytes")
+
+
+def _child_tokens(profile, outputs, requested):
+    """实现类子代理要独立写完文件，预算必须按产物数覆盖输出与修复余量。
+
+    固定 3.5k–7k 只够读几次文件：写一个 16KB 产物要几千输出 token，预算一小输出
+    上限就被压到一千多，必然截断，重试又把剩余额度烧光。
+    """
+    if profile != "implementation":
+        return min(max(requested, CHILD_MIN_TOKENS), 7_000)
+    return min(max(requested, CHILD_IMPLEMENTATION_TOKENS * max(1, len(outputs))), CHILD_MAX_TOKENS)
 
 
 class Budget:
@@ -75,14 +92,16 @@ class Budget:
             raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
         self.tokens -= amount
 
-    def reserve(self, tokens):
+    def reserve(self, tokens, *, implementation=False):
         self.ensure_solvent()
         _check_deadline(self.deadline)
-        if (type(tokens) is not int or not 3500 <= tokens <= 7000 or self.tokens - tokens < 2500
-                or self.model_calls <= _CHILD_MODEL_CALLS or self.tool_calls - _CHILD_TOOL_CALLS < 2):
+        calls = _CHILD_IMPLEMENTATION_CALLS if implementation else _CHILD_MODEL_CALLS
+        if (type(tokens) is not int or not CHILD_MIN_TOKENS <= tokens <= CHILD_MAX_TOKENS
+                or self.tokens - tokens < 2500 or self.model_calls <= calls
+                or self.tool_calls - _CHILD_TOOL_CALLS < 2):
             raise ExecutionFailure("DELEGATION_BUDGET_EXCEEDED")
         child = Budget({
-            "total_tokens": tokens, "model_calls": _CHILD_MODEL_CALLS, "tool_calls": _CHILD_TOOL_CALLS,
+            "total_tokens": tokens, "model_calls": calls, "tool_calls": _CHILD_TOOL_CALLS,
             "output_tokens": self.output_tokens, "max_repairs": min(self.max_repairs, 1),
             "duration_seconds": _CHILD_SECONDS,
         }, deadline=self.deadline)
@@ -216,7 +235,7 @@ class DelegationManager:
             raise ExecutionFailure("DELEGATION_CLOSED")
         if not isinstance(profile, str) or profile not in _PROFILES:
             raise ExecutionFailure("DELEGATION_PROFILE_DENIED")
-        objective = self._text(objective, 1600)
+        objective = self._text(objective, OBJECTIVE_MAX_BYTES)
         requirements = _scope(requirement_ids, self.allowed_requirements)
         inputs = _scope(input_ids, self.allowed_inputs)
         outputs = _scope(deliverable_ids, self.output_ids if profile == "implementation" else frozenset())
@@ -235,7 +254,8 @@ class DelegationManager:
 
         self._collect_finished()
         bases = {name: self.candidate_sha(name) for name in outputs}
-        allocation = self.budget.reserve(budget_tokens)
+        allocation = self.budget.reserve(_child_tokens(profile, outputs, budget_tokens),
+                                         implementation=profile == "implementation")
         job = ChildJob(new_id(), profile, objective, requirements, inputs, deliverables, allocation, bases)
         try:
             self._record(job, "agent.spawned", {
@@ -330,7 +350,7 @@ class DelegationManager:
     def send_message(self, child_id, message):
         self._guard()
         job = self._job(child_id)
-        message = self._text(message, 512)
+        message = self._text(message, MESSAGE_MAX_BYTES)
         with job._lock:
             if job.status not in _ACTIVE or job.cancel_event.is_set():
                 raise ExecutionFailure("DELEGATION_CHILD_NOT_ACTIVE")

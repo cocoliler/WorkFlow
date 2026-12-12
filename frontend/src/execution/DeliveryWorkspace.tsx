@@ -20,6 +20,7 @@ type Delivery = {
   status: 'NOT_DELIVERED' | 'AWAITING_ACCEPTANCE' | 'ACCEPTED'; reason?: string | null;
   manifest: Manifest | null; manifest_hash: string | null; accepted_at: string | null;
   acceptance_block?: { code: string; message: string };
+  artifacts?: Artifact[];
 };
 
 export function DeliveryWorkspace({ openExecution }: { openExecution: () => void }) {
@@ -129,11 +130,27 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     </label>}
     {runs?.length && runId && !run ? <p role="status">这个 Run 暂无可查看的原生交付。请选择已有工程运行。</p> : null}
     {run && !record && !deliveryError && <p role="status">正在读取交付状态…</p>}
-    {record?.status === 'NOT_DELIVERED' && <div className="execution-empty">
+    {record?.status === 'NOT_DELIVERED' && (record.artifacts?.length ? <div className="execution-delivery-body">
+      <div className="execution-delivery-result">
+        <div><p role="status">本次运行{run ? ' · ' + runStatus(run.status) : ''}</p>
+          <h2>{project.name} · 运行产物</h2>
+          <p>{record.artifacts.length} 个产物已登记，可直接下载。</p>
+        </div>
+        <div className="execution-actions">
+          <button type="button" onClick={openExecution}>查看运行详情</button>
+        </div>
+      </div>
+      <section className="execution-section"><h2>产物文件</h2>
+        <ul className="execution-list">{record.artifacts.map(item => <li key={item.id}>
+          <a href={download(item)}>{item.deliverable_id}</a>
+          <small>{item.node_id} · {item.size_bytes.toLocaleString('zh-CN')} B · <code>{item.sha256.slice(0, 12)}</code></small>
+        </li>)}</ul>
+      </section>
+    </div> : <div className="execution-empty">
       <h2>{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付产物完整性检查失败' : '尚无交付产物'}</h2>
       <p role="status">{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付文件缺失或摘要已变化。'
         : <>本次运行{run ? ' · ' + runStatus(run.status) : ''}{record.reason && <> · <code>{record.reason}</code></>}</>}</p>
-      <button type="button" onClick={openExecution}>查看运行详情</button></div>}
+      <button type="button" onClick={openExecution}>查看运行详情</button></div>)}
     {!!manifest && <div className="execution-delivery-body">
       <div className="execution-delivery-result">
         <div><p role="status" data-tone={record?.status === 'ACCEPTED' ? 'ok' : undefined}>

@@ -414,6 +414,10 @@ class ExecutionService:
                     self._require_delivery_source(conn, pid, run)
                 except ApiError as error:
                     record["acceptance_block"] = {"code": error.code, "message": error.message}
+            if record["manifest"] is None:
+                # 计划派生运行不产出 python.web.build 交付清单，但每个节点的产物都已登记；
+                # 交付页需要同一份证据才能展示和下载它们。
+                record["artifacts"] = journal.artifacts(conn, run_id)
         if record["manifest"] is not None:
             try:
                 for item in record["manifest"]["artifacts"]:
