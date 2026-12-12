@@ -13,6 +13,9 @@ def digest(value):
 def review_inputs(request, provider):
     draft = request.draft
     design = draft.design_context
+    required = {"module_details", "module_index", "requirement_scopes", "design_decisions", "ambiguous_ids", "flow_index"}
+    if not design or not required <= design.keys():
+        return None
     modules = {item["id"]: item for item in design["module_details"]}
     requirements = {item["id"]: item for item in draft.content["requirements"]}
     scopes = design["requirement_scopes"]
