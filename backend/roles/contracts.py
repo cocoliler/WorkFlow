@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal, get_args
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 
-from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE
+from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE
 
 from .prompt_builder import (
     CANDIDATE_EVIDENCE_RULES, DRAFT_SUGGESTION_LINK_RULES, PROMPT_VERSION, SCHEMA_VERSION, encode_task, policy_version, scored_tradeoff_ids, stable_system,
@@ -859,9 +859,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "沿用尚未解决问题的 ID，不得将一般未知事项当成阻断。由服务端按预算筛选提问。",
             "previous_questions 中已经解决的阻断问题，需要在 resolved_questions 逐项给出原因和 clarification_seq 之后的用户依据。"
             "若仍有旧问题没有依据，继续选择 ASK_USER。",
-            "按业务职责划分核心模块。同一用户操作同一份数据的一组动作优先合并到一个模块，"
-            "不要按增改查、展示、存储或异常分支逐一建模块；保留业务流程、例外和验收。"
-            "权限域、独立生命周期和外部接口仍需分清。复杂项目先记录明确的职责和边界，"
+            MODULE_GUIDANCE,
+            STATUS_GUIDANCE,
+            "复杂项目先记录明确的职责和边界，"
             "接口、异常和方案选择留给后续讨论。depends_on 表示有向依赖，"
             "interacts_with 表示可双向的业务交互，引用只使用当前草稿条目 ID。",
             EXTERNAL_DEPENDENCY_GUIDANCE,

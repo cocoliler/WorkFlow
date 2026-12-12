@@ -16,6 +16,13 @@ CORE_FIELD_KINDS: dict[str, FieldKind] = {
     "suggestions": "items", "assumptions": "items", "risks": "items", "open_questions": "questions",
 }
 
+MODULE_GUIDANCE = (
+    "按业务职责划分模块。同一用户操作同一份数据的一组动作合为一个模块，"
+    "增改查、展示、存储、异常恢复分别写入步骤与验收，避免各建模块。"
+    "权限域、独立生命周期和外部接口仍须区分。只写必要的主流程，完整保留例外和验收。"
+)
+STATUS_GUIDANCE = "assumptions 的 status 仅用 assumed，suggestions 仅用 proposed。没有新增依据的可选条目留空。"
+
 EXTERNAL_DEPENDENCY_GUIDANCE = (
     "external_dependencies 记录产品边界之外、需要独立运行或维护并通过接口交互的系统、服务或受控数据源。"
     "浏览器内建存储、同一部署的运行条件及页面刷新等恢复操作分别写入技术约束、系统边界或流程，"

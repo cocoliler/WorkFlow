@@ -187,13 +187,16 @@ class DesignStages:
                        or (item.section == "business_flows" and any(
                            step.get("module_id") == mid for step in item.content.get("steps", ())))] if working else []
             seqs = globals_seqs | {seq for entry in entries for seq in entry.source_seqs}
-            return {**shared_context, "module": module, "related_design": [entry.content for entry in entries],
+            return {**shared_context, "module": module,
+                    "related_design": [entry.content for entry in entries if entry.content != module],
                     "evidence": evidence(seqs)}
 
         async def module_topic(module):
             mid = module["id"]
             specialist = "architect" if "architect" in request.allowed_roles else next(iter(request.allowed_roles), "product")
             context = module_context(module)
+            # The role envelope already carries these sources verbatim in messages.
+            seqs = {row["seq"] for row in context.pop("evidence")}
             sub = request.model_copy(update={
                 "logical_task_id": f"{task}:topic:{mid}", "role": specialist, "kind": "statement",
                 "draft": None, "working_review": None, "issues": [], "initial_outline": None, "host_feedback": (),
@@ -201,8 +204,8 @@ class DesignStages:
                 "focus": "检查这个模块的职责、接口、风险和可观察验收条件，给出供成稿参考的建议。",
                 "draft_excerpt": [_json(context)],
                 "consensus": [], "user_input": "用户目标和业务约束见给定依据。",
-                "protected_source_seqs": sorted(row["seq"] for row in context["evidence"]),
-                "messages": [m for m in request.messages if m.seq in {row["seq"] for row in context["evidence"]}],
+                "protected_source_seqs": sorted(seqs),
+                "messages": [m for m in request.messages if m.seq in seqs],
             })
             def validate(raw):
                 return validate_output(sub, raw).model_dump(mode="json")

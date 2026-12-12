@@ -1061,3 +1061,18 @@ def test_foundation_repair_constrains_module_references_to_completed_chapters(dr
     model = MissingBoundary(job.request)
     validate_output(job.request, run(model, service, job.request, owner).content)
     assert model.count["foundation"] == 2 and model.count["scope"] == 1
+
+
+def test_segmented_outline_keeps_whole_prompt_module_boundaries_and_status(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+    seen = {}
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            seen[json.loads(messages[1]["content"])["unit"]] = messages[0]["content"]
+            return await super().complete_draft(messages, budget, **options)
+
+    validate_output(job.request, run(Capture(job.request), service, job.request, owner).content)
+    for system in (build_messages(job.request)[0]["content"], seen["plan"], seen["foundation"]):
+        assert "同一用户操作同一份数据" in system and "权限域" in system
+    assert "assumptions 的 status" in seen["verification"]

@@ -14,7 +14,9 @@ from backend.initial_drafts.generation import (
     restore_trusted_constraints, validate_initial_change_sources,
 )
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
-from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, EXTERNAL_DEPENDENCY_GUIDANCE
+from backend.initial_drafts.template import (
+    DEFAULT_SOFTWARE_TEMPLATE, EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE,
+)
 from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
 from .contracts import InitialRoutingError, _recover_role_json, validate_initial_routing, validate_output
 from .prompt_builder import (
@@ -535,6 +537,10 @@ class AdaptiveDraftEngine:
                         f" custom_sections 只允许模板声明的键 {list(task.template.extension_fields)}，没有则返回空对象。"
                         "将不属于扩展模板的验收建议移入 suggestions，保留依据，不得声称已通过验收。"
                     )
+            if mode == "create" and (unit == "plan" or "modules" in fields):
+                directive += " " + MODULE_GUIDANCE
+            if {"assumptions", "suggestions"}.intersection(fields):
+                directive += " " + STATUS_GUIDANCE
             if unit == "plan" or {"modules", "external_dependencies"}.intersection(fields):
                 directive += " " + EXTERNAL_DEPENDENCY_GUIDANCE
             if "scope_in" in fields:

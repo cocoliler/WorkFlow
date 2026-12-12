@@ -349,3 +349,35 @@ def test_revision_never_reuses_a_decision_id_by_page_position():
     assert decision_id(prior, [prior], "ADR-elsewhere-2") == "ADR-old-1"
     assert decision_id(current, [prior], "ADR-old-1") != "ADR-old-1"
     assert decision_id(dict(prior, requirement_ids=["r2"]), [prior], "ADR-old-1") != "ADR-old-1"
+
+
+def test_topic_keeps_complete_evidence_once_and_preserves_related_flow():
+    from backend.initial_drafts.collaboration import DraftEntry, WorkingDraftReview
+
+    source = "不允许跨部门预约。" * 60
+    module = {"id": "reserve", "name": "预约", "source_seqs": [1]}
+    flow = {"id": "flow", "steps": [{"module_id": "reserve", "source_seqs": [2]}]}
+    review = WorkingDraftReview(
+        draft_id="initial", revision=1, product_name="预订", from_staged_outline=True,
+        goals=(), constraints=(), assumptions=(), topic_refs=("reserve",), entries=(
+            DraftEntry(target_id="reserve", section="modules", content=module),
+            DraftEntry(target_id="flow", section="business_flows", content=flow),
+        ))
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="candidate", session_id="room",
+                          input_version=1, topic_id="T1", user_input=source, working_review=review, messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text=source),
+        SourceMessage(session_id="room", input_version=1, seq=2, role="architect", text="部门由登录态确定。"),
+    ])
+
+    class Inspect(BrokenWholeDraft):
+        async def complete(self, scoped, messages):
+            data = json.loads(messages[1]["content"])
+            body = json.loads(data["draft_excerpt"][0])
+            assert [m["text"] for m in data["messages"]] == [source, "部门由登录态确定。"]
+            assert data["protected_source_seqs"] == [1, 2]
+            assert "evidence" not in body
+            assert body["module"] == module and body["related_design"] == [flow]
+            raise RuntimeError("request inspected")
+
+    with pytest.raises(RuntimeError, match="request inspected"):
+        asyncio.run(DesignStages(Inspect(), Checkpoints(), "lease").complete(request, build_messages(request)))
