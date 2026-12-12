@@ -488,3 +488,20 @@ def test_legacy_scoring_does_not_claim_new_coverage_for_unassigned_tradeoffs():
     assert task.issue_ids == ()
     assert job.kind == "scoring"
     assert not job.request.issues
+
+
+def test_optional_review_accounts_for_user_evidence_in_both_required_stages(tmp_path):
+    topic = AgendaItem("payment", "交易", "如何验收")
+    _, session = discussion_with_topics(topic)
+    service = build_service(tmp_path / "reserve.sqlite3")
+    execution = AgentExecution(ModelSettings("real", "deepseek-flash", "mock-key"))
+    session.messages[0] = replace(session.messages[0], text="禁止跨租户检索。" * 1800)
+    job = execution._job(session, session.messages, session.messages[0].text, "architect", "statement", topic.topic_id)
+    provider = DeepSeekProvider(api_key="mock-key", model="deepseek-flash")
+    from backend.roles.prompt_builder import estimate_prompt_tokens
+    from backend.roles.contracts import build_messages
+    quote = estimate_prompt_tokens(build_messages(job.request)) + provider.output_budget(job.request)
+    session.token_budget = quote + 50_000
+    assert not execution._can_review_optionally(service, session, job, provider)
+    session.token_budget = quote + 220_000
+    assert execution._can_review_optionally(service, session, job, provider)

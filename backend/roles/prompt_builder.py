@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v21"
+PROMPT_VERSION = "role-prompt/v22"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
@@ -133,7 +133,7 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
         if data.get("draft_excerpt") != fields["draft_excerpt"]:
             raise ContextProblem("context_evidence_missing", "请求缺少指定分析对象正文")
         user_input = [request.user_input]
-        if request.kind in {"statement", "challenge", "response", "integration", "scoring", "stance"}:
+        if request.kind in {"statement", "challenge", "response", "integration", "scoring", "stance", "draft", "review"}:
             texts = [message.text for message in request.messages if message.role == "user"]
             if len(request.user_input) > 320 and request.user_input == "\n".join(texts):
                 user_input.append(request.user_input[:320] + "\n[完整用户输入见 messages]")
@@ -316,6 +316,7 @@ def encode_task(request, *, review_targets=None):
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
         frozen.pop("analysis", None)
+    if review_targets is not None or request.kind == "draft":
         protected = required_context_seqs(request)
         for message in data["messages"]:
             if message["role"] == "user" or message["seq"] in protected:
@@ -351,7 +352,7 @@ def encode_task(request, *, review_targets=None):
         nested["initial_task"] = _ordered_object(initial, ("template", "policy", "evidence"), {
             "evidence": _ordered_object(initial["evidence"], ("required_constraints",)),
         })
-    elif request.kind in {"statement", "challenge", "response", "integration", "scoring", "stance"}:
+    elif request.kind in {"statement", "challenge", "response", "integration", "scoring", "stance", "draft", "review"}:
         user_messages = [message.text for message in request.messages if message.role == "user"]
         if len(request.user_input) > 320 and request.user_input == "\n".join(user_messages):
             data["user_input"] = request.user_input[:320] + "\n[完整用户输入见 messages]"

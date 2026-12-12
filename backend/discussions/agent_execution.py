@@ -370,8 +370,12 @@ class AgentExecution:
         quote = estimate_prompt_tokens(build_messages(job.request)) + provider.output_budget(job.request)
         available_calls = session.call_budget - service.repo.charged_model_calls(session.session_id)
         available_tokens = session.token_budget - service.repo.adaptive_session_reservations(session.session_id)
+        # Both candidate and review carry the full user record. A flat page
+        # estimate can be smaller than that record alone on long sessions.
+        user_bytes = sum(len(m.text.encode("utf-8")) for m in job.request.messages if m.role == "user")
+        stage_reserve = max(12_000, user_bytes + provider.output_budget(job.request))
         return (available_calls > reserved_calls + extra_calls
-                and available_tokens >= quote + 12_000 * (unfinished + 2 + extra_calls))
+                and available_tokens >= quote + 12_000 * (unfinished + extra_calls) + 2 * stage_reserve)
 
     def _skip_peer_review(self, service, job, owner):
         return self._commit(service, job.request.session_id, "skip_peer_review", {"task_id": job.task.task_id},
@@ -1059,6 +1063,11 @@ class AgentExecution:
             next((m for m in topic_history if m.kind == MessageKind.INTEGRATION), None),
         ]
         if kind == "draft" and session.agenda:
+            # Cross-topic decisions, challenges and integrations are never
+            # optional narrative, including the previous agenda item's record.
+            cited.update(m.seq for m in current if m.kind in {
+                MessageKind.INTEGRATION, MessageKind.DECISION, MessageKind.CHALLENGE})
+            keep.update(cited)
             checkpoints.extend(next((m for m in reversed(current) if m.topic_id == item.topic_id
                                      and m.kind == MessageKind.INTEGRATION), None)
                                for item in session.agenda.items if item.topic_id != topic_id)

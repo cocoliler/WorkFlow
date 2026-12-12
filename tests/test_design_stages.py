@@ -324,3 +324,19 @@ def test_review_checks_public_targets_and_preserves_seventh_module():
     messages[1]["content"] = json.dumps(data)
     with pytest.raises(ContextProblem):
         fit_role_prompt(request, messages)
+
+
+def test_candidate_compacts_only_optional_history_and_keeps_evidence_in_full():
+    from backend.roles.prompt_builder import fit_role_prompt
+    text = "按原房间和原时长查找。" * 200
+    request = RoleRequest(role="host", kind="draft", session_id="room", logical_task_id="draft",
+                          topic_id="T1", input_version=1, user_input=text, protected_source_seqs=[3],
+                          messages=[SourceMessage(session_id="room", input_version=1, seq=seq, role=role, text=text)
+                                    for seq, role in [(1, "user"), (2, "architect"), (3, "critic")]])
+    messages = build_messages(request)
+    data = json.loads(messages[1]["content"])
+    assert len(data["user_input"]) < 400
+    assert data["messages"][0]["text"] == text
+    assert len(data["messages"][1]["text"]) < 400
+    assert data["messages"][2]["text"] == text
+    fit_role_prompt(request, messages)
