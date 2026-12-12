@@ -28,7 +28,7 @@ _ERRORS = set("""auth insufficient_balance permission denied rate_limit timeout 
     context_exhausted context_truncated invalid_response invalid_output output_truncated response_limit
     internal_error http_error interrupted cancelled provider_config agent_execution_failed agent_no_progress
     no_output process_interrupted lease_expired lease_lost call_limit token_budget_exhausted budget_exhausted
-    discussion_budget_exhausted directed_inactive revision_conflict not_found validation_failed
+    discussion_budget_exhausted discussion_call_budget_exhausted directed_inactive revision_conflict not_found validation_failed
     idempotency_conflict storage_busy network_error receipt_mismatch unsupported_model structured_output
     canceled failed service_unavailable queue_full unexpected empty_response insufficient_context
     response_too_large provider_unavailable invalid_json max_tokens""".split())

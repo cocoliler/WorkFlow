@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { discussionArtifact, groupDiscussionMessages, timelineEntries, visibleMessages, workingDraftStatus } from '../src/discussionTimeline.ts';
+import { discussionArtifact, discussionBudgetError, groupDiscussionMessages, timelineEntries, visibleMessages, workingDraftStatus } from '../src/discussionTimeline.ts';
 
 const message = (seq, role, kind, text = '', round_no = 1) => ({ seq, role, kind, text, round_no });
 
@@ -86,4 +86,11 @@ test('round and topic grouping preserves order and lets untagged replies stay wi
     { ...first, seq: 3, topic_id: 'T2' }, { ...first, seq: 4, round_no: 2 }]);
   assert.deepEqual(groups.map(group => [group.round, group.topic, group.messages.map(item => item.seq)]),
     [[1, 'T1', [1, 2]], [1, 'T2', [3]], [2, 'T1', [4]]]);
+});
+
+test('budget errors distinguish token and call limits from validation failures', () => {
+  assert.equal(discussionBudgetError('discussion_budget_exhausted'), '会话剩余 token 不足');
+  assert.equal(discussionBudgetError('discussion_call_budget_exhausted'), '会话模型调用次数已用完');
+  assert.equal(discussionBudgetError('invalid_output'), null);
+  assert.equal(discussionBudgetError(null), null);
 });

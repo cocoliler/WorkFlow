@@ -88,6 +88,12 @@ export function discussionArtifact(session: Session | null): Extract<DiscussionE
   return { type: 'Artifact', draft, signed };
 }
 
+export function discussionBudgetError(code?: string | null) {
+  if (code === 'discussion_budget_exhausted') return '会话剩余 token 不足';
+  if (code === 'discussion_call_budget_exhausted') return '会话模型调用次数已用完';
+  return null;
+}
+
 export function workingDraftStatus(session: Session) {
   const draft = session.initial_draft;
   if (session.status === 'paused') return '讨论已暂停';

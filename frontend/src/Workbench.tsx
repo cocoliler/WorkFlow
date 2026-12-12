@@ -34,7 +34,7 @@ import { ComposerIcon, ComposerMenu, type Command } from './ComposerMenu';
 import { ComposerEditor, ComposerToolbar } from './ComposerParts';
 import { AgentComposer } from './AgentComposer';
 import { comparisonOptions, emptyContext, selectContext, directedLabels, resolveComposerMode, selectableRoles } from './directedInteractions';
-import { discussionArtifact, displayModes, groupDiscussionMessages, isCriticalMessage, timelineEntries, visibleMessages, workingDraftStatus } from './discussionTimeline';
+import { discussionArtifact, discussionBudgetError, displayModes, groupDiscussionMessages, isCriticalMessage, timelineEntries, visibleMessages, workingDraftStatus } from './discussionTimeline';
 import type { DisplayMode } from './discussionTimeline';
 import './workbench.css';
 import './sidebar.css';
@@ -1257,7 +1257,12 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const agentRunning = hostWorking || session?.participants.some((person) => isWorkingRole(person.role) && person.status === 'running');
   const failedAgent = session?.participants.find((person) => person.status === 'failed' && (
     isWorkingRole(person.role)));
-  const discussionBudgetReached = failedAgent?.error_code === 'discussion_budget_exhausted';
+  const discussionBudgetReached = discussionBudgetError(failedAgent?.error_code);
+  const resume = session?.budget_pause === 'calls'
+    ? { label: '追加 16 次调用并恢复', payload: { extra_calls: 16 } }
+    : session?.budget_pause === 'tokens'
+      ? { label: '追加 100,000 token 并恢复', payload: { extra_tokens: 100_000 } }
+      : { label: '恢复讨论', payload: {} };
   const pendingAnalysis = currentTasks.find((task) => task.focus_seq != null);
   const pendingQuestion = pendingAnalysis && messages.find((message) => message.seq === pendingAnalysis.focus_seq)
     ?.interaction_type === 'question';
@@ -1273,11 +1278,13 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       items: [{ topic_id: 'T1', title: question.split(/\r?\n/, 1)[0].slice(0, 80), question }],
     }, () => setAgendaDraft(null));
   };
-  const nextStep = paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
+  const nextStep = paused && session?.budget_pause === 'calls' ? '模型调用次数已用完，讨论已暂停'
+    : paused && session?.budget_pause === 'tokens' ? '剩余 token 不足，讨论已暂停'
+    : paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
     : session?.awaiting_draft_direction ? '工作草稿已就绪'
     : waitingForAgenda && agentRunning ? '主持人正在生成初稿'
     : draftBudgetReached ? '初稿生成已达到预算上限'
-    : discussionBudgetReached ? '讨论已达到模型用量上限'
+    : discussionBudgetReached ? discussionBudgetReached
     : draftInterrupted ? '初稿生成已暂停'
     : agentsEnabled && (waitingForAgenda || autoExchange) && failedAgent && !agentRunning ? '有 Agent 执行失败'
       : waitingForAgenda ? (agentsEnabled ? '主持人正在整理议题' : '准备开始讨论')
@@ -1389,7 +1396,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   setShowProgress(!showProgress);
                   if (!showProgress) void refresh.current();
                 } },
-                { id: 'pause', label: paused ? '恢复讨论' : '暂停讨论', run: () => act(paused ? 'resume' : 'pause') },
+                { id: 'pause', label: paused ? resume.label : '暂停讨论', run: () => paused ? act('resume', resume.payload) : act('pause') },
                 { id: 'cancel', label: '取消讨论', danger: true, run: cancelDiscussion },
               ] : []),
               { id: 'demo', label: '会议室演示', run: openDemo },
@@ -1651,7 +1658,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 {!draftProgress && failedAgent?.error_code === 'output_truncated' && <p>
                   {waitingForAgenda ? '本次初稿输出已截断，当前没有可恢复的章节记录。点击「重试 Agent」重新开始初稿任务。' : '模型输出超过长度上限。'}
                 </p>}
-                {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
+                {!discussionBudgetReached && failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
                 {session.design_progress && session.design_progress.status !== 'complete' && <p>
                   {session.design_progress.stage === 'candidate' ? '分段成稿' : '模块独立评审'}
                   {' · '}已保存 {session.design_progress.completed} 项
@@ -1759,11 +1766,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 <span className="revision-mode"><span aria-hidden="true">↶</span>退回修订</span>
               </ComposerToolbar>
             </div> : paused ? <div className="composer-toolbar composer-actions">
-              <button type="button" disabled={busy} onClick={() => act('resume',
-                session.budget_pause === 'calls' ? { extra_calls: 16 }
-                  : session.budget_pause === 'tokens' ? { extra_tokens: 100_000 } : undefined)}>
-                {session.budget_pause === 'calls' ? '追加 16 次调用并恢复'
-                  : session.budget_pause === 'tokens' ? '追加 100,000 token 并恢复' : '恢复讨论'}
+              <button type="button" disabled={busy} onClick={() => act('resume', resume.payload)}>
+                {resume.label}
               </button>
               <button type="button" disabled={busy} onClick={cancelDiscussion}>取消讨论</button>
             </div> : <AgentComposer key={session.id} composer={composer} text={text} setText={setText} mode={interactionMode}
@@ -1877,8 +1881,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
         {selectedPerson?.attempt_no != null && <div><dt>执行尝试</dt><dd>第 {selectedPerson.attempt_no} 次</dd></div>}
         {roleUsage?.role === taskSelection.role && roleUsage.sessionId === session.id &&
           <div><dt>已统计 Token</dt><dd>{roleUsage.tokens.toLocaleString('zh-CN')} · 本会话 {roleUsage.observed}/{roleUsage.calls} 次模型调用有记录</dd></div>}
-        {selectedPerson?.error_code && <div><dt>失败原因</dt><dd>{selectedPerson.diagnostic
-          ? describeAgentDiagnostic(taskSelection.role, selectedPerson.diagnostic) : roleFailureLabels[selectedPerson.error_code] ?? selectedPerson.error_code}</dd></div>}
+        {selectedPerson?.error_code && <div><dt>失败原因</dt><dd>{discussionBudgetError(selectedPerson.error_code) ?? (selectedPerson.diagnostic
+          ? describeAgentDiagnostic(taskSelection.role, selectedPerson.diagnostic) : roleFailureLabels[selectedPerson.error_code] ?? selectedPerson.error_code)}</dd></div>}
       </dl>
       {directedRoles.some(role => role.role === taskSelection.role) && !terminal && !paused && <button type="button" className="role-detail-ask"
         disabled={busy} onClick={() => {

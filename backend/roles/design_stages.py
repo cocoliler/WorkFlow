@@ -52,13 +52,16 @@ def _encoded_schema(properties, required):
 GLOBAL_FIELDS = {key: value for key, value in SPEC_SCHEMA["properties"].items() if key != "requirements"}
 FOUNDATION_SCHEMA = _encoded_schema(GLOBAL_FIELDS, [key for key in SPEC_SCHEMA["required"] if key != "requirements"])
 PAGE_LIMIT = 12
+# Candidate pages cannot authorize adoption of a decision.
+_PAGE_DECISION = DesignDecision.model_json_schema()
+_PAGE_DECISION["properties"]["status"]["enum"] = ["proposed", "deferred"]
 REQUIREMENTS_SCHEMA = _encoded_schema({
     "requirements": {**SPEC_SCHEMA["properties"]["requirements"], "minItems": 0, "maxItems": PAGE_LIMIT},
     "source_map": {"type": "object", "additionalProperties": {
         "type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "uniqueItems": True}},
     "more": {"type": "boolean"},
     "requirement_changes": {"type": "array", "items": RequirementChange.model_json_schema()},
-    "design_decisions": {"type": "array", "items": DesignDecision.model_json_schema()},
+    "design_decisions": {"type": "array", "items": _PAGE_DECISION},
 }, ["requirements", "source_map", "more"])
 RECOVERABLE = {*CONTEXT_ERRORS, "output_truncated", "timeout", "invalid_output"}
 SEGMENTED_MODULE_COUNT = 4
@@ -145,7 +148,10 @@ class DesignStages:
                 if isinstance(amount, int):
                     usage[field] = usage.get(field, 0) + amount
 
+        budget_failure = None
+
         async def run_unit(name, call, validate):
+            nonlocal budget_failure
             if name in units:
                 try:
                     return validate(_json(units[name]))
@@ -155,6 +161,8 @@ class DesignStages:
             async with gate:
                 retry_diagnostic = state.get("page_feedback", {}).get(name)
                 for retry in range(2):
+                    if budget_failure:
+                        raise ProviderError(budget_failure.code)
                     state["attempts"][name] = state["attempts"].get(name, 0) + 1
                     save()
                     try:
@@ -184,11 +192,17 @@ class DesignStages:
                         save()
                         return result
                     if retry or code not in RECOVERABLE:
-                        raise ProviderError(code, diagnostic=f"{name}: {retry_diagnostic}", usage=usage)
+                        failure = ProviderError(code, diagnostic=f"{name}: {retry_diagnostic}", usage=usage)
+                        if code in {"discussion_budget_exhausted", "discussion_call_budget_exhausted"} and not budget_failure:
+                            budget_failure = failure
+                        raise failure
 
         async def parallel(calls):
             # Await all in-flight units before reporting a failure. Successful siblings stay checkpointed.
             results = await asyncio.gather(*calls, return_exceptions=True)
+            # A validation failure must not hide a sibling's budget pause.
+            if budget_failure:
+                raise budget_failure
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
@@ -314,6 +328,7 @@ class DesignStages:
                           "module_index": [{"id": item["id"], "name": item["name"]} for item in modules]}
         foundation_prompt = ("撰写全局规格，不撰写需求条目。返回 text、source_seqs、content 和可选的 "
                              "agreements、alternatives、disagreements、assumptions、risks。"
+                             "交付要求和全局验收条件每项最多 120 个字符，长条目按独立条件拆开，保留原意和限制。"
                              + CANDIDATE_EVIDENCE_RULES + "content 字段符合 " + FOUNDATION_SCHEMA)
         def foundation(raw):
             value = _decode(raw)
@@ -325,6 +340,10 @@ class DesignStages:
             from jsonschema import Draft202012Validator
             schema = {"type": "object", "properties": GLOBAL_FIELDS, "required": list(GLOBAL_FIELDS)}
             if error := next(Draft202012Validator(schema).iter_errors(content), None):
+                if error.validator == "maxLength":
+                    field, *indices = error.absolute_path
+                    position = f"第 {indices[0] + 1} 项" if indices else ""
+                    raise PageFormatError(f"全局段 {field} {position}超过 {error.validator_value} 个字符，请保留条件并精简表述")
                 raise RoleRuleError(f"全局段 {list(error.absolute_path)}: {error.validator}")
             value.update(DirectedAnswer.model_validate({key: value[key] for key in ("text", "source_seqs", "plain_summary")
                                                          if key in value}).model_dump(exclude_none=True))
@@ -359,19 +378,21 @@ class DesignStages:
                     prompt = ("仅撰写当前范围的需求。返回 requirements、source_map（每条需求对应消息序号数组）、"
                               "requirement_changes（删除或合并时填写 previous_id、replacement_ids、reason）和布尔 more。"
                               "可用 design_decisions 保留带依据的建议，包含 id、topic、conclusion、rationale、"
-                              "source_seqs、当前段 requirement_ids、module_ids 及 proposed 或 deferred 状态。"
+                              "source_seqs、本页需求的 requirement_ids、有效模块的 module_ids 及 proposed 或 deferred 状态。"
                               "仅在有实质架构取舍时记录决策，普通规则放入需求及其验收。"
                               "优先合并同一行为的正反例，避免按每个输入值拆条。不要为凑页数填 more=true。"
                               "最多 12 条。以 global_specification 中的统一范围、接口、数据和验收口径为准。"
                               "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。"
                               "与用户证据冲突或尚未确认的设计作为决策提议，不能写成硬性需求。"
-                              "省略在此前页已覆盖的需求。旧 ID 必须原样沿用。"
+                              "省略此前页已覆盖的需求。只修改 previous 中的旧 ID，原样沿用。新增需求用 NEW-1 等本页临时 ID。"
                               "仍有未输出的需求时 more=true。source_map 的键必须与本页需求 ID 完全一致。"
                               '无需求时返回 {"requirements":[],"source_map":{},"more":false}。契约 ' + REQUIREMENTS_SCHEMA)
                     data = {**context, "scope": "module" if mid else "global", "topic": note,
                             "global_specification": global_specification,
                             "previous": previous_page if page == 0 else [],
                             "covered": [item["text"][:140] for part in result for item in part["requirements"]]}
+                    if module:
+                        data["valid_module_ids"] = sorted(by_module.keys() - {None})
                     page_sources = {row["seq"] for row in context["evidence"]}
                     if previous:
                         data.update(base_draft_id=previous.id, base_draft_revision=previous.revision)
@@ -387,7 +408,7 @@ class DesignStages:
                         changes = [RequirementChange.model_validate(item) for item in candidate.get("requirement_changes", ())]
                         changed = {item.previous_id for item in changes}
                         if len(changes) != len(changed) or changed - page_ids or set(mapping).intersection(existing) - page_ids:
-                            raise RoleRuleError("旧需求 ID 只能在所属分片中修改")
+                            raise PageFormatError("旧需求 ID 只能在所属分片中修改。仅沿用 previous 中的 ID，新增需求使用本页临时 ID 并同步 source_map")
                         if set(mapping).intersection(existing).intersection(
                             item["id"] for part in result for item in part["requirements"]
                         ):
@@ -398,13 +419,15 @@ class DesignStages:
                         for item in candidate.get("design_decisions", ()):
                             decision = DesignDecision.model_validate(item)
                             check_sources(decision.source_seqs, page_sources)
-                            if (decision.status not in {"proposed", "deferred"}
-                                    or set(decision.module_ids) - (by_module.keys() - {None})
-                                    or set(decision.requirement_ids) - (mapping.keys() | existing)):
-                                raise RoleRuleError("分段决策只能引用本项目设计，采纳状态需要用户确认")
+                            if decision.status not in {"proposed", "deferred"}:
+                                raise PageFormatError("设计决策 status 只能为 proposed 或 deferred，采纳需要用户确认")
+                            if set(decision.module_ids) - (by_module.keys() - {None}):
+                                raise PageFormatError("设计决策 module_ids 只能引用给定模块 ID，无关联时留空")
+                            if set(decision.requirement_ids) - (mapping.keys() | existing):
+                                raise PageFormatError("设计决策 requirement_ids 请引用本页 requirements 的实际 ID")
                         if page == 0:
                             if not page_ids <= mapping.keys() | changed:
-                                raise RoleRuleError("已有需求必须保留 ID 或明确记录变更")
+                                raise PageFormatError("已有需求必须保留 ID 或明确记录变更")
                         return candidate
                     part = await run_unit(name, lambda diagnostic: section(prompt, data, diagnostic), parse)
                     result.append(part)
