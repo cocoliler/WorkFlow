@@ -20,8 +20,7 @@ from .errors import ApiError
 from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_values, replace_delivery_lines
 
 from .impact import _NAME, _normalized, delivery_replacement
-from .impact_service import _baseline, _model_call
-from .observation_store import provider_context
+from .impact_service import BUDGET_ERRORS, _baseline, _model_call, analysis_context
 from .patch_generation import CAPABILITIES, _contexts, _legacy_suggestions, _operation, _simulate
 from .patch_service import patch_context, preview_patch
 from .repository import IdempotencyRecorded, LeaseLost, VersionConflict, utcnow
@@ -289,7 +288,7 @@ async def _perform(service, plan, task, session, change, report, draft, messages
                (op.get("target_id") in task.output_object_refs or op.get("operation_type") == "ADD_OBJECT" and task.allow_add)]
         return _validated_result(task, {"operations": ops, "task_status": "PROPOSED" if ops else "NO_NEW_FINDINGS"},
                                  base_content(draft), change, visible), {}
-    with provider_context(service.repo, session.session_id, task_kind="patch_generation", role=task.role,
+    with analysis_context(service, session, task_kind="patch_generation", role=task.role,
                           logical_task_id=task.task_id, execution_id=plan.plan_id, change_id=plan.change_id,
                           report_id=plan.report_id, draft_id=draft.draft_id, input_version=draft.input_version):
         async with asyncio.timeout(plan.budget.execution_timeout):
@@ -353,7 +352,7 @@ async def _execute_task(service, plan, task, session, change, report, draft, mes
 
 
 def _settle(plan, task, result, usage, error, reserved):
-    did_not_call = error in {"discussion_budget_exhausted", "impact_model_config"}
+    did_not_call = error in BUDGET_ERRORS | {"impact_model_config"}
     if result:
         updated = task.model_copy(update={"status": "succeeded", "result": result,
                                          "result_ref": result.structured_hash(), "usage": usage, "error": None})
@@ -460,7 +459,7 @@ async def run_plan(service, session_id, change_id, replay=None):
                             raise ApiError("REVISION_CONFLICT", "任务读取的证据或设计对象已变化", status=409)
                         plan = _settle(plan, task, result, usage, error, reserves[task.task_id])
                         repo.save_execution(plan, owner, LEASE_SECONDS, expected_version=current_meta["state_version"])
-                        budget_block |= error == "discussion_budget_exhausted"
+                        budget_block |= error in BUDGET_ERRORS
                 finally:
                     for task in futures:
                         if not task.done():

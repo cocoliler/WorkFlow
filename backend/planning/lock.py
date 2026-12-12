@@ -16,14 +16,19 @@ class InstanceLock:
 
     _LOCK_OFFSET = 1024
 
+    @classmethod
+    def for_database(cls, database):
+        path = Path(database).resolve()
+        return cls(path.with_name(path.name + ".planning.lock"))
+
+    @property
+    def held(self):
+        return self._handle is not None
+
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.path, "a+b")  # noqa: SIM115 - 生命周期由锁对象管理
-        # 先写定长 pid（Windows 上被锁定的字节区间不可写），再锁偏移 1024 的 1 个字节
+        handle = open(self.path, "r+b", opener=lambda path, flags: os.open(path, flags | os.O_CREAT, 0o600))  # noqa: SIM115 - 生命周期由锁对象管理
         try:
-            handle.seek(0)
-            handle.write(f"{os.getpid()}\n".encode("ascii").ljust(32, b" "))
-            handle.flush()
             if os.name == "nt":  # Windows
                 import msvcrt
 
@@ -33,6 +38,11 @@ class InstanceLock:
                 import fcntl
 
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Only the owner may write the diagnostic PID. Never append on retries.
+            handle.seek(0)
+            handle.write(f"{os.getpid()}\n".encode("ascii").ljust(32, b" "))
+            handle.truncate()
+            handle.flush()
         except OSError as exc:
             handle.close()
             raise RuntimeError(

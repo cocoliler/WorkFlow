@@ -17,6 +17,7 @@ from .execution.git_base import REPOSITORIES_ENV, repositories_from_environment
 from .execution.service import ExecutionService
 from .discussions.application import DiscussionService
 from .discussions.errors import error_body
+from .discussions.gap_service import drain_analyses
 from .discussions.project_design import read_frozen
 from .discussions.repository import DiscussionRepository
 from .discussions.routes import install as install_discussions
@@ -87,7 +88,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
                                  delivery_enabled=os.getenv("FLOWSTUDIO_ENABLE_PYTHON_DELIVERY") == "1",
                                  git_repositories=repositories_from_environment(os.getenv(REPOSITORIES_ENV)))
     observation = ObservationService(store, services.projects, services.execution)
-    owner = InstanceLock(settings.db_path.resolve().with_name(settings.db_path.name + ".planning.lock"))
+    owner = InstanceLock.for_database(settings.db_path)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -110,7 +111,10 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
             finally:
                 await execution.stop_worker()
         finally:
-            owner.release()
+            try:
+                await drain_analyses(discussion)
+            finally:
+                owner.release()
 
 
     app = FastAPI(title="FlowStudio", version="0.2.0", lifespan=lifespan)
@@ -124,6 +128,8 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
     async def correlate(request: Request, call_next):
+        if not owner.held:
+            return JSONResponse({"detail": "数据库实例锁尚未获取"}, status_code=503)
         supplied = request.headers.get("X-Request-Id")
         secret = settings.models.api_key
         request.state.request_id = correlation_id(None if secret and supplied and secret in supplied else supplied)

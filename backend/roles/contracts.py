@@ -821,8 +821,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "不嵌套额外的 content 或完整草稿信封，不写 draft_id、schema_version、requirements 或 acceptance_criteria。"
             "discussion_targets 可省略。若填写，只复制本次 content 中实际存在的条目 ID，优先定位关键模块、流程、边界、风险和待确认事项。"
             "important/deferred 问题写入 content.open_questions。为模块与角色指定唯一稳定 ID，流程逐步引用实际 ID。",
-            "evidence.required_constraints 会由服务端保留，无需重写。新增硬约束只写用户原话，origin 用 user，"
-            "source_seqs 填可见用户消息序号，省略 rule_ref。推断出的限制放进 assumptions 或 boundaries 待确认。"
+            "evidence.required_constraints 会由服务端保留，无需重写。新增硬约束须逐字引用完整强制句，origin 用 user，"
+            "source_seqs 填可见用户消息序号，省略 rule_ref。结合前后句核对指代、否定、例外、条件、版本和用户修正。保留适用范围，排除项放 scope_out，建议和未来计划放 suggestions，冲突或不明项放 assumptions，引用相关原文序号。"
             f"custom_sections 仅可使用模板声明的字段 {list(request.initial_task.template.extension_fields)}。无可用字段时填空对象。"
             "用户的验收条件可写入对应模块的 acceptance_criteria 或带依据的 goals，验收建议放入 suggestions。"
             "仅有明确的用户确认依据时使用 confirmed，并给出对应 source_seqs。推断的场景、模块和步骤按实际情况标为建议、假设或待确认。"

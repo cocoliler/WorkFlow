@@ -40,7 +40,7 @@ from .engineering_port import EngineeringModule
 from .execution_feedback import FeedbackDecision, decide as decide_feedback, read_feedback
 from .errors import ApiError, error_body
 from .impact import ImpactCommand, ImpactReport, ImpactRequest
-from .gap_service import analysis_lock, GapAction, GapAnalysisRequest, analyze_gaps, handle_gap_action, read_gap_reports
+from .gap_service import analysis_lock, coordinated, drain_analyses, GapAction, GapAnalysisRequest, analyze_gaps, handle_gap_action, read_gap_reports
 from .spec_gaps import GapReport, Kind
 from .impact_service import command_report, read_reports, run_analysis
 from .observability import RunLinkAction, artifacts, event_page, link_run, metrics, run_links, snapshot
@@ -602,8 +602,11 @@ def create_router(
     ) -> Any:
         sid, cid = _uuid(session_id, "session_id"), _uuid(change_id, "change_id")
         replay = (f"POST /api/v1/discussions/{sid}/changes/{cid}/impact", _require_key(idempotency_key), _canonical_hash(body))
-        async with analysis_lock(service, sid, ("impact", cid, replay[1])):
-            status, payload = await run_analysis(service, sid, cid, body, replay, service.agent_mode)
+        async def analyze():
+            async with analysis_lock(service, sid, ("impact", cid, replay[1])):
+                return await run_analysis(service, sid, cid, body, replay, service.agent_mode)
+
+        status, payload = await coordinated(service, sid, replay, analyze)
         return JSONResponse(payload, status_code=status)
 
     @router.post("/discussions/{session_id}/changes/{change_id}/impact/{report_id}/actions", response_model=ImpactReport)
@@ -859,6 +862,38 @@ def create_app(service: DiscussionService | None = None, *, with_agents: bool = 
     """独立启动用（本地调试）：``uvicorn backend.discussions.routes:create_app --factory``。"""
     from fastapi import FastAPI
 
-    app = FastAPI(title="多 Agent 需求讨论工作台", version="0.1.0")
+    from backend.planning.lock import InstanceLock
+
+    managed = service is None
+    if managed:
+        service = DiscussionService(DiscussionRepository(DEFAULT_DB))
+    database = getattr(getattr(service, "repo", None), "db_path", None)
+    owner = InstanceLock.for_database(database) if database is not None else None
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if owner is None:  # injected in-memory service
+            yield
+            return
+        owner.acquire()
+        try:
+            if managed:
+                service.repo.init_schema()
+                service.repo.mark_interrupted_attempts()
+            yield
+        finally:
+            try:
+                await drain_analyses(service)
+            finally:
+                owner.release()
+
+    app = FastAPI(title="多 Agent 需求讨论工作台", version="0.1.0", lifespan=lifespan)
+    if managed:
+        @app.middleware("http")
+        async def require_startup(request, call_next):
+            if not owner.held:
+                return JSONResponse({"detail": "数据库实例锁尚未获取"}, status_code=503)
+            return await call_next(request)
+
     install(app, service, with_agents=with_agents)
     return app

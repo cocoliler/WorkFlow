@@ -18,6 +18,16 @@ from .impact import (COMPLETION_TOKENS, AnalysisUsage, DetectedIntent, ImpactRep
 from .repository import IdempotencyRecorded, utcnow
 
 
+BUDGET_ERRORS = {"discussion_budget_exhausted", "discussion_call_budget_exhausted"}
+
+
+def analysis_context(service, session, **references):
+    # The provider invokes admission immediately before each physical request.
+    return provider_context(service.repo, session.session_id,
+                            admit=lambda: service.repo.reserve_model_call(session.session_id, None, session.call_budget),
+                            **references)
+
+
 def _baseline(service, session, change):
     if session.status.value == "canceled":
         raise ApiError("REVISION_CONFLICT", "会话已取消", status=409)
@@ -95,7 +105,7 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
     async def model(messages, size):
         nonlocal attempted_bytes
         attempted_bytes = size
-        with provider_context(service.repo, session_id, task_kind="impact_analysis", change_id=change_id,
+        with analysis_context(service, session, task_kind="impact_analysis", change_id=change_id,
                               draft_id=draft.draft_id, input_version=change.input_version, report_id=base["report_id"]):
             return await _model_call(service, session_id, messages, size)
 
@@ -121,7 +131,7 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
     except (ProviderError, TimeoutError) as exc:
         code = exc.code if isinstance(exc, ProviderError) else "timeout"
         counts = getattr(exc, "usage", None) or {}
-        called = code not in {"impact_context_budget", "impact_model_config", "discussion_budget_exhausted"}
+        called = code not in BUDGET_ERRORS | {"impact_context_budget", "impact_model_config"}
         report = ImpactReport(**base, analysis_status="failed", error_code=code,
                               usage=AnalysisUsage(mode="real", model_calls=int(called),
                                                   prompt_bytes=attempted_bytes,
@@ -152,7 +162,7 @@ async def _model_call(service, session_id, messages, size, *, output_tokens=COMP
         used = (completion.usage or {}).get("total_tokens") or reserved
         return completion
     except ProviderError as exc:
-        used = (exc.usage or {}).get("total_tokens") or reserved
+        used = 0 if exc.code in BUDGET_ERRORS else (exc.usage or {}).get("total_tokens") or reserved
         raise
     finally:
         await run_in_threadpool(service.repo.settle_role_tokens, session_id, None, reserved, used)

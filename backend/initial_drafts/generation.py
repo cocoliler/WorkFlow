@@ -7,6 +7,7 @@ from typing import Any, Literal, get_args
 from pydantic import Field, model_validator
 
 from .contracts import Assumption, ClarificationQuestion, DraftItem, DraftModel, HardConstraint, Identifier, OutlineStrategy, Sources, Text, WorkingDraft, WorkingDraftContent, working_draft_id
+from .delivery import delivery_values, explicit_constraint, explicit_prohibitions, needs_context, quoted_mandate
 from .policy import DraftPolicy
 from .template import DraftTemplate
 from .validation import EvidenceContext, InitialDraftQualityGate, content_evidence_nodes
@@ -94,6 +95,7 @@ def restore_trusted_constraints(content: dict[str, Any], task: InitialDraftTask)
 
 
 def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:
+    messages = tuple(messages)
     return tuple(
         HardConstraint(id=f"USER-{message.seq}-{index}", text=match[1].strip(),
                        origin="user", source_seqs=(message.seq,))
@@ -102,7 +104,11 @@ def explicit_user_constraints(messages) -> tuple[HardConstraint, ...]:
             r"(?:^|[。；;\n])\s*(?:硬性约束|约束|constraints?)\s*[:：]\s*([^。；;\n]+)",
             message.text, re.IGNORECASE,
         ), 1)
-        if match[1].strip()
+        if explicit_constraint(match[1].strip())
+    ) + tuple(
+        HardConstraint(id=f"USER-BAN-{message.seq}-{index}", text=text, origin="user", source_seqs=(message.seq,))
+        for message in messages
+        for index, text in enumerate(explicit_prohibitions(message.text), 1)
     )
 
 
@@ -183,13 +189,35 @@ def prepare_working_draft(request, output: InitialDraftOutput):
     user_texts = {message.seq: message.text for message in request.messages if message.role == "user"}
     for constraint in content.constraints:
         if (constraint.id not in trusted and not constraint.id.startswith("delivery-") and constraint.origin == "user"
-                and all(constraint.text in user_texts.get(seq, "") for seq in constraint.source_seqs)):
+                and all(quoted_mandate(constraint.text, user_texts.get(seq, "")) for seq in constraint.source_seqs)
+                and not any(item.text == constraint.text for item in trusted.values())):
             trusted[constraint.id] = constraint
     assumptions = list(content.assumptions)
     used_ids = {item.id for _, item in content_evidence_nodes(content) if hasattr(item, "id")}
     next_id = 1
+    relevant = (set(task.new_source_seqs) if task.base_draft and output.action == "UPDATE_OUTLINE"
+                else set(context.confirmed_source_seqs))
+    for seq, text in user_texts.items():
+        if seq not in relevant:
+            continue
+        conflicts = set()
+        delivery_values(text, conflicts=conflicts)
+        if conflicts and f"pending-delivery-{seq}" not in used_ids:
+            assumptions.append(Assumption(id=f"pending-delivery-{seq}", text="同一交付字段存在不同取值，待确认当前版本目标。",
+                                          source_seqs=(seq,)))
+        for number, sentence in enumerate(re.split(r"[。；;！!\n]", text), 1):
+            sentence = sentence.strip()
+            field = _REQUIREMENT_ITEM.match(sentence)
+            if not sentence or not (needs_context(sentence) or (field and not explicit_constraint(field[1].strip()))):
+                continue
+            identifier = f"pending-context-{seq}-{number}"
+            if identifier not in used_ids and not any(sentence in item.text and seq in item.source_seqs for item in assumptions):
+                assumptions.append(Assumption(id=identifier, text=f"待确认适用范围：{sentence}", source_seqs=(seq,)))
+                used_ids.add(identifier)
     for item in content.constraints:
-        if item.id in trusted:
+        if item.id in trusted or any(item.text == other.text for other in trusted.values()):
+            continue
+        if any(item.text in note.text and note.source_seqs == item.source_seqs for note in assumptions):
             continue
         while f"unverified-constraint-{next_id}" in used_ids:
             next_id += 1
@@ -199,13 +227,13 @@ def prepare_working_draft(request, output: InitialDraftOutput):
     content = content.model_copy(update={"constraints": tuple(trusted.values()), "assumptions": tuple(assumptions)})
     if task.template.ref.version >= 2:
         scope = {item.id: item for item in content.scope_in}
-        relevant = (set(task.new_source_seqs) if task.base_draft and output.action == "UPDATE_OUTLINE"
-                    else set(context.confirmed_source_seqs))
         for seq, text in user_texts.items():
             if seq not in relevant:
                 continue
             for index, match in enumerate(_REQUIREMENT_ITEM.finditer(text), 1):
                 clause = match[0].strip()
+                if not explicit_constraint(match[1].strip()):
+                    continue
                 if any(hasattr(item, "text") and clause in item.text and seq in item.source_seqs
                        for _, item in content_evidence_nodes(content)):
                     continue

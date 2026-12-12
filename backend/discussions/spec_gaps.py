@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from backend.initial_drafts.contracts import ClarificationQuestion, DraftModel, VersionRef
-from backend.initial_drafts.delivery import ARTIFACTS, PLATFORMS, positive_delivery_clauses
+from backend.initial_drafts.delivery import ARTIFACTS, PLATFORMS, global_network_clauses, positive_delivery_clauses
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, DesignDepth
 from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, MINIMAL_SOFTWARE_TEMPLATE
@@ -23,8 +23,8 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=3)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=3)
+RULESET = VersionRef(id="design-gaps", version=4)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=4)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -214,8 +214,9 @@ def _engineering_checks(session, draft, raw, reqs, present, check=None):
            active=bool(platforms and (artifacts or constraint_platforms)), target=("delivery_requirements",),
            evidence=draft.source_seqs,
            details=" / ".join((*platform_lines, *artifact_lines, *sorted(constraint_platforms))), gap_type="CONFLICT")
-    offline = [line for line in positive_delivery_clauses(constraints) if re.search(r"^运行环境\s*[:：]\s*离线|必须离线|无需联网|断网可用", line)]
-    online = [line for line in positive_delivery_clauses(constraints) if re.search(r"必须联网|需要始终联网|仅在线运行", line)]
+    network = global_network_clauses(constraints)
+    offline = [line for line in network if re.search(r"^运行环境\s*[:：]\s*离线|必须离线|无需联网|断网可用", line)]
+    online = [line for line in network if re.search(r"必须联网|需要始终联网|仅在线运行", line)]
     verify("network_conflict", "constraints", "constraint", "同版明确要求离线和持续联网", "blocking",
            "离线运行与持续联网约束冲突", "确认核心功能断网时的行为及真正需要联网的功能。",
            value=not (offline and online), active=bool(offline or online), target=("technical_constraints",),

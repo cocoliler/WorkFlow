@@ -37,16 +37,65 @@ _EXPLORATORY = re.compile(r"比较|还是|或者|二选一|可否|是否|能否|
 _NEGATED = re.compile(r"(?:不|不得|禁止|无需|避免|没有|非)(?:再|需要)?\s*(?:生成|输出|提供|交付|支持|选择|使用|开发|采用|打包|导出|包含|是|做|要|用)|(?:不|非|无需|排除)\s*(?=[A-Za-z])|(?<![a-z])(?:no|not|without|never)(?![a-z])", re.I)
 
 
+# Keep the premise with its consequences. Commas alone do not end a condition.
+_CONTEXT = re.compile(
+    r"如果|假如|若|除非|只有|除[^，。；\n]{1,40}外|(?:当|在)[^，。；\n]{1,30}时|才(?:能|可|允许)|"
+    r"未来|后续|以后|下一版|二期|届时|原(?:先|计划)|曾经|之前|将来|"
+    r"并非|不是不|不(?:能|删除|新增|修改|变更|要求|强制|一定|必|考虑)|没有确定|(?:^|[：:，,])\s*(?:它|该项|前者|后者|上述|这项)|"
+    r"\b(?:if|unless|only when|later|previously|might|could|would|optional)\b", re.I)
+_CURRENT = re.compile(r"^(?:现在|目前|当前|本版|首版|最终)(?:明确|决定)?(?:改为|改成|调整为|只|仅|必须|确定)")
+_PROHIBITION = re.compile(r"^(?:首版|本版)?(?:禁止|不得|严禁)(?!不|禁止)[^，,。；;！!？?]+")
+
+
+def needs_context(text):
+    return bool(_CONTEXT.search(text) or _EXPLORATORY.search(text) or _UNDECIDED.search(text))
+
+
+def current_clauses(text):
+    for sentence in re.split(r"[。；;！!\n]", text):
+        pending = False
+        for part in re.split(r"[，,]|但(?:是)?|而是", sentence):
+            part = part.strip()
+            if _CURRENT.match(part) and not re.search(r"如果|假如|若|除非|只有", sentence):
+                pending = False
+            pending |= bool(_CONTEXT.search(part) or _EXPLORATORY.search(part) and not _NEGATED.search(part))
+            if part and not pending:
+                yield part
+
+
 def positive_delivery_clauses(lines):
     for line in lines:
-        for part in re.split(r"[，,；;。\n]|但(?:是)?|而是", line):
-            if part.strip() and not (_EXPLORATORY.search(part) or _UNDECIDED.search(part) or _NEGATED.search(part)):
-                yield part.strip()
+        for part in current_clauses(line):
+            if not needs_context(part) and not _NEGATED.search(part):
+                yield _REVISION.split(part)[-1].strip()
+
+
+def explicit_constraint(text):
+    """Never promote a stripped fragment of a conditional or negative sentence."""
+    return bool(text and not needs_context(text) and not _REVISION.search(text)
+                and (not _NEGATED.search(text) or _PROHIBITION.fullmatch(text)))
+
+
+def explicit_prohibitions(text):
+    for sentence in re.split(r"[。；;！!\n]", text):
+        if needs_context(sentence) or _REVISION.search(sentence):
+            continue
+        parts = re.split("[，,]", sentence)
+        if len(parts) == 2 and _NATURAL["exclusive_stack"].fullmatch(parts[0].strip()):
+            parts = parts[1:]
+        if len(parts) == 1 and _PROHIBITION.fullmatch(parts[0].strip()):
+            yield parts[0].strip()
+
+
+def quoted_mandate(quote, source):
+    return any(sentence.strip() == quote.strip("。；;！! ") and explicit_constraint(sentence.strip())
+               and re.search(r"必须|禁止|不得|仅限|只允许|\bmust\b", sentence, re.I)
+               for sentence in re.split(r"[。；;！!\n]", source))
 
 
 NETWORK_CLARIFICATION = "首版运行应强制离线，还是必须联网？"
 _REVISION = re.compile(r"替换为|修改为|调整为|改为|改成")
-_COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
+_COMPONENT_NETWORK = re.compile(r"(?:客户端|服务端|服务器|后端|同步|功能|模块|导入|导出|任务|阶段)(?:时|期间|的?时候|(?:运行)?(?:必须|禁止|不得|仅))")
 _NETWORK = {
     "offline": re.compile(r"必须离线|仅(?:可|能)?离线|不得联网|禁止联网|\b(?:must be offline|offline only|must not (?:go online|connect to the internet))\b", re.I),
     "online": re.compile(r"必须联网|禁止离线|不得离线|\b(?:must be online|online only|must connect to the internet)\b", re.I),
@@ -57,6 +106,7 @@ _NATURAL = {
         rf"|(?<=改为){_PLATFORM}(?:应用|软件)?|(?<=改成){_PLATFORM}(?:应用|软件)?", re.I),
     "artifact": re.compile(rf"(?:希望得到|交付|打包(?:成|为)?|输出|生成|提供|得到|最终要)\s*(?:一个\s*)?({_ARTIFACT})", re.I),
     "environment": re.compile(r"必须离线|仅(?:可|能)?离线|离线运行|离线使用|无需联网|断网可用|不得联网|禁止联网|必须联网|仅(?:限)?内网运行"),
+    "exclusive_stack": re.compile(r"^(?:首版|本版)?(?:只|仅)(?:允许)?(?:采用|使用)\s*([A-Za-z][A-Za-z0-9+#./ \-]{0,70}(?:标准库|框架|语言)?)$"),
     "stack": re.compile(r"^(?:首版)?(?:必须|指定|要求)?\s*(?:使用|采用|用)\s*([A-Za-z][A-Za-z0-9+#./ \-]{0,79}?)\s*(?:开发|实现|编写)$", re.I),
 }
 
@@ -64,6 +114,10 @@ _NATURAL = {
 def delivery_kind(identifier: str) -> str | None:
     kind = identifier.removeprefix(_PREFIX)
     return kind if identifier.startswith(_PREFIX) and kind in DELIVERY_LABELS else None
+
+
+def global_network_clauses(lines):
+    return [part for part in positive_delivery_clauses(lines) if not _COMPONENT_NETWORK.search(part)]
 
 
 def network_requirements(messages) -> tuple[bool, int | None]:
@@ -77,8 +131,8 @@ def network_requirements(messages) -> tuple[bool, int | None]:
             continue
         modes = set()
         correction = False
-        for clause in re.split(r"[。；;！!，,\n]", message.text):
-            if _EXPLORATORY.search(clause) or _COMPONENT_NETWORK.search(clause):
+        for clause in current_clauses(message.text):
+            if needs_context(clause) or _COMPONENT_NETWORK.search(clause) or _NEGATED.search(clause):
                 continue
             parts = _REVISION.split(clause)
             choices = {mode for mode, pattern in _NETWORK.items() if pattern.search(parts[-1])}
@@ -92,10 +146,19 @@ def network_requirements(messages) -> tuple[bool, int | None]:
     return len(active_modes) > 1, correction_seq
 
 
-def delivery_values(text: str) -> dict[str, str | None]:
+def delivery_values(text: str, *, conflicts=None) -> dict[str, str | None]:
     """Return verbatim values. A labelled undecided answer retires an earlier value."""
     values = {}
-    for raw in re.split(r"[。；;！!，,\n]", text):
+    ambiguous = set()
+
+    def record(kind, value, revision=False):
+        if revision or value is None:
+            ambiguous.discard(kind)
+        elif values.get(kind) and values[kind].casefold() != value.casefold():
+            ambiguous.add(kind)
+        values[kind] = value
+
+    for raw in current_clauses(text):
         clause = re.sub(r"^\s*回答\s*[:：]\s*", "", raw).strip()
         if not clause:
             continue
@@ -104,22 +167,27 @@ def delivery_values(text: str) -> dict[str, str | None]:
             if match:
                 value = match[1].strip()
                 if _UNDECIDED.search(value):
-                    values[kind] = None
+                    record(kind, None)
                 elif (not _EXPLORATORY.search(value) and len(value) <= 100
-                      and (kind not in {"platform", "artifact"} or not _NEGATED.search(value))):
-                    values[kind] = value
+                      and not _NEGATED.search(value) and not (kind == "environment" and _COMPONENT_NETWORK.search(value))):
+                    record(kind, value)
                 break
         else:
             if _EXPLORATORY.search(clause) or _UNDECIDED.search(clause):
                 continue
+            if _NEGATED.search(clause):
+                continue
+            revision = bool(_REVISION.search(clause))
             clause = _REVISION.split(clause)[-1].strip()
             for kind, pattern in _NATURAL.items():
-                if kind in {"platform", "artifact"} and _NEGATED.search(clause):
+                if kind == "environment" and _COMPONENT_NETWORK.search(clause):
                     continue
                 match = pattern.search(clause)
                 if match:
-                    values[kind] = match[1] if match.lastindex else match[0]
-    return values
+                    record(kind.removeprefix("exclusive_"), match[1] if match.lastindex else match[0], revision)
+    if conflicts is not None:
+        conflicts.update(ambiguous)
+    return {key: value for key, value in values.items() if key not in ambiguous}
 
 
 def merge_delivery_constraints(messages, constraints, *, network_correction_seq=None) -> tuple[HardConstraint, ...]:

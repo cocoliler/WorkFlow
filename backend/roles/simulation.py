@@ -6,7 +6,7 @@ import re
 from copy import deepcopy
 
 from backend.initial_drafts.contracts import working_module_id
-from backend.initial_drafts.delivery import delivery_kind
+from backend.initial_drafts.delivery import delivery_kind, explicit_constraint
 from .contracts import RoleRequest
 from .provider import Completion, ProviderError
 
@@ -94,7 +94,7 @@ def _host(req):
             "scenarios": [f"{audience or '暂定使用者'}发起操作并查看结果。"],
             "scope_in": [goal],
             "module_relations": ["操作入口提交信息给规则校验，校验结果交给反馈模块。"],
-            "constraints": [scope] if scope else [],
+            "constraints": [scope] if explicit_constraint(scope) else [],
             "assumptions": ["暂按最小业务闭环组织功能。"],
             "open_questions": ([] if audience else ["首版最常使用此功能的是谁？"])
                 + ([] if scope else ["有哪些场景或范围应明确留到后续版本？"]),
@@ -277,7 +277,7 @@ def _new_draft(req):
                 background=idea[:4000], goals=[goal], target_users=users or ["目标用户待确认"],
                 requirements=[dict(id="FR-01", kind="functional", priority="must", text=goal,
                                    acceptance_criteria=[f"完成目标：{goal}"])],
-                technical_constraints=[], development_constraints=[constraint] if constraint else [],
+                technical_constraints=[], development_constraints=[constraint] if explicit_constraint(constraint) else [],
                 delivery_requirements=["交付可演示的首版主流程。"], acceptance_criteria=["逐项演示首版需求并核对结果。"],
                 supplemental_text="", confirmed_assumptions=[])
     mapping = {"FR-01": [source.seq]}
