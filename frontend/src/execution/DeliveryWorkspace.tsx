@@ -184,7 +184,7 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
             ? <>按目标路径组装 {record.assembly.files.length} 个文件，命名与结构检查通过。</>
             : record.assembly.issues.length
               ? <>组装未通过，{record.assembly.issues.length} 个路径问题阻止交付。</>
-              : <>组装完成，但独立验证未通过，暂不可交付。</>}
+              : <>组装完成，但{record.verification_agent ? '独立验证' : '验证'}未通过，暂不可交付。</>}
         </p>
         {!!record.assembly.issues.length && <ul className="execution-list">{record.assembly.issues.map((issue, index) => <li key={issue.code + ':' + index}>
           <code>{issue.code}</code>{issue.target_path && <> · <code>{issue.target_path}</code></>}
@@ -200,7 +200,7 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
           ? <a className="execution-download" href={archiveDownload}>下载组装包（ZIP）</a>
           : <p><small>验证未通过时不提供组装包下载。</small></p>}
       </section>}
-      {!!(record.verification?.length || record.verification_agent) && <section className="execution-section"><h2>独立验证</h2>
+      {!!(record.verification?.length || record.verification_agent) && <section className="execution-section"><h2>验证结果</h2>
         {record.verification_agent && <div>
           <p role="status" data-tone={record.verification_agent.status === 'PASSED' ? 'ok' : 'bad'}>
             独立验证代理：{agentLabel(record.verification_agent.status)}
@@ -219,7 +219,7 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
             {item.status === 'PASS' ? 'PASS' : item.status === 'NOT_RUN' ? '未执行' : 'FAIL'}</small> · <code>{item.case_id}</code></span>
           <small>{originLabel(item.origin)} · {item.exit_code === null ? '无退出码' : '退出码 ' + item.exit_code}
             {item.duration_ms !== null ? ' · ' + item.duration_ms + ' ms' : ''}</small>
-          {!!(item.stdout_tail || item.stderr_tail) && <details><summary>失败输出</summary>
+          {!!(item.stdout_tail || item.stderr_tail) && <details><summary>{item.status === 'PASS' ? '输出尾部' : '失败输出'}</summary>
             {item.stderr_tail && <pre><code>{item.stderr_tail}</code></pre>}
             {item.stdout_tail && <pre><code>{item.stdout_tail}</code></pre>}
           </details>}
