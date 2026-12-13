@@ -3,6 +3,7 @@ import asyncio
 from hashlib import sha256
 import json
 import logging
+import os
 import shutil
 from threading import Event, Lock
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -12,7 +13,7 @@ from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
-               journal, model_nodes)
+               journal, model_nodes, verification_agent)
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
@@ -424,6 +425,7 @@ class ExecutionService:
                 record["artifacts"] = journal.artifacts(conn, run_id)
                 record["assembly"] = self._assembly(conn, run_id)
                 record["verification"] = self._verification(conn, run_id)
+                record["verification_agent"] = self._agent(conn, run_id)
         if record["manifest"] is not None:
             try:
                 for item in record["manifest"]["artifacts"]:
@@ -452,11 +454,23 @@ class ExecutionService:
     def _verification(conn, run_id):
         return [{"case_id": row["case_id"], "status": row["status"], "exit_code": row["exit_code"],
                  "duration_ms": row["duration_ms"], "stdout_tail": row["stdout_tail"],
-                 "stderr_tail": row["stderr_tail"]}
+                 "stderr_tail": row["stderr_tail"], "origin": row["origin"]}
                 for row in conn.execute(
                     """SELECT * FROM execution_verifications WHERE run_id=?
-                       ORDER BY CASE case_id WHEN 'compile' THEN 0 WHEN 'unittest' THEN 1 WHEN 'entry' THEN 2 ELSE 3 END""",
+                       ORDER BY CASE case_id WHEN 'compile' THEN 0 WHEN 'unittest' THEN 1 WHEN 'entry' THEN 2
+                                             WHEN 'agent:compile' THEN 3 WHEN 'agent:unittest' THEN 4
+                                             WHEN 'cold:compile' THEN 5 WHEN 'cold:unittest' THEN 6
+                                             WHEN 'cold:entry' THEN 7 WHEN 'cold:agent' THEN 8 ELSE 9 END""",
                     (run_id,))]
+
+    @staticmethod
+    def _agent(conn, run_id):
+        row = conn.execute("SELECT * FROM execution_verification_agent WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return {"status": row["status"], "route": row["route"], "attempts": row["attempts"],
+                "input_tokens": row["input_tokens"], "output_tokens": row["output_tokens"],
+                "files": json.loads(row["files_json"]), "message": row["message"]}
 
     def assembly_archive(self, pid, run_id):
         """下载组装包；摘要不符时拒绝返回内容。"""
@@ -787,27 +801,89 @@ class ExecutionService:
             shutil.rmtree(root)
         assembly.materialize(root, entries, lambda item: read_evidence(run_workspace, item, isolated=isolated))
         results = assembly_verify.run(root)
+        agent = self._agent_verification(binding, root, entries, run_workspace, isolated)
         assembly_verify.cleanup(root)
-        passed = all(item["status"] == "PASS" for item in results)
-        archive, archive_sha = self._archive(root, entries)
+        host_passed = all(item["status"] == "PASS" for item in results)
+        agent_passed = agent is None or agent["status"] == "PASSED"
+        paths = [entry["target_path"] for entry in entries]
+        if agent is not None and agent["status"] != "ERROR":
+            paths.extend(item["path"] for item in agent["files"])
+        archive, archive_sha = self._archive(root, paths)
+        cold = self._cold_verify(archive, run_workspace) if archive else []
+        passed = host_passed and agent_passed and all(item["status"] == "PASS" for item in cold)
         self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
         for item in results:
-            conn.execute("""INSERT INTO execution_verifications
-                (run_id,case_id,status,exit_code,duration_ms,stdout_tail,stderr_tail) VALUES (?,?,?,?,?,?,?)
-                ON CONFLICT(run_id,case_id) DO UPDATE SET status=excluded.status, exit_code=excluded.exit_code,
-                duration_ms=excluded.duration_ms, stdout_tail=excluded.stdout_tail, stderr_tail=excluded.stderr_tail""",
-                         (run["id"], item["case_id"], item["status"], item.get("exit_code"),
-                          item.get("duration_ms"), item.get("stdout_tail", ""), item.get("stderr_tail", "")))
+            self._record_check(conn, run["id"], item, "HOST")
+        if agent is not None:
+            self._record_agent(conn, run, agent, host_passed)
+            for item in agent["checks"]:
+                self._record_check(conn, run["id"], item, "AGENT")
+        for item in cold:
+            self._record_check(conn, run["id"], item, "COLD")
         journal.append(conn, run, "assembly.created", {
             "status": "PASSED" if passed else "FAILED", "files": len(entries),
             "checks": [{"case_id": item["case_id"], "status": item["status"]} for item in results],
+            "independent": None if agent is None else {
+                "status": agent["status"], "route": verification_agent.route(host_passed, agent),
+                "files": len(agent["files"])},
+            "cold": [{"case_id": item["case_id"], "status": item["status"]} for item in cold],
             "archive_sha256": archive_sha})
+
+    @staticmethod
+    def _cold_verify(archive, run_workspace):
+        """把刚封好的 ZIP 解到干净目录重跑，证明交付包本身可复现。"""
+        directory = run_workspace / "cold-verify"
+        try:
+            return assembly_verify.cold_run(run_workspace / archive, directory)
+        except (ExecutionFailure, OSError) as error:
+            return [{"case_id": "cold:archive", "status": "FAIL", "exit_code": None, "duration_ms": 0,
+                     "stdout_tail": "", "stderr_tail": getattr(error, "code", "COLD_VERIFY_FAILED")}]
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def _agent_verification(self, binding, root, entries, run_workspace, isolated):
+        if not verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
+            return None
+        try:
+            return verification_agent.execute(
+                self.model, self.model_secret, root, entries, binding,
+                lambda item: read_evidence(run_workspace, item, isolated=isolated))
+        except Exception as error:  # 独立验证是附加证据，自身故障不能兜底成产物缺陷。
+            logger.warning("verification_agent_failed error_type=%s", type(error).__name__)
+            return {"status": "ERROR", "checks": [], "files": [],
+                    "usage": {"input_tokens": 0, "output_tokens": 0}, "attempts": 0,
+                    "message": "AGENT_INTERNAL_ERROR"}
+
+    @staticmethod
+    def _record_check(conn, run_id, item, origin):
+        conn.execute("""INSERT INTO execution_verifications
+            (run_id,case_id,status,exit_code,duration_ms,stdout_tail,stderr_tail,origin) VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT(run_id,case_id) DO UPDATE SET status=excluded.status, exit_code=excluded.exit_code,
+            duration_ms=excluded.duration_ms, stdout_tail=excluded.stdout_tail, stderr_tail=excluded.stderr_tail,
+            origin=excluded.origin""",
+                     (run_id, item["case_id"], item["status"], item.get("exit_code"),
+                      item.get("duration_ms"), item.get("stdout_tail", ""), item.get("stderr_tail", ""), origin))
+
+    @staticmethod
+    def _record_agent(conn, run, agent, host_passed):
+        conn.execute("""INSERT INTO execution_verification_agent
+            (run_id,status,route,attempts,input_tokens,output_tokens,files_json,checks_json,message,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, route=excluded.route,
+            attempts=excluded.attempts, input_tokens=excluded.input_tokens,
+            output_tokens=excluded.output_tokens, files_json=excluded.files_json,
+            checks_json=excluded.checks_json, message=excluded.message, created_at=excluded.created_at""",
+                     (run["id"], agent["status"], verification_agent.route(host_passed, agent),
+                      agent["attempts"], agent["usage"]["input_tokens"], agent["usage"]["output_tokens"],
+                      dump(agent["files"]), dump(agent["checks"]), agent["message"], timestamp()))
 
     @staticmethod
     def _record_assembly(conn, run, status, entries, issues, archive, archive_sha):
         files = [{"node_id": row["node_id"], "deliverable_id": row["deliverable_id"],
                   "target_path": row["target_path"], "sha256": row["sha256"], "size_bytes": row["size_bytes"],
-                  "inferred": row.get("target_path_inferred", False)} for row in entries]
+                  "inferred": row.get("target_path_inferred", False),
+                  "role": row.get("role", "CODE"), "self_authored": bool(row.get("self_authored"))}
+                 for row in entries]
         conn.execute("""INSERT INTO execution_assemblies
             (run_id,status,entries_json,issues_json,archive_path,archive_sha256,created_at) VALUES (?,?,?,?,?,?,?)
             ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, entries_json=excluded.entries_json,
@@ -816,12 +892,12 @@ class ExecutionService:
                      (run["id"], status, dump(files), dump(issues), archive, archive_sha, timestamp()))
 
     @staticmethod
-    def _archive(root, entries):
-        """只打包计划内条目：验证过程产生的临时文件不得进入交付包。"""
+    def _archive(root, paths):
+        """只打包计划内条目与独立测试：验证过程产生的临时文件不得进入交付包。"""
         path = root.parent / "assembly.zip"
         with ZipFile(path, "w", ZIP_DEFLATED) as archive:
-            for entry in sorted(entries, key=lambda row: row["target_path"]):
-                archive.write(root / entry["target_path"], entry["target_path"])
+            for item in sorted(set(paths)):
+                archive.write(root / item, item)
         return path.name, sha256(path.read_bytes()).hexdigest()
 
     def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,

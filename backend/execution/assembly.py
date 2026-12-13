@@ -45,6 +45,18 @@ def path_issue(target_path):
     return None
 
 
+def classify(target_path):
+    """按文件名判断产物角色，供交付页区分测试、代码与文档。"""
+    name = target_path.rsplit("/", 1)[-1].casefold()
+    if "test" in name:
+        return "TEST"
+    if name.endswith((".md", ".txt")):
+        return "DOC"
+    if name.endswith(".json"):
+        return "DATA"
+    return "CODE"
+
+
 def plan(items, paths):
     """把证据行映射成组装条目，返回 (entries, issues)。"""
     entries, issues, seen = [], [], {}
@@ -71,6 +83,13 @@ def plan(items, paths):
             continue
         seen[normalized.casefold()] = (row["node_id"], row["deliverable_id"])
         entries.append({**row, "target_path": normalized, "target_path_inferred": inferred})
+    roles = {}
+    for entry in entries:
+        entry["role"] = classify(entry["target_path"])
+        roles.setdefault(entry["node_id"], set()).add(entry["role"])
+    for entry in entries:
+        # 同节点还产出了非测试文件时，这份测试无法独立证明实现。
+        entry["self_authored"] = entry["role"] == "TEST" and bool(roles[entry["node_id"]] - {"TEST"})
     return entries, issues
 
 

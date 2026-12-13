@@ -6,6 +6,7 @@
 from pathlib import Path
 import subprocess
 from time import monotonic
+from zipfile import ZipFile
 
 from .delivery_process import _limited_process, registered_interpreter
 from .runtime import ExecutionFailure
@@ -94,3 +95,29 @@ def cleanup(directory):
         for child in sorted(cache.iterdir(), reverse=True):
             child.unlink(missing_ok=True)
         cache.rmdir()
+
+
+def extract(archive_path, directory):
+    """把交付包解到干净目录；任何越界条目都拒绝。"""
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    base = root.resolve()
+    with ZipFile(archive_path) as archive:
+        for name in archive.namelist():
+            if not (root / name).resolve().is_relative_to(base):
+                raise ExecutionFailure("ASSEMBLY_PATH_INVALID")
+        archive.extractall(root)
+    return root
+
+
+def cold_run(archive_path, directory):
+    """交付包复验：在解包后的干净目录重跑同一组检查，含冻结的独立测试。"""
+    root = extract(archive_path, directory)
+    results = [{"case_id": "cold:" + item["case_id"],
+                **{key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}}
+               for item in run(root)]
+    if any(path.is_file() for path in (root / "verification").glob("test_*.py")):
+        outcome = _execute(root, [str(registered_interpreter()), "-m", "unittest", "discover", "-s", "verification",
+                                  "-p", "test_*.py"], 120)
+        results.append({"case_id": "cold:agent", **outcome})
+    return results

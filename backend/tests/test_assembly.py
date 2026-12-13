@@ -111,5 +111,22 @@ class MaterializeTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "ASSEMBLY_PATH_INVALID")
 
 
+class ClassificationTest(unittest.TestCase):
+    def test_test_deliverable_on_implementation_node_is_self_authored(self):
+        paths = {("T1", "D1"): ("todo_store.py", False), ("T1", "D2"): ("test_store.py", False),
+                 ("T2", "D3"): ("test_ui.py", False)}
+        entries, _ = assembly.plan([evidence("T1", "D1"), evidence("T1", "D2"), evidence("T2", "D3")], paths)
+        roles = {entry["target_path"]: (entry["role"], entry["self_authored"]) for entry in entries}
+        self.assertEqual(roles["todo_store.py"], ("CODE", False))
+        self.assertEqual(roles["test_store.py"], ("TEST", True))
+        self.assertEqual(roles["test_ui.py"], ("TEST", False))
+
+    def test_classify_recognizes_docs_and_data(self):
+        self.assertEqual(assembly.classify("README.md"), "DOC")
+        self.assertEqual(assembly.classify("notes.txt"), "DOC")
+        self.assertEqual(assembly.classify("fixtures.json"), "DATA")
+        self.assertEqual(assembly.classify("pkg/todo.py"), "CODE")
+
+
 if __name__ == "__main__":
     unittest.main()

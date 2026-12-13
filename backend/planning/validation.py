@@ -24,7 +24,7 @@ def derive(proposal, spec, policy):
             "code": "REQUIREMENT_COVERAGE", "path": "/tasks", "severity": "error",
             "message": "未覆盖需求：" + "、".join(report["coverage"]["uncovered_ids"]),
         })
-    findings = list(_target_path_findings(proposal))
+    findings = [*_target_path_findings(proposal), *_test_independence_findings(proposal)]
     for item in findings:
         if item["severity"] == "error":
             report["valid"] = False
@@ -32,6 +32,24 @@ def derive(proposal, spec, policy):
         else:
             report["warnings"].append(item)
     return result
+
+
+def _is_test_deliverable(item):
+    name = (item.target_path or item.id or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return "test" in name
+
+
+def _test_independence_findings(proposal):
+    """同任务既写实现又写测试时，测试无法独立证明实现；只提示，不阻断冻结。"""
+    for index, task in enumerate(proposal.tasks):
+        tests = [item.id for item in task.deliverables if _is_test_deliverable(item)]
+        others = [item.id for item in task.deliverables if not _is_test_deliverable(item)]
+        if tests and others:
+            yield {"code": "TEST_AUTHOR_NOT_INDEPENDENT", "path": f"/tasks/{index}/deliverables",
+                   "severity": "warning",
+                   "message": f"任务 {task.task_id} 同时产出实现（{'、'.join(others)}）与测试（{'、'.join(tests)}），"
+                              "测试与实现无法互相独立验证",
+                   "task_ids": [task.task_id], "edges": [], "suggestion": "把测试拆到依赖实现产物的独立任务"}
 
 
 def _target_path_findings(proposal):

@@ -14,6 +14,7 @@ for entry in (ROOT, ROOT / "backend"):
         sys.path.insert(0, str(entry))
 
 from backend.execution import assembly_verify  # noqa: E402
+from backend.execution.runtime import ExecutionFailure  # noqa: E402
 
 
 class VerifyTest(unittest.TestCase):
@@ -123,6 +124,44 @@ class VerifyTest(unittest.TestCase):
         self.assertTrue(any(self.root.rglob("__pycache__")))
         assembly_verify.cleanup(self.root)
         self.assertEqual(list(self.root.rglob("__pycache__")), [])
+
+    def test_cold_run_replays_checks_from_archive(self):
+        self.write("todo.py", "value = 1\n")
+        self.write("test_todo.py", """
+            from unittest import TestCase
+            from todo import value
+
+            class ValueTest(TestCase):
+                def test_value(self):
+                    self.assertEqual(value, 1)
+        """)
+        self.write("verification/test_extra.py", """
+            from unittest import TestCase
+            from todo import value
+
+            class ExtraTest(TestCase):
+                def test_value(self):
+                    self.assertEqual(value, 1)
+        """)
+        from zipfile import ZipFile
+        archive = self.root.parent / "delivery.zip"
+        with ZipFile(archive, "w") as bundle:
+            for name in ("todo.py", "test_todo.py", "verification/test_extra.py"):
+                bundle.write(self.root / name, name)
+        target = self.root / "cold"
+        results = assembly_verify.cold_run(archive, target)
+        self.assertEqual([(item["case_id"], item["status"]) for item in results],
+                         [("cold:compile", "PASS"), ("cold:unittest", "PASS"),
+                          ("cold:entry", "NOT_RUN"), ("cold:agent", "PASS")])
+
+    def test_extract_refuses_entries_outside_target(self):
+        from zipfile import ZipFile
+        archive = self.root.parent / "escape.zip"
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("../escape.py", "print(1)\n")
+        with self.assertRaises(ExecutionFailure) as caught:
+            assembly_verify.extract(archive, self.root / "cold")
+        self.assertEqual(caught.exception.code, "ASSEMBLY_PATH_INVALID")
 
 
 if __name__ == "__main__":

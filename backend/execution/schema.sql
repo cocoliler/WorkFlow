@@ -176,5 +176,18 @@ CREATE TABLE IF NOT EXISTS execution_verifications (
     duration_ms INTEGER,
     stdout_tail TEXT NOT NULL DEFAULT '',
     stderr_tail TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'HOST',
     PRIMARY KEY(run_id, case_id)
+);
+CREATE TABLE IF NOT EXISTS execution_verification_agent (
+    run_id TEXT PRIMARY KEY REFERENCES execution_runs(id),
+    status TEXT NOT NULL CHECK (status IN ('PASSED','FAILED','ERROR')),
+    route TEXT,
+    attempts INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    files_json TEXT NOT NULL,
+    checks_json TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
 );
