@@ -9,6 +9,7 @@ import unittest
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,7 +30,8 @@ from backend.execution.runtime import ExecutionFailure  # noqa: E402
 from backend.execution.delegation import CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, Budget, _child_tokens  # noqa: E402
 from backend.execution.real_runtime import (  # noqa: E402
     BYTES_PER_TOKEN, CONTEXT_LIMIT_TOKENS, MAX_ARTIFACT_BYTES, MAX_CONTEXT_BYTES, _charge_unknown,
-    _compact_context, _context_tokens, _output_token_cap, _over_context_limit, _run_tool)
+    _compact_context, _context_tokens, _output_token_cap, _over_context_limit, _run_tool, _run_turns)
+from backend.execution.model import ModelReply, ToolCall  # noqa: E402
 
 
 def dependencies(edges):
@@ -489,6 +491,53 @@ class DeliveryManifestGateTest(unittest.TestCase):
             "SELECT manifest_json FROM execution_deliveries WHERE run_id='run-1'").fetchone()[0])
         coverage = {row["requirement_id"]: row["status"] for row in manifest["coverage"]}
         self.assertEqual(coverage, {"R1": "PASS", "R2": "NOT_VERIFIED"})
+
+
+class _StubProvider:
+    """先按次数抛出畸形工具调用，再返回一次合法提交。"""
+
+    model = "stub"
+
+    def __init__(self, failures=1):
+        self.failures = failures
+        self.calls = 0
+        self.reply = ModelReply("", (ToolCall("call-1", "submit", {}),), 10, 5, 15, "tool_calls")
+
+    def complete(self, messages, tools, *, max_tokens, deadline, cancelled):
+        self.calls += 1
+        if self.failures:
+            self.failures -= 1
+            raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+        return self.reply
+
+
+class RunTurnsFormatRetryTest(unittest.TestCase):
+    def harness(self, provider):
+        tools = SimpleNamespace(deliverables={}, candidates={}, inputs={}, secret="",
+                                list_workspace=lambda: {"candidates": []})
+        budget = Budget({"total_tokens": 20_000, "model_calls": 4, "tool_calls": 4,
+                         "output_tokens": 4_000, "max_repairs": 0, "duration_seconds": 30})
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        events = []
+        artifacts = _run_turns(tools, provider, [], {"submit": lambda: ([{"id": "artifact"}], [])},
+                               {"submit": set()}, budget, messages,
+                               lambda kind, payload, activity: events.append(kind), lambda: None,
+                               lambda: False, "", None)
+        return artifacts, events
+
+    def test_malformed_tool_call_is_retried_once(self):
+        provider = _StubProvider()
+        artifacts, events = self.harness(provider)
+        self.assertEqual(artifacts, [{"id": "artifact"}])
+        self.assertEqual(provider.calls, 2)
+        self.assertIn("agent.model.retrying", events)
+
+    def test_second_malformed_call_fails_the_node(self):
+        provider = _StubProvider(failures=2)
+        with self.assertRaises(ExecutionFailure) as caught:
+            self.harness(provider)
+        self.assertEqual(caught.exception.code, "MODEL_INVALID_TOOL_CALL")
+        self.assertEqual(provider.calls, 2)
 
 
 if __name__ == "__main__":

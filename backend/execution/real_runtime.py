@@ -113,6 +113,8 @@ FINALIZE = _tool("write_and_submit", f"Write the final output and submit candida
                  content={"type": "string"})
 SUBMISSION_TOOLS = {"submit", "write_and_submit"}
 CANDIDATE_WRITE_TOOLS = {"write_candidate", "write_and_submit"}
+# 单帧流格式错误由模型侧偶发产生，重试一次即可恢复；重试仍失败才终止节点。
+FORMAT_RETRY_CODES = {"MODEL_INVALID_TOOL_CALL", "MODEL_INVALID_RESPONSE"}
 DELEGATION_NAMES = {tool["function"]["name"] for tool in DELEGATION_TOOLS}
 SKILL_TOOL = _tool("read_skill", "Read guidance for an allowed skill by its ID.", skill_id={"type": "string"})
 SKILLS = {
@@ -739,6 +741,7 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
     repairs_left = budget.max_repairs
     text_turn = False
     truncation_retry = True
+    format_retry = True
     seen_calls, denied_calls, conflicts_seen = set(), set(), set()
     last_turn_calls, repeated_turns = (), 0
     facts, notes = deque(maxlen=4), []
@@ -759,13 +762,21 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
         try:
             result = _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled)
         except ExecutionFailure as failure:
-            if failure.code != "MODEL_OUTPUT_TRUNCATED" or not truncation_retry or not budget.model_calls:
-                raise
-            truncation_retry = False
-            emit("agent.model.retrying", {"code": failure.code}, None)
-            messages.append({"role": "user", "content": "The output was truncated and none of its actions ran. "
-                             "Skip explanations and make one concise tool call at a time."})
-            continue
+            if failure.code == "MODEL_OUTPUT_TRUNCATED" and truncation_retry and budget.model_calls:
+                truncation_retry = False
+                emit("agent.model.retrying", {"code": failure.code}, None)
+                messages.append({"role": "user", "content": "The output was truncated and none of its actions ran. "
+                                 "Skip explanations and make one concise tool call at a time."})
+                continue
+            if failure.code in FORMAT_RETRY_CODES and format_retry and budget.model_calls:
+                # 流里出现畸形工具调用时模型还没执行任何动作，交回一次纠正机会，避免整轮报废。
+                format_retry = False
+                emit("agent.model.retrying", {"code": failure.code}, None)
+                messages.append({"role": "user", "content": "Your previous reply could not be parsed as a tool call, "
+                                 "so nothing ran. Reply again with exactly one tool call whose arguments are a single "
+                                 "JSON object; keep the arguments short."})
+                continue
+            raise
         display = "" if _private(result.text, secret) else _clip(result.text, MAX_PUBLIC_BYTES).strip()
         if display:
             emit("agent.message", {"text": display}, None)
