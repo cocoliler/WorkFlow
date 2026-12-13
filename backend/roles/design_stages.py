@@ -368,11 +368,11 @@ class DesignStages:
         async def requirements(module, note):
             mid = module["id"] if module else None
             context = module_context(module) if module else global_context
-            allowed = {item["id"] for item in by_module[mid]}
+            previous_items = by_module[mid]
             result = []
-            for index, offset in enumerate(range(0, max(1, len(allowed)), REQUIREMENT_PAGE_SIZE)):
-                previous_page = by_module[mid][offset:offset + REQUIREMENT_PAGE_SIZE]
-                page_ids = {item["id"] for item in previous_page}
+            for index, offset in enumerate(range(0, max(1, len(previous_items)), REQUIREMENT_PAGE_SIZE)):
+                batch = previous_items[offset:offset + REQUIREMENT_PAGE_SIZE]
+                pending = {item["id"]: item for item in batch}
                 for page in range(24):
                     name = f"requirements:{mid or 'global'}:{index}:{page}"
                     prompt = ("仅撰写当前范围的需求。返回 requirements、source_map（每条需求对应消息序号数组）、"
@@ -384,19 +384,21 @@ class DesignStages:
                               "最多 12 条。以 global_specification 中的统一范围、接口、数据和验收口径为准。"
                               "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。"
                               "与用户证据冲突或尚未确认的设计作为决策提议，不能写成硬性需求。"
-                              "省略此前页已覆盖的需求。只修改 previous 中的旧 ID，原样沿用。新增需求用 NEW-1 等本页临时 ID。"
-                              "仍有未输出的需求时 more=true。source_map 的键必须与本页需求 ID 完全一致。"
+                              "previous 是本批尚未处理的旧需求。逐项沿用原 ID（含未改动项），删除、合并或拆分须在 "
+                              "requirement_changes 说明原 ID 去向。优先处理旧需求，每页至少处理一条待处理的旧需求。"
+                              "不要重复此前页或修改其他批次的旧需求。新增需求用 NEW-1 等本页临时 ID。"
+                              "本批还有待处理的旧需求或新增需求时 more=true。source_map 的键必须与本页需求 ID 完全一致。"
                               '无需求时返回 {"requirements":[],"source_map":{},"more":false}。契约 ' + REQUIREMENTS_SCHEMA)
                     data = {**context, "scope": "module" if mid else "global", "topic": note,
                             "global_specification": global_specification,
-                            "previous": previous_page if page == 0 else [],
+                            "previous": list(pending.values()),
                             "covered": [item["text"][:140] for part in result for item in part["requirements"]]}
                     if module:
                         data["valid_module_ids"] = sorted(by_module.keys() - {None})
                     page_sources = {row["seq"] for row in context["evidence"]}
                     if previous:
                         data.update(base_draft_id=previous.id, base_draft_revision=previous.revision)
-                        page_sources.update(seq for rid in page_ids for seq in previous.source_map.get(rid, ()))
+                        page_sources.update(seq for item in batch for seq in previous.source_map.get(item["id"], ()))
                     page_sources.update((note or {}).get("source_seqs", ()))
                     data["evidence"] = evidence(page_sources)
                     def parse(raw):
@@ -407,12 +409,15 @@ class DesignStages:
                             check_source_map({**base["content"], "requirements": items}, mapping, page_sources)
                         changes = [RequirementChange.model_validate(item) for item in candidate.get("requirement_changes", ())]
                         changed = {item.previous_id for item in changes}
-                        if len(changes) != len(changed) or changed - page_ids or set(mapping).intersection(existing) - page_ids:
+                        if len(changes) != len(changed):
+                            raise PageFormatError("requirement_changes 中每个 previous_id 只能登记一次")
+                        if (changed | (mapping.keys() & existing)) - pending.keys():
                             raise PageFormatError("旧需求 ID 只能在所属分片中修改。仅沿用 previous 中的 ID，新增需求使用本页临时 ID 并同步 source_map")
-                        if set(mapping).intersection(existing).intersection(
-                            item["id"] for part in result for item in part["requirements"]
-                        ):
-                            raise RoleRuleError("不要重复写入上一页已有的需求")
+                        missing = pending.keys() - mapping.keys() - changed
+                        if missing and (not candidate["more"] or len(missing) == len(pending)):
+                            raise PageFormatError(
+                                f"未处理旧需求 {', '.join(sorted(missing))}。保留原 ID 或在 requirement_changes 说明去向；"
+                                "本页至少处理一条旧需求，剩余项可用 more=true 续写")
                         for item in changes:
                             if set(item.replacement_ids) - (mapping.keys() | existing):
                                 raise RoleRuleError("变更记录引用了未知需求")
@@ -425,11 +430,13 @@ class DesignStages:
                                 raise PageFormatError("设计决策 module_ids 只能引用给定模块 ID，无关联时留空")
                             if set(decision.requirement_ids) - (mapping.keys() | existing):
                                 raise PageFormatError("设计决策 requirement_ids 请引用本页 requirements 的实际 ID")
-                        if page == 0:
-                            if not page_ids <= mapping.keys() | changed:
-                                raise PageFormatError("已有需求必须保留 ID 或明确记录变更")
                         return candidate
                     part = await run_unit(name, lambda diagnostic: section(prompt, data, diagnostic), parse)
+                    # Advance only after validation, including when replaying a checkpoint.
+                    for rid in part["source_map"]:
+                        pending.pop(rid, None)
+                    for change in part.get("requirement_changes", ()):
+                        pending.pop(change["previous_id"], None)
                     result.append(part)
                     if not part.get("more"):
                         break
@@ -440,11 +447,21 @@ class DesignStages:
         slices = await parallel([requirements(None, None), *(requirements(module, note) for module, note in zip(
             modules, topics or [None] * len(modules), strict=True))])
         requirements_all, changes, decisions, source_map, scopes = [], [], [], {}, {}
+        reserved_ids = {rid.casefold() for rid in existing}
         for mid, parts in slices:
             for ordinal, part in enumerate(parts):
                 key = sha256(_json([mid, ordinal]).encode()).hexdigest()[:12]
-                renames = {item["id"]: item["id"] if item["id"] in existing else f"REQ-{key}-{index + 1}"
-                           for index, item in enumerate(part["requirements"])}
+                # A new row can occupy an old row's position after a reorder or deletion.
+                renames = {}
+                for index, item in enumerate(part["requirements"], 1):
+                    rid = item["id"]
+                    if rid not in existing:
+                        rid = f"REQ-{key}-{index}"
+                        while rid.casefold() in reserved_ids:
+                            index += 1
+                            rid = f"REQ-{key}-{index}"
+                        reserved_ids.add(rid.casefold())
+                    renames[item["id"]] = rid
                 for item in part["requirements"]:
                     rid = renames[item["id"]]
                     requirements_all.append({**item, "id": rid})

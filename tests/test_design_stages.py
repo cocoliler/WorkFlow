@@ -604,3 +604,64 @@ def test_parallel_budget_denial_stops_queued_pages_and_preserves_invalid_id_feed
     completion = asyncio.run(DesignStages(provider, repo, "lease").complete(request, messages))
     assert validate_output(request, completion.content).source_map == {"FR-1": [1]}
     assert provider.calls["global"] == provider.calls["storage"] == 1
+
+
+@pytest.mark.parametrize("failure", ["omitted", "replayed", "wrong_batch", "no_progress"])
+def test_counter_revision_resumes_pending_ids_without_reusing_old_slots(failure):
+    mid = "mod-counter-core"
+    ids = [f"REQ-fa4d085c483a-{i}" for i in range(1, 10)]
+    spec = BrokenWholeDraft().spec
+    rows = [{**spec["requirements"][0], "id": rid, "text": f"计数行为 {i}"} for i, rid in enumerate(ids)]
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="revise", session_id="room",
+        input_version=1, topic_id="T1", user_input="计数器", messages=[
+            SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="点击加一。")],
+        working_review={"draft_id": "base", "revision": 1, "product_name": "计数器", "topic_refs": [],
+                        "goals": [], "constraints": [], "assumptions": [],
+                        "entries": [{"target_id": mid, "section": "modules",
+                                     "content": {"id": mid, "name": mid, "source_seqs": [1]}}]},
+        draft={"id": "prior", "session_id": "room", "input_version": 1, "revision": 1,
+               "content": {**spec, "requirements": rows}, "source_map": {rid: [1] for rid in ids},
+               "design_context": {"requirement_scopes": {rid: {"module_ids": [mid]} for rid in ids}}})
+
+    class Revision(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            data = json.loads(messages[1]["content"])
+            if "scope" not in data:
+                return await super().complete_section(request, messages, budget)
+            pending = [item["id"] for item in data["previous"]]
+            self.calls[tuple(pending)] += 1
+            more, changes = False, []
+            if data["scope"] == "global":
+                items = []
+            elif pending == ids[:8]:
+                # A new requirement occupies an old slot. Explicitly replace the first old ID.
+                items = [{**rows[0], "id": "NEW-1", "text": "新增计数规则"}, *rows[1:5]]
+                changes = [{"previous_id": ids[0], "replacement_ids": ["NEW-1"], "reason": "替换首项"}]
+                more = True
+            elif pending == ids[5:8]:
+                items = rows[5:8]
+                if not self.repair:
+                    more = failure == "no_progress"
+                    items = {"omitted": items[:-1], "replayed": [rows[1]], "wrong_batch": [rows[8]],
+                             "no_progress": [{**rows[0], "id": "NEW-2"}]}[failure]
+                elif failure == "omitted":
+                    assert ids[7] in data["上次校验反馈"]
+            else:
+                assert pending == ids[8:]
+                items = rows[8:]
+            return Completion(json.dumps({"requirements": items, "requirement_changes": changes,
+                "source_map": {item["id"]: [1] for item in items}, "more": more}))
+
+    model, repo = Revision(), Checkpoints()
+    messages = build_messages(request)
+    with pytest.raises(ProviderError, match="invalid_output"):
+        asyncio.run(DesignStages(model, repo, "lease").complete(request, messages))
+    model.repair = True
+    response = asyncio.run(DesignStages(model, repo, "lease").complete(request, messages))
+    candidate = validate_output(request, response.content)
+    new_id, = set(candidate.source_map) - set(ids)
+    assert set(candidate.source_map) == {new_id, *ids[1:]}
+    assert candidate.requirement_changes[0].replacement_ids == [new_id]
+    assert candidate.source_map[new_id] == [1]
+    assert model.calls[tuple(ids[:8])] == model.calls[tuple(ids[8:])] == 1
+    assert model.calls[tuple(ids[5:8])] == 3
