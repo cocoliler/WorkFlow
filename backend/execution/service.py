@@ -446,7 +446,15 @@ class ExecutionService:
         row = conn.execute("SELECT * FROM execution_assemblies WHERE run_id=?", (run_id,)).fetchone()
         if row is None:
             return None
-        return {"status": row["status"], "files": json.loads(row["entries_json"]),
+        files = json.loads(row["entries_json"])
+        roles = {}
+        for item in files:
+            # 旧记录没有 role：按文件名补算，交付页对新旧运行保持一致。
+            item.setdefault("role", assembly.classify(item["target_path"]))
+            roles.setdefault(item["node_id"], set()).add(item["role"])
+        for item in files:
+            item.setdefault("self_authored", item["role"] == "TEST" and bool(roles[item["node_id"]] - {"TEST"}))
+        return {"status": row["status"], "files": files,
                 "issues": json.loads(row["issues_json"]),
                 "archive": row["archive_path"], "archive_sha256": row["archive_sha256"]}
 
