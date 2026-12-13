@@ -577,13 +577,16 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     versions = {key: source[key] for key in ("spec_revision_id", "plan_revision_id", "package_hash") if key in source}
     task = {"task_id": node["node_id"], "versions": versions, "objective": node["objective"],
             "requirements": requirements, "acceptance_criteria": node["acceptance_criteria"],
-            "deliverables": [{"id": port["id"], "description": port.get("description", "")}
+            "deliverables": [{"id": port["id"], "description": port.get("description", ""),
+                              **({"target_path": port["target_path"]} if port.get("target_path") else {})}
                              for port in node["output_ports"]],
             "verification": check, "workspace": tools.list_workspace()}
     task["artifact_budget"] = {
         "max_bytes_per_output": MAX_ARTIFACT_BYTES,
         "note": "每个输出是一个不超过预算的完整文件；实现过长时压缩代码，不要超限。",
     }
+    if any(port.get("target_path") for port in node["output_ports"]):
+        task["assembly_note"] = "target_path 是产物在最终组装目录中的文件名；跨文件 import 使用不带扩展名的模块名。"
     if node.get("task_context"):
         task["source_task_id"] = node["source_task_id"]
         task["engineering_context"] = node["task_context"]

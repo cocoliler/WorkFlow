@@ -1,14 +1,18 @@
 """执行绑定、顺序调度和可信本地工作区的应用服务。"""
 import asyncio
+from hashlib import sha256
 import json
 import logging
+import shutil
 from threading import Event, Lock
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import controls, delivery_build, delivery_manifest, delivery_profile, git_base, journal, model_nodes
+from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
+               journal, model_nodes)
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
@@ -418,6 +422,8 @@ class ExecutionService:
                 # 计划派生运行不产出 python.web.build 交付清单，但每个节点的产物都已登记；
                 # 交付页需要同一份证据才能展示和下载它们。
                 record["artifacts"] = journal.artifacts(conn, run_id)
+                record["assembly"] = self._assembly(conn, run_id)
+                record["verification"] = self._verification(conn, run_id)
         if record["manifest"] is not None:
             try:
                 for item in record["manifest"]["artifacts"]:
@@ -432,6 +438,42 @@ class ExecutionService:
         self._require_current(conn, binding["ir"]["source"])
         if run["status"] != "SUCCEEDED":
             raise ApiError("REVISION_CONFLICT", "当前运行暂无可验收的对应版本产物", status=409)
+
+    @staticmethod
+    def _assembly(conn, run_id):
+        row = conn.execute("SELECT * FROM execution_assemblies WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return {"status": row["status"], "files": json.loads(row["entries_json"]),
+                "issues": json.loads(row["issues_json"]),
+                "archive": row["archive_path"], "archive_sha256": row["archive_sha256"]}
+
+    @staticmethod
+    def _verification(conn, run_id):
+        return [{"case_id": row["case_id"], "status": row["status"], "exit_code": row["exit_code"],
+                 "duration_ms": row["duration_ms"], "stdout_tail": row["stdout_tail"],
+                 "stderr_tail": row["stderr_tail"]}
+                for row in conn.execute(
+                    """SELECT * FROM execution_verifications WHERE run_id=?
+                       ORDER BY CASE case_id WHEN 'compile' THEN 0 WHEN 'unittest' THEN 1 WHEN 'entry' THEN 2 ELSE 3 END""",
+                    (run_id,))]
+
+    def assembly_archive(self, pid, run_id):
+        """下载组装包；摘要不符时拒绝返回内容。"""
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            journal.require_run(conn, pid, run_id)
+            row = conn.execute("SELECT archive_path,archive_sha256 FROM execution_assemblies WHERE run_id=?",
+                               (run_id,)).fetchone()
+        if row is None or not row["archive_path"]:
+            raise ApiError("NOT_FOUND", "当前运行没有可下载的组装包", status=404)
+        try:
+            data = (self.root / run_id / row["archive_path"]).read_bytes()
+        except OSError:
+            raise ApiError("ARTIFACT_INTEGRITY_FAILED", "组装包缺失", status=409) from None
+        if sha256(data).hexdigest() != row["archive_sha256"]:
+            raise ApiError("ARTIFACT_INTEGRITY_FAILED", "组装包摘要已变化", status=409)
+        return data, row["archive_sha256"]
 
     def accept_delivery(self, pid, run_id, manifest_hash):
         with self.store._write() as conn:
@@ -713,7 +755,74 @@ class ExecutionService:
                 if "delivery" in ir:
                     delivery_manifest.create(conn, run, binding, spec["content"],
                                              lambda item: read_evidence(run_workspace, item, isolated=isolated))
+                else:
+                    self._assemble_and_verify(conn, run, binding, run_workspace, isolated)
                 journal.update_run(conn, current, "SUCCEEDED")
+
+    def _assemble_and_verify(self, conn, run, binding, run_workspace, isolated):
+        """计划派生的收尾：按 target_path 组装，再在组装目录内独立执行检查。
+
+        结果只记录，不改变本次执行事实；交付资格由清单和验证结果决定。
+        """
+        try:
+            self._assemble_and_verify_strict(conn, run, binding, run_workspace, isolated)
+        except (ExecutionFailure, OSError) as error:
+            # 宿主自身的组装或校验失败同样只影响交付资格，不回滚已完成的执行事实。
+            code = getattr(error, "code", "ASSEMBLY_FAILED")
+            self._record_assembly(conn, run, "FAILED", [], [{"code": code}], None, None)
+            journal.append(conn, run, "assembly.failed", {"code": code, "status": "FAILED"})
+
+    def _assemble_and_verify_strict(self, conn, run, binding, run_workspace, isolated):
+        items = journal.artifacts(conn, run["id"])
+        if not items:
+            return
+        entries, issues = assembly.plan(items, assembly.port_paths(binding))
+        root = run_workspace / assembly.ASSEMBLY_DIR
+        if issues:
+            self._record_assembly(conn, run, "FAILED", [], issues, None, None)
+            journal.append(conn, run, "assembly.failed", {"issues": issues[:10], "status": "FAILED"})
+            return
+        # 组装目录必须是本次产物的完整快照，避免恢复运行时残留旧文件进入交付包。
+        if root.exists():
+            shutil.rmtree(root)
+        assembly.materialize(root, entries, lambda item: read_evidence(run_workspace, item, isolated=isolated))
+        results = assembly_verify.run(root)
+        assembly_verify.cleanup(root)
+        passed = all(item["status"] == "PASS" for item in results)
+        archive, archive_sha = self._archive(root, entries)
+        self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
+        for item in results:
+            conn.execute("""INSERT INTO execution_verifications
+                (run_id,case_id,status,exit_code,duration_ms,stdout_tail,stderr_tail) VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(run_id,case_id) DO UPDATE SET status=excluded.status, exit_code=excluded.exit_code,
+                duration_ms=excluded.duration_ms, stdout_tail=excluded.stdout_tail, stderr_tail=excluded.stderr_tail""",
+                         (run["id"], item["case_id"], item["status"], item.get("exit_code"),
+                          item.get("duration_ms"), item.get("stdout_tail", ""), item.get("stderr_tail", "")))
+        journal.append(conn, run, "assembly.created", {
+            "status": "PASSED" if passed else "FAILED", "files": len(entries),
+            "checks": [{"case_id": item["case_id"], "status": item["status"]} for item in results],
+            "archive_sha256": archive_sha})
+
+    @staticmethod
+    def _record_assembly(conn, run, status, entries, issues, archive, archive_sha):
+        files = [{"node_id": row["node_id"], "deliverable_id": row["deliverable_id"],
+                  "target_path": row["target_path"], "sha256": row["sha256"], "size_bytes": row["size_bytes"],
+                  "inferred": row.get("target_path_inferred", False)} for row in entries]
+        conn.execute("""INSERT INTO execution_assemblies
+            (run_id,status,entries_json,issues_json,archive_path,archive_sha256,created_at) VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, entries_json=excluded.entries_json,
+            issues_json=excluded.issues_json, archive_path=excluded.archive_path,
+            archive_sha256=excluded.archive_sha256, created_at=excluded.created_at""",
+                     (run["id"], status, dump(files), dump(issues), archive, archive_sha, timestamp()))
+
+    @staticmethod
+    def _archive(root, entries):
+        """只打包计划内条目：验证过程产生的临时文件不得进入交付包。"""
+        path = root.parent / "assembly.zip"
+        with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+            for entry in sorted(entries, key=lambda row: row["target_path"]):
+                archive.write(root / entry["target_path"], entry["target_path"])
+        return path.name, sha256(path.read_bytes()).hexdigest()
 
     def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,
                       isolated, cancelled, baseline=None):

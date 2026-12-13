@@ -24,7 +24,43 @@ def derive(proposal, spec, policy):
             "code": "REQUIREMENT_COVERAGE", "path": "/tasks", "severity": "error",
             "message": "未覆盖需求：" + "、".join(report["coverage"]["uncovered_ids"]),
         })
+    findings = list(_target_path_findings(proposal))
+    for item in findings:
+        if item["severity"] == "error":
+            report["valid"] = False
+            report["errors"].append(item)
+        else:
+            report["warnings"].append(item)
     return result
+
+
+def _target_path_findings(proposal):
+    """组装依赖唯一的相对路径：非法或重名必须在冻结前拦下，缺失只作提示。"""
+    seen = {}
+    for index, task in enumerate(proposal.tasks):
+        for item in task.deliverables:
+            path = f"/tasks/{index}/deliverables/{item.id}"
+            value = item.target_path
+            if value is None:
+                yield {"code": "TARGET_PATH_MISSING", "path": path, "severity": "warning",
+                       "message": f"{item.id} 缺少 target_path，组装时按 id 推断文件名",
+                       "task_ids": [task.task_id], "edges": [], "suggestion": ""}
+                continue
+            normalized = value.replace("\\", "/")
+            parts = normalized.split("/")
+            if (normalized.startswith("/") or ":" in normalized or ".." in parts or "" in parts
+                    or any(part in {".", ".."} for part in parts)):
+                yield {"code": "TARGET_PATH_INVALID", "path": path + "/target_path", "severity": "error",
+                       "message": f"{item.id} 的 target_path 必须是构建目录内的相对路径",
+                       "task_ids": [task.task_id], "edges": [], "suggestion": ""}
+                continue
+            key = normalized.casefold()
+            if key in seen:
+                yield {"code": "TARGET_PATH_DUPLICATE", "path": path + "/target_path", "severity": "error",
+                       "message": f"{item.id} 与 {seen[key]} 使用同一路径 {normalized}",
+                       "task_ids": [task.task_id], "edges": [], "suggestion": ""}
+                continue
+            seen[key] = item.id
 
 
 _SEMANTIC = {"REQUIRED_UNCOVERED", "REQUIREMENT_COVERAGE", "REQUIRED_CATEGORY", "ORPHAN"}

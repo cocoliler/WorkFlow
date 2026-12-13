@@ -143,6 +143,14 @@ def create_router(execution):
     def delivery(project_id: UUID, run_id: UUID, request: Request):
         return execution.delivery(scope(request, project_id), str(run_id))
 
+    @router.get("/execution-runs/{run_id}/delivery/archive")
+    def delivery_archive(project_id: UUID, run_id: UUID, request: Request):
+        data, digest = execution.assembly_archive(scope(request, project_id), str(run_id))
+        return Response(content=data, media_type="application/zip", headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="assembly-{digest[:12]}.zip"',
+        })
+
     @router.post("/execution-runs/{run_id}/delivery/accept")
     def accept(project_id: UUID, run_id: UUID, request: Request, body: DeliveryAcceptance):
         return execution.accept_delivery(scope(request, project_id), str(run_id), body.manifest_hash)

@@ -159,3 +159,22 @@ CREATE TABLE IF NOT EXISTS execution_deliveries (
     manifest_json TEXT NOT NULL,
     accepted_at TEXT
 );
+CREATE TABLE IF NOT EXISTS execution_assemblies (
+    run_id TEXT PRIMARY KEY REFERENCES execution_runs(id),
+    status TEXT NOT NULL CHECK (status IN ('PASSED','FAILED')),
+    entries_json TEXT NOT NULL,
+    issues_json TEXT NOT NULL,
+    archive_path TEXT,
+    archive_sha256 TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_verifications (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    case_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PASS','FAIL','NOT_RUN')),
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    stdout_tail TEXT NOT NULL DEFAULT '',
+    stderr_tail TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(run_id, case_id)
+);

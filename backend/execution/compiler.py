@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
+import re
 
 from backend.discussions.errors import ApiError
 from backend.planning.se_contracts.constants import MAX_NODE_DELIVERABLES, MAX_TASK_DELIVERABLES
@@ -62,6 +63,16 @@ def node_budget(output_count, input_count=0, *, allow_delegation=False):
 
 RUN_MODEL_CALLS_FLOOR = 28
 RUN_TOKENS_FLOOR = 96_000
+
+
+def inferred_target_path(deliverable_id):
+    """旧计划没有 target_path 时的兜底文件名。
+
+    只是可用的唯一名字，不保证与模型代码里的 import 一致；清单会标记 inferred，
+    提醒重新规划时补上真实路径。
+    """
+    stem = re.sub(r"[^a-z0-9]+", "_", str(deliverable_id).casefold()).strip("_")
+    return (stem or "artifact") + ".py"
 
 
 def run_budget_limits(ir):
@@ -396,8 +407,13 @@ def compile_package(package, resource, *, workflow=None):
         task = tasks[task_id]
         modules = modules_by_task[task_id]
         upstream = sorted({(ref.task_id, ref.deliverable_id) for ref in task.inputs if ref.kind == "task"})
-        node["output_ports"] = [{**port, "description": next(item.text for item in task.deliverables if item.id == port["id"])}
-                                for port in node["output_ports"]]
+        ports = []
+        for port in node["output_ports"]:
+            item = next(entry for entry in task.deliverables if entry.id == port["id"])
+            ports.append({**port, "description": item.text,
+                          "target_path": item.target_path or inferred_target_path(port["id"]),
+                          "target_path_inferred": item.target_path is None})
+        node["output_ports"] = ports
         understanding = content.blueprint.understanding
         node["task_context"] = {
             "capability": capabilities[task_id],
