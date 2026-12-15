@@ -3,6 +3,7 @@
 from collections import defaultdict
 from typing import Literal
 
+from backend.initial_drafts.collaboration import target_index
 from backend.initial_drafts.contracts import DraftModel, Sources, WorkingDraftContent
 from discussion_orchestration.candidate_references import bound_design, candidate_objects, text_object_key
 
@@ -216,12 +217,21 @@ def _candidate_objects(index, content, working):
 
 def _issue_objects(index, session, draft):
     design_targets = set(index.objects)
+    # Objections can cite working-only objects that are not exported as candidate nodes.
+    base = session.working_base_of(draft) if draft.based_on_working_draft_id else None
+    working_only = set()
+    if base:
+        content = WorkingDraftContent.model_validate(base.content["content"])
+        working_only = {key for key, (section, _) in target_index(content, strict=False).items()
+                        if section not in {"modules", "constraints"}}
     for issue in session.issues.values():
         if issue.input_version != draft.input_version or issue.status.value == "closed":
             continue
         key = index.add(f"@issue:{issue.issue_id}", "open_question", issue.summary,
                         seqs=issue.source_seqs, status=issue.status.value)
         for target in issue.draft_refs:
+            if target not in design_targets and target in working_only:
+                continue
             index.edge(key, target, "review")
     review = session.review_of(draft.draft_id)
     if review:

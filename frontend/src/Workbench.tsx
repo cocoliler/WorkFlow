@@ -23,7 +23,7 @@ import { ReviewConclusion, ReviewFindings } from './ReviewFindings';
 import { ArtifactCard, ProgressEvents, SpeechCard } from './DiscussionCards';
 import { WorkingDraftCard } from './WorkingDraftCard';
 import type { EngineeringStatus } from './EngineeringHandoff';
-import { reviewGate } from './designReview';
+import { reviewGate, revisionProposal } from './designReview';
 import { SpecGapCard } from './SpecGapCard';
 import { ChangeImpactCard, type ImpactProposal, type ImpactReport } from './ChangeImpactCard';
 import { ExecutionFeedback } from './ExecutionFeedback';
@@ -344,6 +344,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           }
           setSession((current) => current?.id === next.id && (current.state_version > next.state_version || (
             current.state_version === next.state_version && current.export_url === next.export_url &&
+            JSON.stringify(current.signoff_readiness) === JSON.stringify(next.signoff_readiness) &&
             JSON.stringify(current.participants) === JSON.stringify(next.participants) &&
             JSON.stringify(current.adaptive_draft) === JSON.stringify(next.adaptive_draft) &&
             JSON.stringify(current.design_progress) === JSON.stringify(next.design_progress)
@@ -590,7 +591,21 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       if (writing.current !== token || ignoreError(cause)) return;
       if (cause instanceof ApiError && (cause.code === 'REVISION_CONFLICT' || cause.status === 409)) await refresh.current();
       if (writing.current !== token) return;
-      setError(describeError(cause));
+      if (path.endsWith('/confirm') && (!(cause instanceof ApiError) || cause.status >= 500)) {
+        try {
+          const next = await api<Session>(discussionPath(session!.id));
+          if (writing.current !== token) return;
+          setSession(old => old && old.state_version > next.state_version ? old : next);
+          if (next.status === 'completed' && next.drafts.some(d => d.signed && d.draft_id === activeDraft?.draft_id)) {
+            pending.current.delete(signature);
+            await refresh.current();
+            return;
+          }
+        } catch { /* Preserve the original request key until the receipt is known. */ }
+      }
+      if (writing.current !== token) return;
+      setError(cause instanceof ApiError && cause.status === 409 && revision
+        ? '修订基线已变化，意见已保留。请核对当前稿后重新提交。' : describeError(cause));
       if (path.endsWith('/interactions')) requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
     } finally {
       if (writing.current === token) {
@@ -921,13 +936,20 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const workingDraftSeq = session?.initial_draft?.discussion_seq;
   const hasDraftAnchor = workingDraftSeq != null && messages.some(message => message.seq === workingDraftSeq && message.kind !== 'system');
   const currentReview = reviews?.filter((review) => review.draft_id === activeDraft?.draft_id).at(-1);
-  const canConfirm = session?.status === 'awaiting_confirmation' && activeDraft != null
+  const [readingHistory, setReadingHistory] = useState(false);
+  const readiness = session?.signoff_readiness;
+  const mismatch = !!readiness && (readiness.draft_id !== activeDraft?.draft_id ||
+    readiness.state_version !== session?.state_version || readiness.input_version !== session?.input_version ||
+    readiness.review_id !== (currentReview?.review_id ?? null));
+  useEffect(() => { if (mismatch) void refresh.current(); }, [mismatch, session?.id, session?.state_version]);
+  const canConfirm = readiness ? !mismatch && readiness.can_sign && readiness.next_action === 'sign'
+    && session?.status === 'awaiting_confirmation' : session?.status === 'awaiting_confirmation' && activeDraft != null
     && (activeDraft.review_verdict === 'pass' || activeDraft.review_verdict === 'revise')
-    && activeDraft.delivery_status !== 'blocked_review' && activeDraft.delivery_status !== 'invalid'
+    && activeDraft.delivery_status === 'ready' && !!currentReview
     && !currentReview?.findings.some(item => item.severity === 'blocking')
     && activeDraft.input_version === session.input_version;
-  const canRevise = canConfirm || (session?.status === 'awaiting_confirmation' && activeDraft?.review_verdict === 'revise'
-    && activeDraft.input_version === session.input_version);
+  const canRevise = canConfirm || (readiness ? !mismatch && readiness.next_action === 'revise' : (session?.status === 'awaiting_confirmation' && activeDraft?.review_verdict === 'revise'
+    && activeDraft.input_version === session.input_version));
   const currentReviewSeq = activeDraft && (canRevise || session?.status === 'completed')
     ? [...reviewsByMessage].find(([, review]) => review === currentReview)?.[0] : undefined;
   const canReopen = session?.status === 'completed' && activeDraft != null;
@@ -1057,7 +1079,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const revisionText = revisionDraft?.text ?? '';
   const collectedReason = revisionReason(revisionText, revisionDraft?.notes ?? []);
   const staleRevision = !!revision && (!revisionTarget || revision.inputVersion !== session?.input_version || revision.version !== revisionTarget.version);
-  const canUseReviewReasons = activeDraft?.review_verdict === 'revise';
+  const proposalForRevision = revisionProposal(activeDraft?.review_verdict, currentReview?.review_id, reopening, collectedReason);
+  const canUseReviewReasons = proposalForRevision?.source === 'review_remediation';
 
   function cancelDiscussion() {
     if (window.confirm('取消后，此会话将结束。')) act('cancel');
@@ -1184,7 +1207,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [preflight, setPreflight] = useState('');
   const latest = useRef('');
   const inFlight = useRef('');
-  const eligible = !!canConfirm && !reviewConfirmation && !revisionDraft;
+  const eligible = !!canConfirm && !reviewConfirmation && !revisionDraft && !showWorking && !readingHistory;
   useLayoutEffect(() => {
     latest.current = eligible ? engineeringKey : '';
     return () => { latest.current = ''; };
@@ -1201,7 +1224,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     return () => controller.abort();
   }, [engineeringPath, engineeringKey, session?.status]);
   const engineering = snapshot?.key === engineeringKey ? snapshot.status : undefined;
-  const gate = reviewGate(eligible, engineering, snapshot?.key === engineeringKey && !!snapshot.failed);
+  const gate = reviewGate(!!canConfirm, engineering, snapshot?.key === engineeringKey && !!snapshot.failed);
+  if (gate.label && readiness?.advisory_count) gate.title += ` · 另有 ${readiness.advisory_count} 条改进建议`;
   const inspecting = preflight === engineeringKey;
   async function checkBeforeSign(sign: boolean) {
     const signal = sessionRead.current?.signal;
@@ -1296,6 +1320,12 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
         : session?.status === 'awaiting_confirmation'
           ? (canConfirm ? activeDraft?.review_verdict === 'revise' ? '建议修订，可签收或退回' : '待签收或退回' : '待处理评审问题')
           : session && waitingLabels[session.waiting_for];
+  const stopLabels: Record<string, string> = {
+    revision_limit: '自动修订已达上限', revision_stalled: '目标内容和证据未改善，自动修订已停止',
+    auto_disabled: '自动修订已关闭', missing_role: '缺少负责角色', missing_topic: '缺少修订议题',
+    patch_review: '补丁评审后仍需人工处理', manual_revision: '请查看证据并修订',
+    invalid_candidate: '请核对当前稿及输入版本', invalid_review: '请核对评审版本与正文',
+  };
   const artifactShowsStatus = artifact && !pendingAnalysis &&
     (session?.status === 'completed' || (session?.status === 'awaiting_confirmation' && canConfirm));
   const workingDraftCard = session && (session.initial_draft || session.has_working_draft_history || waitingForAgenda)
@@ -1629,7 +1659,12 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                       ? proposal.target.item_id && proposal.target.kind !== 'input' ? proposal.target.kind : impactDraft
                       : 'candidate';
                     if (!kind) return;
-                    const source = proposal.source === 'review_remediation' ? 'candidate_revision' : proposal.source;
+                    if (proposal.source === 'review_remediation') {
+                      setError('整改基线已变化，请核对当前稿的评审和原提案，再提交修订意见。');
+                      if (canRevise) openRevision();
+                      return;
+                    }
+                    const source = proposal.source;
                     void prepareImpact(proposal.description, scope, kind, source,
                       proposal.source_seqs.filter(seq => !supersededAnswers.has(seq)), supplement,
                       undefined, undefined, proposal.target.item_id ?? undefined);
@@ -1645,7 +1680,18 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
               (!agentRunning || pendingAnalysis || paused || terminal) &&
               <section className="next-step" data-attention={failedAgent ? 'failure' : paused || session.status === 'awaiting_confirmation' ? 'waiting' : undefined} aria-labelledby="next-step-title">
               <div className="next-step-heading"><span className="step-symbol" aria-hidden="true"><SidebarIcon kind={failedAgent ? 'alert' : terminal ? 'check' : agentRunning ? 'progress' : 'clock'} /></span><div>
-                <h2 id="next-step-title" role="status">{nextStep}</h2>
+                <h2 id="next-step-title" role="status">{mismatch ? '版本已变化，正在刷新'
+                  : readiness?.next_action === 'retry_review' ? '当前稿已保存，独立评审未完成'
+                  : readiness?.stop_reason && session.status === 'awaiting_confirmation'
+                    ? `V${activeDraft?.version} 仍有 ${readiness.blockers.length} 项阻断，${stopLabels[readiness.stop_reason] ?? '请查看证据并修订'}`
+                    : nextStep}</h2>
+                {!mismatch && readiness && readiness.blockers.length > 0 && session.status === 'awaiting_confirmation' &&
+                  <details><summary>查看阻断及关闭条件</summary><ul>{readiness.blockers.map((b, i) =>
+                    <li key={i}>{b.issue_id || b.finding_id} {b.target_item || b.path} · {b.summary}
+                      {b.responsible_role && <p>负责角色 · {roleLabels[b.responsible_role] ?? b.responsible_role}</p>}
+                      {b.close_condition && <p>关闭条件 · {b.close_condition}</p>}
+                      {b.source_seqs.map(seq => <button type="button" key={seq} onClick={() => locate(seq)}>依据 #{seq}</button>)}
+                    </li>)}</ul></details>}
                 {failedAgent?.error_code === 'AGENT_NO_PROGRESS' && <p>这次执行没有推进待处理任务，已停止自动重复调用。</p>}
                 {failedAgent?.error_code === 'PROVIDER_CONFIG' && <p>请检查后端的 DeepSeek 密钥和模型名配置。</p>}
                 {failedAgent?.error_code === 'insufficient_balance' && <p>DeepSeek 账户余额不足。恢复余额后可继续当前任务。</p>}
@@ -1666,9 +1712,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 </p>}
                 {session.waiting_for === 'role_results' && !paused && !autoExchange && <p>收到角色结果后，会显示在讨论中。</p>}
               </div></div>
-              {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? '重试 Agent' : '继续执行 Agent'}</button>}
+              {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? readiness?.next_action === 'retry_review' ? '重试评审' : '重试 Agent' : '继续执行 Agent'}</button>}
               {!paused && pendingAnalysis && <button disabled={busy} onClick={() =>
                 act('abandon_task', { task_id: pendingAnalysis.task_id })}>取消问答或分析</button>}
+              {readiness?.next_action === 'revise' && canRevise && !revision && !readingHistory && !showWorking &&
+                <button disabled={busy} onClick={() => openRevision()}>查看并修订</button>}
               {session.status === 'awaiting_confirmation' && !artifact && <a href="#live-spec-title" onClick={(event) => { event.preventDefault(); showSpec(); }}>查看待审阅规格</a>}
               {waitingForAgenda && !agentsEnabled && <form className="live-form agenda-form" onSubmit={(event) => {
                 event.preventDefault();
@@ -1704,14 +1752,13 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
             if (busy || paused || staleRevision) return;
             if (revisionTarget) {
               const reason = collectedReason;
-              if (reason.length <= 8000 && (canUseReviewReasons || reason)) {
-                void prepareImpact(reason || '按本版评审意见修订', 'global', 'candidate',
-                  reason ? 'candidate_revision' : 'review_remediation',
+              if (reason.length <= 8000 && proposalForRevision) {
+                void prepareImpact(proposalForRevision.description, 'global', 'candidate', proposalForRevision.source,
                   currentReviewSeq === undefined ? [] : [currentReviewSeq], '', () => {
                     discardSubmittedNotes(revisionDraft?.notes ?? []);
                     savedRevisions.current.delete(revisionTarget.draft_id);
                     setRevision(null);
-                  }, reason ? undefined : currentReview?.review_id);
+                  }, proposalForRevision.reviewId);
               }
               return;
             }
@@ -1761,7 +1808,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
               </details>}
               {collectedReason.length > 8000 && <small role="status">修订理由超过 8000 字，请精简后再提交。</small>}
               <ComposerToolbar action={<button type="submit" className="composer-revision-submit"
-                disabled={busy || staleRevision || collectedReason.length > 8000 || (!canUseReviewReasons && !collectedReason)}>
+                disabled={busy || staleRevision || collectedReason.length > 8000 || !proposalForRevision}>
                 {busy ? '分析中…' : '分析修订影响'}</button>}>
                 <span className="revision-mode"><span aria-hidden="true">↶</span>退回修订</span>
               </ComposerToolbar>
@@ -1841,7 +1888,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           </details>}
         </footer>}
       </main>
-      <DiscussionSpecInspector key={id} resize={inspectorSize.handle('调整规格检查器宽度')} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
+      <DiscussionSpecInspector onHistory={setReadingHistory} key={id} resize={inspectorSize.handle('调整规格检查器宽度')} gapStatus={gapStatus} collapsed={specCollapsed} onCollapse={collapseSpec} session={session} handoff={handoff} locate={locate} itemRef={itemRef} busy={busy}
         engineering={engineering} confirmLabel={gate.label} checkRevision={engineeringCheck} checkingGaps={checkingGaps || inspecting}
         onGapCheck={() => setEngineeringCheck(value => value + 1)}
         confirm={confirmSpec}

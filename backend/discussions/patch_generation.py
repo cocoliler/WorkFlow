@@ -109,6 +109,12 @@ def _contexts(session, draft, change, report, role, *, expand=False):
                "addition_limit": sum(item.object_id is None for item in report.directly_affected),
                "objects": [], "evidence": [{"seq": m.seq, "text": m.text[:450]} for m in session.messages
                                            if m.seq in report.source_seqs][:6]}
+    from .changes import remediation_findings
+    obligations = remediation_findings(session, draft, change, relevant)
+    if obligations:
+        dynamic["remediation"] = {"review_id": change.source_ref, "draft_id": draft.draft_id,
+                                  "input_version": draft.input_version, "findings": obligations}
+        dynamic["intents"] = [i.model_dump() for i in report.detected_intents if relevant.intersection(i.target_ids)]
     def messages():
         return [{"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(stable, ensure_ascii=False, separators=(",", ":"))},

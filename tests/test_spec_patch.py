@@ -155,6 +155,15 @@ def live(tmp_path, monkeypatch):
             response["findings"] = [{"issue_id": "PATCH-REVIEW-1", "target_item": target, "severity": "advisory",
                                      "owner_role": "product", "status": "open", "description": "审核流程仍有疑问",
                                      "closure_condition": "验收行为有明确结果", "source_seqs": [1]}]
+        if review_verdict["value"] == "OFFLINE":
+            item = request.draft.content["requirements"][0]
+            fixed = "在线校验" not in item["text"] and all(
+                word in item["text"] for word in ("断网", "本地导出", "不重复写入"))
+            response.update(verdict="PASS" if fixed else "REVISE", findings=[{
+                "issue_id": "I-07", "target_item": item["id"], "severity": "blocking",
+                "owner_role": "product", "status": "closed" if fixed else "open",
+                "description": "提交预约依赖在线校验", "closure_condition": "断网可预约，不重复写入，支持本地导出",
+                "source_seqs": list(request.draft.source_map[item["id"]])}])
         return Completion(json.dumps(response), result.usage)
 
     monkeypatch.setattr(SimulationProvider, "complete", complete)
@@ -286,6 +295,69 @@ def test_advisory_revise_verdict_can_sign_hash_bound_patched_candidate(live):
     assert sign(client, path, updated)["decision"]["ok"]
 
 
+@pytest.mark.parametrize("note", ["按本版评审意见修订", "保留本地导出"])
+def test_remediation_keeps_review_and_user_note(live, note):
+    client, _, _, path, state, reviewer = live
+    url = app_plan(client, path, state, "将产品名称改为新预约")
+    reviewer["value"] = "REVISE"
+    assert apply(client, url, state, generate(client, url, state)).json()["decision"]["ok"]
+    state = client.get(path).json()
+    draft = state["active_draft"]
+    gate = state["signoff_readiness"]
+    assert gate["can_sign"] and gate["advisory_count"] == 1
+    version = state["state_version"]
+    response = client.post(path + "/changes", headers=key(), json={
+        "base_draft_id": draft["draft_id"], "base_revision": draft["version"],
+        "input_version": state["input_version"], "expected_state_version": version,
+        "review_id": gate["review_id"], "source": "review_remediation",
+        "target": {"kind": "candidate"}, "description": note, "scope": "global",
+        "analysis_required": True})
+    assert response.status_code == 201, response.text
+    change = response.json()
+    assert change["description"] == note and change["source_ref"] == gate["review_id"]
+    report = client.post(path + "/changes/" + change["change_id"] + "/impact", headers=key(),
+                         json={"expected_state_version": version, "supplement": note})
+    assert report.status_code == 200, report.text
+    intent = report.json()["detected_intents"][0]
+    assert intent["target_ids"]
+    assert intent["summary"].count(note) == 1
+    assert "审核流程仍有疑问" in intent["summary"] and "验收行为有明确结果" in intent["summary"]
+
+
+def test_confirm_rollback_and_replay(live, monkeypatch):
+    client, service, db, path, state, _ = live
+    gate = state["signoff_readiness"]
+    assert gate["can_sign"] and gate["next_action"] == "sign"
+    args = dict(draft_id=gate["draft_id"], input_version=gate["input_version"],
+                expected_state_version=gate["state_version"], idempotency_key=str(uuid4()),
+                request_hash="same-request", scope="confirm")
+    def fail(*a, **kw):
+        raise RuntimeError("injected")
+    for target, attr in (("backend.discussions.application", "assemble"), (service.repo, "_sync_derived")):
+        with monkeypatch.context() as m:
+            if isinstance(target, str):
+                m.setattr(target + "." + attr, fail)
+            else:
+                m.setattr(target, attr, fail)
+            with pytest.raises(RuntimeError, match="injected"):
+                service.confirm(state["id"], **args)
+        assert client.get(path).json()["signoff_readiness"] == gate
+        assert not service.repo.signed_draft_ids(state["id"])
+    first = service.confirm(state["id"], **args)
+    assert first[1]["decision"]["ok"]
+    assert service.confirm(state["id"], **args) == first
+    assert sign_conflict(client, path, state).status_code == 409
+    with TestClient(create_app(build_service(db))) as restarted:
+        after = restarted.get(path).json()
+        assert after["status"] == "completed" and after["signoff_readiness"]["next_action"] == "signed"
+        assert service.repo.signed_draft_ids(state["id"]) == {gate["draft_id"]}
+
+
+def sign_conflict(client, path, state):
+    return client.post(path + "/confirm", headers=key(), json={"draft_id": state["active_draft"]["draft_id"],
+                       "input_version": state["input_version"], "expected_state_version": state["state_version"]})
+
+
 def test_working_module_preview_uses_existing_quality_gate(live):
     client, _, _, path, state, _ = live
     url = app_plan(client, path, state, "新增管理员审核功能", kind="working_draft")
@@ -400,3 +472,64 @@ def test_real_patch_and_full_generation_comparison(live):
     assert patch["preview"]["can_merge"], patch_errors
     assert patch_changed == 0
     assert any(item["category"] == "added" for item in patch["preview"]["changes"])
+
+def test_offline_remediation_requires_changed_text_and_independent_review(live):
+    client, service, db, path, state, reviewer = live
+    item = state["active_draft"]["content"]["requirements"][0]
+    target = item["id"]
+    url = app_plan(client, path, state, f"修改 `{target}`")
+    online = "提交预约需在线校验"
+    preview = manual_preview(client, url, state, [operation(
+        "online", "requirement", "UPDATE_FIELD", target, field="text", expected=item["text"], value=online)])
+    reviewer["value"] = "OFFLINE"
+    assert apply(client, url, state, preview).json()["decision"]["ok"]
+    blocked = client.get(path).json()
+    gate = blocked["signoff_readiness"]
+    assert gate["stop_reason"] == "patch_review" and not gate["can_sign"], [p for p in blocked["participants"] if p["status"] == "failed"]
+    assert not sign(client, path, blocked)["decision"]["ok"]
+    version = blocked["state_version"]
+    created = client.post(path + "/changes", headers=key(), json={
+        "base_draft_id": gate["draft_id"], "base_revision": blocked["active_draft"]["version"],
+        "input_version": gate["input_version"], "expected_state_version": version,
+        "review_id": gate["review_id"], "source": "review_remediation",
+        "target": {"kind": "candidate"}, "description": "保留本地导出", "scope": "global",
+        "analysis_required": True, "source_seqs": [1]})
+    url = path + "/changes/" + created.json()["change_id"]
+    report = client.post(url + "/impact", headers=key(), json={"expected_state_version": version}).json()
+    assert "I-07" in report["related_issue_ids"]
+    assert "保留本地导出" in report["detected_intents"][0]["summary"]
+    confirmed = client.post(url + "/impact/" + report["report_id"] + "/actions", headers=key(),
+                            json={"action": "confirm", "expected_state_version": version})
+    assert confirmed.status_code == 200, confirmed.text
+    from backend.discussions.execution_service import build_plan, _projection, _fingerprint
+    session, _ = service.repo.load_state(state["id"])
+    draft = session.current_draft
+    change = service.changes(state["id"], created.json()["change_id"])
+    approved = service.repo.read_impacts(state["id"], change.change_id)[0]
+    plan = build_plan(session, change, approved, draft, "simulation")
+    task = next(t for t in plan.tasks if target in t.output_object_refs)
+    messages, evidence = _projection(session, change, approved, draft, task)
+    context = json.loads(messages[-1]["content"])
+    finding = context["remediation"]["findings"][0]
+    assert finding["issue_id"] == "I-07" and "断网可预约" in finding["close_condition"]
+    assert set(finding["source_seqs"]) <= {row[0] for row in evidence}
+    fingerprint = _fingerprint(plan, task, session, change, approved, draft, messages, evidence)
+    modified = change.model_copy(update={"description": "保留本地导出并提示冲突"})
+    inputs = _projection(session, modified, approved, draft, task)
+    assert fingerprint != _fingerprint(plan, task, session, modified, approved, draft, *inputs)
+    fixed = "断网可在本机创建并查询预约，冲突时不重复写入，支持本地导出。"
+    patch = manual_preview(client, url, blocked, [operation(
+        "offline", "requirement", "UPDATE_FIELD", target, field="text", expected=online, value=fixed)])
+    assert client.get(path).json()["signoff_readiness"] == gate
+    applied = apply(client, url, blocked, patch).json()["session"]
+    assert applied["status"] == "reviewing" and not applied["signoff_readiness"]["can_sign"]
+    fresh = client.get(path).json()
+    assert fresh["signoff_readiness"]["can_sign"], fresh["signoff_readiness"]
+    assert fresh["reviews"][-1]["verified_findings"][0]["issue_id"] == "I-07"
+    receipt = sign(client, path, fresh)
+    assert receipt["decision"]["ok"] and receipt["handoff"]["review_id"] != gate["review_id"]
+    with TestClient(create_app(build_service(db))) as restarted:
+        assert restarted.get(path).json()["signoff_readiness"]["next_action"] == "signed"
+        saved = service.repo.get_signed_draft(state["id"], receipt["handoff"]["draft_id"])
+        assert json.loads(saved["content_json"])["requirements"][0]["text"] == fixed
+        assert saved["content_hash"] == receipt["handoff"]["content_hash"]

@@ -196,7 +196,24 @@ def merge_initial_changes(task: InitialDraftTask, output: InitialDraftOutput) ->
             else:
                 items[index] = item
         content[change.section] = next(iter(items), None) if scalar else items
-    return WorkingDraftContent.model_validate(content)
+    return reconcile_confirmations(WorkingDraftContent.model_validate(content), task.evidence)
+
+
+def reconcile_confirmations(merged: WorkingDraftContent, evidence: EvidenceContext) -> WorkingDraftContent:
+    # A changed item inherits old citations, including agent proposals. A new
+    # user citation alone cannot confirm the entire merged item or its steps.
+    confirmed = set(evidence.confirmed_source_seqs)
+    content = None
+    for path, node in content_evidence_nodes(merged):
+        if (isinstance(node, DraftItem) and node.status == "confirmed"
+                and (not node.source_seqs or not confirmed.issuperset(node.source_seqs))):
+            if content is None:
+                content = merged.model_dump(mode="json")
+            entry = content
+            for part in path[1:]:
+                entry = entry[part]
+            entry["status"] = "proposed"
+    return WorkingDraftContent.model_validate(content) if content is not None else merged
 
 
 def prepare_working_draft(request, output: InitialDraftOutput):

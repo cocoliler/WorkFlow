@@ -63,7 +63,7 @@ from .validation import (
     candidate_uses_replaced_answer,
     citation_problem,
     competing_write_targets,
-    draft_blockers,
+    draft_blockers, signing_problems, review_hash_valid,
     known_seqs,
     missing_statements,
     normalize_issue_text,
@@ -920,53 +920,21 @@ class DiscussionEngine:
             )
         if draft.working_schema_version is not None:
             return self._reject(session, ReasonCode.STALE_DRAFT, "工作草稿须形成冻结候选稿后才能独立评审")
-        if draft.patch_metadata and review.reviewed_content_hash != draft.patch_metadata.get("content_hash"):
+        if not review_hash_valid(draft, review):
             return self._reject(session, ReasonCode.STALE_DRAFT, "评审未绑定当前补丁正文哈希")
         if problem := review_problem(session, draft, review):
             return self._reject(session, *problem)
 
-        blockers = tuple(item for item in review.findings if item.severity == Severity.BLOCKING)
-        automatic = auto_revise and review.verdict == Verdict.REVISE
-        ceiling = session.max_revision_rounds if session.max_revision_rounds is not None else 2
-        focused = replace(review, findings=blockers)
-        stalled = review.verdict == Verdict.REVISE and (not automatic or bool(blockers)) and self._revision_stalled(
-            session, draft, focused if automatic else review)
-        limit_reached = (
-            review.verdict == Verdict.REVISE
-            and session.max_revision_rounds is not None
-            and session.revision_rounds >= session.max_revision_rounds
-        )
-        needs_input = review.verdict == Verdict.NEEDS_INPUT or not automatic and (stalled or limit_reached)
+        review = replace(review, stop_reason=None)
         self._publish_review(session, draft, review)
-        if (automatic and not draft.patch_metadata and blockers and not stalled and session.revision_rounds < ceiling
-                and session.current_item() is not None and not session.tasks):
-            unique = {}
-            for finding in blockers:
-                key = (finding.target_item, " ".join(finding.close_condition.split()).casefold())
-                unique.setdefault(key, finding)
-            assignments = self._revision_assignments(session, replace(focused, findings=tuple(unique.values())))
-            if assignments:
-                self._transition(session, SessionStatus.DISCUSSING)
-                decision = self._begin_round(session, RoundKind.REVISION, assignments=assignments)
-                # The initial design already passed the discussion challenge. The
-                # frozen revision returns to the independent reviewer for rechecks.
-                session.round_challenged = True
-                return decision
-        if needs_input:
+        if review.verdict == Verdict.NEEDS_INPUT:
             self._transition(session, SessionStatus.CLARIFYING)
             session.waiting_for = WaitingFor.USER_INPUT
             session.round_kind = None
             session.phase = None
             session.round_challenged = False
             questions = review.questions
-            if stalled or limit_reached:
-                questions = tuple(dict.fromkeys(
-                    f"关于「{finding.summary}」，请补充满足以下条件的依据或约束：{finding.close_condition}"
-                    for finding in review.findings
-                ))
-            prompt = "；".join(questions or tuple(f.summary for f in review.findings)) or "需要补充关键事实"
-            if limit_reached and not questions:
-                prompt = f"修订轮已达上限 {session.max_revision_rounds} 轮，请确认现有取舍或补充依据"
+            prompt = "；".join(questions)
             self._append(
                 session,
                 Role.REVIEWER,
@@ -979,17 +947,46 @@ class DiscussionEngine:
                 "verdict": "needs_input",
                 "findings": len(review.findings),
             }
-            if limit_reached:
-                detail.update(
-                    escalated="revision_limit",
-                    revision_rounds=session.revision_rounds,
-                    max_revision_rounds=session.max_revision_rounds,
-                )
             return self._result(session, ReasonCode.AWAITING_USER_INPUT, detail=detail)
 
+        blockers = tuple(item for item in review.findings if item.severity == Severity.BLOCKING)
+        focused = replace(review, findings=blockers)
+        reason = self._revision_stop(session, draft, focused, auto_revise)
+        if blockers and not reason:
+            assignments = self._revision_assignments(session, focused)
+            if assignments:
+                self._transition(session, SessionStatus.DISCUSSING)
+                decision = self._begin_round(session, RoundKind.REVISION, assignments=assignments)
+                session.round_challenged = True
+                return decision
+            reason = "missing_role"
+        if reason:
+            session.reviews[-1] = replace(review, stop_reason=reason)
         self._transition(session, SessionStatus.AWAITING_CONFIRMATION)
         session.waiting_for = WaitingFor.USER_INPUT
-        return self._result(session, ReasonCode.OK, detail={"verdict": review.verdict.value, "draft_id": draft.draft_id})
+        return self._result(session, ReasonCode.OK, detail={
+            "verdict": review.verdict.value, "draft_id": draft.draft_id, "stop_reason": reason,
+        })
+
+    def _revision_stop(self, session, draft, focused, auto_revise):
+        if not focused.findings:
+            return None
+        if draft.patch_metadata:
+            return "patch_review"
+        if session.tasks:
+            return "pending_tasks"
+        if not session.current_item():
+            return "missing_topic"
+        if any(f.responsible_role not in session.review_roles() for f in focused.findings):
+            return "missing_role"
+        ceiling = session.max_revision_rounds if session.max_revision_rounds is not None else 2
+        if session.revision_rounds >= ceiling:
+            return "revision_limit" if ceiling else "auto_disabled"
+        if not auto_revise:
+            return "manual_revision"
+        if self._revision_stalled(session, draft, focused):
+            return "revision_stalled"
+        return None
 
     def _publish_review(self, session: DiscussionSession, draft: DraftRevision, review: ReviewResult) -> None:
         findings = (*review.findings, *review.verified_findings)
@@ -1012,41 +1009,11 @@ class DiscussionEngine:
     ) -> Decision:
         """签收当前评审版本并保留评审原结论。"""
 
-        if session.status != SessionStatus.AWAITING_CONFIRMATION:
-            return self._reject(session, ReasonCode.INVALID_STATUS, "当前阶段不能签收")
-        if session.tasks:
-            return self._reject(session, ReasonCode.PENDING_TASKS, "请等待指定的专业分析完成")
+        problem = next(signing_problems(session, draft_id, input_version), None)
+        if problem:
+            return self._reject(session, problem[0], problem[2])
         draft = session.current_draft
-        if draft is None or draft.draft_id != draft_id:
-            return self._reject(session, ReasonCode.STALE_DRAFT, "签收的草稿不是当前版本")
-        if input_version != session.input_version or draft.input_version != input_version:
-            return self._reject(
-                session, ReasonCode.STALE_INPUT_VERSION, "签收的输入版本不是当前版本"
-            )
-        if candidate_uses_replaced_answer(draft.content, replaced_answer_seqs(session), draft.source_seqs):
-            return self._reject(session, ReasonCode.CROSS_SESSION_REFERENCE, "当前冻结稿仍引用已替换的回答")
-        review = session.review_of(draft.draft_id)
-        if draft.patch_metadata and (review is None
-                                     or review.reviewed_content_hash != draft.patch_metadata.get("content_hash")):
-            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "补丁候选稿需要同一内容哈希的独立评审")
-        if (
-            review is None
-            or review.verdict not in (Verdict.PASS, Verdict.REVISE)
-            or review.input_version != input_version
-            or draft.review_id != review.review_id
-        ):
-            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "当前草稿没有同版本的签收评审")
-        blockers = draft_blockers(session, signing=True)
-        if blockers:
-            return self._reject(
-                session,
-                ReasonCode.REVIEW_NOT_PASSED,
-                "；".join(code.value for code in blockers),
-            )
-
-        if any(item.severity == Severity.BLOCKING for item in review.findings):
-            return self._reject(session, ReasonCode.REVIEW_NOT_PASSED, "设计评审仍有未解决的阻断项")
-
+        review = session.review_of(draft_id)
         self._transition(session, SessionStatus.COMPLETED)
         session.waiting_for = WaitingFor.NONE
         text = f"签收草稿 v{draft.version}"
@@ -1078,7 +1045,10 @@ class DiscussionEngine:
         if draft is None or (draft_id is not None and draft_id != draft.draft_id):
             return self._reject(session, ReasonCode.STALE_DRAFT, "请基于当前草稿提交修订意见")
         review = session.review_of(draft.draft_id)
-        if review is None or review.verdict not in (Verdict.PASS, Verdict.REVISE):
+        if (review is None or review.verdict not in (Verdict.PASS, Verdict.REVISE)
+                or draft.review_id != review.review_id or review.session_id != session.session_id
+                or draft.input_version != session.input_version or review.input_version != session.input_version
+                or not review_hash_valid(draft, review)):
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前草稿尚未完成评审")
         note = reason.strip() if isinstance(reason, str) else ""
         if not note and review.verdict == Verdict.PASS:
@@ -2002,11 +1972,12 @@ class DiscussionEngine:
             return False
 
         def scope(result: ReviewResult) -> set[tuple[str, str]]:
-            return {(finding.issue_id or finding.finding_id, finding.target_item) for finding in result.findings}
+            return {(finding_key(f), f.target_item) for f in result.findings if f.severity == Severity.BLOCKING}
 
         def content(revision: DraftRevision) -> dict:
             body = dict(revision.content)
-            body.pop("removed_requirement_ids", None)
+            for key in ("removed_requirement_ids", "version", "updated_at", "created_at"):
+                body.pop(key, None)
             if isinstance(body.get("requirements"), (list, tuple)):
                 body["requirements"] = [
                     {key: value for key, value in item.items() if key != "source_seqs"}
@@ -2020,11 +1991,23 @@ class DiscussionEngine:
         prior_reviews = {
             item.draft_id: item for item in session.reviews
             if item.input_version == draft.input_version and item.verdict == Verdict.REVISE
+            and item.draft_id != draft.draft_id
         }
-        previous = [prior for prior in session.drafts if prior.draft_id in prior_reviews]
-        if any(scope(prior_reviews[prior.draft_id]) == current_scope
-               and content(prior) == current_content for prior in previous):
-            return True
+        by_id = {d.draft_id: d for d in session.drafts}
+        chain = []
+        cursor = draft
+        while cursor.parent_id in by_id:
+            parent = by_id[cursor.parent_id]
+            if parent.version >= cursor.version or parent.input_version != draft.input_version:
+                break
+            chain.append(parent)
+            cursor = parent
+        history = chain[::-1] if draft.parent_id else session.drafts
+        previous = [prior for prior in history if prior.draft_id in prior_reviews and prior.version < draft.version]
+
+        def evidence(result):
+            return {(finding_key(f), tuple(sorted(f.source_seqs))) for f in result.findings
+                    if f.severity == Severity.BLOCKING}
 
         # Look for progress on the affected parts, rather than rewarding edits
         # elsewhere in the draft. Compare two review rounds to detect A/B churn.
@@ -2045,22 +2028,31 @@ class DiscussionEngine:
                 item.get("id"): item for item in body.get("requirements", ()) if isinstance(item, Mapping)
             }
             if all(target in current_content or target in current_requirements for target in targets):
-                return normalize({
-                    target: body.get(target, requirements.get(target)) for target in targets
-                })
+                linked = {key for target in targets for key in requirements.get(target, {}).get("constraint_ids", ())}
+                result = {target: body.get(target, requirements.get(target)) for target in targets}
+                if linked:
+                    result["linked_constraints"] = [row for row in body.get("constraints", ())
+                                                    if isinstance(row, Mapping) and row.get("id") in linked]
+                return normalize(result)
             return normalize({
                 key: value for key, value in body.items()
                 if key not in {"product_name", "background", "supplemental_text"} - targets
             })
 
         def affected(result):
-            return {(finding.target_item, finding.severity) for finding in result.findings}
+            return {(finding.issue_id, finding.target_item, finding.severity, tuple(sorted(finding.source_seqs)))
+                    for finding in result.findings if finding.severity == Severity.BLOCKING}
 
         current_requirements = {
             item.get("id") for item in current_content.get("requirements", ()) if isinstance(item, Mapping)
         }
+        current_substance = substance(draft)
+        if any(scope(prior_reviews[prior.draft_id]) == current_scope
+               and evidence(prior_reviews[prior.draft_id]) == evidence(review)
+               and substance(prior) == current_substance for prior in previous):
+            return True
         recent = [
-            prior for prior in session.drafts
+            prior for prior in history
             if prior.input_version == draft.input_version and prior.version < draft.version
         ][-2:]
         if len(recent) != 2 or any(
@@ -2068,7 +2060,6 @@ class DiscussionEngine:
             for prior in recent
         ):
             return False
-        current_substance = substance(draft)
         return any(substance(prior) == current_substance for prior in recent)
 
     def _revision_assignments(
@@ -2078,7 +2069,7 @@ class DiscussionEngine:
             finding
             for finding in review.findings
             if finding.responsible_role is not None
-            and finding.responsible_role in NAMABLE_ROLES
+            and finding.responsible_role in NAMABLE_ROLES and finding.responsible_role in session.review_roles()
         ]
         if not responsible or len(responsible) != len(review.findings):
             return None

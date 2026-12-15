@@ -251,7 +251,10 @@ def _verify_ids(index, ids):
 
 
 def analysis_prompt(change, index, session, text):
+    from .changes import remediation_findings
+    obligations = remediation_findings(session, index.draft, change)
     relevant = set(_matches(text, index))
+    relevant.update(f["target_item"] for f in obligations if f["target_item"] in index.objects)
     if change.target.item_id in index.objects:
         relevant.add(change.target.item_id)
     nearby = {neighbor for key in relevant for neighbor, _ in index.adjacency[key]}
@@ -265,6 +268,10 @@ def analysis_prompt(change, index, session, text):
     fixed = json.dumps(stable, ensure_ascii=False, separators=(",", ":"))
     request = {"change": text, "requested_scope": change.scope, "target": change.target.item_id,
                "object_index": [], "details": [], "evidence": []}
+
+    if obligations:
+        request["remediation"] = {"review_id": change.source_ref, "input_version": change.input_version,
+                                  "findings": obligations}
 
     def encode():
         return json.dumps(request, ensure_ascii=False, separators=(",", ":"))

@@ -58,6 +58,24 @@ class BrokenWholeDraft:
             "source_map": {item["id"]: [1] for item in requirements}, "more": not second}))
 
 
+def test_single_module_fallback_writes_one_requirement_set():
+    provider = BrokenWholeDraft()
+    provider.repair = True
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="write", session_id="room",
+        input_version=1, topic_id="T1", user_input="会议室预约", messages=[
+            SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="会议室预约")],
+        working_review={"draft_id": "base", "revision": 1, "product_name": "会议室预约", "topic_refs": [],
+                        "goals": [], "constraints": [], "assumptions": [],
+                        "entries": [{"target_id": "booking", "section": "modules",
+                                     "content": {"id": "booking", "name": "预约", "source_seqs": [1]}}]})
+    result = asyncio.run(DesignStages(provider, Checkpoints(), "lease").complete(request, build_messages(request)))
+    output = validate_output(request, result.content)
+    assert provider.calls["first"] == 1
+    assert len(output.content["requirements"]) == len(provider.spec["requirements"])
+    assert set(output.requirement_scopes) == set(output.source_map)
+    assert all(scope.module_ids == ("booking",) for scope in output.requirement_scopes.values())
+
+
 def test_malformed_whole_then_truncated_shard_resumes_only_unfinished_unit():
     provider, repo = BrokenWholeDraft(), Checkpoints()
     request = RoleRequest(role="scribe", kind="draft", logical_task_id="write", session_id="room",

@@ -41,6 +41,33 @@ $env:DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT = '0'
 
 > **为什么无法开始执行？** 界面中的「固定样例」只适用于匹配的规格，生成的 `TEST` 计划仅供预览。要从界面继续执行，请[配置真实模型](#模型与执行配置)并冻结最新的 `REAL` 计划。只想在本机检查三部分的衔接，可以直接运行下面的离线测试。
 
+## 真实模型示例与交接验证
+
+安装快速开始中的依赖，在仓库根目录的 `.env` 配置 `DEEPSEEK_API_KEY`。在 PowerShell 中任选一条执行。[原始需求](scripts/s1_examples.json)中，掷骰子仅提供一句话，另外两例包含具体的验收条件。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/run_s1_examples.py --run dice
+.\.venv\Scripts\python.exe scripts/run_s1_examples.py --run temp
+.\.venv\Scripts\python.exe scripts/run_s1_examples.py --run counter
+```
+
+每次运行会新建独立数据库并产生真实模型费用。脚本自动完善工作稿，独立评审和工程检查通过后自动签收示例并提交交接。随后重新打开数据库，核对第二部分读取的正文、版本和 SHA-256，成功后写入同目录的 `planning-input.json`。不会发起任务规划或开发执行。
+
+真实模型可能请求澄清或修订。遇到阻断、缺少余额或预算耗尽时，脚本保留现场并退出。使用脚本开头打印的数据库路径打开该次运行，进入讨论继续处理或查看已交接版本。先完成前端构建。
+
+```powershell
+$env:DISCUSSION_DB = Read-Host '粘贴本次独立数据库的绝对路径'
+$env:DISCUSSION_AGENT_MODE = 'real'
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port 8015
+```
+
+打开 [示例工作台](http://127.0.0.1:8015)。在另一个终端可只读核对最新版本，无需调用模型。
+
+```powershell
+$project = Read-Host '粘贴项目 UUID'
+.\.venv\Scripts\python.exe scripts/run_s1_examples.py --port 8015 --verify $project
+```
+
 ## 离线验证
 
 在完成快速开始的依赖安装后，运行仓库自带的交付回归。测试使用独立数据库和脚本模型，无需启动服务或提供在线密钥。

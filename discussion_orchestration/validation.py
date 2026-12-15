@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import re
+import json
+from hashlib import sha256
 from typing import Iterable, Mapping
 
 from .enums import (
@@ -16,7 +18,7 @@ from .enums import (
     IssueStatus,
     ReasonCode,
     Role,
-    Severity,
+    Severity, SessionStatus, Verdict,
 )
 from .models import Agenda, DiscussionSession, Issue, Message
 
@@ -301,3 +303,56 @@ def blocking_issue_ids(session: DiscussionSession, *, signing: bool = False) -> 
 def describe_issue(issue: Issue) -> str:
     owner = issue.assignee.value if issue.assignee else "未指派"
     return f"{issue.issue_id}（{issue.severity.value}/{owner}）：{issue.summary}"
+
+
+def candidate_hash(value):
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def review_hash_valid(draft, review):
+    expected = review.reviewed_content_hash if review else None
+    patch = (draft.patch_metadata or {}).get("content_hash")
+    if draft.patch_metadata is not None and (not patch or patch != expected):
+        return False
+    return expected is None or expected == candidate_hash(draft.content)
+
+
+def signing_problems(session, draft_id, input_version):
+    """Shared domain gate. Each problem identifies a reason, field and public explanation."""
+    if session.status != SessionStatus.AWAITING_CONFIRMATION:
+        yield ReasonCode.INVALID_STATUS, "/status", "当前阶段不能签收"
+        return
+    if session.tasks:
+        yield ReasonCode.PENDING_TASKS, "/tasks", "请等待指定的专业分析完成"
+    draft = session.current_draft
+    if draft and draft.working_schema_version is not None:
+        yield ReasonCode.STALE_DRAFT, "/working_draft", "工作草稿须经独立冻结和评审后才能签收"
+        return
+    if draft is None or draft.draft_id != draft_id:
+        yield ReasonCode.STALE_DRAFT, "/draft_id", "请使用当前冻结候选稿"
+        return
+    if input_version != session.input_version or draft.input_version != input_version:
+        yield ReasonCode.STALE_INPUT_VERSION, "/input_version", "签收的输入版本不是当前版本"
+        return
+    replaced = replaced_answer_seqs(session)
+    if candidate_uses_replaced_answer(draft.content, replaced, draft.source_seqs):
+        yield ReasonCode.CROSS_SESSION_REFERENCE, "/draft", "当前冻结稿仍引用已替换的回答"
+    review = session.review_of(draft_id)
+    if (not review or review.session_id != session.session_id or review.input_version != input_version
+            or review.review_id != draft.review_id or review.verdict not in (Verdict.PASS, Verdict.REVISE)
+            or not review_hash_valid(draft, review)):
+        yield ReasonCode.REVIEW_NOT_PASSED, "/review_id", "当前草稿没有同版本、同正文的签收评审"
+    else:
+        if replaced.intersection(review.source_seqs) or any(
+                replaced.intersection(f.source_seqs) for f in (*review.findings, *review.verified_findings)):
+            yield ReasonCode.CROSS_SESSION_REFERENCE, "/review", "评审仍引用已替换的回答"
+        for index, finding in enumerate(review.findings):
+            if finding.severity == Severity.BLOCKING:
+                yield ReasonCode.REVIEW_NOT_PASSED, f"/review/findings/{index}", f"{finding.finding_id}：{finding.summary}"
+    for code in draft_blockers(session, signing=True):
+        if code == ReasonCode.OPEN_BLOCKING_ISSUES:
+            for key in blocking_issue_ids(session, signing=True):
+                yield ReasonCode.REVIEW_NOT_PASSED, f"/issues/{key}", f"阻断问题 {key} 仍未关闭"
+        else:
+            yield ReasonCode.REVIEW_NOT_PASSED, "/draft/" + code.value, "成稿条件未满足：" + code.value

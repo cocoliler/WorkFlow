@@ -310,6 +310,21 @@ def test_real_model_impact_quality(workspace):
     assert {"REMOVE", "ADD", "SCOPE_CHANGE"} <= {intent.type for intent in output.intents}
     assert any("mod-messages" in intent.target_ids for intent in output.intents if intent.type == "REMOVE")
 
+def test_candidate_issue_refs_distinguish_working_only_targets_from_broken_links(workspace):
+    from discussion_orchestration import Issue, Role, Severity
+
+    service, client, _ = workspace
+    _, state = prepare_session(service, client)
+    session, _ = service.repo.load_state(state["id"])
+    draft = DraftRevision(draft_id="candidate", version=1, input_version=1, source_seqs=(1,),
+                          based_on_working_draft_id=session.initial_draft.draft_id, content={"requirements": []})
+    session.issues["I"] = Issue("I", "T", Role.CHALLENGER, "检查范围", Severity.MAJOR,
+                                source_seqs=(1,), draft_refs=("buying", "mod-orders", "missing"))
+    index = build_index(session, draft, 1)
+    assert index.invalid_relations == ["@issue:I → missing（review）"]
+    assert [key for key, _ in index.adjacency["@issue:I"]] == ["mod-orders"]
+
+
 def test_candidate_index_uses_bound_modules_and_typed_nonfunctional_links(workspace):
     from dataclasses import replace
 

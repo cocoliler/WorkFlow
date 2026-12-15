@@ -4,7 +4,7 @@ import json
 import re
 from collections import Counter
 from copy import deepcopy
-from hashlib import sha256
+from discussion_orchestration.validation import candidate_hash as content_hash
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -137,11 +137,6 @@ class SpecPatch(ChangeBaseline):
     result_draft_id: str | None = None
     generation_usage: dict[str, Any] = Field(default_factory=dict)
     challenger_issues: tuple[PatchProblem, ...] = ()
-
-
-def content_hash(value):
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def base_content(draft):

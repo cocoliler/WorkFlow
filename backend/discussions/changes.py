@@ -157,7 +157,8 @@ def validate_baseline(session, *, base_draft_id, base_revision, input_version, t
         raise ApiError("VALIDATION_FAILED", "候选修订和评审整改需要候选稿基线", status=422)
     if source == "review_remediation":
         review = session.review_of(current.draft_id)
-        if (review is None or review.review_id != source_ref or review.input_version != input_version
+        if (review is None or current.review_id != source_ref or review.session_id != session.session_id
+                or review.review_id != source_ref or review.input_version != input_version
                 or review.verdict.value != "revise"
                 or (target.item_id is not None and all(f.target_item != target.item_id for f in review.findings))):
             raise ApiError("VALIDATION_FAILED", "请引用当前候选稿待整改的评审及其目标", status=422)
@@ -166,3 +167,31 @@ def validate_baseline(session, *, base_draft_id, base_revision, input_version, t
             raise ApiError("VALIDATION_FAILED", "执行反馈需要关联已签收候选稿和局部影响分析", status=422)
     elif source_ref is not None:
         raise ApiError("VALIDATION_FAILED", "评审引用仅用于评审整改", status=422)
+
+
+def remediation_findings(session, draft, change, targets=None):
+    """Resolve review obligations from the frozen baseline, never from client prose."""
+    if change.source != "review_remediation":
+        return []
+    review = session.review_of(draft.draft_id)
+    if (not review or review.review_id != change.source_ref or review.review_id != draft.review_id
+            or review.session_id != session.session_id or review.verdict.value != "revise"
+            or change.base_draft_id != draft.draft_id or change.base_revision != draft.version
+            or not session.input_version == draft.input_version == review.input_version == change.input_version):
+        raise ApiError("REVISION_CONFLICT", "整改评审已失效，请返回当前稿", status=409)
+    items = []
+    for f in review.findings:
+        target = "@product_name" if f.target_item == "product_name" else f.target_item
+        if change.target.item_id not in (None, f.target_item) or targets is not None and target not in targets:
+            continue
+        issue = session.issues.get(f.issue_id or f.finding_id)
+        sources = list(f.source_seqs)
+        if issue and issue.input_version == session.input_version and issue.response_seq:
+            sources.append(issue.response_seq)
+            if issue.response:
+                sources.extend(issue.response.source_seqs)
+        items.append(dict(finding_id=f.finding_id, issue_id=f.issue_id, target_item=target,
+                          severity=f.severity.value, summary=f.summary, close_condition=f.close_condition,
+                          responsible_role=f.responsible_role.value if f.responsible_role else None,
+                          source_seqs=list(dict.fromkeys(sources))))
+    return items

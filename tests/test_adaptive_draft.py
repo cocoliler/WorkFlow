@@ -527,6 +527,26 @@ def incremental_setup(draft_setup):
     return service, next_job, generation, database
 
 
+def test_incremental_update_keeps_mixed_evidence_proposed(incremental_setup):
+    from backend.initial_drafts.generation import InitialDraftOutput, merge_initial_changes
+
+    task = incremental_setup[1].request.initial_task
+    base = task.base_draft
+    module = base.content.modules[0].model_copy(update={"source_seqs": (1,)})
+    content = base.content.model_copy(update={"modules": (module, *base.content.modules[1:])})
+    # A prior agent citation remains visible, but is not a user confirmation.
+    refs = set(task.evidence.confirmed_source_seqs) - set(module.source_seqs)
+    task = task.model_copy(update={"base_draft": base.model_copy(update={"content": content}),
+                                   "evidence": task.evidence.model_copy(update={"confirmed_source_seqs": tuple(refs)})})
+    update = InitialDraftOutput(action="UPDATE_OUTLINE", text="修改模块", base_draft_id=base.draft_id,
+                                source_seqs=task.new_source_seqs, changes=[dict(
+                                    operation="update", section="modules", item_id=module.id,
+                                    source_seqs=task.new_source_seqs, item={**module.model_dump(), "status": "confirmed"})])
+    result = merge_initial_changes(task, update).modules[0]
+    assert result.status == "proposed"
+    assert set(result.source_seqs) == set(module.source_seqs) | set(task.new_source_seqs)
+
+
 @pytest.mark.parametrize("stale_change", ["none", "response", "checkpoint", "flow_shape", "flow_reference"])
 def test_incremental_fallback_merges_only_section_changes(incremental_setup, monkeypatch, stale_change):
     service, next_job, _, _ = incremental_setup

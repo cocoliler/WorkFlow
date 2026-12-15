@@ -25,9 +25,31 @@ SCHEMA = Path(__file__).resolve().parents[1] / "tech/artifacts/schema/engineerin
 
 
 def test_engineering_criteria_require_an_observable_result():
+    assert engineering_acceptance("快速连续点击后界面展示最后一次被接受的结果，不排队回放旧结果。")
+    assert engineering_acceptance("注入固定序列时，输出为预期整数且覆盖 1–6。")
+    assert not engineering_acceptance("展示符合预期。")
+    assert engineering_acceptance("页面仅提供完成一次点击换算所需的文本框与换算按钮。")
+    assert not engineering_acceptance("页面提供换算功能。")
+    assert engineering_acceptance("交付物只有一个 index.html，CSS 与 JavaScript 均位于该文件内。")
+    assert engineering_acceptance("压缩包中仅包含 2 个文件。")
+    assert not engineering_acceptance("交付物只有一个功能。")
     assert not engineering_acceptance("验证 FR-01")
     assert not engineering_acceptance("完成目标：输入后显示金额")
     assert engineering_acceptance("提交两个冲突预约时，系统拒绝第二个预约。")
+
+
+@pytest.mark.parametrize("delivery,accepted", [("交付单页网页，打开即可使用。", True),
+                                               ("考虑交付单页网页。", False), ("不交付单页网页。", False)])
+def test_web_artifact_requires_explicit_delivery(delivery, accepted):
+    from backend.discussions.spec_gaps import _engineering_checks
+
+    session = SimpleNamespace(working_base_of=lambda draft: None, messages=[])
+    draft = SimpleNamespace(based_on_working_draft_id=None, source_seqs=(1,), scorecard_id=None)
+    results = {}
+    def present(config, scope, value, **kwargs):
+        results[config.rule_id] = value
+    _engineering_checks(session, draft, {"delivery_requirements": ["目标平台：Web", delivery]}, {}, present)
+    assert results["engineering.artifact"] is accepted
 
 
 def test_acceptance_recommendations_preserve_existing_behavior_and_skip_missing_results():

@@ -117,3 +117,13 @@ export function semanticSummary(report?: {
   return `${reused}已复核 ${new Set(range.targets).size} / ${report.semantic_total} 个对象，` +
     (count ? `所选范围内发现 ${count} 项风险` : '所选范围内未发现新风险');
 }
+
+
+export function revisionProposal(verdict: string | null | undefined, reviewId: string | undefined,
+  reopening: boolean, note: string) {
+  if (verdict === 'revise' && !reopening) {
+    if (!reviewId) return null;
+    return { source: 'review_remediation' as const, reviewId, description: note.trim() || '按本版评审意见修订' };
+  }
+  return note.trim() ? { source: 'candidate_revision' as const, description: note.trim(), reviewId: undefined } : null;
+}

@@ -8,16 +8,16 @@ from time import perf_counter
 
 from pydantic import ValidationError
 
-from backend.initial_drafts.contracts import DraftItem, WorkingDraftContent
+from backend.initial_drafts.contracts import WorkingDraftContent
 from backend.initial_drafts.generation import (
     InitialChangeSourceError, InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes,
-    restore_trusted_constraints, validate_initial_change_sources,
+    reconcile_confirmations, restore_trusted_constraints, validate_initial_change_sources,
 )
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, MINIMAL_DRAFT_POLICY
 from backend.initial_drafts.template import (
     DEFAULT_SOFTWARE_TEMPLATE, EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE,
 )
-from backend.initial_drafts.validation import content_evidence_nodes, flow_reference_checks, module_reference_checks
+from backend.initial_drafts.validation import flow_reference_checks, module_reference_checks
 from .contracts import DRAFT_WRITING, InitialRoutingError, _recover_role_json, validate_initial_routing, validate_output
 from .prompt_builder import (
     CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
@@ -289,7 +289,6 @@ class AdaptiveDraftEngine:
         context_limit, model_output, _ = self.provider.draft_capabilities
         cap = min(OUTPUT_LIMIT, model_output, self.provider.max_tokens)
         task = request.initial_task
-        confirmed_sources = set(task.evidence.confirmed_source_seqs)
         fresh_sources = sorted(set(task.new_source_seqs))
         if task.base_draft:
             system = messages[0]["content"] + "\n" + _change_evidence_instruction(fresh_sources)
@@ -729,14 +728,7 @@ class AdaptiveDraftEngine:
                             f"{path.removeprefix('/content/')}: Use a module ID from this draft. "
                             "Keep external systems in external_dependencies and leave internal references empty if absent."
                         )
-            parsed = content.model_dump(mode="json")
-            for path, item in content_evidence_nodes(content):
-                if (isinstance(item, DraftItem) and item.status == "confirmed"
-                        and (not item.source_seqs or not confirmed_sources.issuperset(item.source_seqs))):
-                    entry = parsed
-                    for part in path[1:]:
-                        entry = entry[part]
-                    entry["status"] = "proposed"
+            parsed = reconcile_confirmations(content, task.evidence).model_dump(mode="json")
             if parsed["custom_sections"].keys() - task.template.extension_fields.keys():
                 raise ValueError("unknown template section")
             if shard := state["shards"].get(unit):

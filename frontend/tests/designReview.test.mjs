@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { needsAutomaticCheck, answerSelection, gapReviewItem, groupReviewItems, reviewQuestion, reviewOption } from '../src/designReview.ts';
+import { revisionProposal, needsAutomaticCheck, answerSelection, gapReviewItem, groupReviewItems, reviewQuestion, reviewOption } from '../src/designReview.ts';
 
 test('the counter review groups repeated invalid references and retains each source', () => {
   const rows = [
@@ -82,4 +82,17 @@ test('复核描述区分抽查、无适用对象、未完成与旧报告', () =>
   assert.match(semanticSummary({...result,semantic_total:30,semantic_reused:1}), /未调用模型。已复核 2 \/ 30 个对象，所选范围内未发现新风险/);
   assert.match(semanticSummary({...result,observations:[{...obs,outcome:'not_applicable'}]}), /没有适用/);
   assert.match(semanticSummary({semantic_status:'failed',semantic_error:'timeout'}), /未完成.*超时/);
+});
+
+
+test('revision source follows the review, independently of supplementary input', () => {
+  for (const note of ['', '保留本地导出']) {
+    assert.deepEqual(revisionProposal('revise', 'r3', false, note), {
+      source: 'review_remediation', reviewId: 'r3', description: note || '按本版评审意见修订',
+    });
+  }
+  assert.equal(revisionProposal('revise', undefined, false, '补充'), null);
+  assert.equal(revisionProposal('pass', 'r2', false, '修改').reviewId, undefined);
+  assert.equal(revisionProposal('pass', 'r2', false, '修改').source, 'candidate_revision');
+  assert.equal(revisionProposal('revise', 'r2', true, '重开').source, 'candidate_revision');
 });

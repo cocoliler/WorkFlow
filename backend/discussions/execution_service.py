@@ -163,7 +163,11 @@ def _projection(session, change, report, draft, task):
     messages = ([{"role": "user", "content": json.dumps({"change": change.description}, ensure_ascii=False)}]
                 if task.task_type == "rules" else _contexts(session, draft, change, projected, role, expand=True)[0])
     superseded = {message.replaces_answer_seq for message in session.messages}
+    from .changes import remediation_findings
+    obligations = remediation_findings(session, draft, change, indexed | allowed)
     evidence_ids = set(report.source_seqs)
+    for finding in obligations:
+        evidence_ids.update(finding["source_seqs"])
     for group in (projected.directly_affected, projected.indirectly_affected, projected.protected_objects):
         for item in group:
             evidence_ids.update(item.source_seqs)
@@ -176,6 +180,10 @@ def _projection(session, change, report, draft, task):
               for issue in session.issues.values() if issue.issue_id in task.issue_ids]
     dynamic = json.loads(messages[-1]["content"])
     dynamic.pop("evidence", None)
+    if obligations:
+        dynamic["remediation"] = {"review_id": change.source_ref, "draft_id": draft.draft_id,
+                                  "input_version": draft.input_version, "findings": obligations}
+        dynamic["supplement"] = report.supplement
     design = _object_values(base_content(draft), allowed)
     messages[-1]["content"] = json.dumps({**dynamic, "issues": issues, "verified_evidence": evidence,
                                          "authorized_object_fields": design},

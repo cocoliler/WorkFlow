@@ -285,7 +285,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   const missing = gate?.blockers.filter(blocker => !groups.some(group => group.items.some(
     entry => entry.gap && entry.gap.gap_id === blocker.gap_id))) ?? [];
   const revise = !!onRevise && (!!conflict || !onConfirm && !readOnly);
-  const title = gate && (onConfirm || gate.signed) ? gate.title : reviewStatus;
+  const title = gate?.label || gate?.signed ? status : reviewStatus;
   const detached = current && selection.some(id => !current.suggestions.some(item => item.suggestion_id === id));
   return <section className="spec-gap-card" aria-label="规格审查" aria-busy={pending}>
     <header className="gap-header">

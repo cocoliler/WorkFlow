@@ -303,7 +303,8 @@ class DesignStages:
                         state["segmented"] = True
                         save()
                 return complete_result(await self._compose(request, modules, topics, module_context, shared_context,
-                                                           globals_seqs, evidence, run_unit, section, parallel))
+                                                           globals_seqs, evidence, run_unit, section, parallel,
+                                                           has_global_page=any(k.startswith("requirements:global:") for k in units)))
             seed_reviews(request, self.provider, self.repo, state)
             result = await self._review(request, messages, modules, run_unit, parallel, send_role)
             state["review_hashes"] = {m["id"]: digest(units["review:" + m["id"]]) for m in modules}
@@ -323,11 +324,11 @@ class DesignStages:
             raise
 
     async def _compose(self, request, modules, topics, module_context, shared_context, global_seqs, evidence,
-                       run_unit, section, parallel):
+                       run_unit, section, parallel, *, has_global_page=False):
         global_context = {**shared_context, "evidence": evidence(global_seqs), "consensus": request.consensus,
                           "module_index": [{"id": item["id"], "name": item["name"]} for item in modules]}
         foundation_prompt = ("撰写全局规格，不撰写需求条目。返回 text、source_seqs、content 和可选的 "
-                             "agreements、alternatives、disagreements、assumptions、risks。"
+                             "agreements、alternatives、disagreements、assumptions、risks 均为字符串数组，引用统一写入顶层 source_seqs。"
                              "交付要求和全局验收条件每项最多 120 个字符，长条目按独立条件拆开，保留原意和限制。"
                              + CANDIDATE_EVIDENCE_RULES + "content 字段符合 " + FOUNDATION_SCHEMA)
         def foundation(raw):
@@ -365,6 +366,10 @@ class DesignStages:
             owner = next((mid for mid in prior_scopes.get(item["id"], {}).get("module_ids", ()) if mid in by_module), None)
             by_module[owner].append(item)
 
+        # With one module, a second writer sees the same inputs and duplicates
+        # the same behaviors. Keep a global page when it owns prior IDs.
+        single_scope = len(modules) == 1 and not by_module[None] and not has_global_page
+
         async def requirements(module, note):
             mid = module["id"] if module else None
             context = module_context(module) if module else global_context
@@ -382,13 +387,20 @@ class DesignStages:
                               "仅在有实质架构取舍时记录决策，普通规则放入需求及其验收。"
                               "优先合并同一行为的正反例，避免按每个输入值拆条。不要为凑页数填 more=true。"
                               "最多 12 条。以 global_specification 中的统一范围、接口、数据和验收口径为准。"
-                              "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。"
                               "与用户证据冲突或尚未确认的设计作为决策提议，不能写成硬性需求。"
                               "previous 是本批尚未处理的旧需求。逐项沿用原 ID（含未改动项），删除、合并或拆分须在 "
                               "requirement_changes 说明原 ID 去向。优先处理旧需求，每页至少处理一条待处理的旧需求。"
                               "不要重复此前页或修改其他批次的旧需求。新增需求用 NEW-1 等本页临时 ID。"
                               "本批还有待处理的旧需求或新增需求时 more=true。source_map 的键必须与本页需求 ID 完全一致。"
                               '无需求时返回 {"requirements":[],"source_map":{},"more":false}。契约 ' + REQUIREMENTS_SCHEMA)
+                    if single_scope:
+                        prompt = "本项目仅有一个模块，在同一份需求表内覆盖业务、交付与验收，每项行为只写一次。" + prompt
+                    elif modules and not mid:
+                        prompt = ("当前是全局段，仅新增跨模块约束或整体验收、部署要求。"
+                                  "单个模块的业务行为及其正反例由该模块撰写，不在全局段重复。"
+                                  "仍须处理 previous 中的所有旧需求。" + prompt)
+                    elif mid:
+                        prompt = "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。" + prompt
                     data = {**context, "scope": "module" if mid else "global", "topic": note,
                             "global_specification": global_specification,
                             "previous": list(pending.values()),
@@ -444,8 +456,10 @@ class DesignStages:
                     raise ProviderError("design_page_limit", diagnostic="需求分片未能在预算内收敛")
             return mid, result
 
-        slices = await parallel([requirements(None, None), *(requirements(module, note) for module, note in zip(
-            modules, topics or [None] * len(modules), strict=True))])
+        jobs = [] if single_scope else [requirements(None, None)]
+        jobs.extend(requirements(module, note) for module, note in zip(
+            modules, topics or [None] * len(modules), strict=True))
+        slices = await parallel(jobs)
         requirements_all, changes, decisions, source_map, scopes = [], [], [], {}, {}
         reserved_ids = {rid.casefold() for rid in existing}
         for mid, parts in slices:

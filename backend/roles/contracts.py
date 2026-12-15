@@ -535,7 +535,26 @@ def normalize_scribe(payload):
         if schema.get("type") == "array" and not schema.get("minItems"):
             content.setdefault(field, [])
     for field in ("agreements", "alternatives", "disagreements", "assumptions", "risks"):
-        payload.setdefault(field, [])
+        items = payload.setdefault(field, [])
+        if isinstance(items, list):
+            for i, item in enumerate(items):
+                if not isinstance(item, dict) or not {"text"} <= item.keys() <= {"id", "status", "text", "verification", "source_seqs"}:
+                    continue
+                refs = item.get("source_seqs", [])
+                if not isinstance(refs, list) or not all(type(seq) is int for seq in refs):
+                    continue
+                if not all(isinstance(v, str) and v.strip() for k, v in item.items() if k != "source_seqs"):
+                    continue
+                if refs:
+                    # Keep inline citations subject to the normal visibility checks.
+                    sources = payload.setdefault("source_seqs", [])
+                    if not isinstance(sources, list):
+                        continue
+                    sources.extend(seq for seq in refs if seq not in sources)
+                prefix = "".join(f"[{item[key]}] " for key in ("id", "status") if key in item)
+                items[i] = prefix + item["text"]
+                if "verification" in item:
+                    items[i] += f" 验证：{item['verification']}"
     source_map = payload.setdefault("source_map", {})
     scopes = payload.setdefault("requirement_scopes", {})
     if not isinstance(content.get("requirements"), list) or not isinstance(source_map, dict) or not isinstance(scopes, dict):
@@ -1030,14 +1049,20 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         )
     if request.kind == "scoring":
         instructions.append(
-            "当前只做方案评分。action 固定为 SCORE。每个 option_id 唯一，scores 必须填齐五个维度。"
+            "当前只做方案评分。action 固定为 SCORE。scorecard.options 必须包含 2–8 个不同备选方案，"
+            "即使只有一个取舍问题，也要比较两种处理方式。每个 option_id 唯一，scores 必须填齐五个维度。"
             "省略议程、派工和下一步动作字段。"
         )
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
         instructions.append("covered_issue_ids 原样复制 _task_constraints.scored_tradeoff_ids 中由该方案实际解决的 ID，"
                             "未覆盖任何分派问题时填空数组。" + SCORE_EVIDENCE_RULES)
     if request.kind == "integration":
+        instructions.append("已派发并收到处理方案的问题，等待成稿落实和独立评审复核。"
+                            "仅因尚未生成修订稿，不要再把相同问题作为新 objections 派发。"
+                            "如有新证据或方案仍有具体缺口，仍须明确提出。")
         if request.working_review and request.adaptive_convergence:
+            if not request.working_review.suggestions:
+                instructions.append("本版没有待裁决建议，draft_decisions 必须为 []。评审问题和需求 ID 不能当作建议 ID。")
             instructions.append("draft_decisions 只引用 _task_constraints.suggestion_ids 中的 ID，"
                                 "每项仅写 suggestion_id、decision 和 reason。无可裁决建议就填 []。"
                                 "不输出 action、topic_id、总结对象或评分字段。")
@@ -1045,6 +1070,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                             "引用支持本轮结论的消息，并省略规格正文、来源映射和需求变更记录。")
         instructions.append("即使质疑未提出异议，也要核对用户目标和硬约束是否得到落实，关键场景和已确认决定是否被覆盖，"
                             "以及直接依赖的模块是否一致。通过 objections 登记有依据且会影响推进的缺口，写明关闭条件和已知负责角色。"
+                            "每条 objections[].source_seqs 至少引用一条支持该异议的可见消息，不能只在顶层引用。"
                             "需要用户裁决的业务取舍或互斥硬约束使用 value 异议和可回答的问题。")
     if request.peer_review_refs:
         instructions.append("只核对 peer_review_refs 中的设计对象。结合已提交的建议、异议和原始证据核对分歧，"

@@ -353,6 +353,7 @@ class ReviewResult:
     source_seqs: tuple[int, ...] = ()
     reviewed_content_hash: str | None = None
     module_reviews: Mapping[str, Any] = field(default_factory=dict)
+    stop_reason: str | None = None
 
 
 @dataclass

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
+from discussion_orchestration import Severity
 
 from discussion_orchestration import SessionStatus, Verdict
 
@@ -32,13 +34,49 @@ class SignOffGateTest(unittest.TestCase):
         self.assertIn("FR-02", handoff.content["requirements"][1]["id"])
 
     def test_revise_verdict_can_be_signed_while_preserving_review_outcome(self) -> None:
-        session = make_session(verdict=Verdict.REVISE, findings=(blocking_finding(),))
+        session = make_session(verdict=Verdict.REVISE, findings=(replace(blocking_finding(), severity=Severity.MINOR),))
         session.current_draft.review_id = "rv-1"
         result = sign_off(session, draft_id="s-1-v1", input_version=1)
         self.assertTrue(result.ok, result.findings)
         self.assertEqual(result.handoff.review_verdict, "revise")
         self.assertEqual(result.handoff.review_id, "rv-1")
         self.assertEqual(session.review_of("s-1-v1").verdict, Verdict.REVISE)
+
+    def test_blocking_revise_never_signs(self):
+        from spec_handoff.signoff import check_signoff
+        for modules in ({}, {"M": "reviewed"}):
+            session = make_session(verdict=Verdict.REVISE, findings=(blocking_finding(),))
+            session.current_draft.review_id = "rv-1"
+            session.reviews[-1] = replace(session.reviews[-1], module_reviews=modules)
+            for gate in (check_signoff, sign_off):
+                result = gate(session, draft_id="s-1-v1", input_version=1)
+                self.assertFalse(result.ok)
+                self.assertIn(Code.BLOCKING_FINDING.value, _codes(result))
+                self.assertIsNone(result.handoff)
+
+    def test_binding_failures_reject_both_gates_without_mutation(self):
+        from discussion_orchestration import DiscussionEngine
+        from discussion_orchestration.validation import candidate_hash
+        from spec_handoff.signoff import check_signoff
+        for case in ("missing_hash", "changed_body", "wrong_session", "pending"):
+            session = make_session()
+            draft = session.current_draft
+            review = session.reviews[-1]
+            if case == "missing_hash":
+                draft.patch_metadata = {"change_id": "patch"}
+            if case == "changed_body":
+                digest = candidate_hash(draft.content)
+                draft.patch_metadata = {"content_hash": digest}
+                session.reviews[-1] = replace(review, reviewed_content_hash=digest)
+                draft.content["product_name"] = "已修改"
+            if case == "wrong_session":
+                session.reviews[-1] = replace(review, session_id="another")
+            if case == "pending":
+                session.tasks["test"] = object()
+            args = dict(draft_id=draft.draft_id, input_version=session.input_version)
+            for gate in (check_signoff, sign_off, DiscussionEngine().confirm):
+                self.assertFalse(gate(session, **args).ok, case)
+                self.assertEqual(session.status, SessionStatus.AWAITING_CONFIRMATION)
 
     def test_blocking_finding_inside_pass_review_blocks(self) -> None:
         session = make_session(findings=(blocking_finding(),))

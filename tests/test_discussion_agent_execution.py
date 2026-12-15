@@ -391,6 +391,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(state["waiting_for"], "review")
                 reviewer = next(p for p in state["participants"] if p["role"] == "reviewer")
                 self.assertEqual(reviewer.get("diagnostic"), diagnostic)
+                self.assertEqual(state["signoff_readiness"]["next_action"], "retry_review")
                 attempts = [r for r in service.repo.list_attempts(session_id) if r["role"] == "reviewer"]
                 self.assertEqual([a["attempt_no"] for a in attempts], [1, 2])
                 for attempt in attempts:
@@ -425,6 +426,8 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 messages = client.get(f"{path}/messages").json()["items"]
                 self.assertEqual(state["waiting_for"], "user_input")
                 self.assertEqual(state["reviews"][-1]["verdict"], "needs_input")
+                self.assertEqual(state["signoff_readiness"]["next_action"], "answer")
+                original_gate = state["signoff_readiness"]
                 clarification = state["clarification"]
                 self.assertEqual(clarification["message_seq"], messages[-1]["seq"])
                 self.assertEqual(messages[-1]["kind"], "clarification")
@@ -504,6 +507,13 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                     **revision, "input_version": updated["input_version"], "expected_state_version": updated["state_version"],
                 })
                 self.assertFalse(stale.json().get("decision", {}).get("ok", False), stale.text)
+
+                stale_confirm = client.post(path + "/confirm", headers={"Idempotency-Key": str(uuid4())}, json={
+                    "draft_id": original_gate["draft_id"], "input_version": original_gate["input_version"],
+                    "expected_state_version": original_gate["state_version"]})
+                self.assertEqual(stale_confirm.status_code, 409)
+                self.assertFalse(service.repo.signed_draft_ids(state["id"]))
+                self.assertTrue(updated["signoff_readiness"]["can_sign"])
 
     def test_identical_pending_agent_task_stops_without_repeating_provider_call(self):
         complete = SimulationProvider.complete
@@ -1176,6 +1186,20 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(state["reviews"][-1]["verdict"], "revise")
                 self.assertIsNone(state["clarification"])
                 self.assertEqual(state["active_draft"]["delivery_status"], "blocked_review")
+
+                gate = state["signoff_readiness"]
+                self.assertFalse(gate["can_sign"])
+                self.assertEqual(gate["next_action"], "revise")
+                self.assertIn(gate["stop_reason"], ("revision_stalled", "revision_limit"))
+                self.assertTrue(gate["blockers"][0]["close_condition"])
+                path = f"/api/v1/discussions/{state['id']}"
+                result = client.post(path + "/confirm", headers={"Idempotency-Key": str(uuid4())}, json={
+                    "draft_id": gate["draft_id"], "input_version": gate["input_version"],
+                    "expected_state_version": gate["state_version"]})
+                self.assertEqual(result.status_code, 200)
+                self.assertFalse(result.json()["decision"]["ok"])
+                self.assertEqual(client.get(path).json()["signoff_readiness"], gate)
+                self.assertFalse(service.repo.signed_draft_ids(state["id"]))
 
     def test_legacy_quota_pause_resumes_without_more_quota(self):
         complete = SimulationProvider.complete

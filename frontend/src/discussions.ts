@@ -263,6 +263,13 @@ export type Session = {
   pending_tasks?: Task[];
   agent_mode?: 'simulation' | 'real' | 'off';
   active_draft: Draft | null;
+  signoff_readiness?: {
+    draft_id: string; review_id: string | null; input_version: number; state_version: number;
+    next_action: 'sign' | 'signed' | 'inspect' | 'resume' | 'answer' | 'retry_review' | 'revise' | 'wait';
+    can_sign: boolean; stop_reason: string | null; advisory_count: number;
+    blockers: { code: string; summary: string; issue_id?: string; finding_id?: string; path?: string;
+      target_item?: string; close_condition?: string; responsible_role?: string; source_seqs: number[] }[];
+  } | null;
   initial_draft?: InitialDraft | null;
   working_draft_checkpoint?: WorkingDraftCheckpoint | null;
   design_progress?: { stage: 'candidate' | 'module_review'; status: 'running' | 'paused' | 'complete';

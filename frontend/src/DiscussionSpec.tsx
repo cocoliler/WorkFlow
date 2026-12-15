@@ -20,7 +20,8 @@ function requirements(draft?: Draft | null): Requirement[] {
 
 export type SpecReference = { value: string | null; draftId?: string; view?: 'reviews'; unavailable?: boolean };
 
-export function DiscussionSpec({ inactive = false, gapStatus, engineering, confirmLabel, checkRevision, checkingGaps, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, discussModule, editModule, resize }: {
+export function DiscussionSpec({ onHistory, inactive = false, gapStatus, engineering, confirmLabel, checkRevision, checkingGaps, session, collapsed, onCollapse, handoff, locate, itemRef, busy, confirm, requestChanges, messages, roleLabels, historyErrorMessage, askItem, collectRevision, revisionLength, workingView, showConsensus, preserveReading, workingDraft, onGapCheck, discussModule, editModule, resize }: {
+  onHistory?: (history: boolean) => void;
   engineering?: EngineeringStatus; confirmLabel?: string; gapStatus?: string; checkRevision?: number; checkingGaps?: boolean;
   onGapCheck?: () => void;
   resize?: ReactNode;
@@ -90,6 +91,10 @@ export function DiscussionSpec({ inactive = false, gapStatus, engineering, confi
   const reviews = session?.reviews.filter((review) => review.draft_id === selected?.draft_id) ?? [];
   const latestReview = reviews.at(-1);
   const current = !!selected && selected.draft_id === active?.draft_id;
+  useEffect(() => {
+    onHistory?.(!!selected && !current);
+    return () => onHistory?.(false);
+  }, [current, selected?.draft_id, onHistory]);
   const receipt = handoff?.draft_id === selected?.draft_id ? handoff : null;
   const signed = !!drafts.find(item => item.draft_id === selected?.draft_id)?.signed || !!receipt;
   const verdict = latestReview?.verdict ?? draft?.review_verdict;
@@ -234,7 +239,9 @@ export function DiscussionSpec({ inactive = false, gapStatus, engineering, confi
     <div className="review-heading">
       {draft?.content.product_name && <h3 title={draft.content.product_name}>{draft.content.product_name}</h3>}
       <div className="spec-meta"><span>{signed ? '已正式签收' : '候选稿'}</span>
-        {!current && <span>历史版本</span>}
+        {!current && <span>历史版本 {active && <button type="button" onClick={() => {
+          select(null); setNavigation(null); setHighlighted(null);
+        }}>返回当前稿</button>}</span>}
         {verdict && <span>独立评审 · {verdictLabels[verdict] ?? verdict}</span>}
         {!!selected.open_issue_ids.length && <span>{selected.open_issue_ids.length} 个待处理问题</span>}
         {draft && <span>{deliveryLabel}</span>}

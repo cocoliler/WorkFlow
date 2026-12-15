@@ -271,7 +271,7 @@ class RoundLimitTest(unittest.TestCase):
         self.assertEqual(decision.code, ReasonCode.ROUND_LIMIT)
         self.assertEqual(decision.detail["max_directed_rounds"], session.max_directed_rounds)
 
-    def test_revision_limit_escalates_to_user(self) -> None:
+    def test_revision_limit_waits_without_inventing_questions(self) -> None:
         session = build_session(self.engine)
         session.tasks.clear()
         session.status = SessionStatus.REVIEWING
@@ -307,11 +307,29 @@ class RoundLimitTest(unittest.TestCase):
         decision = self.engine.submit_review(session, review)
 
         self.assertTrue(decision.ok, decision.code)
-        self.assertEqual(decision.code, ReasonCode.AWAITING_USER_INPUT)
-        self.assertEqual(session.status, SessionStatus.CLARIFYING)
-        self.assertEqual(decision.detail["escalated"], "revision_limit")
-        self.assertTrue(session.messages[-1].clarification_questions)
+        self.assertEqual(session.status, SessionStatus.AWAITING_CONFIRMATION)
+        self.assertEqual(decision.detail["stop_reason"], "revision_limit")
+        self.assertFalse(session.messages[-1].clarification_questions)
+        from backend.discussions.codec import dump_session, load_session
+        self.assertEqual(load_session(dump_session(session)).reviews[-1].stop_reason, "revision_limit")
+        for ceiling, expected in ((None, None), (0, "auto_disabled"), (1, "revision_limit"), (2, None)):
+            session.revision_rounds, session.max_revision_rounds = 1, ceiling
+            self.assertEqual(self.engine._revision_stop(session, draft, review, True), expected)
 
+    def test_same_target_and_condition_keep_both_review_keys(self):
+        session = build_session(self.engine)
+        session.tasks.clear()
+        session.status = SessionStatus.REVIEWING
+        session.waiting_for = WaitingFor.REVIEW
+        draft = DraftRevision("same-target", 1, session.input_version, {"requirements": [{"id": "FR-01"}]})
+        session.drafts.append(draft)
+        findings = tuple(ReviewFinding(key, Severity.BLOCKING, "FR-01", key, "断网可预约",
+                                      Role.PRODUCT, source_seqs=(1,)) for key in ("I-07", "I-08"))
+        review = ReviewResult("same-review", session.session_id, draft.draft_id,
+                              session.input_version, Verdict.REVISE, findings=findings)
+        result = self.engine.submit_review(session, review, auto_revise=True)
+        self.assertTrue(result.ok)
+        self.assertEqual({key for task in result.tasks for key in task.issue_ids}, {"I-07", "I-08"})
 
     def test_incomplete_combined_response_and_unverified_pass_are_rejected(self):
         session = build_session(self.engine)

@@ -20,6 +20,11 @@ class PromptTelemetryTest(unittest.TestCase):
             **changes,
         })
 
+    def test_objection_retry_lists_only_schema_fields(self):
+        prompt = build_messages(self.make_request())
+        feedback = json.loads(retry_messages(prompt, "extra_forbidden at objections/0")[-1]["content"])
+        self.assertIn("description、owner_role、source_seqs、verification", feedback["format_instruction"])
+
     def test_prompt_accounting_keeps_payload_stable_and_reports_retry_prefix_without_text(self):
         original = self.make_request()
         sizes = {}

@@ -427,6 +427,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         feedback = json.loads(provider.prompts[1][-1]["content"])
         self.assertIn("scored_tradeoff_ids", feedback["format_instruction"])
         for instruction in (provider.prompts[0][0]["content"], feedback["format_instruction"]):
+            self.assertIn("2–8 个不同备选方案", instruction)
             self.assertIn("符合约束时 constraint_source_seqs 填 []", instruction)
             self.assertIn("顶层 source_seqs", instruction)
         self.assertTrue(all(o["constraint_source_seqs"] == []
@@ -529,6 +530,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(limits["suggestion_ids"], ["S-new"])
         feedback = json.loads(provider.prompts[1][-1]["content"])
         self.assertIn("suggestion_ids", feedback["format_instruction"])
+        self.assertIn("objections[].source_seqs", feedback["format_instruction"])
+        self.assertEqual(feedback["output_example"]["source_seqs"], [7])
         self.assertNotIn("S-old", str(feedback))
         self.assertIn("agreements", feedback["output_example"])
         self.assertNotIn("content", feedback["output_example"])

@@ -9,7 +9,7 @@ from backend.roles.adaptive_draft import SESSION_TOKENS
 from backend.platform.config import ModelSettings
 from backend.roles.provider import ProviderError
 
-from .changes import change_identity
+from .changes import change_identity, remediation_findings
 from .design_objects import build_index
 from .errors import ApiError
 from .observation_store import provider_context
@@ -84,18 +84,13 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
         raise ApiError("VALIDATION_FAILED", "候选稿包含无效引用：" + "、".join(index.invalid_relations), status=422)
     requested_scope = body.requested_scope or (previous.requested_scope if previous else change.scope)
     supplement = body.supplement or (previous.supplement if previous else "")
-    description = change.description
-    if change.source == "review_remediation":
-        review = session.review_of(change.base_draft_id)
-        if review:
-            findings = "\n".join(
-                f"细化 `{target}` 的验收条件：{finding.summary}" if target in index.objects else
-                f"请确认评审问题对应的当前设计对象：{finding.summary}"
-                for finding in review.findings
-                for target in ("@product_name" if finding.target_item == "product_name" else finding.target_item,)
-            )
-            description = findings or description
-    detail = description if not supplement else f"{description}\n用户补充：{supplement}"
+    obligations = remediation_findings(session, draft, change)
+    notes = list(dict.fromkeys(note.strip() for note in (change.description, supplement) if note.strip()))
+    detail = "\n用户补充：".join(notes)
+    if obligations:
+        lines = [f"修改 `{f['target_item']}`（{f['issue_id'] or f['finding_id']}）：{f['summary']}。"
+                 f"关闭条件：{f['close_condition']}" for f in obligations]
+        detail = "\n".join(lines) + "\n用户补充：" + "；".join(notes)
     base = dict(report_id=change_identity(session_id, "impact", f"{change_id}:{replay[1]}"),
                 change_id=change_id, session_id=session_id, base_draft_id=change.base_draft_id,
                 base_revision=change.base_revision, input_version=change.input_version,
@@ -110,7 +105,22 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
             return await _model_call(service, session_id, messages, size)
 
     try:
-        if change.enrichment:
+        if obligations and mode in ("off", "simulation"):
+            intents = []
+            questions = []
+            for f, line in zip(obligations, lines):
+                target = f["target_item"]
+                if target not in index.objects or target in index.read_only or index.objects[target].protected:
+                    questions.append(f"请确认评审目标 {target} 及其修改权限")
+                    continue
+                summary = line + "。用户补充：" + "；".join(notes)
+                if len(summary) > 1000 or len(intents) >= 20:
+                    raise ProviderError("impact_context_budget")
+                intents.append(DetectedIntent(type="UPDATE", summary=summary, target_ids=(target,)))
+            output = IntentOutput(intents=tuple(intents) or (DetectedIntent(type="UNKNOWN", summary="请确认整改对象"),),
+                                  clarification_questions=tuple(dict.fromkeys(questions))[:10])
+            usage = AnalysisUsage(mode="rules")
+        elif change.enrichment:
             targets = change.enrichment.target_ids
             if any(key not in index.objects or key in index.read_only or index.objects[key].protected for key in targets):
                 raise ApiError("REVISION_CONFLICT", "完善目标已失效", status=409)
@@ -124,6 +134,11 @@ async def run_analysis(service, session_id, change_id, body, replay, mode):
             output, usage = await analyze_intents(change.model_copy(update={"scope": requested_scope}), index,
                                                    session, detail, mode, model)
         report = make_report(base, change, index, output, usage)
+        if obligations:
+            keys = [f["issue_id"] or f["finding_id"] for f in obligations]
+            report = report.model_copy(update={
+                "related_issue_ids": tuple(dict.fromkeys((*report.related_issue_ids, *keys))),
+            })
         if change.enrichment:
             report = report.model_copy(update={
                 "required_roles": tuple(dict.fromkeys((*report.required_roles, *change.enrichment.roles)))

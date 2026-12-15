@@ -238,6 +238,12 @@ def test_reject_foreign_report_and_stale_baseline(live):
 @pytest.mark.parametrize("project,criterion,valid", [
     ("简单计数器", "快速连续点击两次后，页面显示数字 2", True),
     ("个人记账系统", "用户点击保存按钮", False),
+    ("个人记账系统", "导出后仅生成一份月度汇总.csv。", True),
+    ("报表工具", "存在且仅交付一个 report.pdf，包含本期数据。", True),
+    ("预约系统", "重复提交只产生一条记录。", True),
+    ("离线笔记", "保存时不调用远程接口。", True),
+    ("报表工具", "点击导出按钮", False),
+    ("报表工具", "交付文件符合预期。", False),
     ("个人记账系统", "用户点击保存后，列表显示新增记录", True),
     ("校园课程管理系统", "用户无权访问时，系统拒绝请求", True),
     ("校园课程管理系统", "名额为 0 时，选课请求被拒绝", True),

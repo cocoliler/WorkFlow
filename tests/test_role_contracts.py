@@ -335,6 +335,22 @@ class RoleContractTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.check(req, dict(base, **changes))
 
+    def test_scribe_preserves_status_and_verification_in_segmented_notes(self):
+        note = dict(status="provisional", text="本地可用", verification="尚未验证")
+        base = dict(text="生成共识稿。", source_seqs=[7], content=SPEC, source_map=frozen()["source_map"],
+                    assumptions=[note], risks=["旧格式", dict(status="open", text="离线限制")])
+        result = self.check(task("scribe", kind="draft"), base)
+        self.assertEqual(result.assumptions, ["[provisional] 本地可用 验证：尚未验证"])
+        self.assertEqual(result.risks, ["旧格式", "[open] 离线限制"])
+        cited = dict(base, agreements=[dict(text="已确认", source_seqs=[7])])
+        result = self.check(task("scribe", kind="draft"), cited)
+        self.assertEqual(result.agreements, ["已确认"])
+        self.assertEqual(result.source_seqs, [7])
+        with self.assertRaises(ValueError):
+            self.check(task("scribe", kind="draft"), dict(base, risks=[dict(text="风险", source_seqs=[99])]))
+        with self.assertRaises(ValueError):
+            self.check(task("scribe", kind="draft"), dict(base, assumptions=[dict(note, unknown="不能丢弃")]))
+
     def test_scribe_validates_shared_schema_unique_ids_and_exact_provenance(self):
         base = dict(text="生成共识稿。", source_seqs=[7], content=SPEC, source_map=frozen()["source_map"],
                     agreements=[], alternatives=[], disagreements=[], assumptions=[], risks=[])

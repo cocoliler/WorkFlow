@@ -23,7 +23,7 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=4)
+RULESET = VersionRef(id="design-gaps", version=7)
 ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=4)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
@@ -143,8 +143,13 @@ def rule(key, dimension, kinds, condition, depth, severity, gap_type, descriptio
 VAGUE = re.compile(r"尽快|适当|便捷|快速(?!连续|点击|输入|切换)|流畅|体验良好|高效|足够|友好|及时|易用|性能良好|as needed|user.friendly|and so on|fast enough", re.I)
 EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开|无效|拒绝|库存不足|error|fail|retry|reject|conflict|invalid", re.I)
 _GENERIC_ACCEPTANCE = re.compile(r"^(?:完成目标|满足需求|符合预期|测试通过|功能正常|正常运行)\s*[:：。\s]", re.I)
+_UI_INVENTORY = re.compile(r"(?:页面|界面)中?(?:仅|只)?提供[^。；，]{0,40}(?:输入框|文本框|按钮|复选框|下拉框)$")
 _RESULT = re.compile(
-    r"(?:显示|提示|返回|拒绝|阻止|拦截|保留|保持|变为|恢复|进入|可见|可查看|不可见|隐藏|清空|不可访问|"
+    r"(?:仅|只)(?:有|包含|交付|生成|输出|保留|产生)\s*(?:[一二两三四五六七八九十]+|\d+)\s*"
+    r"(?:个|份|条|行|张|封)?\s*(?:文件|记录|消息|报表|附件|通知|[`“\"]?[\w.-]+\.\w+)|"
+    r"(?:不引用|不调用|不写入|不包含|不发起)[^，。；\s]{2,}|"
+    r"(?:输出|结果)[^，。；]{0,16}覆盖\s*\d+\s*[-–~至]\s*\d+|"
+    r"(?:显示|展示|提示|返回|拒绝|阻止|拦截|保留|保持|变为|恢复|进入|可见|可查看|不可见|隐藏|清空|不可访问|"
     r"(?:逐次|依次|每次)(?:累加|递增|递减|增加|减少)|保存(?:在|到|至|成功)|写入|存储(?:在|于)|被(?:删除|创建|更新|拒绝)|(?:禁止|不得|不会|不再|无法|不允许)\S+|"
     r"(?:页面|界面|列表|结果)中?包含|(?:为|等于|达到|不超过|至少|低于|高于|[<>=≤≥])\s*\d|"
     r"\b(?:rejects?|displays?|returns?|shows?|remains?|must not|prevents?|is saved|is denied)\b)", re.I)
@@ -156,11 +161,13 @@ def engineering_acceptance(line):
     line = line.strip().rstrip("。.!！")
     if not line or VAGUE.search(line) or _GENERIC_ACCEPTANCE.match(line + " "):
         return False
+    if _UI_INVENTORY.fullmatch(line):
+        return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
         return False
     for match in _RESULT.finditer(line):
         after = line[match.end():].strip()
-        if match[0] in {"返回", "显示", "提示", "进入", "写入", "变为", "阻止", "保留", "保持"} and not after:
+        if match[0] in {"返回", "显示", "展示", "提示", "进入", "写入", "变为", "阻止", "保留", "保持"} and not after:
             continue
         if re.fullmatch(r"(?:正常|良好|正确|符合预期|正常结果|正确结果)", after):
             continue
@@ -183,6 +190,8 @@ def _engineering_checks(session, draft, raw, reqs, present, check=None):
     platform_text = " ".join(positive_delivery_clauses(platform_lines)) if platform_lines else text
     platforms = {kind for kind, pattern in PLATFORMS.items() if re.search(pattern, platform_text, re.I)}
     artifacts = {kind for kind, pattern in ARTIFACTS.items() if re.search(pattern, text, re.I)}
+    if any(re.match(r"^交付(?:一个)?(?:单页|静态)网页", line) for line in positive_delivery_clauses(delivery)):
+        artifacts.add("web")
 
     def labelled(lines):
         return any(re.split("[:：]", line, maxsplit=1)[1].strip() for line in positive_delivery_clauses(lines) if re.search("[:：]", line))

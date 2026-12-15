@@ -12,13 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-from discussion_orchestration import (
-    DiscussionSession,
-    Severity as ReviewSeverity,
-    SessionStatus,
-    Verdict,
-    draft_blockers,
-)
+from discussion_orchestration import DiscussionSession, Verdict
+from discussion_orchestration.validation import signing_problems
 
 from .codes import Code, Finding
 from .draft import DraftSpec
@@ -86,87 +81,34 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def sign_off(
-    session: DiscussionSession,
-    *,
-    draft_id: str,
-    input_version: int,
-    now: str | None = None,
-) -> SignOffResult:
-    """执行签收门禁；通过时生成交接记录。"""
-
-    findings: list[Finding] = []
-
-    if session.status is not SessionStatus.AWAITING_CONFIRMATION:
-        findings.append(
-            Finding(
-                Code.INVALID_STATUS,
-                "/status",
-                f"当前阶段为 {session.status.value}，只有等待用户确认时才能签收",
-            )
-        )
-        return SignOffResult(ok=False, findings=tuple(findings))
-
+def check_signoff(session: DiscussionSession, *, draft_id: str, input_version: int,
+                  report: DeliveryReport | None = None) -> SignOffResult:
+    findings = []
+    for reason, path, message in signing_problems(session, draft_id, input_version):
+        code = {"/status": Code.INVALID_STATUS, "/draft_id": Code.STALE_DRAFT,
+                "/input_version": Code.STALE_INPUT_VERSION, "/review_id": Code.REVIEW_NOT_PASSED
+                }.get(path, Code.NOT_SIGNED_OFF)
+        if path.startswith("/review/findings/"):
+            code = Code.BLOCKING_FINDING
+        elif path.startswith("/issues/"):
+            code = Code.OPEN_BLOCKING_ISSUE
+        findings.append(Finding(code, path, message))
     draft = session.current_draft
-    if draft is None or draft.draft_id != draft_id:
-        findings.append(Finding(Code.STALE_DRAFT, "/draft_id", "签收的草稿不是当前版本"))
-        return SignOffResult(ok=False, findings=tuple(findings))
-    if getattr(draft, "working_schema_version", None) is not None:
-        findings.append(Finding(Code.NOT_SIGNED_OFF, "/draft_id", "工作草稿须经独立冻结和评审后才能签收"))
-        return SignOffResult(ok=False, findings=tuple(findings))
+    if draft and draft.draft_id == draft_id and draft.working_schema_version is None:
+        if report is None:
+            report = build_report(DraftSpec.parse(draft.content), session=session, parent=parent_draft(session.drafts, draft))
+        findings.extend(report.errors)
+    return SignOffResult(ok=not findings, findings=tuple(findings), report=report)
 
-    if input_version != session.input_version or draft.input_version != session.input_version:
-        findings.append(
-            Finding(
-                Code.STALE_INPUT_VERSION,
-                "/input_version",
-                f"签收的输入版本已过期，当前为 v{session.input_version}",
-            )
-        )
-        return SignOffResult(ok=False, findings=tuple(findings))
 
-    review = session.review_of(draft.draft_id)
-    if (review is None or review.verdict not in (Verdict.PASS, Verdict.REVISE)
-            or draft.review_id != review.review_id or review.input_version != input_version):
-        findings.append(
-            Finding(
-                Code.REVIEW_NOT_PASSED,
-                "/review_id",
-                "当前草稿没有同版本的签收评审",
-            )
-        )
-    elif review.verdict is Verdict.PASS or review.module_reviews:
-        blocking_findings = [
-            item for item in review.findings if item.severity is ReviewSeverity.BLOCKING
-        ]
-        for position, item in enumerate(blocking_findings):
-            findings.append(
-                Finding(
-                    Code.BLOCKING_FINDING,
-                    f"/review/findings/{position}",
-                    f"{item.finding_id}：{item.summary}",
-                )
-            )
-
-    for issue_id in (issue.issue_id for issue in session.blocking_issues()):
-        findings.append(
-            Finding(Code.OPEN_BLOCKING_ISSUE, "/issues", f"阻断问题 {issue_id} 仍未关闭")
-        )
-    for code in draft_blockers(session):
-        findings.append(
-            Finding(
-                Code.NOT_SIGNED_OFF,
-                "/draft",
-                f"成稿条件未满足：{code.value}",
-            )
-        )
-
-    spec = DraftSpec.parse(draft.content)
-    report = build_report(spec, session=session, parent=parent_draft(session.drafts, draft))
-    findings.extend(report.errors)
-    if findings:
-        return SignOffResult(ok=False, findings=tuple(findings), report=report)
-
+def sign_off(session: DiscussionSession, *, draft_id: str, input_version: int,
+             now: str | None = None) -> SignOffResult:
+    result = check_signoff(session, draft_id=draft_id, input_version=input_version)
+    if not result.ok:
+        return result
+    draft = session.current_draft
+    review = session.review_of(draft_id)
+    report = result.report
     handoff = SpecHandoff(
         session_id=session.session_id,
         project_id=session.project_id,

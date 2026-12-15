@@ -360,6 +360,18 @@ class DesignStageProgress(_Strict):
     unfinished: int
 
 
+class SignoffReadiness(_Strict):
+    draft_id: str
+    review_id: str | None
+    input_version: int
+    state_version: int
+    can_sign: bool
+    next_action: Literal["wait", "resume", "answer", "revise", "retry_review", "inspect", "sign", "signed"]
+    stop_reason: str | None
+    blockers: list[dict[str, Any]]
+    advisory_count: int
+
+
 class SessionView(_Strict):
     export_url: str | None = None
     id: str
@@ -383,6 +395,7 @@ class SessionView(_Strict):
     agent_mode: str = "simulation"
     usage: SessionUsage = Field(default_factory=SessionUsage)
     active_draft: DraftDetail | None = None
+    signoff_readiness: SignoffReadiness | None = None
     initial_draft: InitialDraftView | None = None
     awaiting_draft_direction: bool = False
     working_draft_checkpoint: WorkingDraftCheckpoint | None = None

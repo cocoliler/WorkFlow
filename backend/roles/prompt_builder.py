@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v23"
+PROMPT_VERSION = "role-prompt/v25"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
@@ -506,14 +506,18 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "删除未声明的键，将有依据的有效内容放入契约允许的字段。保留合法的父字段与必填字段，"
             "并返回完整 JSON 对象。不要把未知字段移到另一层。"
         )
+    if re.fullmatch(r"extra_forbidden at objections/\d+", diagnostic):
+        from .contracts import ObjectionInput
+        feedback["format_instruction"] += "每条异议仅允许以下字段：" + "、".join(ObjectionInput.model_fields) + "。"
     if kind == "integration":
         limits = read_prompt_data(messages).get("_task_constraints", {})
         if "citable_seqs" in limits:
             feedback["format_instruction"] = feedback.get("format_instruction", "") + (
                 "按 output_example 的顶层键返回完整对象。各项使用真实内容，每个键仅出现一次。"
-                "source_seqs 必须非空。新增实质异议保留在 objections，逐条写明 verification。"
+                "顶层 source_seqs 和每条 objections[].source_seqs 必须非空，按实际依据从 citable_seqs 中选取。"
+                "新增实质异议保留在 objections，逐条写明 verification。"
             )
-            example = dict(text="本轮结论", source_seqs=[], agreements=[], alternatives=[],
+            example = dict(text="本轮结论", source_seqs=limits["citable_seqs"][:1], agreements=[], alternatives=[],
                            disagreements=[], assumptions=[], risks=[], objections=[])
             if "suggestion_ids" in limits:
                 feedback["format_instruction"] += (
@@ -556,7 +560,8 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
         task = read_prompt_data(messages)
         scores = dict(user_value=3, feasibility=3, cost=3, differentiation=3, risk=3)
         feedback["format_instruction"] = feedback.get("format_instruction", "补齐五个评分维度。") + (
-            "按 output_example 的字段格式返回，重写方案、分值和依据。" + SCORE_EVIDENCE_RULES
+            "按 output_example 的字段格式返回，scorecard.options 必须包含 2–8 个不同备选方案，"
+            "重写方案、分值和依据。" + SCORE_EVIDENCE_RULES
         )
         feedback["output_example"] = {
             "text": "方案比较", "source_seqs": [], "action": "SCORE", "topic_id": task["topic_id"],

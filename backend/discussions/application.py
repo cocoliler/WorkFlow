@@ -18,7 +18,8 @@ from typing import Any, Mapping
 from discussion_orchestration.enums import MAX_DIRECTED_ROUNDS, MessageKind, Role, RoundKind, SessionStatus, WaitingFor
 from discussion_orchestration.models import ClarificationAnswer
 from discussion_orchestration.scoring import rank_options
-from discussion_orchestration.validation import blocking_issue_ids
+from discussion_orchestration.validation import blocking_issue_ids, review_hash_valid
+from .readiness import readiness
 from spec_handoff import DraftSpec, content_hash as signed_content_hash
 from spec_handoff.validation import build_report, parent_draft
 from backend.initial_drafts.contracts import WorkingDraft
@@ -655,10 +656,7 @@ class DiscussionService:
         current_draft = getattr(session, "current_draft", None)
         if current_draft is not None and current_draft.draft_id == draft_id:
             review = session.review_of(draft_id)
-            review_hash = getattr(review, "reviewed_content_hash", None)
-            patch_hash = (getattr(current_draft, "patch_metadata", None) or {}).get("content_hash")
-            digest = patch_content_hash(current_draft.content)
-            if any(expected and expected != digest for expected in (review_hash, patch_hash)):
+            if not review_hash_valid(current_draft, review) and review:
                 raise ApiError("REVISION_CONFLICT", "签收正文与独立评审版本不一致", status=409)
         signoff = self._sign_off(session, draft_id=draft_id, input_version=input_version)
         if not signoff.ok:
@@ -950,7 +948,7 @@ class DiscussionService:
             draft = session.current_draft
             if draft and draft.draft_id == review.draft_id:
                 digest = patch_content_hash(draft.content)
-                if draft.patch_metadata and digest != draft.patch_metadata["content_hash"]:
+                if draft.patch_metadata and digest != draft.patch_metadata.get("content_hash"):
                     raise ApiError("REVISION_CONFLICT", "候选稿正文已变化", status=409)
                 review = replace(review, reviewed_content_hash=digest)
             else:
@@ -1213,6 +1211,9 @@ class DiscussionService:
         preview = checkpoint.content["content"] if checkpoint else None
         participants = self._participants(session, attempts)
         directed_tasks = directed.views(session, attempts)
+        report = build_report(DraftSpec.parse(draft.content), session=session,
+                              parent=parent_draft(session.drafts, draft)) if draft else None
+        gate = readiness(session, draft, meta["state_version"], draft.draft_id in signed_drafts, report, participants) if draft else None
         return {
             "id": session.session_id,
             "project_id": session.project_id,
@@ -1236,7 +1237,8 @@ class DiscussionService:
             "directed_tasks": directed_tasks,
             "directed_roles": directed.role_choices(session, participants, directed_tasks, self.agent_mode != "off"),
             "agent_mode": self.agent_mode,
-            "active_draft": self._draft_view(session, draft) if draft else None,
+            "active_draft": self._draft_view(session, draft, report=report) if draft else None,
+            "signoff_readiness": gate,
             "initial_draft": self._outline_view(initial_draft, session) if initial_draft else None,
             "awaiting_draft_direction": getattr(session, "awaiting_draft_direction", False),
             "adaptive_draft": self.repo.adaptive_draft_progress(session.session_id, session.input_version),
@@ -1276,11 +1278,12 @@ class DiscussionService:
             "open_issues": [encode(issue) for issue in session.open_issues()],
         }
 
-    def _draft_view(self, session: Any, draft: Any) -> dict[str, Any]:
+    def _draft_view(self, session: Any, draft: Any, *, report=None) -> dict[str, Any]:
         review = next((item for item in reversed(getattr(session, "reviews", ()))
                        if item.draft_id == draft.draft_id), None)
         scorecard_id = getattr(draft, "scorecard_id", None)
-        report = build_report(DraftSpec.parse(draft.content), session=session, parent=parent_draft(session.drafts, draft))
+        if report is None:
+            report = build_report(DraftSpec.parse(draft.content), session=session, parent=parent_draft(session.drafts, draft))
         verdict = getattr(review.verdict, "value", review.verdict) if review else None
         delivery_status = "pending_review"
         if not report.ok:
@@ -1292,7 +1295,7 @@ class DiscussionService:
                     and draft.draft_id not in self.repo.signed_draft_ids(session.session_id)):
                 blocked = blocked or bool(blocking_issue_ids(session, signing=True))
             if draft.patch_metadata:
-                blocked = blocked or review.reviewed_content_hash != draft.patch_metadata["content_hash"]
+                blocked = blocked or review.reviewed_content_hash != draft.patch_metadata.get("content_hash")
             delivery_status = "blocked_review" if blocked else "ready"
         return {
             "draft_id": draft.draft_id,
