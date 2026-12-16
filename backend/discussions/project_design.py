@@ -411,7 +411,6 @@ def archive(package):
         "project-spec.json": _json_bytes(package["spec"]),
         "project-spec.md": markdown(package).encode("utf-8"),
         "design.json": _json_bytes(package["design"]),
-        "design.json": _json_bytes(package["design"]),
         "decisions.json": _json_bytes(package["decisions"]),
         "traceability.json": _json_bytes(package["traceability"]),
         "review.json": _json_bytes(package["review"]),

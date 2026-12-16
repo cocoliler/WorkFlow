@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api, deleteDiscussion, discussionPath, readMessages } from './discussions';
 import type { Action, ChangeScope, ClarificationAnswer, Decision, DirectedType, Finding, Handoff, Message, Session, Task,
-  UserInteraction, UserInteractionType } from './discussions';
+  LocalDiscussionPage, UserInteraction, UserInteractionType } from './discussions';
 import type { SpecReference } from './DiscussionSpec';
 import { DiscussionSpecInspector } from './InspectorPanel';
 import { WorkspaceContent } from './WorkspaceContent';
@@ -203,6 +203,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [roleUsage, setRoleUsage] = useState<{ role: string; sessionId: string; tokens: number; observed: number; calls: number } | null>(null);
   const [handoff, setHandoff] = useState<Handoff | null>(null);
   const [idea, setIdea] = useState(() => readDraft(ideaKey));
+  const [restoring, setRestoring] = useState(() => !id && !idea && !reference);
+  const unavailableId = useRef<string | null>(null);
   const [text, setText] = useState(() => id ? readDraft('workflow.composer.' + projectId + '.' + id) : '');
   const [reply, setReply] = useWorkspaceState<number | null>('discussion.reply', () => null);
   const [analysisRole, setAnalysisRole] = useWorkspaceState('discussion.analysisRole', () => '');
@@ -233,7 +235,6 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState('');
-  const [discussionUnavailable, setDiscussionUnavailable] = useState(false);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [answerToEdit, setAnswerToEdit] = useState<number | null>(null);
   const [revision, setRevision] = useWorkspaceState<{ draftId: string; version: number; inputVersion: number; reviewSeq?: number; text: string; reopen?: boolean; notes?: RevisionNote[] } | null>('discussion.revision', () => null);
@@ -287,6 +288,23 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     const key = 'workflow.composer.' + projectId + '.' + id;
     try { if (text) sessionStorage.setItem(key, text); else sessionStorage.removeItem(key); } catch { /* This tab keeps the draft. */ }
   }, [id, text, projectId]);
+
+  useEffect(() => {
+    if (!restoring || id) return;
+    const controller = new AbortController();
+    const params = new URLSearchParams({ project_id: projectId, limit: '2' });
+    refresh.current = () => api<LocalDiscussionPage>(`/discussions?${params}`, undefined, undefined, controller.signal)
+      .then(page => {
+        if (controller.signal.aborted) return;
+        const latest = page.items.find(item => item.project_id === projectId && item.id !== unavailableId.current);
+        if (latest) selectSession(latest.id);
+        else { setReadError(''); setRestoring(false); }
+      }).catch(cause => {
+        if (!controller.signal.aborted) setReadError(describeError(cause));
+      });
+    void refresh.current();
+    return () => controller.abort();
+  }, [restoring, id, projectId]);
 
   const updateThreadPosition = useCallback((list: HTMLDivElement) => {
     const atBottom = isAtThreadBottom(list);
@@ -361,17 +379,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
         } catch (cause) {
           if (controller.signal.aborted) return;
           if (!snapshotReceived && cause instanceof ApiError && cause.status === 404) {
-            saveStorage(sessionKey, null);
             if (readStorage("design-room.project") === projectId && readStorage(storageKey) === id) saveStorage(storageKey, null);
-            setId(null);
-            setSession(null);
-            setMessages([]);
-            setTaskSelection(null);
-            setSelectedIssue(null);
+            unavailableId.current = id;
+            selectSession(null);
             setPendingPlanningReference(null);
-            setError('');
-            setReadError('');
-            setDiscussionUnavailable(true);
+            setRestoring(true);
             return;
           }
           setReadError(describeError(cause));
@@ -457,6 +469,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   }, [id, taskSelection?.role, activityRevision]);
 
   function selectSession(nextId: string | null) {
+    setRestoring(false);
     sessionRead.current?.abort();
     if (id) unsent.current.set(id, { text, reply, role: analysisRole, options: optionText, context: directedContext,
       mode: interactionMode, scope: changeScope });
@@ -466,7 +479,6 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     saveStorage(sessionKey, nextId);
     setExpandedRounds(new Set());
     setId(nextId);
-    setDiscussionUnavailable(false);
     setSession(null);
     setMessages([]);
     setTasks([]);
@@ -478,7 +490,6 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     setFindings([]);
     setAnswerToEdit(null);
     setRevision(null);
-    setIdea('');
     setText(restored?.text ?? (nextId ? readDraft('workflow.composer.' + projectId + '.' + nextId) : ''));
     setReply(restored?.reply ?? null);
     setAnalysisRole(restored?.role ?? '');
@@ -671,7 +682,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       await write<Session>(`/projects/${encodeURIComponent(projectId)}/discussions`, { idea: idea.trim() }, (next) => {
         setSession(next);
         setId(next.id);
-        setDiscussionUnavailable(false);
+        unavailableId.current = null;
         setIdea('');
         setReadError('');
         saveStorage(sessionKey, next.id);
@@ -1344,7 +1355,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const draftName = (session?.initial_draft?.input_version === session?.input_version
     ? session?.initial_draft?.content.product_name?.trim() : undefined)
     || (activeDraft?.input_version === session?.input_version ? activeDraft?.content.product_name?.trim() : undefined);
-  const projectTitle = id ? sessionTitle(projectIdea ?? (session ? '项目讨论' : '正在打开会话'), draftName) : '新建协作';
+  const projectTitle = id ? sessionTitle(projectIdea ?? (session ? '项目讨论' : '正在打开会话'), draftName)
+    : restoring ? '项目历史' : '新建协作';
 
   return <IssueLinkContext.Provider value={setSelectedIssue}>
     <WorkspaceContent specCollapsed={specCollapsed} style={{
@@ -1358,7 +1370,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           status: session.status, round_no: session.round_no, updated_at: '',
         } : undefined}
         onNew={() => {
-          if (id) selectSession(null);
+          if (id || restoring) selectSession(null);
           else requestAnimationFrame(() => projectIdeaField.current?.focus());
         }}
         onOpen={discussion => {
@@ -1369,7 +1381,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           setBusy(true);
           try {
             await deleteDiscussion(discussion.id);
-            if (id === discussion.id) selectSession(null);
+            if (id === discussion.id) {
+              unavailableId.current = id;
+              selectSession(null);
+              setRestoring(true);
+            }
           } finally {
             setBusy(false);
           }
@@ -1604,9 +1620,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   renderActions={(message) => <>{messageReferences(message)}{replyButton(message.seq)}</>} />)}
               </details>}
             </details>;
-            })}</MessageReferenceContext.Provider> : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
+            })}</MessageReferenceContext.Provider> : restoring ? (
+              readError ? <button onClick={() => void refresh.current()}>重新读取项目历史</button>
+                : <p role="status">正在读取项目历史…</p>
+            ) : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>
               <h2>你想做什么产品？</h2>
-              {discussionUnavailable && <p role="status">上次打开的讨论不可用。可以从左侧打开本项目的会话，或创建讨论。</p>}
               <label>项目想法<textarea ref={projectIdeaField} required maxLength={4000} rows={4} placeholder="例如：做一个内部会议室预约工具，首版支持查空闲和预约。" value={idea} onChange={(event) => setIdea(event.target.value)} /></label>
 
               <p className="model-disclosure">真实模型模式会将项目输入和任务所需的讨论内容发送给 DeepSeek。请勿填写密钥或未经授权的客户资料。</p>

@@ -58,6 +58,26 @@ class BrokenWholeDraft:
             "source_map": {item["id"]: [1] for item in requirements}, "more": not second}))
 
 
+def test_invalid_foundation_notes_retry_before_checkpoint():
+    class InvalidNote(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            result = await super().complete_section(request, messages, budget)
+            body = json.loads(result.content)
+            if "content" in body and self.calls["foundation"] == 1:
+                return Completion(json.dumps({**body, "risks": [{"unknown": "bad"}]}))
+            return result
+
+    provider = InvalidNote()
+    provider.repair = True
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="write", session_id="room",
+                          input_version=1, topic_id="T1", user_input="预约", messages=[
+                              SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="预约")])
+    result = asyncio.run(DesignStages(provider, Checkpoints(), "lease").complete(request, build_messages(request)))
+    assert validate_output(request, result.content).risks == []
+    assert provider.calls["foundation"] == 2
+    assert provider.calls["first"] == 1
+
+
 def test_single_module_fallback_writes_one_requirement_set():
     provider = BrokenWholeDraft()
     provider.repair = True

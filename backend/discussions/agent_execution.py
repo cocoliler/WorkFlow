@@ -7,6 +7,7 @@ import json
 import logging
 from math import ceil
 import os
+import re
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -65,6 +66,22 @@ ENGINE_ROLES = {alias: role for role, alias in ROLE_ALIASES.items()}
 RECENT_CONTEXT_LIMIT = 24
 OPTIONAL_CONTEXT_CHARS = 16000
 HOST_DECISION = "host_decision"
+
+
+def _revision_focus(findings, source_map):
+    """Keep isolated edits local. Cross-references may require changing shared clauses."""
+    blockers = [item for item in findings if item.severity == Severity.BLOCKING]
+    targets = {item.target_item for item in blockers}
+    if not targets or not targets <= source_map.keys():
+        return []
+    for item in blockers:
+        text = f"{item.summary}\n{item.close_condition}"
+        for rid in source_map:
+            if rid != item.target_item and rid in text and re.search(
+                rf"(?<![A-Za-z0-9_.-]){re.escape(rid)}(?![A-Za-z0-9_.-])", text
+            ):
+                return []
+    return sorted(targets)
 
 
 @dataclass(frozen=True)
@@ -943,9 +960,8 @@ class AgentExecution:
                     and not any(m.kind == MessageKind.DECISION and m.role == Role.USER
                                 and m.round_no >= session.round_no - 1 for m in messages)):
                 prior = session.review_of(draft.draft_id)
-                targets = {item.target_item for item in prior.findings if item.severity == Severity.BLOCKING} if prior else set()
-                if targets <= snapshot.source_map.keys():
-                    revision_focus = sorted(targets)
+                if prior:
+                    revision_focus = _revision_focus(prior.findings, snapshot.source_map)
         initial = getattr(session, "initial_draft", None)
         targets_frozen = focus and task and task.focus_draft_id and task.focus_draft_id != task.working_draft_id
         if (kind in {"agenda", "initial_outline", "review", HOST_DECISION} or targets_frozen or directed_prompt

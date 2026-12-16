@@ -23,7 +23,7 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=7)
+RULESET = VersionRef(id="design-gaps", version=9)
 ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=4)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
@@ -145,6 +145,7 @@ EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开
 _GENERIC_ACCEPTANCE = re.compile(r"^(?:完成目标|满足需求|符合预期|测试通过|功能正常|正常运行)\s*[:：。\s]", re.I)
 _UI_INVENTORY = re.compile(r"(?:页面|界面)中?(?:仅|只)?提供[^。；，]{0,40}(?:输入框|文本框|按钮|复选框|下拉框)$")
 _RESULT = re.compile(
+    r"(?:离线|断网|无网络|本地)(?:环境)?(?:下)?(?:仍|也)?(?:可|能)(?:直接|本地)?(?:打开|运行|启动|读取)|"
     r"(?:仅|只)(?:有|包含|交付|生成|输出|保留|产生)\s*(?:[一二两三四五六七八九十]+|\d+)\s*"
     r"(?:个|份|条|行|张|封)?\s*(?:文件|记录|消息|报表|附件|通知|[`“\"]?[\w.-]+\.\w+)|"
     r"(?:不引用|不调用|不写入|不包含|不发起)[^，。；\s]{2,}|"
@@ -190,7 +191,10 @@ def _engineering_checks(session, draft, raw, reqs, present, check=None):
     platform_text = " ".join(positive_delivery_clauses(platform_lines)) if platform_lines else text
     platforms = {kind for kind, pattern in PLATFORMS.items() if re.search(pattern, platform_text, re.I)}
     artifacts = {kind for kind, pattern in ARTIFACTS.items() if re.search(pattern, text, re.I)}
-    if any(re.match(r"^交付(?:一个)?(?:单页|静态)网页", line) for line in positive_delivery_clauses(delivery)):
+    # Match the deliverable itself, allowing modifiers but not a screenshot
+    # or document about a web page. The shared filter excludes proposals.
+    if any(re.fullmatch(r"(?:交付|提交|提供)(?:一个)?(?:[^，。；]*的)?(?:单页|静态)?网页(?:文件)?", line)
+           for line in positive_delivery_clauses(delivery)):
         artifacts.add("web")
 
     def labelled(lines):

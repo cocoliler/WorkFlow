@@ -2,7 +2,6 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 import asyncio
-import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,6 +29,17 @@ from backend.roles.simulation import SimulationProvider
 
 
 class DiscussionAgentExecutionTest(unittest.TestCase):
+    def test_focus_keeps_independent_edits_and_expands_conflicting_requirements(self):
+        from backend.discussions.agent_execution import _revision_focus
+
+        refs = {"R-1": [1], "R-10": [2], "R-2": [3]}
+        def finding(target, text):
+            return ReviewFinding("review-" + target, Severity.BLOCKING, target, text, "核对验收条件")
+        independent = [finding("R-10", "R-10 缺少验收"), finding("R-2", "补充边界")]
+        self.assertEqual(_revision_focus(independent, refs), ["R-10", "R-2"])
+        self.assertEqual(_revision_focus([finding("R-1", "与 R-2 的输出约定冲突")], refs), [])
+        self.assertEqual(_revision_focus([finding("requirements", "全局冲突")], refs), [])
+
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"DISCUSSION_INITIAL_DRAFT_MODE": "legacy_outline"}))
 

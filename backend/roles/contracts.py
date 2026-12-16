@@ -776,6 +776,7 @@ ROLE_READING_GUIDANCE = {
 
 DRAFT_WRITING = (
     "工作草稿正文用自然中文，定位写用途，目标写可观察结果，用户写角色与行为，范围写本版边界。"
+    "简单需求只保留达成用户目标的最短流程。不要把可选展示效果、额外操作或验证工具扩成必需功能。"
     "保留前提、数值、否定、例外、验收条件及用户指定的技术名、接口名和原文。"
     "不写讨论经过、内部调度或重复争论。允许继续推进不等于确认假设。只改本次涉及的条目。"
     "按现有契约把消息序号放 source_seqs、条目标识放引用字段、状态放 status，暂定判断归 assumptions，待决问题归 open_questions。"
@@ -1058,6 +1059,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                             "未覆盖任何分派问题时填空数组。" + SCORE_EVIDENCE_RULES)
     if request.kind == "integration":
         instructions.append("已派发并收到处理方案的问题，等待成稿落实和独立评审复核。"
+                            "异议的 divergence 仅用 fact、value、tradeoff 或 routine，严重性只写入 severity。"
                             "仅因尚未生成修订稿，不要再把相同问题作为新 objections 派发。"
                             "如有新证据或方案仍有具体缺口，仍须明确提出。")
         if request.working_review and request.adaptive_convergence:

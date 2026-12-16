@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v25"
+PROMPT_VERSION = "role-prompt/v26"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
@@ -515,7 +515,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             feedback["format_instruction"] = feedback.get("format_instruction", "") + (
                 "按 output_example 的顶层键返回完整对象。各项使用真实内容，每个键仅出现一次。"
                 "顶层 source_seqs 和每条 objections[].source_seqs 必须非空，按实际依据从 citable_seqs 中选取。"
-                "新增实质异议保留在 objections，逐条写明 verification。"
+                "新增实质异议保留在 objections，逐条写明 verification。divergence 仅用 fact、value、tradeoff、routine。"
             )
             example = dict(text="本轮结论", source_seqs=limits["citable_seqs"][:1], agreements=[], alternatives=[],
                            disagreements=[], assumptions=[], risks=[], objections=[])

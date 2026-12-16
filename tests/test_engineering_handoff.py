@@ -39,6 +39,13 @@ def test_engineering_criteria_require_an_observable_result():
 
 
 @pytest.mark.parametrize("delivery,accepted", [("交付单页网页，打开即可使用。", True),
+                                               ("交付一个可离线查阅的静态网页。", True),
+                                               ("交付可在移动端使用的网页。", True),
+                                               ("提交可直接访问的网页文件。", True),
+                                               ("提供静态网页截图。", False),
+                                               ("不提交静态网页文件。", False),
+                                               ("交付单页网页的设计说明。", False),
+                                               ("如果有时间，交付一个独立的网页。", False),
                                                ("考虑交付单页网页。", False), ("不交付单页网页。", False)])
 def test_web_artifact_requires_explicit_delivery(delivery, accepted):
     from backend.discussions.spec_gaps import _engineering_checks

@@ -29,10 +29,6 @@ function readRecent(): string[] {
     return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
   } catch { return []; }
 }
-function recordedPath(project: Project) {
-  const previous = readPreference('workflow.workspace.' + project.id) as WorkspaceStage | null;
-  return projectPath(project.id, previous && Object.hasOwn(workspaceLabels, previous) ? previous : project.stage);
-}
 function installDiscardGuard(active: boolean) {
   if (!active) return;
   const beforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -140,7 +136,7 @@ function ProjectHome({ navigate, intent }: { navigate: Navigate; intent: Workspa
           <label>项目名称<input required maxLength={120} value={rename.name} onChange={event => setRename({ id: project.id, name: event.target.value })} /></label>
           <button disabled={busy || !rename.name.trim()}>保存</button><button type="button" onClick={() => setRename(null)}>取消</button>
         </form> : <button className="project-title" title={project.name}
-          onClick={() => navigate(intent ? projectPath(project.id, intent) : recordedPath(project))}><strong>{project.name}</strong>
+          onClick={() => navigate(projectPath(project.id, intent ?? project.stage))}><strong>{project.name}</strong>
           {project.description && <span>{project.description}</span>}</button>}
         <p className="home-meta">{workspaceLabels[project.stage]} · <time dateTime={project.updated_at}>{new Date(project.updated_at).toLocaleString('zh-CN')}</time></p>
         <div className="home-actions">
@@ -239,7 +235,6 @@ function ProjectShell({ projectId, stage, navigate, openDemo }: {
   }, [projectId]);
   useEffect(() => {
     if (!project || project.archived_at) return;
-    remember('workflow.workspace.' + projectId, stage);
     remember('workflow.recent', JSON.stringify([projectId, ...readRecent().filter(id => id !== projectId)].slice(0, 12)));
   }, [project, projectId, stage]);
   if (!project) return <main className="workflow-home">
@@ -248,7 +243,7 @@ function ProjectShell({ projectId, stage, navigate, openDemo }: {
   if (project.archived_at) return <main className="workflow-home narrow"><button onClick={() => navigate('/')}>返回项目首页</button>
     <h1>{project.name}</h1><p>此项目已归档。在首页的「已归档」中恢复后可继续工作。</p></main>;
   return <ProjectProvider project={project}>
-    <ContextSidebarProvider projects={projects} open={row => navigate(recordedPath(row))}>
+    <ContextSidebarProvider projects={projects} open={row => navigate(projectPath(row.id, row.stage))}>
       <div className="project-shell">
         <WorkspaceHeader project={project} stage={stage} overview={() => navigate(projectPath(projectId))} />
         <WorkspaceOutlet stage={stage} navigate={navigate} openDemo={openDemo} />

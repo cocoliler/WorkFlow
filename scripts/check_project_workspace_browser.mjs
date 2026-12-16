@@ -237,10 +237,21 @@ try {
   await check("document.querySelector('.project-title')?.textContent.includes('项目归档回归')", 'archive and restore');
   await command('Page.navigate', { url: after + '/projects/' + id + '/discussion' });
   await check("document.querySelectorAll('.history-open').length===1", 'discussion list contains only this project');
+  await check("!!document.querySelector('.workbench-artifact')", 'signed project restores its discussion');
+  const originalSession = await evaluate(getCurrentDiscussion);
+  await click('.sidebar-new');
+  await check("!!document.querySelector('form.welcome')", 'explicit new discussion stays open');
+  await command('Page.reload');
+  await check(getCurrentDiscussion + '===' + JSON.stringify(originalSession) +
+    " && !!document.querySelector('.workbench-artifact')", 'missing browser selection restores project history');
+  await evaluate(`localStorage.setItem('design-room.discussion.' + location.pathname.split('/')[2], crypto.randomUUID())`);
+  await command('Page.reload');
+  await check(getCurrentDiscussion + '===' + JSON.stringify(originalSession) +
+    " && !!document.querySelector('.workbench-artifact')", 'stale selection falls back to this project');
   const engineering = await evaluate("(async()=> (await (await fetch('/api/v1/projects')).json()).find(p=>p.name==='工程交接验收').id)()");
   await command('Page.navigate', { url: after + '/projects/' + engineering + '/discussion' });
-  await click('.history-open');
-  await check("!!document.querySelector('.workbench-artifact')", 'signed engineering fixture opened');
+  await check(`location.pathname==='/projects/${engineering}/discussion' && !!document.querySelector('.workbench-artifact')`,
+    'signed engineering fixture opened without manually picking a history row');
   await textButton('进入规划', '.workbench-artifact');
   await check(`location.pathname==='/projects/${engineering}/planning' &&
     document.querySelector('.backend-panel[aria-label="项目规划服务"]')?.textContent.includes('规格已完成正式交接')`,

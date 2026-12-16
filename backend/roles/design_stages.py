@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 from backend.initial_drafts.contracts import DesignDecision
 from .contracts import (
-    SPEC_SCHEMA, DirectedAnswer, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
+    SPEC_SCHEMA, IntegrationOutput, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
     check_source_map, check_sources, normalize_scribe, validate_output, _recover_role_json,
 )
 from .prompt_builder import CANDIDATE_EVIDENCE_RULES, ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
@@ -346,8 +346,10 @@ class DesignStages:
                     position = f"第 {indices[0] + 1} 项" if indices else ""
                     raise PageFormatError(f"全局段 {field} {position}超过 {error.validator_value} 个字符，请保留条件并精简表述")
                 raise RoleRuleError(f"全局段 {list(error.absolute_path)}: {error.validator}")
-            value.update(DirectedAnswer.model_validate({key: value[key] for key in ("text", "source_seqs", "plain_summary")
-                                                         if key in value}).model_dump(exclude_none=True))
+            # Validate the shared notes before caching, so a bad field retries
+            # this section instead of breaking every subsequent assembly.
+            notes = {key: value[key] for key in IntegrationOutput.model_fields if key in value}
+            value.update(IntegrationOutput.model_validate(notes).model_dump(exclude_none=True))
             check_sources(value["source_seqs"], global_seqs)
             return value
         base = await run_unit("global-spec", lambda diagnostic: section(foundation_prompt, global_context, diagnostic), foundation)
