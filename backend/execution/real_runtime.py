@@ -552,7 +552,7 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
 def execute_real_node(workspace, *, node, source, requirements, input_artifacts, emit, provider, budget, check,
                       cancelled, secret="", record_child=None, skill_profile=None, child_messages=None,
                       input_extension=None, staged_inputs=False, user_messages=None, post_verify=None, profile_guidance=None,
-                      port_checks=None):
+                      port_checks=None, previous_failures=None):
     """运行有限真实模型回合。各会话持有独立预算、输入和候选文件。"""
     if not isinstance(budget, Budget):
         budget = Budget(budget)
@@ -620,6 +620,9 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     if port_checks:
         task["verification"] = {"kind": check["kind"]}
         task["verification_by_output"] = {port: names for port, names in port_checks.items()}
+    if previous_failures:
+        # 返工轮：把宿主上一轮的真实退出口径与输出尾部交给节点，作为唯一返工依据。
+        task["previous_failures"] = previous_failures
     task_content = _json_bytes(task).decode("utf-8")
     if _private(task_content, secret):
         raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
@@ -640,6 +643,10 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
                   "A text answer does not complete the task.")
     if profile_guidance:
         prompt += " " + profile_guidance
+    if previous_failures:
+        prompt += (" The host re-ran this task because assembled verification failed. previous_failures lists "
+                   "real exit codes and output tails from that run: fix every listed failure, keep checks that "
+                   "already passed green, and do not loosen tests to make them pass.")
     messages = [{"role": "system", "content": prompt}, {"role": "user", "content": task_content}]
 
     manager = None

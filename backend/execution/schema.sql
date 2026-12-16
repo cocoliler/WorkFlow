@@ -191,3 +191,14 @@ CREATE TABLE IF NOT EXISTS execution_verification_agent (
     message TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS execution_rework (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    status TEXT NOT NULL CHECK (status IN ('RUNNING','PASSED','FAILED','STALLED','EXHAUSTED')),
+    signature TEXT,
+    failures_json TEXT NOT NULL DEFAULT '[]',
+    nodes_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, attempt)
+);

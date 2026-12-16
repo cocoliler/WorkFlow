@@ -6,7 +6,8 @@ import { RunControls } from './RunControls';
 import type { AgentSession } from './agentSessions';
 import { agentAnchor, AgentSessions, nodeAnchor, TaskInspector } from './TaskInspector';
 import { ErrorCode } from './ExecutionErrorCode';
-import { acceptSnapshot, activityRows, cancelState, modelUsage, readRunEvent, type RunEvent } from './runEvents';
+import { acceptSnapshot, activityRows, assemblyChecks, assemblyPhase, cancelState, modelUsage, readRunEvent,
+  type RunEvent } from './runEvents';
 import { workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
 
 export type RunSummary = {
@@ -55,6 +56,12 @@ const names: Record<string, string> = {
   'tool.started': '开始工具调用', 'tool.completed': '工具调用结束',
   'verification.completed': '独立校验结束', 'artifact.registered': '登记验证产物',
   'artifact.diff': '候选文件变更',
+  'assembly.started': '开始组装产物', 'assembly.host.completed': '宿主检查完成',
+  'assembly.agent.started': '开始独立验证', 'assembly.agent.completed': '独立验证结束',
+  'assembly.cold.started': '开始交付包复验', 'assembly.cold.completed': '交付包复验结束',
+  'assembly.created': '组装与验证完成', 'assembly.failed': '组装或验证未通过',
+  'rework.started': '开始返工', 'rework.completed': '本轮返工结束',
+  'rework.stalled': '返工熔断（失败重复）', 'rework.exhausted': '返工轮次用尽',
 };
 
 export const runStatus = statusLabel;
@@ -80,6 +87,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
   const knownAgents = new Set(snapshot?.agents?.map(agent => agent.id));
   const cancellation = snapshot && cancelState(snapshot.status, snapshot.error_code,
     !!snapshot.cancel_requested || events.some(event => event.type === 'run.cancel_requested'));
+  const phase = snapshot?.status === 'RUNNING' ? assemblyPhase(events) : null;
 
   useEffect(() => () => cancelRequest.current?.abort(), [path]);
 
@@ -200,7 +208,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
         retries = 0;
         buffered.push(event);
         flush ??= window.setTimeout(flushEvents, 45);
-        if (/^(run|node|approval|artifact)\./.test(event.type)) scheduleSnapshot();
+        if (/^(run|node|approval|artifact|assembly|rework)\./.test(event.type)) scheduleSnapshot();
         if (last >= 0 && cursor >= last) {
           finish();
           window.clearInterval(poll);
@@ -232,6 +240,7 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
         {snapshot && <p className="execution-status" data-tone={statusTone(snapshot.status)} role="status">
           {cancellation === 'canceled' ? '已取消' : runStatus(snapshot.status)}
           {cancellation === 'requested' && ' · 正在取消'}
+          {phase && cancellation !== 'requested' && <> · {phase}</>}
           {snapshot.error_code && cancellation !== 'canceled' && <> · <ErrorCode code={snapshot.error_code} /></>}
         </p>}
       </div>
@@ -328,6 +337,7 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
   const { type, timestamp, node_id: nodeId, agent_id: agentId, parent_agent_id: parentAgentId,
     activity_id: activityId, payload } = event;
   const usage = modelUsage(event);
+  const checks = assemblyChecks(event);
   const toolAnchor = typeof activityId === 'string' && activityId ? 'execution-tool-' + activityId : undefined;
   const toolOutput = type === 'tool.output.delta';
   const nodeLink = typeof nodeId === 'string' && nodeId ? '#' + encodeURIComponent(nodeAnchor(nodeId)) : null;
@@ -380,6 +390,10 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
       {typeof payload.exit_code === 'number' && <> · 退出码 {payload.exit_code}</>}
       {typeof payload.summary === 'string' && <div>{payload.summary}</div>}
       {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）</>}
+      {!!checks.length && <div>{checks.map((check, index) => <span key={check.caseId}>
+        {index > 0 && ' · '}
+        <small data-tone={check.status === 'PASS' ? 'ok' : 'bad'}>{check.caseId} {check.status}</small>
+      </span>)}</div>}
       {(toolOutput || type === 'agent.message' || type === 'instruction.received')
         && typeof payload.text === 'string' && <div>{payload.text}</div>}
       {type === 'artifact.diff' && typeof payload.diff === 'string' && <details className="execution-diff">

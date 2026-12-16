@@ -26,12 +26,16 @@ RESOURCE = {
 
 DEEPSEEK_PROFILE = "engineering.native.deepseek/v1"
 DELEGATION_PROFILE = "engineering.native.deepseek.delegation/v1"
-DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 32000,
+# 每次模型调用都会重发累计上下文；实测单轮 8k–12k token（读过上游产物、写大文件时最高）。
+# 按 9k 标定时，19 次调用就吃掉 204k，24 次调用授权 (216k) 会先于调用次数耗尽。
+# 调用次数已经授权，token 额度就必须覆盖这些调用，否则节点会在调用次数还没用完时先耗尽额度。
+TOKENS_PER_MODEL_CALL = 12_000
+DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 6 * TOKENS_PER_MODEL_CALL,
                    "output_tokens": 8192, "duration_seconds": 90, "max_repairs": 2}
 
 
 DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 16, "tool_calls": 44,
-                     "total_tokens": 72000, "duration_seconds": 150}
+                     "total_tokens": 16 * TOKENS_PER_MODEL_CALL, "duration_seconds": 150}
 
 MODEL_CALLS_PER_EXTRA_OUTPUT = 8
 TOOL_CALLS_PER_EXTRA_OUTPUT = 10
@@ -49,16 +53,20 @@ def node_budget(output_count, input_count=0, *, allow_delegation=False):
     合并与复验），额度必须同时覆盖子会话预留和父会话等待/合并的轮次。
 
     汇总类任务（如验收演示）要读完所有上游产物，每份都会进入上下文并随轮次累积；
-    只按产物数给额度会让它在最后一轮前耗尽。
+    只按产物数给额度会让它在最后一轮前耗尽。调用次数一旦授权，token 额度必须够
+    这些轮次全部执行，否则会出现「还有调用次数、却连一次完整输出都发不出」的失败。
     """
     base = DELEGATION_BUDGET if allow_delegation else DEEPSEEK_BUDGET
     extra = max(0, int(output_count) - 1)
     inputs = max(0, int(input_count))
+    calls = base["model_calls"] + MODEL_CALLS_PER_EXTRA_OUTPUT * extra
     return {**base,
-            "model_calls": base["model_calls"] + MODEL_CALLS_PER_EXTRA_OUTPUT * extra,
+            "model_calls": calls,
             "tool_calls": base["tool_calls"] + TOOL_CALLS_PER_EXTRA_OUTPUT * extra,
-            "total_tokens": base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra
-            + TOKENS_PER_INPUT_ARTIFACT * inputs}
+            # 追加产物与输入带来的读写开销之外，再按已授权的调用数兜底每次调用的上下文成本；
+            # 输入额度单独叠加，避免按调用数兜底后把「读更多上游产物」的增量吃掉。
+            "total_tokens": max(base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra,
+                                calls * TOKENS_PER_MODEL_CALL) + TOKENS_PER_INPUT_ARTIFACT * inputs}
 
 
 RUN_MODEL_CALLS_FLOOR = 28
@@ -75,16 +83,19 @@ def inferred_target_path(deliverable_id):
     return (stem or "artifact") + ".py"
 
 
-def run_budget_limits(ir):
+def run_budget_limits(ir, attempts=1):
     """整轮上限取各节点预算之和，并保留原有下限。
 
     每个节点已受 model_budget 限制，总和才是这笔 run 真正被授权的上界。固定上限会
-    先于节点预算耗尽（单节点 4 个产物就要 30 次调用），把合法计划在中途拦下。
+    先于节点预算耗尽（单节点 4 个产物就要 30 次调用），把合法计划在中途拦下。返工
+    会重跑生产节点，每次尝试都各自持有一份节点预算，整轮上限必须按尝试次数放大，
+    否则第二次尝试会被整轮额度提前拦下。
     """
     budgets = [node["model_budget"] for node in ir.get("nodes", ())
                if isinstance(node.get("model_budget"), dict)]
-    return {"model_calls": max(RUN_MODEL_CALLS_FLOOR, sum(item["model_calls"] for item in budgets)),
-            "total_tokens": max(RUN_TOKENS_FLOOR, sum(item["total_tokens"] for item in budgets))}
+    rounds = max(1, int(attempts))
+    return {"model_calls": max(RUN_MODEL_CALLS_FLOOR, sum(item["model_calls"] for item in budgets)) * rounds,
+            "total_tokens": max(RUN_TOKENS_FLOOR, sum(item["total_tokens"] for item in budgets)) * rounds}
 
 
 def granularity_issues(tasks):

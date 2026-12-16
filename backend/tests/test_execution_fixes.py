@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import tempfile
 import unittest
 from hashlib import sha256
 from io import BytesIO
@@ -20,18 +21,21 @@ for entry in (ROOT, ROOT / "backend"):
 from backend.discussions.errors import ApiError  # noqa: E402
 from backend.execution import model  # noqa: E402
 from backend.execution.compiler import (DEEPSEEK_BUDGET, DELEGATION_BUDGET, MODEL_CALLS_PER_EXTRA_OUTPUT,  # noqa: E402
-                                        TOKENS_PER_EXTRA_OUTPUT, TOKENS_PER_INPUT_ARTIFACT,
+                                        TOKENS_PER_EXTRA_OUTPUT, TOKENS_PER_INPUT_ARTIFACT, TOKENS_PER_MODEL_CALL,
                                         TOOL_CALLS_PER_EXTRA_OUTPUT, derive_batches, granularity_issues,
                                         node_budget, run_budget_limits, verify_parallel_batches)
 from backend.execution import journal  # noqa: E402
 from backend.execution.delivery_manifest import case_results, create  # noqa: E402
 from backend.execution.graph_runner import MAX_PARALLEL_NODES, parallel_limit  # noqa: E402
 from backend.execution.runtime import ExecutionFailure  # noqa: E402
-from backend.execution.delegation import CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, Budget, _child_tokens  # noqa: E402
+from backend.execution.delegation import (CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, CHILD_TOKENS_PER_CALL,  # noqa: E402
+                                          Budget, _child_tokens)
 from backend.execution.real_runtime import (  # noqa: E402
     BYTES_PER_TOKEN, CONTEXT_LIMIT_TOKENS, MAX_ARTIFACT_BYTES, MAX_CONTEXT_BYTES, _charge_unknown,
     _compact_context, _context_tokens, _output_token_cap, _over_context_limit, _run_tool, _run_turns)
 from backend.execution.model import ModelReply, ToolCall  # noqa: E402
+from backend.execution.service import ExecutionService, _checklist  # noqa: E402
+from backend.platform.storage import SQLiteStore  # noqa: E402
 
 
 def dependencies(edges):
@@ -248,13 +252,20 @@ class NodeBudgetTest(unittest.TestCase):
         budget = node_budget(3)
         self.assertEqual(budget["model_calls"], DEEPSEEK_BUDGET["model_calls"] + 2 * MODEL_CALLS_PER_EXTRA_OUTPUT)
         self.assertEqual(budget["tool_calls"], DEEPSEEK_BUDGET["tool_calls"] + 2 * TOOL_CALLS_PER_EXTRA_OUTPUT)
-        self.assertEqual(budget["total_tokens"], DEEPSEEK_BUDGET["total_tokens"] + 2 * TOKENS_PER_EXTRA_OUTPUT)
+        self.assertGreaterEqual(budget["total_tokens"], DEEPSEEK_BUDGET["total_tokens"] + 2 * TOKENS_PER_EXTRA_OUTPUT)
         self.assertEqual(budget["max_repairs"], DEEPSEEK_BUDGET["max_repairs"])
 
-    def test_inputs_add_context_budget(self):
-        # 汇总类任务要读完所有上游产物，额度必须随输入数增长。
-        self.assertEqual(node_budget(2, 5)["total_tokens"],
-                         node_budget(2)["total_tokens"] + 5 * TOKENS_PER_INPUT_ARTIFACT)
+    def test_tokens_cover_every_authorized_call(self):
+        # 回归：调用次数还剩，token 却不够一轮累计上下文，节点在最后一轮被截断后失败。
+        for output_count, input_count in ((1, 0), (2, 5), (4, 20)):
+            for delegation in (False, True):
+                budget = node_budget(output_count, input_count, allow_delegation=delegation)
+                self.assertGreaterEqual(budget["total_tokens"], budget["model_calls"] * TOKENS_PER_MODEL_CALL)
+
+    def test_inputs_raise_tokens_beyond_the_call_floor(self):
+        # 汇总类任务要读完所有上游产物，输入超出调用兜底时必须继续加额度。
+        self.assertEqual(node_budget(4, 20)["total_tokens"] - node_budget(4, 15)["total_tokens"],
+                         5 * TOKENS_PER_INPUT_ARTIFACT)
 
     def test_delegation_budget_covers_child_sessions(self):
         # 委派时父子各持上下文，同一产物处理两遍：额度必须容纳子会话预留。
@@ -393,15 +404,22 @@ class ChildBudgetTest(unittest.TestCase):
                        "output_tokens": 8_192, "max_repairs": 2, "duration_seconds": 120})
 
     def test_single_deliverable_gets_a_writable_budget(self):
-        self.assertGreaterEqual(_child_tokens("implementation", {"out"}, CHILD_MIN_TOKENS), 24_000)
+        # 回归：24k 只够写完文件再读一次，修复轮次必然在上下文上超额。
+        self.assertGreaterEqual(_child_tokens("implementation", {"out"}, CHILD_MIN_TOKENS), 45_000)
 
     def test_budget_scales_with_deliverables_and_caps(self):
         self.assertEqual(_child_tokens("implementation", {"a", "b"}, CHILD_MIN_TOKENS), 48_000)
         self.assertEqual(_child_tokens("implementation", {"a", "b", "c"}, CHILD_MIN_TOKENS), CHILD_MAX_TOKENS)
 
-    def test_review_child_keeps_requested_budget(self):
-        self.assertEqual(_child_tokens("review", set(), 4_000), 4_000)
-        self.assertEqual(_child_tokens("review", set(), 9_000), 7_000)
+    def test_review_child_budget_covers_reading_inputs(self):
+        # 回归：7k 连两份输入都装不下，评审子代理在第一次读取后必然超额。
+        self.assertEqual(_child_tokens("review", set(), 4_000, 1), 36_000)
+        self.assertEqual(_child_tokens("review", set(), 4_000, 2), 45_000)
+
+    def test_child_budget_covers_its_own_calls(self):
+        for profile, outputs, inputs, calls in (("implementation", {"out"}, 0, 5), ("review", set(), 2, 3)):
+            self.assertGreaterEqual(_child_tokens(profile, outputs, CHILD_MIN_TOKENS, inputs),
+                                    calls * CHILD_TOKENS_PER_CALL)
 
     def test_implementation_child_gets_more_turns_and_tools(self):
         parent = self._parent()
@@ -538,6 +556,38 @@ class RunTurnsFormatRetryTest(unittest.TestCase):
             self.harness(provider)
         self.assertEqual(caught.exception.code, "MODEL_INVALID_TOOL_CALL")
         self.assertEqual(provider.calls, 2)
+
+
+class AssemblyProgressTest(unittest.TestCase):
+    """收尾阶段必须逐条提交进度事件，Run 仍为 RUNNING 时界面才能看到推进。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = SQLiteStore(Path(directory.name) / "execution.sqlite")
+        with self.store.connect() as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.executescript((ROOT / "backend" / "execution" / "schema.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO execution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         ("run-1", "p1", "b1", "pl1", "idem", "c1", "RUNNING", "now", "now", None, 0, 0))
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.run = journal.require_run(conn, "p1", "run-1")
+
+    def test_progress_event_is_visible_to_other_readers_immediately(self):
+        service = ExecutionService.__new__(ExecutionService)
+        service.store = self.store
+        service._progress(self.run, "assembly.started", {"files": 2})
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            rows = journal.events(conn, "run-1", 0)
+        self.assertEqual([row["type"] for row in rows], ["assembly.started"])
+        self.assertEqual(rows[0]["payload"]["files"], 2)
+
+    def test_checklist_summarises_case_status(self):
+        rows = [{"case_id": "compile", "status": "PASS"}, {"case_id": "unittest", "status": "FAIL"}]
+        self.assertEqual(_checklist(rows), {"status": "FAILED", "checks": [
+            {"case_id": "compile", "status": "PASS"}, {"case_id": "unittest", "status": "FAIL"}]})
 
 
 if __name__ == "__main__":

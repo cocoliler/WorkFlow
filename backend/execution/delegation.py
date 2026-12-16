@@ -19,6 +19,8 @@ _CHILD_SECONDS = 120
 CHILD_MIN_TOKENS = 3_500
 CHILD_MAX_TOKENS = 48_000
 CHILD_IMPLEMENTATION_TOKENS = 24_000
+# 子会话同样每轮重发累计上下文；额度按自己的调用轮次给足，否则读两份输入就撞上限。
+CHILD_TOKENS_PER_CALL = 9_000
 OBJECTIVE_MAX_BYTES = 4_000
 MESSAGE_MAX_BYTES = 512
 _MAX_INBOX = 3
@@ -30,15 +32,19 @@ _CREDENTIAL = re.compile(
 _ARTIFACT_FIELDS = ("id", "deliverable_id", "sha256", "size_bytes")
 
 
-def _child_tokens(profile, outputs, requested):
-    """实现类子代理要独立写完文件，预算必须按产物数覆盖输出与修复余量。
+def _child_tokens(profile, outputs, requested, inputs=0):
+    """子会话预算按自己的调用轮次与读取范围给足，沿用额度时只退还实际未用部分。
 
     固定 3.5k–7k 只够读几次文件：写一个 16KB 产物要几千输出 token，预算一小输出
-    上限就被压到一千多，必然截断，重试又把剩余额度烧光。
+    上限就被压到一千多，必然截断，重试又把剩余额度烧光。评审子代理要读完授予的
+    输入再给结论，每份输入都会在后续每轮进入上下文，同样必须计入额度。
     """
     if profile != "implementation":
-        return min(max(requested, CHILD_MIN_TOKENS), 7_000)
-    return min(max(requested, CHILD_IMPLEMENTATION_TOKENS * max(1, len(outputs))), CHILD_MAX_TOKENS)
+        needed = _CHILD_MODEL_CALLS * CHILD_TOKENS_PER_CALL + CHILD_TOKENS_PER_CALL * max(1, int(inputs))
+    else:
+        needed = max(_CHILD_IMPLEMENTATION_CALLS * CHILD_TOKENS_PER_CALL,
+                     CHILD_IMPLEMENTATION_TOKENS * max(1, len(outputs)))
+    return min(max(requested, needed), CHILD_MAX_TOKENS)
 
 
 class Budget:
@@ -254,7 +260,7 @@ class DelegationManager:
 
         self._collect_finished()
         bases = {name: self.candidate_sha(name) for name in outputs}
-        allocation = self.budget.reserve(_child_tokens(profile, outputs, budget_tokens),
+        allocation = self.budget.reserve(_child_tokens(profile, outputs, budget_tokens, len(inputs)),
                                          implementation=profile == "implementation")
         job = ChildJob(new_id(), profile, objective, requirements, inputs, deliverables, allocation, bases)
         try:
