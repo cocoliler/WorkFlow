@@ -17,7 +17,9 @@ for entry in (ROOT, ROOT / "backend"):
 
 from backend.execution import journal, rework  # noqa: E402
 from backend.execution.compiler import run_budget_limits  # noqa: E402
-from backend.execution.runtime import ExecutionFailure  # noqa: E402
+from backend.execution.evidence import load_checkpoint  # noqa: E402
+from backend.execution.real_runtime import WorkspaceTools, _candidate_stem  # noqa: E402
+from backend.execution.runtime import ExecutionFailure, _Workspace, _file_name  # noqa: E402
 from backend.execution.service import ExecutionService  # noqa: E402
 from backend.platform.storage import SQLiteStore  # noqa: E402
 
@@ -207,6 +209,117 @@ class ReworkLedgerTest(unittest.TestCase):
         self.assertEqual(len(outcome["signature"]), 64)
         # 宿主侧组装异常没有可重写节点，调用方会直接判定轮次用尽。
         self.assertFalse(any(item.get("status") == "FAIL" for item in outcome["checks"]))
+
+
+class CheckpointResumeTest(unittest.TestCase):
+    """返工撤回节点证据后没有 SUCCEEDED 节点，但工作区已存在，必须按恢复运行打开。"""
+
+    RUN_ID = "11111111-1111-4111-8111-111111111111"
+
+    def test_existing_workspace_is_reopened_when_rework_rows_exist(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        store = SQLiteStore(root / "execution.sqlite")
+        with store.connect() as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.executescript((ROOT / "backend" / "execution" / "schema.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO execution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (self.RUN_ID, "p1", "b1", "pl1", "idem", "c1", "RUNNING", "now", "now", None, 0, 0))
+        with store.connect() as conn:
+            conn.execute("BEGIN")
+            run = journal.require_run(conn, "p1", self.RUN_ID)
+        (root / self.RUN_ID).mkdir()
+        with store._write() as conn:
+            conn.execute("INSERT INTO execution_rework (run_id,attempt,status,created_at,updated_at) "
+                         "VALUES (?,1,'FAILED','now','now')", (self.RUN_ID,))
+        workspace, checkpoint = load_checkpoint(store, root, run, {"nodes": []})
+        self.assertEqual(workspace, root / self.RUN_ID)
+        self.assertEqual(checkpoint, {})
+
+    def test_fresh_run_still_creates_its_workspace(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        store = SQLiteStore(root / "execution.sqlite")
+        with store.connect() as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.executescript((ROOT / "backend" / "execution" / "schema.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO execution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (self.RUN_ID, "p1", "b1", "pl1", "idem", "c1", "RUNNING", "now", "now", None, 0, 0))
+        with store.connect() as conn:
+            conn.execute("BEGIN")
+            run = journal.require_run(conn, "p1", self.RUN_ID)
+        workspace, checkpoint = load_checkpoint(store, root, run, {"nodes": []})
+        self.assertTrue(workspace.is_dir())
+        self.assertEqual(checkpoint, {})
+
+
+class ReworkWorkspaceCleanupTest(unittest.TestCase):
+    """非隔离共享工作区里，返工必须先清掉被撤回节点的旧派生文件。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = SQLiteStore(self.root / "execution.sqlite")
+        with self.store.connect() as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.executescript((ROOT / "backend" / "execution" / "schema.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO execution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         ("run-1", "p1", "b1", "pl1", "idem", "c1", "RUNNING", "now", "now", None, 0, 0))
+            for node_id in ("n1", "n2", "h1"):
+                conn.execute("INSERT INTO execution_nodes (run_id,node_id,stage_id,title,kind,status) "
+                             "VALUES ('run-1',?,'s1',?,'agent','SUCCEEDED')", (node_id, node_id))
+            for node_id in ("n1", "n2", "h1"):
+                conn.execute("INSERT INTO execution_evidence VALUES (?,?,?,?,?,?,?)",
+                             (f"e-{node_id}", "run-1", node_id, "d1", f"nodes/{node_id}/f.py", "0" * 64, 1))
+        self.service = ExecutionService.__new__(ExecutionService)
+        self.service.store = self.store
+        self.service.root = self.root
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.run = journal.require_run(conn, "p1", "run-1")
+        self.ir = {
+            "nodes": [
+                {"node_id": "n1", "kind": "agent", "output_ports": [{"id": "d1"}]},
+                {"node_id": "n2", "kind": "agent", "output_ports": [{"id": "d1"}]},
+                {"node_id": "h1", "kind": "human", "output_ports": [{"id": "d1"}]},
+            ],
+            "control_edges": [{"from": "n1", "to": "n2"}, {"from": "n2", "to": "h1"}],
+            "data_bindings": [],
+        }
+        self.workspace = self.root / "run-1"
+        self.workspace.mkdir()
+        self.baseline = mock.Mock()
+        self.baseline.snapshot = {"sha256": "b" * 64}
+        self.baseline.files_for = lambda node_id: {"d1": {"path": "x.py"}} if node_id == "n1" else {}
+
+    def test_retracts_stale_outputs_and_rewrites_first_candidate(self):
+        files = _Workspace(self.workspace)
+        stems = {node_id: _candidate_stem(node_id, "d1") for node_id in ("n1", "n2")}
+        stale = [
+            f"{stems['n1']}.v1.py", f"{stems['n1']}.v2.py", f"{stems['n2']}.v1.py",
+            _file_name("artifact", "n1", "d1"), _file_name("request", "n1"),
+            _file_name("model-output", "n1"), _file_name("builtin-report", "n1"),
+            _file_name("git-base", "b" * 64, "d1"),
+        ]
+        kept = _file_name("artifact", "h1", "d1")
+        for name in [*stale, kept]:
+            files.write(name, b"x")
+        outcome = {"signature": "sig-1", "checks": [_check("unittest", "FAIL", 1)], "issues": [],
+                   "node_ids": ["n1"]}
+        with self.store._write() as conn:
+            self.service._settle_rework(conn, self.run, 1, "FAILED", outcome)
+        with mock.patch("backend.execution.service.load_checkpoint", return_value=(self.workspace, {})):
+            self.service._prepare_attempt(self.run, self.ir, 2, {}, self.baseline)
+        for name in stale:
+            self.assertFalse((self.workspace / name).exists(), name)
+        self.assertTrue((self.workspace / kept).is_file())
+        tools = WorkspaceTools(files, "n1", {"d1"}, {}, {"kind": "python", "required_names": []}, "")
+        evidence, _ = tools.write_candidate("d1", None, "def run():\n    return 1\n")
+        self.assertTrue(evidence["path"].startswith(stems["n1"] + ".v1."))
+        self.assertTrue((self.workspace / evidence["path"]).is_file())
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from . import (assembly, assembly_verify, controls, delivery_build, delivery_man
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
-from .evidence import load_checkpoint, matches_outputs, read_evidence, stage_inputs
+from .evidence import load_checkpoint, matches_outputs, read_evidence, retract_outputs, stage_inputs
 from .graph_runner import execute_graph, parallel_limit
 from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
 from .runtime import ExecutionFailure, execute_node, prepare_workspace
@@ -785,7 +785,7 @@ class ExecutionService:
                     conn.execute("""UPDATE execution_rework SET status='EXHAUSTED',updated_at=?
                                     WHERE run_id=? AND attempt=?""", (timestamp(), run["id"], attempt))
                 break
-            failures, checkpoint = self._prepare_attempt(run, ir, attempt, checkpoint)
+            failures, checkpoint = self._prepare_attempt(run, ir, attempt, checkpoint, baseline)
             try:
                 deferred = execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
                                          cancelled=cancelled, abort=abort, checkpoint=checkpoint, pausing=pausing)
@@ -918,7 +918,7 @@ class ExecutionService:
         kinds = {node["node_id"]: node.get("kind") for node in ir["nodes"]}
         return sorted(node_id for node_id in scope if kinds.get(node_id) not in {"human", "build"})
 
-    def _prepare_attempt(self, run, ir, attempt, checkpoint):
+    def _prepare_attempt(self, run, ir, attempt, checkpoint, baseline=None):
         """开始一轮尝试：首轮沿用检查点；返工轮先撤回目标节点的证据，再把失败证据交给它们。"""
         if attempt == 1:
             with self.store._write() as conn:
@@ -939,7 +939,8 @@ class ExecutionService:
                 conn.execute("""UPDATE execution_nodes SET status='PENDING',outcome=NULL,error_code=NULL
                                 WHERE run_id=? AND node_id=? AND status='SUCCEEDED'""", (run["id"], node_id))
             journal.append(conn, run, "rework.started", {"attempt": attempt, "nodes": len(scope)})
-        _, checkpoint = load_checkpoint(self.store, self.root, run, ir)
+        workspace, checkpoint = load_checkpoint(self.store, self.root, run, ir)
+        retract_outputs(workspace, {node["node_id"]: node for node in ir["nodes"]}, scope, baseline)
         return {node_id: evidence for node_id in scope}, checkpoint
 
     def _progress(self, run, event_type, payload):

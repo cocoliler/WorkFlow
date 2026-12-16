@@ -145,6 +145,36 @@ class _Workspace:
         except OSError:
             raise ExecutionFailure("WORKSPACE_IO_FAILED") from None
 
+    def discard(self, name):
+        """撤回宿主此前写入的派生文件；不存在视为已撤回。"""
+        try:
+            path = self._path(name)
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise ExecutionFailure("WORKSPACE_IO_FAILED") from None
+        _check_regular(info)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise ExecutionFailure("WORKSPACE_IO_FAILED") from None
+
+    def discard_prefix(self, prefix):
+        """撤回同一派生前缀下的全部修订文件，用于返工前清理残留候选。"""
+        if not prefix or any(char in prefix for char in "/\\:") or prefix in (".", ".."):
+            raise ExecutionFailure("PATH_DENIED")
+        try:
+            _check_directories(self.root)
+            with os.scandir(_io_path(self.root)) as entries:
+                names = [entry.name for entry in entries if entry.name.startswith(prefix)]
+        except OSError:
+            raise ExecutionFailure("WORKSPACE_IO_FAILED") from None
+        for name in names:
+            self.discard(name)
+
 
 @dataclass(frozen=True)
 class _ToolCall:
