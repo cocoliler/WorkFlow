@@ -312,11 +312,25 @@ class CompactionLimitTest(unittest.TestCase):
         self.assertEqual(len(messages), 3)
 
     def test_compaction_still_runs_past_context_window(self):
-        messages = self._messages(70_000)
+        messages = self._messages(MAX_CONTEXT_BYTES + 1_000)
         compacted = _compact_context(messages, [], self._Budget(), self._Tools(), None, [], [], None,
                                      lambda *args, **kwargs: None)
         self.assertTrue(compacted)
         self.assertEqual(len(messages), 3)
+
+    def test_compaction_shortens_old_reads_before_dropping_recent_ones(self):
+        messages = self._messages(MAX_CONTEXT_BYTES + 1_000)
+        facts = [
+            {"tool": "read_content", "result": "old-tail " + "o" * 140_000},
+            {"tool": "read_content", "result": "NEW-MARKER " + "n" * 20_000},
+        ]
+        compacted = _compact_context(messages, [], self._Budget(), self._Tools(), None, facts, [], None,
+                                     lambda *args, **kwargs: None)
+        self.assertTrue(compacted)
+        content = messages[-1]["content"]
+        self.assertIn("NEW-MARKER", content)
+        self.assertIn("n" * 20_000, content)
+        self.assertNotIn("o" * 2_000, content)
 
 
 class TokenAccountingTest(unittest.TestCase):

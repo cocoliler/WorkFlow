@@ -18,7 +18,7 @@ from .runtime import ExecutionFailure, _Workspace, _check_deadline, _file_name, 
 
 MAX_PUBLIC_BYTES = 1600
 MAX_DIFF_BYTES = 4096
-MAX_CONTEXT_BYTES = 65536
+MAX_CONTEXT_BYTES = 131_072
 TOKEN_ENVELOPE_RESERVE = 128
 BYTES_PER_TOKEN = 3
 
@@ -714,9 +714,16 @@ def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes,
 
     compacted = render()
     while _over_context_limit(_prompt_bytes(compacted, wire_tools)) and recent:
-        recent.pop(0)
-        if not recent:
-            del state["recent_tool_results"]
+        oldest = recent[0]
+        result = oldest.get("result")
+        limit = 1200 if oldest.get("tool") == "read_content" else 480
+        if isinstance(result, str) and len(result) > limit:
+            # 先缩短最旧的结果，保留最近读取的完整正文，避免模型压缩后立刻重复读取同一批文件。
+            recent[0] = {**oldest, "result": _clip(result, limit)}
+        else:
+            recent.pop(0)
+            if not recent:
+                del state["recent_tool_results"]
         compacted = render()
     after = _prompt_bytes(compacted, wire_tools)
     if after >= before:
@@ -857,7 +864,9 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
             if (code == "CANDIDATE_CONFLICT"
                     or call.name not in {"list_workspace"} | SUBMISSION_TOOLS):
                 # 读取结果也要进 facts：压缩后仍能看到读过什么，才不会重复读取。
-                fact = {"tool": call.name, "result": _clip(content, 1200 if call.name == "read_content" else 480)}
+                # 读取正文先保留完整内容，压缩时再按需缩短旧条目，最近读到的结果不会被一起截掉。
+                result = content if call.name == "read_content" else _clip(content, 480)
+                fact = {"tool": call.name, "result": result}
                 if fact not in facts:
                     facts.append(fact)
             messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
