@@ -394,3 +394,25 @@ def test_bad_whole_candidate_does_not_replace_parent(fault):
     result = asyncio.run(RoleRunner("s", provider, mode="real").run(task))
     assert result.error == "invalid_output" and not result.output
     assert len(provider.prompts) == 2 and task.draft.model_dump() == before
+
+
+def test_focused_delta_defers_approved_decisions_to_frozen_parent():
+    from backend.discussions.project_design import retain_design_links, validate_design
+    from backend.roles.contracts import build_draft_content
+    task, expected = _candidate(count=2, focused=True)
+    decision = dict(id="D1", topic="权限", conclusion="本人预约", rationale="用户确认",
+                    requirement_ids=["FR-0"], source_seqs=[1], status="accepted")
+    task.draft.design_context = {"design_decisions": [decision]}
+    out = validate_output(task, json.dumps(expected)).model_dump()
+    restored = retain_design_links(build_draft_content(out), {"design_decisions": [decision]}, {"D1"})
+    assert restored["design_decisions"] == [decision]
+    assert validate_design(restored, (), (), {1}, {1})[0].status == "accepted"
+    with pytest.raises(ValueError, match="recorded decision"):
+        validate_design(restored, (), (), {1}, ())
+
+
+def test_candidate_names_allowed_module_and_constraint_ids():
+    task, _ = _candidate(modules=2)
+    req = json.loads(build_messages(task)[-1]["content"])["_task_constraints"]
+    assert req["allowed_module_ids"] == ["M0", "M1"]
+    assert req["allowed_constraint_ids"] == []

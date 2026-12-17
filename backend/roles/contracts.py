@@ -680,7 +680,9 @@ def _expand_focused_revision(payload, request):
         payload["source_map"] = {**base.source_map, **{key: seqs for key, seqs in mapping.items() if key in focus}}
     payload["requirement_changes"] = []
     payload["requirement_scopes"] = (base.design_context or {}).get("requirement_scopes", {})
-    payload["design_decisions"] = (base.design_context or {}).get("design_decisions", [])
+    # The application reattaches the frozen decisions and checks their
+    # recorded user events. A focused role cannot issue approvals itself.
+    payload["design_decisions"] = []
 
 
 HISTORICAL_FINDING_FIELDS = {"target_item", "severity", "closure_condition", "owner_role", "kind"}
@@ -1134,7 +1136,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "对于有明确归属的需求，在独立的 requirement_scopes 对象中按需求 ID 绑定现有模块与约束 ID。"
                 "可关联多个模块，scope 填 modules。全局需求可明确标为 global，依据不足时省略。"
                 "在 design_decisions 只记录有依据的重要取舍，保留原 ID、理由、备选、影响和来源；"
-                "仅以 proposed 或 deferred 记录新建议。省略仍适用的已确认决定，由服务端保留。"
+                "module_ids 和 constraint_ids 分别从 _task_constraints.allowed_module_ids 和 "
+                "allowed_constraint_ids 中逐字选择，不得重复。无关联约束时 constraint_ids 填 []。"
+                "design_decisions 无新取舍时填 []，新建议 status 只能是 proposed 或 deferred，禁止输出 accepted。"
+                "已确认的决定由服务端保留并核对用户批准记录。"
             )
         spec_schema_index = len(instructions)
         instructions.append("content 必须符合此 FlowStudio Schema：" + _SPEC_SCHEMA_JSON)

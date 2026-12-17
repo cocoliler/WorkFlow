@@ -358,6 +358,10 @@ def encode_task(request, *, review_targets=None):
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
         frozen.pop("analysis", None)
+    if request.kind == "draft" and request.working_review:
+        working = request.working_review
+        constraints["allowed_module_ids"] = [e.target_id for e in working.entries if e.section == "modules"]
+        constraints["allowed_constraint_ids"] = [e.target_id for e in working.constraints]
     if review_targets is not None or request.kind == "draft":
         protected = required_context_seqs(request)
         for message in data["messages"]:
