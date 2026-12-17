@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, discussionPath, type Finding, type Session } from './discussions';
 import type { ImpactProposal } from './ChangeImpactCard';
-import { answerSelection, semanticSummary, automaticDepth, type ReviewGate, needsAutomaticCheck, gapReviewItem, groupReviewItems, reviewOption, reviewQuestion, reviewSummary } from './designReview';
+import { answerSelection, reviewTitle, semanticSummary, automaticDepth, type ReviewGate, needsAutomaticCheck, gapReviewItem, groupReviewItems, reviewOption, reviewQuestion, reviewSummary } from './designReview';
 import { ReviewFindings, verdictLabels } from './ReviewFindings';
 import './specGaps.css';
 
 const depths = { outline: '概念草稿', structured: '结构化设计', detailed: '详细规格', handoff_ready: '工程交接检查' } as const;
 type Depth = keyof typeof depths;
 type Kind = 'working_draft' | 'candidate';
-const readiness = { discussion: '讨论中', review: '待评审或整改', decomposition_preview: '可预览任务分解', signoff_ready: '可签收' };
 const progress = { target_reached: '已达到目标深度', waiting_user: '等待业务确认', blocked: '存在阻断问题',
   budget_exhausted: '专业检查预算已用完', ready: '有待完善项', paused: '已暂停完善' };
 const gapStates: Record<string, string> = {open: '待处理', stale: '待复核', reopened: '再次出现', deferred: '已暂缓', closed: '已解决'};
@@ -21,7 +20,7 @@ type Suggestion = { suggestion_id: string; related_gap_ids: string[]; target_obj
 type Gap = { gap_id: string; rule_id: string; description: string; evidence_refs: number[]; severity: string; status: string;
   target_object_refs?: string[] };
 type Report = { report_id: string; draft_id: string; base_revision: number; depth: Depth; stale: boolean;
-  signed: boolean; paused: boolean; readiness: keyof typeof readiness; progress: keyof typeof progress; semantic_status: string;
+  signed: boolean; paused: boolean; progress: keyof typeof progress; semantic_status: string;
   semantic_total?: number | null; semantic_error?: string | null;
   observations?: {scope: string; outcome: string; targets: string[]; rule: {detection_method: string}}[];
   semantic_reused?: number; model_calls: number; prompt_tokens: number | null; completion_tokens: number | null; model_latency_ms: number | null;
@@ -73,7 +72,6 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   const delivery = String(session.active_draft?.content.delivery_requirements ?? '');
   const conflictText = conflict?.rule_id === 'engineering.compatibility' && /Windows/i.test(delivery) && /APK/i.test(delivery)
     ? 'Windows 桌面端无法直接使用 APK，请确认平台或交付形式。' : conflict?.description;
-  const status = gate?.label || gate?.signed ? gate.title : current ? (current.signed ? '已签收' : readiness[current.readiness]) : '';
   const disabled = busy || pending || session.status === 'canceled' || session.status === 'paused' || session.status === 'reviewing' || (session.status === 'discussing' && session.round_kind === 'revision');
   const readOnly = ['canceled', 'completed'].includes(session.status) || !!current?.signed;
   const fixing = session.status === 'discussing' && session.round_kind === 'revision';
@@ -98,11 +96,6 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       void submit(path, { kind, depth: automaticDepth(kind), automatic: true, semantic: false });
     }
   });
-
-  useEffect(() => {
-    onStatus(status);
-    return () => onStatus('');
-  }, [onStatus, status]);
 
   useEffect(() => {
     onChecking(pending);
@@ -285,7 +278,11 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   const missing = gate?.blockers.filter(blocker => !groups.some(group => group.items.some(
     entry => entry.gap && entry.gap.gap_id === blocker.gap_id))) ?? [];
   const revise = !!onRevise && (!!conflict || !onConfirm && !readOnly);
-  const title = gate?.label || gate?.signed ? status : reviewStatus;
+  const title = reviewTitle(gate, reviewStatus);
+  useEffect(() => {
+    onStatus(title);
+    return () => onStatus('');
+  }, [onStatus, title]);
   const detached = current && selection.some(id => !current.suggestions.some(item => item.suggestion_id === id));
   return <section className="spec-gap-card" aria-label="规格审查" aria-busy={pending}>
     <header className="gap-header">

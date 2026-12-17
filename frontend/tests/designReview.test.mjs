@@ -54,7 +54,7 @@ test('清空回答只取消对应项目', () => {
   assert.deepEqual(answerSelection(selected, 'b', '更改'), ['a', 'b']);
 });
 
-import { reviewGate } from '../src/designReview.ts';
+import { reviewGate, reviewTitle } from '../src/designReview.ts';
 test('工程报告独立于浅检查，不能绕过签收门禁', () => {
   const gap = {gap_id: 'g', description: 'Windows + APK', target_object_refs: ['delivery_requirements']};
   const status = {report_id: 'r', signed: false, blockers: [gap, gap], handoff_ready: false};
@@ -95,4 +95,12 @@ test('revision source follows the review, independently of supplementary input',
   assert.equal(revisionProposal('pass', 'r2', false, '修改').reviewId, undefined);
   assert.equal(revisionProposal('pass', 'r2', false, '修改').source, 'candidate_revision');
   assert.equal(revisionProposal('revise', 'r2', true, '重开').source, 'candidate_revision');
+});
+
+
+test('暂停或失效时，共识规格与审查卡都以当前会话为准', () => {
+  assert.equal(reviewTitle(reviewGate(false), '已暂停'), '已暂停');
+  assert.equal(reviewTitle(reviewGate(false), '待处理评审问题'), '待处理评审问题');
+  assert.equal(reviewTitle(reviewGate(true), '待签收'), '工程尚未检查');
+  assert.equal(reviewTitle(undefined, '修订中'), '修订中');
 });
