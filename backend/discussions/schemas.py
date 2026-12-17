@@ -25,6 +25,7 @@ ActionType = Literal[
     "retry",
     "run_agents",
     "abandon_task",
+    "consolidate_requirements",
     "require_changes",
     "submit_output",
     "submit_review",
@@ -132,6 +133,7 @@ class ParticipantView(_Strict):
 
 
 class DraftSummary(_Strict):
+    consolidation: list[dict[str, str | None]] = Field(default_factory=list)
     draft_id: str
     version: int
     input_version: int

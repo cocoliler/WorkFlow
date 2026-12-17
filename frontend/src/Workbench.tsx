@@ -34,6 +34,7 @@ import { ComposerIcon, ComposerMenu, type Command } from './ComposerMenu';
 import { ComposerEditor, ComposerToolbar } from './ComposerParts';
 import { AgentComposer } from './AgentComposer';
 import { comparisonOptions, emptyContext, selectContext, directedLabels, resolveComposerMode, selectableRoles } from './directedInteractions';
+import { RequirementConsolidation } from './RequirementConsolidation';
 import { discussionArtifact, discussionBudgetError, displayModes, groupDiscussionMessages, isCriticalMessage, timelineEntries, visibleMessages, workingDraftStatus } from './discussionTimeline';
 import type { DisplayMode } from './discussionTimeline';
 import './workbench.css';
@@ -1102,6 +1103,22 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     setRevision(next);
   }
 
+  function submitRevision(analyze: boolean) {
+    if (!revisionTarget || busy || staleRevision || collectedReason.length > 8000 || !proposalForRevision) return;
+    const done = () => {
+      discardSubmittedNotes(revisionDraft?.notes ?? []);
+      savedRevisions.current.delete(revisionTarget.draft_id);
+      setRevision(null);
+      setImpactRefresh(value => value + 1);
+    };
+    if (canUseReviewReasons && !analyze) {
+      act('require_changes', { draft_id: revisionTarget.draft_id, reason: collectedReason.trim() }, done);
+      return;
+    }
+    void prepareImpact(proposalForRevision.description, 'global', 'candidate', proposalForRevision.source,
+      currentReviewSeq === undefined ? [] : [currentReviewSeq], '', done, proposalForRevision.reviewId);
+  }
+
   function openRevision(notes?: RevisionNote[]) {
     if ((!canRevise && !canReopen) || !activeDraft || !session || busy) return;
     const saved = savedRevisions.current.get(activeDraft.draft_id);
@@ -1283,7 +1300,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const waitingForAgenda = session?.waiting_for === 'host_agenda' && !paused;
   const draftProgress = waitingForAgenda ? session?.adaptive_draft : null;
   const draftInterrupted = draftProgress?.status === 'paused';
-  const draftBudgetReached = draftProgress?.status === 'blocked';
+  const draftBudgetReached = draftProgress?.status === 'blocked' && draftProgress.error !== 'discussion_budget_exhausted';
   const agentsEnabled = session?.agent_mode === 'simulation' || session?.agent_mode === 'real';
   const autoExchange = agentsEnabled && (session?.waiting_for === 'role_results' || session?.waiting_for === 'review' ||
     session?.waiting_for === 'host_decision' || currentTasks.length > 0);
@@ -1292,12 +1309,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const agentRunning = hostWorking || session?.participants.some((person) => isWorkingRole(person.role) && person.status === 'running');
   const failedAgent = session?.participants.find((person) => person.status === 'failed' && (
     isWorkingRole(person.role)));
-  const discussionBudgetReached = discussionBudgetError(failedAgent?.error_code);
-  const resume = session?.budget_pause === 'calls'
-    ? { label: '追加 16 次调用并恢复', payload: { extra_calls: 16 } }
-    : session?.budget_pause === 'tokens'
-      ? { label: '追加 100,000 token 并恢复', payload: { extra_tokens: 100_000 } }
-      : { label: '恢复讨论', payload: {} };
+  const resume = { label: '恢复讨论', payload: {} };
   const pendingAnalysis = currentTasks.find((task) => task.focus_seq != null);
   const pendingQuestion = pendingAnalysis && messages.find((message) => message.seq === pendingAnalysis.focus_seq)
     ?.interaction_type === 'question';
@@ -1313,13 +1325,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       items: [{ topic_id: 'T1', title: question.split(/\r?\n/, 1)[0].slice(0, 80), question }],
     }, () => setAgendaDraft(null));
   };
-  const nextStep = paused && session?.budget_pause === 'calls' ? '模型调用次数已用完，讨论已暂停'
-    : paused && session?.budget_pause === 'tokens' ? '剩余 token 不足，讨论已暂停'
-    : paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
+  const nextStep = paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
     : session?.awaiting_draft_direction ? '工作草稿已就绪'
     : waitingForAgenda && agentRunning ? '主持人正在生成初稿'
     : draftBudgetReached ? '初稿生成已达到预算上限'
-    : discussionBudgetReached ? discussionBudgetReached
     : draftInterrupted ? '初稿生成已暂停'
     : agentsEnabled && (waitingForAgenda || autoExchange) && failedAgent && !agentRunning ? '有 Agent 执行失败'
       : waitingForAgenda ? (agentsEnabled ? '主持人正在整理议题' : '准备开始讨论')
@@ -1332,6 +1341,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           ? (canConfirm ? activeDraft?.review_verdict === 'revise' ? '建议修订，可签收或退回' : '待签收或退回' : '待处理评审问题')
           : session && waitingLabels[session.waiting_for];
   const stopLabels: Record<string, string> = {
+    convergence_stalled: '连续两轮评审未改善，自动修订已停止，请整理需求或明确裁决',
     revision_limit: '自动修订已达上限', revision_stalled: '目标内容和证据未改善，自动修订已停止',
     auto_disabled: '自动修订已关闭', missing_role: '缺少负责角色', missing_topic: '缺少修订议题',
     patch_review: '补丁评审后仍需人工处理', manual_revision: '请查看证据并修订',
@@ -1694,6 +1704,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   confirmed={report.analysis_status === 'confirmed'} busy={busy} locate={locate}
                   refresh={() => { void refresh.current(); setImpactRefresh(value => value + 1); }} />} />;
             })}
+            {session && activeDraft && !agentRunning && activeDraft.input_version === session.input_version &&
+              (session.status === 'awaiting_confirmation' || readiness?.next_action === 'retry_review') &&
+              <RequirementConsolidation key={activeDraft.draft_id} draft={activeDraft} busy={busy}
+                submit={ids => act('consolidate_requirements', { draft_id: activeDraft.draft_id, ids })} />}
             {session && nextStep && !artifactShowsStatus && !clarificationKey && !editMessage &&
               (!agentRunning || pendingAnalysis || paused || terminal) &&
               <section className="next-step" data-attention={failedAgent ? 'failure' : paused || session.status === 'awaiting_confirmation' ? 'waiting' : undefined} aria-labelledby="next-step-title">
@@ -1722,7 +1736,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 {!draftProgress && failedAgent?.error_code === 'output_truncated' && <p>
                   {waitingForAgenda ? '本次初稿输出已截断，当前没有可恢复的章节记录。点击「重试 Agent」重新开始初稿任务。' : '模型输出超过长度上限。'}
                 </p>}
-                {!discussionBudgetReached && failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
+                {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
                 {session.design_progress && session.design_progress.status !== 'complete' && <p>
                   {session.design_progress.stage === 'candidate' ? '分段成稿' : '模块独立评审'}
                   {' · '}已保存 {session.design_progress.completed} 项
@@ -1730,11 +1744,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 </p>}
                 {session.waiting_for === 'role_results' && !paused && !autoExchange && <p>收到角色结果后，会显示在讨论中。</p>}
               </div></div>
-              {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? readiness?.next_action === 'retry_review' ? '重试评审' : '重试 Agent' : '继续执行 Agent'}</button>}
+              {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? readiness?.next_action === 'retry_review' ? '重试评审' : '重试 Agent' : '继续执行 Agent'}</button>}
               {!paused && pendingAnalysis && <button disabled={busy} onClick={() =>
                 act('abandon_task', { task_id: pendingAnalysis.task_id })}>取消问答或分析</button>}
               {readiness?.next_action === 'revise' && canRevise && !revision && !readingHistory && !showWorking &&
-                <button disabled={busy} onClick={() => openRevision()}>查看并修订</button>}
+                <button disabled={busy} onClick={() => openRevision()}>填写修订意见</button>}
               {session.status === 'awaiting_confirmation' && !artifact && <a href="#live-spec-title" onClick={(event) => { event.preventDefault(); showSpec(); }}>查看待审阅规格</a>}
               {waitingForAgenda && !agentsEnabled && <form className="live-form agenda-form" onSubmit={(event) => {
                 event.preventDefault();
@@ -1769,15 +1783,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
             event.preventDefault();
             if (busy || paused || staleRevision) return;
             if (revisionTarget) {
-              const reason = collectedReason;
-              if (reason.length <= 8000 && proposalForRevision) {
-                void prepareImpact(proposalForRevision.description, 'global', 'candidate', proposalForRevision.source,
-                  currentReviewSeq === undefined ? [] : [currentReviewSeq], '', () => {
-                    discardSubmittedNotes(revisionDraft?.notes ?? []);
-                    savedRevisions.current.delete(revisionTarget.draft_id);
-                    setRevision(null);
-                  }, proposalForRevision.reviewId);
-              }
+              submitRevision(false);
               return;
             }
             if (terminal || staleContext || !text.trim() || !sendAllowed) return;
@@ -1827,8 +1833,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
               {collectedReason.length > 8000 && <small role="status">修订理由超过 8000 字，请精简后再提交。</small>}
               <ComposerToolbar action={<button type="submit" className="composer-revision-submit"
                 disabled={busy || staleRevision || collectedReason.length > 8000 || !proposalForRevision}>
-                {busy ? '分析中…' : '分析修订影响'}</button>}>
-                <span className="revision-mode"><span aria-hidden="true">↶</span>退回修订</span>
+                {busy ? '提交中…' : canUseReviewReasons ? '提交修订并重新评审' : '分析修订影响'}</button>}>
+                {canUseReviewReasons ? <button type="button" disabled={busy || staleRevision || collectedReason.length > 8000}
+                  onClick={() => submitRevision(true)}>可选 · 分析修订影响</button>
+                  : <span className="revision-mode"><span aria-hidden="true">↶</span>退回修订</span>}
               </ComposerToolbar>
             </div> : paused ? <div className="composer-toolbar composer-actions">
               <button type="button" disabled={busy} onClick={() => act('resume', resume.payload)}>
@@ -1897,7 +1905,9 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   }))]} />} />}
           </form>
           {revision && !paused && <p className="composer-change-impact revision-impact" id="revision-impact" role="status">
-            {staleRevision ? '目标规格或会话状态已变更。请保留需要的意见，退出后重新选择候选规格。' : '先查看修订范围和影响，再确认计划。'}
+            {staleRevision ? '目标规格或会话状态已变更。请保留需要的意见，退出后重新选择候选规格。' : canUseReviewReasons
+              ? '留空将按本版评审意见修订。提交后直接启动修订和复核，通过后由你签收。'
+              : '先查看修订范围和影响，再确认计划。'}
           </p>}
           {changingRequirements && !paused && !revision && <details className="composer-change-impact">
             <summary id="composer-change-impact"><SidebarIcon kind="alert" />{impactDraft ? '先分析变更影响' : '提交将更新需求版本'}</summary>

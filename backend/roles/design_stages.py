@@ -6,11 +6,12 @@ from hashlib import sha256
 
 from pydantic import ValidationError
 
+from backend.discussions.consolidation import behavior_key
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 from backend.initial_drafts.contracts import DesignDecision
 from .contracts import (
-    SPEC_SCHEMA, IntegrationOutput, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
-    check_source_map, check_sources, normalize_scribe, validate_output, _recover_role_json,
+    DuplicateJSONKey, check_module_updates, coalesce_findings, finding_identity, related_obligations, SPEC_SCHEMA, IntegrationOutput, DirectedPrompt, RequirementChange, ReviewOutput, RoleRuleError, build_messages,
+    check_source_map, check_sources, normalize_scribe, validate_output, _recover_role_json, revision_evidence,
 )
 from .prompt_builder import CANDIDATE_EVIDENCE_RULES, ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
@@ -39,7 +40,13 @@ def decision_id(decision, previous, slot):
 
 
 def _decode(raw):
-    value = _recover_role_json(raw, allow_identical=False)
+    try:
+        value = _recover_role_json(raw, allow_identical=True)
+    except DuplicateJSONKey as exc:
+        raise PageFormatError(
+            "JSON 同名字段的值冲突。请重新生成当前段，每个对象中的字段只写一次。"
+            "需求 ID 不得重复，source_map 每个 ID 只写一次，多条依据合在一个序号数组中。"
+        ) from exc
     if not isinstance(value, dict):
         raise RoleRuleError("设计阶段必须返回 JSON 对象")
     return value
@@ -90,10 +97,14 @@ def _requirement_page(raw):
     mapping = page.setdefault("source_map", {})
     if not isinstance(mapping, dict):
         raise PageFormatError("source_map 必须是以需求 ID 为键、消息序号数组为值的对象")
+    seen = set()
     for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
             raise PageFormatError("requirements 每个条目都必须提供字符串 id")
         rid = item["id"]
+        if rid.strip().casefold() in seen:
+            raise PageFormatError("同页需求 ID 重复。相同行为合并为一条，不同行为分配独立 ID 并同步 source_map")
+        seen.add(rid.strip().casefold())
         if "source_seqs" in item:
             inline = item.pop("source_seqs")
             if rid in mapping and mapping[rid] != inline:
@@ -108,6 +119,36 @@ def _requirement_page(raw):
     if not isinstance(more, bool) or (not items and more):
         raise PageFormatError("more 必须是布尔值，空页必须为 false")
     return page
+
+
+def review_aliases(request):
+    keys = {issue.issue_id for issue in request.issues}
+    return {f"R{n}": issue.issue_id for n, issue in enumerate(request.issues, 1) if f"R{n}" not in keys}
+
+
+def expand_review_delta(request, raw):
+    """Only an explicit keep-open instruction may reuse the previous finding."""
+    data = _recover_role_json(raw, allow_identical=False)
+    if not isinstance(data, dict) or "findings" in data:
+        return raw
+    aliases = review_aliases(request)
+    previous = {issue.issue_id: issue for issue in request.issues}
+    unchanged = data.pop("unchanged_open", [])
+    entries = data.setdefault("reassessments", [])
+    if not isinstance(unchanged, list) or not isinstance(entries, list):
+        raise PageFormatError("unchanged_open 和 reassessments 必须为数组")
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("issue_id"), str):
+            entry["issue_id"] = aliases.get(entry["issue_id"], entry["issue_id"])
+    for key in unchanged:
+        if not isinstance(key, str) or aliases.get(key, key) not in previous:
+            raise PageFormatError("unchanged_open 只允许历史编号中已列出的 ID")
+        prior = previous[aliases.get(key, key)]
+        if not prior.source_seqs:
+            raise PageFormatError("无原始证据的问题不能简写，须提供复核依据")
+        entries.append(dict(issue_id=prior.issue_id, status="open", description=prior.description,
+                            source_seqs=prior.source_seqs))
+    return _json(data)
 
 
 class DesignStages:
@@ -136,7 +177,11 @@ class DesignStages:
         gate = asyncio.Semaphore(3)
         usage = {}
         if "final" in units and drafting and not split_candidate and not state.get("segmented"):
-            return Completion(_json(units["final"]), module_topics=state.get("module_topics"))
+            try:
+                cached = validate_output(request, _json(units["final"]))
+                return Completion(cached.model_dump_json(), module_topics=state.get("module_topics"))
+            except ValueError:
+                units.pop("final")
         state["status"] = "running"
 
         def save():
@@ -155,7 +200,9 @@ class DesignStages:
             if name in units:
                 try:
                     return validate(_json(units[name]))
-                except (ValueError, TypeError, KeyError):
+                except (ValueError, TypeError, KeyError) as exc:
+                    if isinstance(exc, PageFormatError):
+                        state.setdefault("page_feedback", {})[name] = str(exc)
                     # 旧检查点也必须通过当前分片的来源校验。
                     units.pop(name)
             async with gate:
@@ -191,7 +238,10 @@ class DesignStages:
                         units[name] = result
                         save()
                         return result
-                    if retry or code not in RECOVERABLE:
+                    expensive_review = name == "review:global" and len(request.issues) >= 12
+                    if retry or code not in RECOVERABLE or expensive_review:
+                        if expensive_review:
+                            state.setdefault("page_feedback", {})[name] = retry_diagnostic
                         failure = ProviderError(code, diagnostic=f"{name}: {retry_diagnostic}", usage=usage)
                         if code in {"discussion_budget_exhausted", "discussion_call_budget_exhausted"} and not budget_failure:
                             budget_failure = failure
@@ -235,6 +285,8 @@ class DesignStages:
                           "goals": [entry.content for entry in working.goals],
                           "constraints": [entry.content for entry in working.constraints],
                           "assumptions": [entry.content for entry in working.assumptions]} if working else {}
+        if drafting:
+            shared_context["related_obligations"] = related_obligations(request.issues)
         shared_context.update(issues=[issue.model_dump(mode="json", exclude_none=True) for issue in request.issues],
                               host_feedback=list(request.host_feedback))
         globals_seqs = {m.seq for m in request.messages if m.role == "user"}
@@ -327,8 +379,21 @@ class DesignStages:
                        run_unit, section, parallel, *, has_global_page=False):
         global_context = {**shared_context, "evidence": evidence(global_seqs), "consensus": request.consensus,
                           "module_index": [{"id": item["id"], "name": item["name"]} for item in modules]}
+        if modules:
+            global_context["module_baseline"] = [
+                {k: entry[k] for k in ("id", "name", "depends_on", "interacts_with", "acceptance_criteria") if k in entry}
+                for entry in modules]
         foundation_prompt = ("撰写全局规格，不撰写需求条目。返回 text、source_seqs、content 和可选的 "
                              "agreements、alternatives、disagreements、assumptions、risks 均为字符串数组，引用统一写入顶层 source_seqs。"
+                             "以通过交付验收为目标，先逐条落实本轮阻断，禁止用扩写需求取代修复。"
+                             "如指出模块依赖、交互或验收缺失，按 module_baseline 修订，顶层 module_updates 为对象，"
+                             "键是待修改模块 ID，值为完整的 depends_on、interacts_with、acceptance_criteria、source_seqs 四个数组。"
+                             "保留有效验收，补齐可观察的成功和失败结果。落实整改的模块在 source_seqs 引用对应 "
+                             "closure_source_seqs 中的实际回应，未落实不得引用。没有改动则省略。"
+                             "整理回执中的需求数量是历史统计，不能当作数量指标。"
+                             "先按用户可观察的独立行为规划归属，在顶层返回 ownership 数组，每项为 "
+                             "{behavior:行为短句,owner:一个模块ID或global}。同一行为只分配一次，跨模块实现仍指定唯一主责。"
+                             "正反例、边界和失败路径并入原行为验收。暂定策略、实现细节和评审意见不单列为需求。"
                              "交付要求和全局验收条件每项最多 120 个字符，长条目按独立条件拆开，保留原意和限制。"
                              + CANDIDATE_EVIDENCE_RULES + "content 字段符合 " + FOUNDATION_SCHEMA)
         def foundation(raw):
@@ -351,8 +416,22 @@ class DesignStages:
             notes = {key: value[key] for key in IntegrationOutput.model_fields if key in value}
             value.update(IntegrationOutput.model_validate(notes).model_dump(exclude_none=True))
             check_sources(value["source_seqs"], global_seqs)
+            if "module_updates" in value:
+                if not isinstance(value["module_updates"], dict):
+                    raise PageFormatError("module_updates 必须为以模块 ID 为键的对象")
+                check_module_updates(value["module_updates"], modules, global_seqs)
             return value
         base = await run_unit("global-spec", lambda diagnostic: section(foundation_prompt, global_context, diagnostic), foundation)
+        base = dict(base)
+        modules = [{**entry, **base.get("module_updates", {}).get(entry["id"], {})} for entry in modules]
+        plan = base.pop("ownership", [])
+        owners = {"global", *(m["id"] for m in modules)}
+        ownership = {}
+        for entry in plan if isinstance(plan, list) else ():
+            if (isinstance(entry, dict) and isinstance(entry.get("behavior"), str)
+                    and isinstance(entry.get("owner"), str) and entry["owner"] in owners):
+                ownership.setdefault(entry["behavior"].strip()[:100], entry["owner"])
+        written = []
         global_specification = {key: base["content"][key] for key in (
             "goals", "technical_constraints", "development_constraints", "delivery_requirements", "acceptance_criteria",
             "confirmed_assumptions",
@@ -362,6 +441,8 @@ class DesignStages:
         prior_scopes = (previous.design_context or {}).get("requirement_scopes", {}) if previous else {}
         previous_items = (previous.content["requirements"] if previous else [{"id": rid} for rid in request.previous_requirement_ids])
         existing = {item["id"] for item in previous_items}
+        revision_sources = revision_evidence(request) if previous else set()
+        catalog = [[row["id"], row.get("text", "")[:64]] for row in previous_items]
         by_module = {item["id"]: [] for item in modules}
         by_module[None] = []
         for item in previous_items:
@@ -377,6 +458,7 @@ class DesignStages:
             context = module_context(module) if module else global_context
             previous_items = by_module[mid]
             result = []
+            covered_behaviors = set()
             for index, offset in enumerate(range(0, max(1, len(previous_items)), REQUIREMENT_PAGE_SIZE)):
                 batch = previous_items[offset:offset + REQUIREMENT_PAGE_SIZE]
                 pending = {item["id"]: item for item in batch}
@@ -387,9 +469,21 @@ class DesignStages:
                               "可用 design_decisions 保留带依据的建议，包含 id、topic、conclusion、rationale、"
                               "source_seqs、本页需求的 requirement_ids、有效模块的 module_ids 及 proposed 或 deferred 状态。"
                               "仅在有实质架构取舍时记录决策，普通规则放入需求及其验收。"
+                              "related_obligations 中同因的意见合并修订原需求，逐项覆盖关闭条件。"
+                              "仅在实际落实整改时，向对应条目的 source_map 加入该问题 closure_source_seqs 中的回应序号，"
+                              "保留原用户依据，不可为消除阻断直接填入所有序号。"
+                              "ownership 指定主责。先查 written 中其他范围已写的行为，同一行为只写一条。"
+                              "跨模块只由主责写，正反例、错误处理、不同状态合为验收条件，不能按技术层或评审编号拆条。"
+                              "没有独立用户行为要补充时返回空页。不得重复已覆盖的行为来填满页面。"
+                              "先核对全局旧需求索引 catalog，已有行为沿用原 ID，只修改所属批次。"
+                              "修订时新增独立条目须引用 revision_sources，不能将旧需求换编号重写。"
+                              "暂定策略仅记录为 deferred 设计决策，禁止写入正式需求或验收。"
                               "优先合并同一行为的正反例，避免按每个输入值拆条。不要为凑页数填 more=true。"
                               "最多 12 条。以 global_specification 中的统一范围、接口、数据和验收口径为准。"
                               "与用户证据冲突或尚未确认的设计作为决策提议，不能写成硬性需求。"
+                              "每个 JSON 对象内键名唯一。source_map 每个需求 ID 仅出现一次，多条来源放进同一个数组。"
+                              "只允许使用 pending_ids 中的旧 ID，catalog 和 written 仅用来查重，不可复制到本页。"
+                              "pending_ids 已空且没有新的独立行为时，立即返回空页，more=false。"
                               "previous 是本批尚未处理的旧需求。逐项沿用原 ID（含未改动项），删除、合并或拆分须在 "
                               "requirement_changes 说明原 ID 去向。优先处理旧需求，每页至少处理一条待处理的旧需求。"
                               "不要重复此前页或修改其他批次的旧需求。新增需求用 NEW-1 等本页临时 ID。"
@@ -405,13 +499,26 @@ class DesignStages:
                         prompt = "模块段只补本模块拥有的业务行为，避免重复全局条款或为同一职责定义第二套规则。" + prompt
                     data = {**context, "scope": "module" if mid else "global", "topic": note,
                             "global_specification": global_specification,
-                            "previous": list(pending.values()),
+                            "ownership": ownership, "written": list(written),
+                            "pending_ids": list(pending), "previous": list(pending.values()),
                             "covered": [item["text"][:140] for part in result for item in part["requirements"]]}
+                    if previous and request.issues:
+                        # The foundation sees all obligations. Do not make every
+                        # page rewrite findings assigned to another owner.
+                        page_ids = set(pending)
+                        if mid:
+                            page_ids.add(mid)
+                        page_issues = [issue for issue in request.issues if issue.target_item in page_ids
+                                       or not mid and issue.target_item not in (existing | by_module.keys())]
+                        data["issues"] = [issue.model_dump(mode="json", exclude_none=True) for issue in page_issues]
+                        data["related_obligations"] = related_obligations(page_issues)
                     if module:
                         data["valid_module_ids"] = sorted(by_module.keys() - {None})
                     page_sources = {row["seq"] for row in context["evidence"]}
                     if previous:
-                        data.update(base_draft_id=previous.id, base_draft_revision=previous.revision)
+                        page_sources.update(revision_sources)
+                        data.update(base_draft_id=previous.id, base_draft_revision=previous.revision,
+                                    catalog=catalog, revision_sources=sorted(revision_sources))
                         page_sources.update(seq for item in batch for seq in previous.source_map.get(item["id"], ()))
                     page_sources.update((note or {}).get("source_seqs", ()))
                     data["evidence"] = evidence(page_sources)
@@ -423,15 +530,24 @@ class DesignStages:
                             check_source_map({**base["content"], "requirements": items}, mapping, page_sources)
                         changes = [RequirementChange.model_validate(item) for item in candidate.get("requirement_changes", ())]
                         changed = {item.previous_id for item in changes}
+                        if previous and existing:
+                            replacements = {rid for change in changes for rid in change.replacement_ids}
+                            for rid in mapping.keys() - existing - replacements:
+                                if not revision_sources.intersection(mapping[rid]):
+                                    raise PageFormatError("新增需求须引用 revision_sources，否则请更新 previous 原条目")
                         if len(changes) != len(changed):
                             raise PageFormatError("requirement_changes 中每个 previous_id 只能登记一次")
                         if (changed | (mapping.keys() & existing)) - pending.keys():
-                            raise PageFormatError("旧需求 ID 只能在所属分片中修改。仅沿用 previous 中的 ID，新增需求使用本页临时 ID 并同步 source_map")
+                            raise PageFormatError("旧需求 ID 只能在所属分片中修改。仅处理 pending_ids 中的旧条目，"
+                                                  "不得重新输出已完成的需求。没有待处理项和独立新增时返回空页，more=false。")
                         missing = pending.keys() - mapping.keys() - changed
                         if missing and (not candidate["more"] or len(missing) == len(pending)):
                             raise PageFormatError(
                                 f"未处理旧需求 {', '.join(sorted(missing))}。保留原 ID 或在 requirement_changes 说明去向；"
                                 "本页至少处理一条旧需求，剩余项可用 more=true 续写")
+                        if (candidate["more"] and not pending and items
+                                and all(behavior_key(row) in covered_behaviors for row in items)):
+                            raise PageFormatError("续页重复已有行为。只补独立的新行为，无遗漏时返回空页并设置 more=false")
                         for item in changes:
                             if set(item.replacement_ids) - (mapping.keys() | existing):
                                 raise RoleRuleError("变更记录引用了未知需求")
@@ -452,16 +568,28 @@ class DesignStages:
                     for change in part.get("requirement_changes", ()):
                         pending.pop(change["previous_id"], None)
                     result.append(part)
+                    covered_behaviors.update(behavior_key(row) for row in part["requirements"])
+                    written.extend([mid or "global", item["text"][:100]] for item in part["requirements"])
                     if not part.get("more"):
                         break
                 else:
                     raise ProviderError("design_page_limit", diagnostic="需求分片未能在预算内收敛")
             return mid, result
 
-        jobs = [] if single_scope else [requirements(None, None)]
-        jobs.extend(requirements(module, note) for module, note in zip(
-            modules, topics or [None] * len(modules), strict=True))
-        slices = await parallel(jobs)
+        scopes_to_write = [] if single_scope else [(None, None)]
+        scopes_to_write.extend(zip(modules, topics or [None] * len(modules), strict=True))
+        # Only the requirement writers depend on earlier scopes. Keep independent
+        # checkpoints when a malformed page needs correction on the next run.
+        slices, invalid = [], None
+        for module, note in scopes_to_write:
+            try:
+                slices.append(await requirements(module, note))
+            except ProviderError as exc:
+                if exc.code != "invalid_output":
+                    raise
+                invalid = invalid or exc
+        if invalid:
+            raise invalid
         requirements_all, changes, decisions, source_map, scopes = [], [], [], {}, {}
         reserved_ids = {rid.casefold() for rid in existing}
         for mid, parts in slices:
@@ -510,6 +638,10 @@ class DesignStages:
                        "requirement_scopes": {rid: scopes[rid] for rid in source_map},
                        "flow_index": [item for item in design.get("flow_index", ()) if mid in item.get("module_ids", ())],
                        "design_decisions": [item for item in design.get("design_decisions", ()) if mid in item.get("module_ids", ())]}
+            context["project_module_index"] = design.get("module_index", [])
+            context["tracked_obligations"] = [
+                [issue.issue_id, issue.target_item, issue.severity, issue.closure_condition]
+                for issue in request.issues if issue.target_item in {mid, *source_map, "requirements", "acceptance_criteria"}]
             draft = request.draft.model_copy(update={"design_context": context, "source_map": source_map,
                 "content": {**request.draft.content, "requirements": [item for item in request.draft.content["requirements"]
                                                                     if item["id"] in source_map]}})
@@ -517,7 +649,12 @@ class DesignStages:
             seqs.update(seq for field in ("module_details", "design_decisions", "flow_index")
                         for item in context[field] for seq in draft_entry_source_seqs(item))
             sub = request.model_copy(update={"draft": draft, "issues": [], "logical_task_id": f"{request.logical_task_id}:module:{mid}",
-                "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
+                "topic": (f"独立评审模块 {module['name']}，只检查本模块独有的缺陷。跨模块一致性由全局评审负责。"
+                          "project_module_index 是全项目模块关系。当前需求只是局部切片，不能据此认定其他模块缺失、所有需求只归本模块或全局需求重复。"
+                          "只报没有纳入历史整改的独立交付风险，同一问题在不同条目出现时合并证据。"
+                          "tracked_obligations 是历史问题索引，同一问题仍存在时沿用其编号和关闭条件，"
+                          "不得换编号重复报告。历史问题关闭由全局复核。"),
+                "user_input": "依据冻结规格和给定来源。",
                 "protected_source_seqs": sorted(seqs),
                 "messages": [m for m in request.messages if m.seq in seqs or m.role == "user"]})
             def validate(raw):
@@ -534,16 +671,41 @@ class DesignStages:
 
         local = await parallel(module_review(module) for module in modules)
         def global_review(raw):
+            if len(request.issues) >= 12:
+                raw = expand_review_delta(request, raw)
             return validate_output(request, raw).model_dump(mode="json")
-        def issue_key(mid, finding):
-            return f"module-{sha256(_json([mid, finding['issue_id']]).encode()).hexdigest()[:24]}"
+        previous = {issue.issue_id: issue for issue in request.issues}
+        def issue_key(finding):
+            target, severity = finding["target_item"], finding["severity"]
+            prior = previous.get(finding["issue_id"])
+            if prior and (target, severity) == (prior.target_item, prior.severity):
+                return prior.issue_id
+            identity = finding_identity(target, severity, finding["closure_condition"])
+            for prior in request.issues:
+                if identity == finding_identity(prior.target_item, prior.severity, prior.closure_condition):
+                    return prior.issue_id
+            key = f"module-{sha256(_json(identity).encode()).hexdigest()[:24]}"
+            if key in design.get("closed_issue_ids", ()):
+                return f"module-{sha256(_json([request.draft.id, identity]).encode()).hexdigest()[:24]}"
+            return key
 
         overview = [{"module_id": mid, "verdict": review["verdict"], "source_seqs": review["source_seqs"],
-                     "findings": [{**item, "issue_id": issue_key(mid, item)} for item in review["findings"]
+                     "findings": [{**item, "issue_id": issue_key(item)} for item in review["findings"]
                                   if item["status"] == "open"]}
                     for mid, review in local]
         async def send_global(feedback):
-            summary = {"独立模块评审摘要": overview}
+            summary = {"独立模块评审摘要": overview,
+                       "分工": "模块问题自动汇入结果。仅新增独立的跨模块缺陷，禁止复述模块或历史问题。"
+                               "模块仍发现的历史阻断须维持 open。已满足关闭条件的历史问题逐条引用证据关闭。",
+                       "引用规则": "只复制当前 review_target_ids 中的单个 ID。跨模块重复问题使用 requirements。"
+                                   "旧需求合并后用当前 ID，暂定策略不作正式验收。"}
+            if len(request.issues) >= 12:
+                summary["复核简写"] = (
+                    "历史问题可使用下方短编号，逐项复核后，未改变且仍待整改的编号可统一放在顶层 "
+                    "unchanged_open 数组，不要在 reassessments 重复。关闭或有新证据的仍逐条填写 "
+                    "reassessments 并引用依据。新增问题不能用短编号。禁止遗漏、猜测编号或凭回应关闭。"
+                )
+                summary["历史编号"] = review_aliases(request)
             prompt = [*messages, {"role": "user", "content": _json(summary)}]
             if feedback:
                 prompt = retry_messages(prompt, feedback)
@@ -557,16 +719,26 @@ class DesignStages:
             finding_ids = []
             new_blocker = False
             for finding in review["findings"]:
-                key = issue_key(mid, finding)
+                key = issue_key(finding)
                 finding_ids.append(key)
                 blocking = finding["severity"] == "blocking" and finding["status"] == "open"
+                new_blocker |= blocking
                 if key not in tracked:
+                    tracked[key] = len(combined["findings"])
                     combined["findings"].append({**finding, "issue_id": key})
-                    new_blocker |= blocking
-                elif blocking:
-                    combined["findings"][tracked[key]] = {**finding, "issue_id": key}
-                    new_blocker = True
-            combined["module_reviews"][mid] = {"verdict": review["verdict"], "finding_ids": finding_ids,
+                else:
+                    current = combined["findings"][tracked[key]]
+                    if key in previous or current["severity"] == finding["severity"]:
+                        current["status"] = "open"
+                        current["source_seqs"] = list(dict.fromkeys([*current["source_seqs"], *finding["source_seqs"]]))
+                        if finding["description"] not in current["description"]:
+                            current["description"] += "；" + finding["description"]
+                        condition = finding["closure_condition"]
+                        if condition != current["closure_condition"] and condition not in current["description"]:
+                            current["description"] += "；模块复核要求：" + condition
+                    elif blocking:
+                        combined["findings"][tracked[key]] = {**finding, "issue_id": key}
+            combined["module_reviews"][mid] = {"verdict": review["verdict"], "finding_ids": list(dict.fromkeys(finding_ids)),
                                                "source_seqs": review["source_seqs"]}
             if review["verdict"] == "NEEDS_INPUT" and new_blocker:
                 combined["verdict"] = "NEEDS_INPUT"
@@ -574,4 +746,4 @@ class DesignStages:
         if combined["verdict"] == "PASS" and any(item["severity"] == "blocking" and item["status"] == "open"
                                                  for item in combined["findings"]):
             combined["verdict"] = "REVISE"
-        return ReviewOutput.model_validate(combined).model_dump(mode="json")
+        return coalesce_findings(ReviewOutput.model_validate(combined), request.issues).model_dump(mode="json")

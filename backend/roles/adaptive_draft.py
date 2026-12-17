@@ -29,7 +29,7 @@ from .telemetry import USAGE_FIELDS
 
 OUTPUT_LIMIT = 8046
 DRAFT_TOKENS = 280_000
-SESSION_TOKENS = 600_000
+SESSION_TOKENS: int | None = None
 LIFETIME_CALLS = 48
 RECOVERY_CALLS = 20
 CALLS_PER_RUN = 18
@@ -347,7 +347,8 @@ class AdaptiveDraftEngine:
             if (state["calls"] >= LIFETIME_CALLS or state["charged_tokens"] + reserve > DRAFT_TOKENS
                     or (had_attempt and state["recoveries"] >= RECOVERY_CALLS)):
                 pause("draft_budget_exhausted")
-            if session_charge + state["charged_tokens"] + reserve > (self.token_limit or SESSION_TOKENS):
+            limit = self.token_limit or SESSION_TOKENS
+            if limit is not None and session_charge + state["charged_tokens"] + reserve > limit:
                 pause("discussion_budget_exhausted")
             if (state["calls"] - starting_calls >= CALLS_PER_RUN
                     or (had_attempt and state["recoveries"] - starting_recoveries >= RECOVERIES_PER_RUN)):

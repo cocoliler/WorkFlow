@@ -332,7 +332,7 @@ class DiscussionRepository(SQLiteStore):
     def reserve_role_tokens(self, session_id, owner, tokens, limit) -> bool:
         with self._write() as conn:
             self._check_lease(conn, session_id, owner)
-            if self._session_token_charge(conn, session_id) + tokens > limit:
+            if limit is not None and self._session_token_charge(conn, session_id) + tokens > limit:
                 return False
             conn.execute(
                 "INSERT INTO discussion_role_token_budget(session_id, charged_tokens) VALUES (?,?) ON CONFLICT(session_id)"
@@ -362,7 +362,7 @@ class DiscussionRepository(SQLiteStore):
         with self._write() as conn:
             self._check_lease(conn, session_id, owner)
             used = self._charged_model_calls(conn, session_id)
-            if used >= limit:
+            if limit is not None and used >= limit:
                 return False
             conn.execute(
                 "INSERT INTO discussion_role_token_budget(session_id, charged_tokens, charged_calls) VALUES (?,0,?)"

@@ -17,6 +17,19 @@ def review_parent(session, draft):
     return session.review_of(parent.draft_id) if parent else None
 
 
+def revision_target(draft, original):
+    """Follow an explicit merge, or review the whole requirement set after a split/deletion."""
+    if original not in draft.content.get("removed_requirement_ids", ()):
+        return original
+    for change in draft.content.get("requirement_changes", ()):
+        if change.get("previous_id") == original:
+            refs = change.get("replacement_ids", ())
+            if len(refs) == 1 and any(row["id"] == refs[0] for row in draft.content["requirements"]):
+                return refs[0]
+            return "requirements"
+    return original
+
+
 def finding_key(finding):
     return finding.issue_id or finding.finding_id
 
@@ -40,8 +53,13 @@ def implemented_blocker_targets(draft, issue):
             continue
         if proofs := treatment.intersection(entry.get("source_seqs", ())):
             targets.setdefault(entry["id"], set()).update(proofs)
+            # A whole-list finding (e.g. duplicates) needs a real, cited implementation too.
+            targets.setdefault("requirements", set()).update(proofs)
             for module in entry.get("module_ids", ()):
                 targets.setdefault(module, set()).update(proofs)
+    for mid, update in draft.content.get("module_updates", {}).items():
+        if update.get("acceptance_criteria") and (proofs := treatment.intersection(update.get("source_seqs", ()))):
+            targets.setdefault(mid, set()).update(proofs)
     for decision in draft.content.get("design_decisions", ()):
         if (isinstance(decision, Mapping) and decision.get("status") == "accepted"
                 and (proofs := treatment.intersection(decision.get("source_seqs", ())))):
@@ -128,7 +146,7 @@ def review_problem(session, draft, review):
         ):
             return mismatch, "新评审发现必须引用冻结稿中的条目与可追溯依据"
         if original:
-            matches_target = item.target_item == original.target_item or (
+            matches_target = item.target_item in (original.target_item, revision_target(draft, original.target_item)) or (
                 issue and provisional_blocker_target(issue, original.target_item)
                 and item.target_item in implemented_blocker_targets(draft, issue)
             )

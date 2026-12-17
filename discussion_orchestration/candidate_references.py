@@ -67,6 +67,11 @@ def bound_design(session, draft):
     if not linked and draft.based_on_working_draft_id:
         raise ValueError("候选版本绑定的工作稿不可用")
     working = linked.content["content"] if linked else {}
+    updates = draft.content.get("module_updates", {})
+    if updates:
+        working = {**working, "modules": [
+            {**module, **updates.get(module["id"], {})} for module in working.get("modules", ())
+        ]}
     if draft.patch_metadata:
         return {**working, "constraints": effective_constraints(session, draft, working.get("constraints", ()))}
     return working

@@ -701,7 +701,7 @@ def create_router(
             request_id=_request_id(request),
         )
         if agents is not None and payload["decision"]["ok"] and body.type in {"run_agents", "submit_agenda", "submit_output", "submit_review", "propose",
-                                                      "require_changes", "resume", "request_analysis", "abandon_task", "retry_directed"}:
+                                                      "consolidate_requirements", "require_changes", "resume", "request_analysis", "abandon_task", "retry_directed"}:
             background_tasks.add_task(agents.run, service, sid)
         return JSONResponse(payload, status_code=status)
 

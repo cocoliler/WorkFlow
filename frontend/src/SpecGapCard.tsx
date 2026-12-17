@@ -320,7 +320,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
           onClick={() => action('select', selected, Object.fromEntries(needsAnswer.map(item =>
             [item.suggestion_id, currentAnswer(item)])))}>应用所选 {selected.length} 项</button>
           : gate?.failed && onConfirm ? <button className="primary" disabled={disabled} onClick={retryCheck}>重试工程预检</button>
-          : revise ? <button className="primary" disabled={disabled} onClick={onRevise}>{conflict ? '处理问题' : '退回修订'}</button>
+          : revise ? <button className="primary" disabled={disabled} onClick={onRevise}>{readOnly ? '创建修订' : '退回修订'}</button>
           : onConfirm && <button className="primary" disabled={disabled} onClick={onConfirm}>{gate?.label}</button>}
         {onConfirm && gate?.only && !selected.length
           ? <button disabled={disabled} onClick={onConfirm}>仅签收规格</button>

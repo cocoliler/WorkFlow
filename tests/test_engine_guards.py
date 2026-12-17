@@ -95,17 +95,20 @@ class RoundLimitTest(unittest.TestCase):
         self.assertEqual(session.issues["host-gap"].status, IssueStatus.OPEN)
         self.assertFalse(self.engine.submit_candidate_draft(session).ok)
 
-    def test_budget_pause_requires_explicit_extension_and_preserves_tasks(self):
-        session = build_session(self.engine)
-        outstanding = dict(session.tasks)
-        self.assertTrue(self.engine.pause(session, "本会话模型调用额度已耗尽", budget_kind="calls").ok)
-        self.assertFalse(self.engine.resume(session).ok)
-        self.assertFalse(self.engine.resume(session, extra_tokens=1000).ok)
-        before = session.call_budget
-        self.assertTrue(self.engine.resume(session, extra_calls=16).ok)
-        self.assertEqual(session.call_budget, before + 16)
-        self.assertEqual(session.tasks, outstanding)
-        self.assertIsNone(session.budget_pause)
+    def test_legacy_budget_pause_resumes_without_extension(self):
+        from backend.discussions.codec import dump_session, load_session
+
+        for kind in ("calls", "tokens"):
+            session = build_session(self.engine)
+            outstanding = dict(session.tasks)
+            session.call_budget, session.token_budget = 96, 600_000
+            self.assertTrue(self.engine.pause(session, "legacy quota", budget_kind=kind).ok)
+            session = load_session(dump_session(session))
+            self.assertIsNone(session.call_budget)
+            self.assertIsNone(session.token_budget)
+            self.assertTrue(self.engine.resume(session).ok)
+            self.assertEqual(session.tasks, outstanding)
+            self.assertIsNone(session.budget_pause)
 
     def test_unresolved_topic_only_yields_to_a_declared_independent_topic(self):
         session = self.engine.create_session(session_id="yield", project_id="p", idea=IDEA)

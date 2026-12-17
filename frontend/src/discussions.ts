@@ -158,6 +158,7 @@ export type InitialDraft = {
 };
 
 export type Draft = DraftVersion & {
+  consolidation?: { id: string; target: string | null }[];
   review_verdict: string | null;
   delivery_status?: 'pending_review' | 'invalid' | 'blocked_review' | 'ready' | null;
   delivery_errors?: { path?: string; message?: string }[];
@@ -313,7 +314,7 @@ export type Task = {
 
 export type Action = 'pause' | 'resume' | 'cancel' | 'retry' | 'run_agents' | 'abandon_task' | 'request_analysis' |
   'cancel_directed' | 'retry_directed' | 'submit_directed_to_host' |
-  'require_changes' | 'submit_output' | 'submit_review' | 'submit_agenda' | 'propose';
+  'consolidate_requirements' | 'require_changes' | 'submit_output' | 'submit_review' | 'submit_agenda' | 'propose';
 
 export type Handoff = { draft_id: string; confirmed_at: string; content_hash: string | null; export_url: string | null };
 

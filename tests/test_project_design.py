@@ -719,3 +719,20 @@ def test_rename_reuses_verified_modules(database, monkeypatch, change_kind, expe
         assert len(calls) == expected and calls[-1].endswith(":agent:review")
         url = path + "/drafts/" + revised["active_draft"]["draft_id"] + "/design-package"
         assert len(client.get(url).json()["review"]["module_reviews"]) == 4
+
+
+def test_removed_requirements_are_unlinked_only_from_inherited_decisions():
+    from backend.discussions.project_design import retain_design_links
+
+    parent = {"requirements": [{"id": "old"}, {"id": "kept"}], "design_decisions": [
+        {"id": "A", "requirement_ids": ["old", "kept"]},
+        {"id": "B", "requirement_ids": ["old"]},
+    ]}
+    revision = {"requirements": [{"id": "kept"}], "design_decisions": [
+        {"id": "A", "requirement_ids": []}, {"id": "C", "requirement_ids": ["old"]},
+    ]}
+    result = retain_design_links(revision, parent, {"A"})
+    assert {d["id"]: d["requirement_ids"] for d in result["design_decisions"]} == {
+        "A": ["kept"], "B": [], "C": ["old"],
+    }
+    assert parent["design_decisions"][0]["requirement_ids"] == ["old", "kept"]

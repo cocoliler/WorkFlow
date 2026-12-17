@@ -1168,6 +1168,50 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertTrue(all(attempt["status"] == "SUCCEEDED" for attempt in attempts))
                 self.assertEqual(len({attempt["logical_task_id"] for attempt in attempts}), len(attempts))
 
+    def test_direct_review_revision_to_signoff_does_not_need_impact_analysis(self):
+        complete = SimulationProvider.complete
+
+        async def second_review_still_blocked(provider, request, messages):
+            result = await complete(provider, request, messages)
+            if request.role != "reviewer" or request.draft.revision != 2:
+                return result
+            data = json.loads(result.content)
+            data["verdict"] = "REVISE"
+            for finding in data["findings"]:
+                finding["status"] = "open"
+            return Completion(json.dumps(data), result.usage)
+
+        env = {"DISCUSSION_AGENT_MODE": "simulation", "DISCUSSION_MAX_REVISION_ROUNDS": "1"}
+        with TemporaryDirectory() as directory, patch.dict(os.environ, env), patch.object(
+            SimulationProvider, "complete", second_review_still_blocked
+        ), patch("backend.discussions.impact_service.analyze_intents", side_effect=AssertionError) as analysis:
+            service = build_service(Path(directory) / "discussion.sqlite3")
+            with TestClient(create_app(service, with_agents=True)) as client:
+                def post(path, **payload):
+                    response = client.post(path, json=payload, headers={"Idempotency-Key": str(uuid4())})
+                    self.assertIn(response.status_code, (200, 201), response.text[:300])
+                    return response.json()
+
+                created = post(f"/api/v1/projects/{uuid4()}/discussions",
+                               idea="名称：离线待办清单。用户：个人用户。目标：Web 应用可新增、完成和查看待办事项。"
+                                    "断网时本地保存，刷新不丢失，恢复网络后自动同步。同名待办不得重复创建。")
+                path = f"/api/v1/discussions/{created['id']}"
+                state = client.get(path).json()
+                self.assertEqual(state["signoff_readiness"]["next_action"], "revise")
+                self.assertFalse(state["signoff_readiness"]["can_sign"])
+                result = post(path + "/actions", type="require_changes",
+                              payload={"draft_id": state["active_draft"]["draft_id"], "reason": ""},
+                              expected_state_version=state["state_version"])
+                self.assertTrue(result["decision"]["ok"])
+                state = client.get(path).json()
+                self.assertEqual(state["active_draft"]["version"], 3)
+                self.assertTrue(state["signoff_readiness"]["can_sign"])
+                signed = post(path + "/confirm", draft_id=state["active_draft"]["draft_id"],
+                              input_version=state["input_version"], expected_state_version=state["state_version"])
+                self.assertTrue(signed["decision"]["ok"])
+                self.assertEqual(client.get(path).json()["status"], "completed")
+                analysis.assert_not_called()
+
     def test_repeated_unchanged_revision_retains_blocker_without_user_question(self):
         complete = SimulationProvider.complete
 
@@ -1200,7 +1244,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 gate = state["signoff_readiness"]
                 self.assertFalse(gate["can_sign"])
                 self.assertEqual(gate["next_action"], "revise")
-                self.assertIn(gate["stop_reason"], ("revision_stalled", "revision_limit"))
+                self.assertEqual(gate["stop_reason"], "convergence_stalled")
                 self.assertTrue(gate["blockers"][0]["close_condition"])
                 path = f"/api/v1/discussions/{state['id']}"
                 result = client.post(path + "/confirm", headers={"Idempotency-Key": str(uuid4())}, json={

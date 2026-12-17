@@ -703,3 +703,169 @@ def test_counter_revision_resumes_pending_ids_without_reusing_old_slots(failure)
     assert candidate.source_map[new_id] == [1]
     assert model.calls[tuple(ids[:8])] == model.calls[tuple(ids[8:])] == 1
     assert model.calls[tuple(ids[5:8])] == 3
+
+
+def test_first_draft_shares_written_behaviors_and_compacts_before_checkpoint():
+    modules = ["ui", "storage"]
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="first", session_id="room",
+        input_version=1, topic_id="T1", user_input="离线保存", messages=[
+            SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="离线保存")],
+        working_review={"draft_id": "base", "revision": 1, "product_name": "记录", "topic_refs": [],
+                        "goals": [], "constraints": [], "assumptions": [],
+                        "entries": [{"target_id": mid, "section": "modules",
+                                     "content": {"id": mid, "name": mid, "source_seqs": [1]}} for mid in modules]})
+
+    class RepeatingWriter(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            data = json.loads(messages[1]["content"])
+            if "scope" not in data:
+                result = json.loads((await super().complete_section(request, messages, budget)).content)
+                result["ownership"] = [{"behavior": "保存", "owner": "ui"}]
+                return Completion(json.dumps(result))
+            assert data["ownership"] == {"保存": "ui"}
+            if data["scope"] == "global":
+                return Completion(json.dumps({"requirements": [], "source_map": {}, "more": False}))
+            mid = data["module"]["id"]
+            if mid == "storage":
+                assert data["written"] == [["ui", "断网时保存记录"]]
+            item = {**self.spec["requirements"][0], "id": "NEW-1",
+                    "text": "断网时保存记录" if mid == "ui" else "离线时保存记录。",
+                    "acceptance_criteria": ["刷新后可见" if mid == "ui" else "重启后可见"]}
+            return Completion(json.dumps({"requirements": [item], "source_map": {"NEW-1": [1]}, "more": False}))
+
+    repo = Checkpoints()
+    result = asyncio.run(DesignStages(RepeatingWriter(), repo, "lease").complete(request, build_messages(request)))
+    candidate = json.loads(result.content)
+    item, = candidate["content"]["requirements"]
+    assert candidate["requirement_scopes"][item["id"]]["module_ids"] == modules
+    assert item["acceptance_criteria"] == ["刷新后可见", "重启后可见"]
+    assert next(iter(repo.records.values()))["units"]["final"] == candidate
+
+
+def test_module_reuses_open_issue_and_keeps_blocker_when_global_marks_closed():
+    spec = BrokenWholeDraft().spec
+    prior = dict(issue_id="prior", target_item="M", severity="blocking", description="离线保存失败",
+                 owner_role="architect", closure_condition="刷新后保留记录", source_seqs=[1])
+    module = {"id": "M", "name": "存储", "source_seqs": [1]}
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="离线保存", issues=[prior], messages=[
+            SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="断网保存")],
+        draft={"id": "draft-1", "session_id": "room", "input_version": 1, "revision": 1,
+               "content": spec, "source_map": {row["id"]: [1] for row in spec["requirements"]},
+               "design_context": {"module_index": [module], "module_details": [module]}})
+
+    class Provider:
+        model = "fixture"
+
+        async def complete(self, task, messages):
+            local = task.logical_task_id.endswith(":M")
+            if local:
+                context = json.loads(messages[1]["content"])["draft"]["design_context"]
+                assert context["tracked_obligations"][0][0] == "prior"
+            finding = {**prior, "status": "open" if local else "closed",
+                       "closure_condition": "刷新后仍可读回" if local else prior["closure_condition"]}
+            return Completion(json.dumps(dict(draft_id="draft-1", verdict="REVISE" if local else "PASS",
+                text="独立复核", questions=[], findings=[finding], source_seqs=[1])))
+
+    result = asyncio.run(DesignStages(Provider(), Checkpoints(), "lease").complete(request, build_messages(request)))
+    output = validate_output(request, result.content)
+    finding, = output.findings
+    assert (output.verdict, finding.issue_id, finding.status) == ("REVISE", "prior", "open")
+    assert finding.closure_condition == prior["closure_condition"]
+    assert output.module_reviews["M"].finding_ids == ["prior"]
+
+
+def test_page_accepts_only_identical_duplicate_keys_and_rejects_repeated_ids():
+    raw = '{"requirements":[{"id":"R"}],"source_map":{"R":[1],"R":[1]},"more":false,"more":false}'
+    assert _requirement_page(raw)["source_map"] == {"R": [1]}
+    for conflict in (raw.replace('[1],"R":[1]', '[1],"R":[2]'),
+                     raw.replace('[1],"R":[1]', '[1],"R":[true]'),
+                     raw.replace('false,"more":false', 'false,"more":true')):
+        with pytest.raises(PageFormatError, match="同名字段"):
+            _requirement_page(conflict)
+    with pytest.raises(PageFormatError, match="ID 重复"):
+        _requirement_page(raw.replace('{"id":"R"}', '{"id":"R"},{"id":"R"}'))
+
+
+def test_conflicting_page_retains_feedback_across_restart_and_only_retries_that_page():
+    class Conflict(BrokenWholeDraft):
+        async def complete_section(self, request, messages, budget):
+            data = json.loads(messages[1]["content"])
+            if not data.get("covered"):
+                return await super().complete_section(request, messages, budget)
+            if data["上次校验反馈"]:
+                assert "同名字段" in data["上次校验反馈"]
+            if not self.repair:
+                return Completion('{"requirements":[],"source_map":{},"more":false,"more":true}')
+            assert "同名字段" in data["上次校验反馈"]
+            return await super().complete_section(request, messages, budget)
+
+    model, repo = Conflict(), Checkpoints()
+    request = RoleRequest(role="scribe", kind="draft", logical_task_id="resume-page", session_id="room",
+                          input_version=1, topic_id="T1", user_input="预约", messages=[
+        SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="预订会议室。")])
+    messages = build_messages(request)
+    with pytest.raises(ProviderError, match="invalid_output"):
+        asyncio.run(DesignStages(model, repo, "lease").complete(request, messages))
+    checkpoint = next(iter(repo.records.values()))
+    assert checkpoint["status"] == "paused"
+    assert "requirements:global:0:1" in checkpoint["page_feedback"]
+    model.repair = True
+    result = asyncio.run(DesignStages(model, repo, "lease").complete(request, messages))
+    assert len(validate_output(request, result.content).source_map) == len(model.spec["requirements"])
+    assert model.calls["first"] == model.calls["foundation"] == 1
+    assert not next(iter(repo.records.values()))["page_feedback"]
+
+
+def test_review_delta_only_carries_explicitly_open_issues_and_requires_closure_proof():
+    from backend.roles.design_stages import expand_review_delta
+    from backend.roles.contracts import RoleRuleError
+
+    spec = BrokenWholeDraft().spec
+    target = spec["requirements"][0]["id"]
+    issues = [dict(issue_id=f"old-{i}", target_item=target, severity="blocking",
+                   description="未实现", closure_condition=f"关闭条件 {i}", source_seqs=[1],
+                   closure_source_seqs=[2], owner_role="architect") for i in range(2)]
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="预约", issues=issues, messages=[
+            SourceMessage(session_id="room", input_version=1, seq=seq, role="user", text="预约") for seq in [1, 2]],
+        draft={"id": "d", "session_id": "room", "input_version": 1, "revision": 1,
+               "content": spec, "source_map": {row["id"]: [1, 2] for row in spec["requirements"]}})
+    result = dict(draft_id="d", verdict="REVISE", text="独立评审", source_seqs=[1], questions=[],
+                  new_findings=[], unchanged_open=["R1"],
+                  reassessments=[dict(issue_id="R2", status="closed", description="已核对", source_seqs=[2])])
+    def check(data):
+        return validate_output(request, expand_review_delta(request, json.dumps(data)))
+    assert {item.issue_id: item.status for item in check(result).findings} == {"old-0": "open", "old-1": "closed"}
+    with pytest.raises(RoleRuleError):
+        check(dict(result, unchanged_open=[]))
+    with pytest.raises(RoleRuleError):
+        check(dict(result, unchanged_open=["unknown"]))
+    result["reassessments"][0]["source_seqs"] = [1]
+    with pytest.raises(RoleRuleError):
+        check(result)
+
+
+def test_candidate_module_repair_is_versioned_and_validates_graph_and_evidence():
+    from backend.roles.contracts import check_module_updates, RoleRuleError, build_draft_content
+    from discussion_orchestration.candidate_references import bound_design
+    from discussion_orchestration.review_validation import implemented_blocker_targets
+
+    modules = [{"id": "ui"}, {"id": "storage"}]
+    updates = {"ui": dict(depends_on=["storage"], interacts_with=["storage"],
+                          acceptance_criteria=["本地写入失败时保留输入并提示失败"], source_seqs=[8])}
+    check_module_updates(updates, modules, {8})
+    for invalid in (dict(depends_on=["unknown"]), dict(interacts_with=["ui"]), dict(source_seqs=[9])):
+        with pytest.raises(RoleRuleError):
+            check_module_updates({"ui": {**updates["ui"], **invalid}}, modules, {8})
+    with pytest.raises(RoleRuleError):
+        check_module_updates(updates, [modules[0], dict(id="storage", depends_on=["ui"])], {8})
+    content = build_draft_content(dict(content={"requirements": []}, source_map={}, requirement_changes=[],
+                                       module_updates=updates))
+    draft = SimpleNamespace(content=content, patch_metadata=None)
+    session = SimpleNamespace(working_base_of=lambda _: SimpleNamespace(content={"content": {"modules": modules}}))
+    assert bound_design(session, draft)["modules"][0]["depends_on"] == ["storage"]
+    assert modules[0] == {"id": "ui"}
+    issue = SimpleNamespace(response=SimpleNamespace(source_seqs=[1], treatment="写入", verification="提示"),
+                            response_seq=8, source_seqs=[1], closure_condition="不误报成功")
+    assert implemented_blocker_targets(draft, issue)["ui"] == {8}

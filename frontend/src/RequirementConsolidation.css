@@ -1,0 +1,10 @@
+.requirement-cleanup { margin: 12px 0; padding: 14px; border: 1px solid #8595aa66; border-radius: 12px; min-width: 0; overflow-wrap: anywhere; }
+.requirement-cleanup summary { cursor: pointer; font-weight: 600; }
+.requirement-cleanup p { margin: 8px 0; line-height: 1.6; }
+.cleanup-list { overflow: auto; max-height: 44vh; overscroll-behavior: contain; }
+.cleanup-list article { padding: 14px 6px; border-top: 1px solid #8595aa55; }
+.cleanup-list label { cursor: pointer; font-weight: 600; }
+.cleanup-list input[type=checkbox] { width: auto; margin-right: .6rem; }
+.cleanup-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 4px; }
+.cleanup-tools select, .cleanup-tools button { background: transparent; color: inherit; border: 1px solid #8595aa88; border-radius: 7px; padding: 6px 10px; }
+.cleanup-tools button:disabled { opacity: .5; }

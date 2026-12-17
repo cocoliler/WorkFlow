@@ -85,7 +85,9 @@ export function ChangeImpactCard({ proposal, report, busy, analyzing, canRebase,
   const body = <>
     {needsDecision && upgrade && <p className="impact-notice">分析范围已扩大，请核对跨模块或全局影响后确认。</p>}
     {status === 'stale' && <p>当前草稿已变更。{!closed && canRebase && '可基于当前草稿重新创建提案。'}</p>}
-    {status === 'failed' && report?.error_code && <p className="impact-meta">{report.error_code}</p>}
+    {status === 'failed' && report?.error_code && <p className="impact-meta">{report.error_code === 'impact_context_budget'
+      ? '内容超过单次影响分析容量。按评审意见修订时，可从「退回修订」直接提交；单独的需求变更请缩小范围后再分析。'
+      : report.error_code}</p>}
     {needsDecision && !!report?.directly_affected.length && <p className="impact-targets">直接影响 {report.directly_affected.map((item, index) =>
       <span key={item.object_id ?? index}>{index > 0 && '、'}{objectTitle(item)}</span>)}</p>}
     {needsDecision && !!report?.clarification_questions.length && <section><h4>待确认问题</h4>
@@ -129,7 +131,8 @@ export function ChangeImpactCard({ proposal, report, busy, analyzing, canRebase,
     </div>}
     {footer}
   </>;
-  if (historical) return <details className="change-impact impact-history" aria-label="需求变更影响报告">
+  if (historical || (!analyzing && status === 'failed' && report?.error_code === 'impact_context_budget'))
+    return <details className="change-impact impact-history" aria-label="需求变更影响报告">
     <summary>
       <span>{outcome}</span><span className="impact-snippet">{proposal.description}</span>
     </summary>

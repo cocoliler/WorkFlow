@@ -26,7 +26,7 @@ from discussion_orchestration import (
 )
 from discussion_orchestration.enums import NAMABLE_ROLES, RoundKind
 from discussion_orchestration.review_validation import (
-    answered_blockers, implemented_blocker_targets, provisional_blocker_target, review_parent,
+    answered_blockers, implemented_blocker_targets, provisional_blocker_target, review_parent, revision_target,
 )
 from discussion_orchestration.models import SpeakerTask
 from discussion_orchestration.validation import blocking_issue_ids, competing_write_targets, issue_fingerprint
@@ -357,6 +357,8 @@ class AgentExecution:
         )
         from backend.roles.prompt_builder import estimate_prompt_tokens
 
+        if session.call_budget is None and session.token_budget is None:
+            return True
         unfinished = sum(item.topic_id not in session.closed_topics for item in session.agenda.items)
         # 用必要议题的首批意见、质疑和整合估算保留调用，另保留冻结稿与独立评审。
         reserved_calls = 4 + sum(len(item.required_roles) + 2 for item in session.agenda.items
@@ -385,10 +387,10 @@ class AgentExecution:
             groups = job.host_decision.assignments.values()
             extra_calls += min(len(groups) + any(len(ids) > 1 for ids in groups), len(job.request.allowed_roles))
         quote = estimate_prompt_tokens(build_messages(job.request)) + provider.output_budget(job.request)
-        available_calls = session.call_budget - service.repo.charged_model_calls(session.session_id)
-        available_tokens = session.token_budget - service.repo.adaptive_session_reservations(session.session_id)
-        # Both candidate and review carry the full user record. A flat page
-        # estimate can be smaller than that record alone on long sessions.
+        available_calls = (float("inf") if session.call_budget is None else
+                           session.call_budget - service.repo.charged_model_calls(session.session_id))
+        available_tokens = (float("inf") if session.token_budget is None else
+                            session.token_budget - service.repo.adaptive_session_reservations(session.session_id))
         user_bytes = sum(len(m.text.encode("utf-8")) for m in job.request.messages if m.role == "user")
         stage_reserve = max(12_000, user_bytes + provider.output_budget(job.request))
         return (available_calls > reserved_calls + extra_calls
@@ -897,6 +899,12 @@ class AgentExecution:
                 issues.append(mapped)
             else:
                 issues[index] = mapped
+        # Reassessments inherit the target from this snapshot. Never require the
+        # reviewer to keep an open finding on an ID removed by a recorded merge.
+        for index, issue in enumerate(issues):
+            target = revision_target(session.current_draft, issue.target_item)
+            if target != issue.target_item:
+                issues[index] = issue.model_copy(update={"target_item": target})
         return issues
 
     def _review_issues(self, session, draft_id, history) -> list[PriorIssue]:
@@ -926,6 +934,7 @@ class AgentExecution:
                                      owner_role=ROLE_ALIASES.get(owner, owner), closure_condition=finding.close_condition,
                                      treatment=response.treatment if response else message.text if message else None,
                                      verification=response.verification if response and response.verification.strip() else None,
+                                     closure_source_seqs=[related.response_seq] if response else None,
                                      source_seqs=list(dict.fromkeys(refs))))
         return result
 
@@ -948,6 +957,17 @@ class AgentExecution:
                                      design_context=review_context(session, draft) if kind == "review" else
                                      {"requirement_scopes": review_context(session, draft)["requirement_scopes"]}
                                      if kind == "draft" else None)
+            if kind == "review" and len(snapshot.design_context["design_decisions"]) > 20:
+                # Unapproved alternatives are not a delivery contract. Keep the
+                # decision, status, links and citations. Preserve full text for
+                # anything under review and all accepted decisions.
+                targets = {issue.target_item for issue in issues}
+                snapshot.design_context["design_decisions"] = [
+                    {key: value for key, value in item.items()
+                     if key not in {"alternatives", "tradeoffs", "rationale"}}
+                    if item.get("status") in {"proposed", "deferred"} and item["id"] not in targets else item
+                    for item in snapshot.design_context["design_decisions"]
+                ]
             if kind == "review" and draft.parent_id and (draft.patch_metadata or {}).get("review_scope") == "targeted":
                 previous = session.review_of(draft.parent_id)
                 if previous and previous.session_id == session.session_id and previous.module_reviews:
@@ -968,6 +988,10 @@ class AgentExecution:
                 or (initial and initial.input_version != session.input_version)):
             initial = None
         working = WorkingDraft.model_validate(initial.content) if initial and initial.working_schema_version == 2 else None
+        if (working and draft and draft.input_version == session.input_version
+                and draft.based_on_working_draft_id == initial.draft_id and draft.content.get("module_updates")):
+            from .project_design import working_content
+            working = working.model_copy(update={"content": working_content(session, draft)})
         review = working_projection
         pending = ()
         if working and task and task.working_draft_id == working.draft_id:

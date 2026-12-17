@@ -644,7 +644,9 @@ class DiscussionEngine:
     def publish_validated_patch(self, session: DiscussionSession, draft: DraftRevision, *, working: bool,
                                 description: str, decision_id: str | None = None) -> Decision:
         """Application service supplies a validated, server-versioned artifact."""
-        if session.tasks or session.status not in {
+        replacing_review = (not working and session.status == SessionStatus.REVIEWING
+                            and (draft.patch_metadata or {}).get("consolidation"))
+        if session.tasks or not replacing_review and session.status not in {
             SessionStatus.DISCUSSING, SessionStatus.AWAITING_CONFIRMATION, SessionStatus.COMPLETED,
         }:
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前讨论阶段不能发布补丁版本")
@@ -662,7 +664,8 @@ class DiscussionEngine:
             session.waiting_for = WaitingFor.HOST_DECISION
         else:
             session.drafts.append(draft)
-            self._transition(session, SessionStatus.REVIEWING)
+            if not replacing_review:
+                self._transition(session, SessionStatus.REVIEWING)
             session.waiting_for = WaitingFor.REVIEW
         session.phase = None
         message = self._append(session, Role.HOST, MessageKind.AGENDA if working else MessageKind.DRAFT,
@@ -968,6 +971,19 @@ class DiscussionEngine:
             "verdict": review.verdict.value, "draft_id": draft.draft_id, "stop_reason": reason,
         })
 
+    @staticmethod
+    def _two_stalled_revisions(session, draft):
+        drafts = {d.draft_id: d for d in session.drafts if d.input_version == draft.input_version}
+        reviews = {r.draft_id: r for r in session.reviews if r.input_version == draft.input_version}
+        scores = []
+        for _ in range(3):
+            review = reviews.get(draft.draft_id) if draft else None
+            if not review or review.verdict != Verdict.REVISE:
+                return False
+            scores.append((sum(f.severity == Severity.BLOCKING for f in review.findings), len(review.findings)))
+            draft = drafts.get(draft.parent_id)
+        return scores[0] >= scores[1] >= scores[2]
+
     def _revision_stop(self, session, draft, focused, auto_revise):
         if not focused.findings:
             return None
@@ -979,6 +995,9 @@ class DiscussionEngine:
             return "missing_topic"
         if any(f.responsible_role not in session.review_roles() for f in focused.findings):
             return "missing_role"
+        # Compare two successive revisions on the same input and parent chain.
+        if auto_revise and self._two_stalled_revisions(session, draft):
+            return "convergence_stalled"
         ceiling = session.max_revision_rounds if session.max_revision_rounds is not None else 2
         if session.revision_rounds >= ceiling:
             return "revision_limit" if ceiling else "auto_disabled"
@@ -1057,7 +1076,9 @@ class DiscussionEngine:
         if item is None:
             return self._reject(session, ReasonCode.INVALID_TOPIC, "当前没有可修订的议题")
 
-        assignments = self._revision_assignments(session, review) if review.verdict == Verdict.REVISE else {}
+        blockers = tuple(item for item in review.findings if item.severity == Severity.BLOCKING)
+        focus = replace(review, findings=blockers) if blockers else review
+        assignments = self._revision_assignments(session, focus) if review.verdict == Verdict.REVISE else {}
         if assignments is None:
             return self._reject(session, ReasonCode.REVISE_WITHOUT_RESPONSIBLE_ROLE, "评审问题缺少负责角色")
         message = self._append(
@@ -1129,9 +1150,6 @@ class DiscussionEngine:
         if (type(extra_calls) is not int or type(extra_tokens) is not int
                 or not 0 <= extra_calls <= 32 or not 0 <= extra_tokens <= 600_000):
             return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "追加额度超出单次授权范围")
-        if ((session.budget_pause == "calls" and not extra_calls)
-                or (session.budget_pause == "tokens" and not extra_tokens)):
-            return self._reject(session, ReasonCode.REASON_REQUIRED, "当前暂停需要用户明确授权追加对应额度")
         if (extra_calls or extra_tokens) and session.budget_pause is None:
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前暂停未要求追加额度")
         legacy_dispatch_pause = next(
@@ -1148,8 +1166,7 @@ class DiscussionEngine:
         session.waiting_for = session.paused_waiting_for or fallback.get(
             session.status, WaitingFor.ROLE_RESULTS if session.tasks else WaitingFor.HOST_DECISION)
         session.paused_waiting_for = None
-        session.call_budget += extra_calls
-        session.token_budget += extra_tokens
+        # Legacy clients may still send extensions when resuming a paused snapshot.
         session.budget_pause = None
         note = f"，追加调用 {extra_calls} 次、token {extra_tokens}" if extra_calls or extra_tokens else ""
         self._append(session, Role.HOST, MessageKind.SYSTEM, f"已恢复讨论{note}")

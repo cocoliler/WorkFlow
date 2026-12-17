@@ -29,7 +29,7 @@ from backend.platform.config import ModelSettings
 from backend.platform.contracts import new_id
 
 from .codec import CodecError, decode, encode
-from . import directed
+from . import consolidation, directed
 from .changes import (
     ChangeCommand, ChangeProposal, ChangeTarget, change_identity, draft_revision, new_change, validate_baseline,
 )
@@ -890,11 +890,28 @@ class DiscussionService:
                                    if item.patch_metadata and "decision_id" in item.patch_metadata}
                     updated = retain_design_links(output.draft_content, session.drafts[-1].content, decided_ids)
                     output = replace(output, draft_content=updated)
+                if agent_review:
+                    content = output.draft_content
+                    prior = {item["id"] for item in session.drafts[-1].content["requirements"]} if session.drafts else set()
+                    choices = consolidation.automatic(content["requirements"], prior)
+                    if choices:
+                        compact = consolidation.consolidate(content, prior, choices)
+                        check = build_report(DraftSpec.parse(compact), session=session, parent=parent)
+                        if check.ok:
+                            output = replace(output, draft_content=compact,
+                                             item_refs=tuple(row["id"] for row in compact["requirements"]))
                 initial = session.initial_draft
                 working = (WorkingDraft.model_validate(initial.content).content
                            if initial and initial.working_schema_version == 2 and initial.input_version == session.input_version
                            else None)
                 try:
+                    if "module_updates" in output.draft_content:
+                        from backend.roles.contracts import check_module_updates
+                        updates = output.draft_content["module_updates"]
+                        if not isinstance(updates, dict):
+                            raise ValueError("invalid module updates")
+                        check_module_updates(updates, [m.model_dump() for m in working.modules] if working else [],
+                                             {m.seq for m in session.messages})
                     validate_design(output.draft_content, (item.id for item in working.modules) if working else (),
                                     (item.id for item in working.constraints) if working else (),
                                     {item.seq for item in session.messages},
@@ -943,6 +960,36 @@ class DiscussionService:
         if action in {"enqueue_directed", "cancel_directed", "retry_directed", "submit_directed_to_host", "complete_directed"}:
             return directed_action()
 
+        def consolidate_requirements():
+            from .project_design import working_content
+            draft = session.current_draft
+            eligible = session.status == SessionStatus.AWAITING_CONFIRMATION
+            if draft and session.status == SessionStatus.REVIEWING:
+                attempt = self.repo.latest_attempt(session.session_id, f"{draft.draft_id}:agent:review")
+                eligible = bool(attempt and attempt["status"] == "FAILED")
+            if (not eligible or not draft or session.tasks or draft.draft_id != payload.get("draft_id")
+                    or draft.input_version != session.input_version):
+                raise ApiError("REVISION_CONFLICT", "请在当前稿评审结束或失败后整理需求", status=409)
+            content = consolidation.selected(draft.content, payload.get("ids"))
+            report = build_report(DraftSpec.parse(content), session=session, parent=DraftSpec.parse(draft.content))
+            if not report.ok:
+                raise ApiError("VALIDATION_FAILED", "整理稿未通过交接预检", status=422,
+                               issues=[item.as_dict() for item in report.errors])
+            working = working_content(session, draft)
+            try:
+                validate_design(content, [m.id for m in working.modules], [m.id for m in working.constraints],
+                                {m.seq for m in session.messages},
+                                {m.seq for m in session.messages if m.kind == MessageKind.DECISION and m.role == Role.USER})
+            except ValueError as exc:
+                raise ApiError("VALIDATION_FAILED", "整理后设计引用无效", status=422) from exc
+            version = max(d.version for d in session.drafts) + 1
+            revised = replace(draft, draft_id=f"{session.session_id}-v{version}", version=version,
+                              parent_id=draft.draft_id, review_id=None, content=content, current=True,
+                              patch_metadata={"content_hash": patch_content_hash(content), "review_scope": "full",
+                                              "consolidation": True})
+            return engine.publish_validated_patch(session, revised, working=False,
+                description=f"整理 V{draft.version} 的 {len(payload['ids'])} 条需求，保留 {len(content['requirements'])} 条正式需求并重新评审。")
+
         def submit_review():
             review = decode_payload("ReviewResult")
             draft = session.current_draft
@@ -968,6 +1015,7 @@ class DiscussionService:
                 session, payload.get("task_id", ""), payload.get("reason", "")
             ),
             "submit_output": submit_output,
+            "consolidate_requirements": consolidate_requirements,
             "submit_review": submit_review,
             "submit_agenda": lambda: engine.submit_agenda(
                 session, decode_payload("Agenda"), **({"defer_specialists": True} if defer_specialists else {})
@@ -1022,7 +1070,7 @@ class DiscussionService:
             key_tuple = (scope, key, request_hash, 200, json.dumps(body, ensure_ascii=False))
         schedule = lease_owner is None and (
             action in {"run_agents", "submit_agenda", "submit_output", "submit_review", "propose", "require_changes",
-                       "resume", "request_analysis", "enqueue_directed", "retry_directed", "apply_spec_patch"}
+                       "resume", "request_analysis", "enqueue_directed", "retry_directed", "apply_spec_patch", "consolidate_requirements"}
             or (action == "abandon_task" and session.status.value == "discussing")
             or (action == "post_message" and payload["substantive"])
         )
@@ -1303,6 +1351,8 @@ class DiscussionService:
             "input_version": draft.input_version,
             "parent_id": getattr(draft, "parent_id", None),
             "based_on_working_draft_id": draft.based_on_working_draft_id,
+            "consolidation": (consolidation.suggestions(draft.content.get("requirements", []))
+                              if draft.current and session.status in {SessionStatus.REVIEWING, SessionStatus.AWAITING_CONFIRMATION} else []),
             "patch_metadata": draft.patch_metadata,
             "open_issue_ids": list(draft.open_issue_ids),
             "review_verdict": verdict,

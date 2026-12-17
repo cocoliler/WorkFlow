@@ -334,6 +334,11 @@ def encode_task(request, *, review_targets=None):
         constraints["scored_tradeoff_ids"] = scored_tradeoff_ids(request)
     if request.kind in {"stance", "scoring"}:
         constraints["user_source_seqs"] = user_source_seqs(request)
+    if request.kind in {"draft", "review", "response", "integration"} and len(request.issues) > 1:
+        from .contracts import related_obligations
+        related = related_obligations(request.issues)
+        if related:
+            constraints["related_obligations"] = related
     if review_targets is not None:
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
