@@ -35,8 +35,33 @@ def _capabilities(line):
             yield clause
 
 
+def _single_control(rows):
+    """Identify a sole action surrounded only by passive states with shared evidence."""
+    if len(rows) < 2 or not any(re.search(r"按钮|按键|开关", row["text"]) for row in rows):
+        return None
+    action = None
+    for row in rows:
+        text = _text(row["text"])
+        if re.search(r"手动|权限|可选择|管理员|导出|导入|独立|或可", text):
+            return None
+        if re.search(r"点击|单击|点按|按下", text):
+            if action:
+                return None
+            action = row
+        elif not (re.search(r"(?:显示|展示|可见).*(?:按钮|按键|开关)", text)
+                  or re.search(r"^(?:页面|应用|文件)?(?:刷新|重载|重启|重新打开).{0,16}(?:回到|从|恢复|重置|归零|清空)", text)
+                  or re.fullmatch(r"(?:页面|应用)?不(?:保存|持久化)(?:任何)?数据", text)):
+            return None
+    if action and any(all(seq in row.get("source_seqs", ()) for row in rows)
+                      for seq in action.get("source_seqs", ())):
+        return action["id"]
+
+
 def _detached_condition(rows):
     """Ask the writer to retain the condition on its unique owner. Never drop a row."""
+    if rid := _single_control(rows):
+        return (f"仅有一个独立操作 {rid}，请只保留这一条需求，初始显示、操作结果和重开状态"
+                "均写入其验收，保留所有数值、来源和模块引用，禁止存储等条件同时保留为约束")
     for item in rows:
         text = _text(item["text"])
         if not re.search(r"^.{1,18}(?:时|后|则)", text) or re.search(r"手动|权限|用户可|管理员|人工|独立", text):

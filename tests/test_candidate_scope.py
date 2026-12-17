@@ -142,3 +142,18 @@ def test_repeated_conditional_criterion_does_not_become_a_new_requirement():
     owner = dict(id="A", text="点击后修改数值。", source_seqs=[1], acceptance_criteria=["刷新页面后回到初始值"])
     assert problem(dict(requirements=[owner, state]))
     assert not problem(dict(requirements=[owner, dict(state, text="刷新页面后回到上次保存的数值。")]))
+
+
+def test_display_and_restart_around_one_action_are_not_three_features():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem as problem
+
+    button = dict(id="B", text="点按按钮时切换到下一个色块。", source_seqs=[1])
+    entry = dict(id="V", text="显示初始色块和切换按钮。", source_seqs=[1])
+    reset = dict(id="C", text="刷新或重新打开时从首个色块开始。", source_seqs=[1])
+    rows = [entry, button, reset, dict(id="N", text="不保存数据。", source_seqs=[1])]
+    error = problem(dict(requirements=rows))
+    assert error and "B" in error
+    assert not problem(dict(requirements=[dict(button, acceptance_criteria=[entry["text"], reset["text"]])]))
+    assert not problem(dict(requirements=[*rows, dict(id="X", text="导出选中的色块。", source_seqs=[1])]))
+    assert not problem(dict(requirements=[entry, button, dict(reset, text="刷新后用户可选择是否从首个色块开始。")]))
+    assert not problem(dict(requirements=[entry, button, dict(reset, source_seqs=[2])]))
