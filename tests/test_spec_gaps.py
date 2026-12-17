@@ -236,6 +236,11 @@ def test_reject_foreign_report_and_stale_baseline(live):
 
 
 @pytest.mark.parametrize("project,criterion,valid", [
+    ("计数器", "用户刷新页面后，数字回到 0。", True),
+    ("计数器", "用户重新打开页面后，数字回到初始值 0。", True),
+    ("计数器", "首次打开时，用户看到数字 0 和一个加一按钮。", True),
+    ("计数器", "用户刷新页面后回到正常状态。", False),
+    ("计数器", "用户看到正确结果。", False),
     ("温度转换", "传入 101 时抛出 ValueError", True),
     ("温度转换", "传入 101 时抛出异常", False),
     ("简单计数器", "快速连续点击两次后，页面显示数字 2", True),
@@ -245,6 +250,13 @@ def test_reject_foreign_report_and_stale_baseline(live):
     ("预约系统", "重复提交只产生一条记录。", True),
     ("离线笔记", "保存时不调用远程接口。", True),
     ("报表工具", "点击导出按钮", False),
+    ("计数器", "单次点击加一按钮后，当前值增加 1。", True),
+    ("计数器", "单次点击减一按钮后，当前值减少 1。", True),
+    ("待办", "用户可将待办标记为已完成。", True),
+    ("待办", "同步失败时本地记录不丢失。", True),
+    ("待办", "未完成。", False),
+    ("待办", "用户点击标记按钮。", False),
+    ("待办", "增加更多功能。", False),
     ("报表工具", "交付文件符合预期。", False),
     ("电子手册", "文档在无网络环境下可本地打开。", True),
     ("电子手册", "断网后用户点击打开文档。", False),
@@ -428,3 +440,18 @@ def test_semantic_depth_round_trip_preserves_history_and_charges(live, monkeypat
     service.model_settings = replace(service.model_settings, model="mock-a")
     assert run("detailed", True)["semantic_reused"]
     assert len(calls) == 2
+
+
+def test_old_engineering_check_cannot_hide_a_revised_acceptance_rule(live, monkeypatch):
+    from backend.discussions import gap_service, spec_gaps
+    from backend.initial_drafts.contracts import VersionRef
+    client, _, _, path, state, _ = live
+    with monkeypatch.context() as legacy:
+        for module in (gap_service, spec_gaps):
+            legacy.setattr(module, "RULESET", VersionRef(id="design-gaps", version=9))
+        legacy.setattr(spec_gaps, "ENGINEERING_RULESET", VersionRef(id="engineering-readiness", version=4))
+        old = analyze(client, path, state, kind="candidate", depth="handoff_ready", semantic=False)
+    updated = analyze(client, path, state, kind="candidate", depth="handoff_ready", semantic=False)
+    assert updated["report_id"] != old["report_id"]
+    assert updated["engineering_ruleset"] != old["engineering_ruleset"]
+    assert updated["evaluated"] > 0
