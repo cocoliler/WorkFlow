@@ -68,7 +68,7 @@ def _rules(change, report, draft):
         updates = {DELIVERY_LABELS[kind]: value for kind, value in delivery.items()}
         return ({"operation_type": "REPLACE_OBJECT", "object_type": "delivery_requirements",
                  "target_id": "delivery_requirements",
-                 "value": replace_delivery_lines(values, updates), "reason": change.description},)
+                 "value": replace_delivery_lines(values, updates, migration=True), "reason": change.description},)
     if delivery and change.target.kind == "working_draft":
         updates = {f"delivery-{kind}": value for kind, value in delivery.items()}
         if set(updates) == set(report.approved_constraint_ids):

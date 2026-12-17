@@ -347,6 +347,31 @@ def candidate_delivery_fields(content: dict, constraints) -> dict:
     return result
 
 
-def replace_delivery_lines(previous, updates):
-    unchanged = [item for item in previous if re.split("[:：]", item, maxsplit=1)[0] not in updates]
+# Only a positive, standalone deliverable assertion can override missing labels.
+_WEB_DELIVERY = re.compile(
+    r"(?:交付|提供|提交)(?:为|一个|一份)?\s*(?:可(?:直接)?(?:运行|部署)(?:的)?\s*)?"
+    r"(?:单页|静态)?\s*(?:Web\s*应用|网页(?:应用|文件)?)", re.I)
+
+
+def explicit_web_delivery(lines):
+    return any(_WEB_DELIVERY.fullmatch(clause) for clause in positive_delivery_clauses(lines))
+
+
+def delivery_conflict(lines):
+    """Only compare affirmative artifacts against explicitly labelled platform(s)."""
+    positive = tuple(positive_delivery_clauses(lines))
+    labels = [line for line in positive if re.match(r"^(?:目标|运行)平台\s*[:：]", line)]
+    platforms = {k for k, pattern in PLATFORMS.items() if any(re.search(pattern, s, re.I) for s in labels)}
+    products = {k for k, pattern in ARTIFACTS.items() if any(re.search(pattern, s, re.I) for s in positive)}
+    if explicit_web_delivery(lines):
+        products.add("web")
+    return bool(platforms and products - platforms)
+
+
+def replace_delivery_lines(previous, updates, *, migration=False):
+    unchanged = [item for item in previous if re.split("[:：]", item, maxsplit=1)[0].strip() not in updates]
+    if migration and "目标平台" in updates and "交付形式" in updates and not re.search(
+            PLATFORMS["web"], updates["目标平台"], re.I):
+        # Explicit platform switch only. Never discard compound lines containing other constraints.
+        unchanged = [line for line in unchanged if not _WEB_DELIVERY.fullmatch(line.strip(" 。"))]
     return [*(f"{label}：{value}" for label, value in updates.items()), *unchanged]

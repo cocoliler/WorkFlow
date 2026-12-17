@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from uuid import NAMESPACE_URL, uuid5
 
 from backend.initial_drafts.contracts import WorkingDraft, working_draft_id
-from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_kind, delivery_values, replace_delivery_lines
+from backend.initial_drafts.delivery import DELIVERY_LABELS, delivery_conflict, delivery_kind, delivery_values, replace_delivery_lines
 from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate
 from pydantic import ValidationError
 from spec_handoff import DraftSpec
@@ -96,7 +96,8 @@ def _preview(session, change, report, draft, operations, challenger_issues=()):
             delivery = delivery_values(clause)
         if delivery:
             expected_delivery = replace_delivery_lines(draft.content.get("delivery_requirements", ()),
-                                                       {DELIVERY_LABELS[key]: value for key, value in delivery.items()})
+                                                       {DELIVERY_LABELS[key]: value for key, value in delivery.items()},
+                                                       migration=not enrichment)
             if any(op.target_id == "delivery_requirements" and op.value != expected_delivery for op in operations):
                 raise ApiError("VALIDATION_FAILED", "交付补丁只能替换本次确认的目标与交付形式", status=422)
     for op in operations:
@@ -148,6 +149,11 @@ def _preview(session, change, report, draft, operations, challenger_issues=()):
             if not quality.can_publish:
                 yield from (f"{issue.path}: {issue.message}" for issue in quality.findings if issue.blocks_publication)
         else:
+            from discussion_orchestration.candidate_scope import candidate_scope_problem
+            if problem := candidate_scope_problem(result, draft.content):
+                yield problem
+            if delivery_conflict(result.get("delivery_requirements", ())):
+                yield "目标平台与交付物冲突，请明确是否更换平台并同步修改旧交付要求"
             quality = build_report(DraftSpec.parse(result), session=session, parent=DraftSpec.parse(draft.content))
             yield from (f"{item.path}: {item.message}" for item in quality.errors)
             if quality.ok:

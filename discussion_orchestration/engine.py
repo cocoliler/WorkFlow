@@ -18,7 +18,7 @@ import re
 from dataclasses import asdict, dataclass, replace
 from typing import Mapping
 
-from .models import question_key
+from .models import distinct_questions
 from .continuity import completed_evidence, reusable_topics
 from .enums import (
     NAMABLE_ROLES,
@@ -241,6 +241,7 @@ class DiscussionEngine:
 
         # The artifact has a single copy in the session snapshot.
         session.topic_evidence = reusable_topics(session, agenda)
+        agenda = replace(agenda, missing_facts=distinct_questions(agenda.missing_facts))
         session.agenda = replace(agenda, working_draft=None) if working else agenda
         for tid in session.topic_evidence:
             session.closed_topics.add(tid)
@@ -460,10 +461,7 @@ class DiscussionEngine:
                     session, ReasonCode.ISSUE_ALREADY_CLOSED, f"问题 {issue_id} 已处理"
                 )
 
-        unique_questions = {}
-        for question in questions:
-            unique_questions.setdefault(question_key(question), question)
-        questions = tuple(unique_questions.values())
+        questions = distinct_questions(questions)
         for issue_id in issue_ids:
             session.issues[issue_id].needs_user = True
         self._transition(session, SessionStatus.CLARIFYING)
@@ -933,7 +931,7 @@ class DiscussionEngine:
             session.round_kind = None
             session.phase = None
             session.round_challenged = False
-            questions = review.questions
+            questions = distinct_questions(review.questions)
             prompt = "；".join(questions)
             self._append(
                 session,
@@ -1599,6 +1597,10 @@ class DiscussionEngine:
                     return (ReasonCode.ISSUE_ALREADY_CLOSED, f"问题 {issue_id} 已处理")
                 response = responses.get(issue_id)
                 if response:
+                    from .validation import empty_remedy
+                    if issue.severity == Severity.BLOCKING and empty_remedy(
+                            response.treatment, response.verification, issue.summary):
+                        return (ReasonCode.MISSING_EVIDENCE, "请给出可落实的整改条文、触发条件与预期结果")
                     if not response.treatment.strip() or not response.verification.strip():
                         return (ReasonCode.MISSING_EVIDENCE, "逐条回应必须包含处理方式和验证方法")
                     problem = citation_problem(session, response.source_seqs, None)
@@ -1648,6 +1650,25 @@ class DiscussionEngine:
         if task.kind == TaskKind.DRAFT:
             if not output.draft_content:
                 return (ReasonCode.DRAFT_CONTENT_MISSING, "候选稿缺少正文内容")
+            if output.draft_content.get("schema_version") and "requirements" in output.draft_content:
+                from .candidate_scope import candidate_scope_problem, user_roots
+                prior = session.drafts[-1] if session.drafts else None
+                superseded = replaced_answer_seqs(session)
+                visible = [m for m in session.messages if m.seq not in superseded
+                           and (task.cutoff_seq is None or m.seq <= task.cutoff_seq)]
+                rows = output.draft_content["requirements"]
+                if (not isinstance(rows, (tuple, list)) or any(not isinstance(r, Mapping)
+                        or not isinstance(r.get("id"), str) or not isinstance(r.get("text"), str)
+                        or not isinstance(r.get("source_seqs"), (tuple, list)) or not r["source_seqs"]
+                        or any(type(i) is not int or i not in {m.seq for m in visible} for i in r["source_seqs"])
+                        for r in rows)):
+                    return (ReasonCode.CONTRACT_MISMATCH, "候选需求须绑定当前快照内的来源")
+                if problem := candidate_scope_problem(
+                    output.draft_content, prior.content if prior else None,
+                    same_input=bool(prior and prior.input_version == session.input_version),
+                    users={m.seq: m.text for m in visible if m.role == Role.USER}, roots=user_roots(visible),
+                ):
+                    return (ReasonCode.CONTRACT_MISMATCH, problem)
             blockers = draft_blockers(session)
             if blockers:
                 return (

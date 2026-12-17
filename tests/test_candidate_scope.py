@@ -1,0 +1,82 @@
+"""Scope checks operate on the role contract, including focused edits."""
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from backend.roles.contracts import RoleRequest, RoleRuleError, validate_output
+
+
+def submit(extra=None, *, focus=False, user="内部会议室预约，员工预约时不允许双重占用", edit=None,
+           sources=(1,), previous=False):
+    base = json.loads(Path("backend/fixtures/meeting-discussion-spec.json").read_text(encoding="utf8"))
+    body = deepcopy(base)
+    if edit:
+        edit(body["requirements"])
+    if extra:
+        body["requirements"].append(dict(base["requirements"][0], text=extra, id="FR-03"))
+    source_map = {r["id"]: [1] for r in base["requirements"]}
+    parent = dict(id="d", session_id="s", input_version=1, revision=1, content=base, source_map=source_map)
+    messages = [dict(session_id="s", seq=1, input_version=1, role="user", text=user),
+                dict(session_id="s", seq=2, input_version=1, role="architect", text="建议增加积分商城。")]
+    request = RoleRequest.model_validate(dict(session_id="s", logical_task_id="t", role="scribe", kind="draft",
+                                              topic_id="room", user_input=user, input_version=1, messages=messages,
+                                              revision_focus=["FR-01"] if focus else [],
+                                              draft=parent if focus or previous else None))
+    output = dict(text="提交候选", source_seqs=[1, 2], content=body, agreements=[], alternatives=[],
+                  disagreements=[], assumptions=[], risks=[], source_map={**source_map, **({"FR-03": list(sources)} if extra else {})})
+    return validate_output(request, json.dumps(output, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("extra", [
+    "员工可查看会议室的可预约时段并发起预约！", "用户可使用积分商城兑换奖品。", "待验证：是否要增加签到功能。",
+])
+def test_out_of_scope_or_duplicate_is_rejected(extra):
+    with pytest.raises(RoleRuleError):
+        submit(extra)
+
+
+def test_same_visible_message_is_not_an_authorization():
+    with pytest.raises(RoleRuleError):
+        submit("支持积分商城。", sources=(2,), previous=True)
+    with pytest.raises(RoleRuleError):
+        submit("支持积分商城。", user="只做会议室预约，不支持积分商城。")
+    assert submit("管理员可以导出预约记录。", user="允许预约会议室，管理员还可导出预约记录。")
+
+
+def test_focused_edit_cannot_silently_discard_unauthorized_changes():
+    with pytest.raises(RoleRuleError):
+        submit("另加积分商城", focus=True)
+    with pytest.raises(RoleRuleError):
+        submit(focus=True, edit=lambda rows: rows[1].update(text="删除冲突校验"))
+    result = submit(focus=True, edit=lambda rows: rows[0]["acceptance_criteria"].append("预约成功后展示预约号"))
+    assert len(result.content["requirements"]) == 2
+
+
+def test_unrelated_new_id_is_not_a_fix_even_when_source_is_reused():
+    with pytest.raises(RoleRuleError):
+        submit("重新填写时保留错误输入。", previous=True)
+
+@pytest.mark.parametrize("treatment, verification", [
+    ("建议后续讨论一下", "以后再确认"), ("如何处理并发？", "尚不明确"), ("缺少并发保障", "验证是否解决")
+])
+def test_blocking_response_cannot_be_another_question(treatment, verification):
+    issue = dict(issue_id="i", severity="blocking", description="缺少并发保障", target_item="FR-01",
+                 owner_role="architect", closure_condition="只保留一个成功预约")
+    req = RoleRequest.model_validate(dict(session_id="s", logical_task_id="t", role="architect", kind="response",
+        topic_id="room", user_input="预约会议室", input_version=1, issues=[issue], messages=[
+            dict(seq=1, role="user", text="避免重复占用", input_version=1, session_id="s")]))
+    output = dict(text=treatment, basis="evidence", source_seqs=[1],
+                  responses=[dict(issue_id="i", treatment=treatment, verification=verification, source_seqs=[1])])
+    with pytest.raises(RoleRuleError, match="整改"):
+        validate_output(req, json.dumps(output, ensure_ascii=False))
+
+
+def test_scope_cannot_be_bypassed_by_replacing_the_previous_id_with_an_unrelated_target():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+    row = {"id": "A", "text": "预约房间", "kind": "functional", "source_seqs": [1]}
+    previous = {"requirements": [row]}
+    after = {"requirements": [dict(row, id="B", text="导出奖品", source_seqs=[2])],
+             "requirement_changes": [{"previous_id": "A", "replacement_ids": ["B"], "reason": "合并"}]}
+    assert candidate_scope_problem(after, previous, same_input=True)

@@ -253,6 +253,7 @@ class RoleRequest(Contract):
     consensus: list[Text] = Field(default_factory=list)
     candidate_options: list[CandidateOption] = Field(default_factory=list)
     previous_requirement_ids: list[Text] = Field(default_factory=list)
+    user_roots: dict[int, list[int]] = Field(default_factory=dict, exclude=True)
     revision_focus: list[Text] = Field(default_factory=list)
     issues: list[PriorIssue] = Field(default_factory=list)
     allowed_roles: list[Specialist] = Field(default_factory=lambda: ["product", "architect", "designer"])
@@ -660,7 +661,17 @@ def _expand_focused_revision(payload, request):
     changed = {item["id"]: item for item in changes if isinstance(item, dict) and isinstance(item.get("id"), str)}
     if len(changed) != len(changes):
         raise RoleRuleError("focused revision requires unique requirement IDs")
-    # Full responses remain compatible, but only affected requirements can change.
+    original = {r["id"]: r for r in base.content["requirements"]}
+    if set(changed) - original.keys() or not focus <= changed.keys() or payload.get("requirement_changes"):
+        raise RoleRuleError("focused revision must update assigned IDs only; no additions or removals")
+    if any({**original[k], **row} != original[k] for k, row in changed.items() if k not in focus):
+        raise RoleRuleError("focused revision cannot rewrite unrelated requirements")
+    if any(k != "requirements" and v != base.content.get(k) for k, v in content.items()):
+        raise RoleRuleError("focused revision cannot change global fields")
+    if isinstance(mapping := payload.get("source_map"), dict) and any(
+            k not in focus and v != base.source_map.get(k) for k, v in mapping.items()):
+        raise RoleRuleError("focused revision cannot change unrelated source_map entries")
+    # Apply the validated delta to the complete baseline.
     payload["content"] = {**base.content, "requirements": [
         {**item, **changed.get(item["id"], {})} if item["id"] in focus else item
         for item in base.content["requirements"]
@@ -669,7 +680,7 @@ def _expand_focused_revision(payload, request):
         payload["source_map"] = {**base.source_map, **{key: seqs for key, seqs in mapping.items() if key in focus}}
     payload["requirement_changes"] = []
     payload["requirement_scopes"] = (base.design_context or {}).get("requirement_scopes", {})
-    payload["design_decisions"] = []
+    payload["design_decisions"] = (base.design_context or {}).get("design_decisions", [])
 
 
 HISTORICAL_FINDING_FIELDS = {"target_item", "severity", "closure_condition", "owner_role", "kind"}
@@ -1062,6 +1073,14 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
         instructions.append("covered_issue_ids 原样复制 _task_constraints.scored_tradeoff_ids 中由该方案实际解决的 ID，"
                             "未覆盖任何分派问题时填空数组。" + SCORE_EVIDENCE_RULES)
+    if request.kind == "response":
+        instructions.append("逐项处理原问题，不扩大范围。treatment 写可直接替换或补充到目标的具体条文，"
+                            "verification 给出触发步骤、反例和可观察结果。若条款已满足，引用原文解释如何核实。"
+                            "不能只重复问题或要求后续讨论；缺少用户授权时明确唯一待决项和各选项的影响。")
+    if request.kind == "review":
+        instructions.append("按每个可独立验收的用户行为合并核查。引用存在还要核实内容支持该行为。"
+                            "只对会改变约定结果的实质问题提出阻断。复核通过的旧问题照原编号关闭，"
+                            "同一根因不要换编号重提。避免要求未采纳的备选或新功能。")
     if request.kind == "integration":
         instructions.append("已派发并收到处理方案的问题，等待成稿落实和独立评审复核。"
                             "异议的 divergence 仅用 fact、value、tradeoff 或 routine，严重性只写入 severity。"
@@ -1093,6 +1112,11 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "每条只写一个完整约束。超长时拆成各自可读的完整约束，或精简措辞并保留条件、例外和数值。"
         )
         instructions.append(
+            "每个用户可观察的独立行为只保留一个稳定 ID。边界、异常、性能和跨模块结果写回该条验收，"
+            "一个行为覆盖多个模块时在同一 requirement_scopes 条目列出全部模块。"
+            "逐条核对原始用户授权，source_map 包含支持本条的具体用户消息；角色建议和用户要求继续推进不授权扩展。"
+            "只在用户新增范围时新增功能。未决定的方案和验证任务留在 assumptions 或 alternatives，不能写入正式验收。"
+            "退修只改命中问题的条款，其他条款和依据保持原样；每项处理须在对应条款写出可以观察的结果。"
             "source_map 的键必须与新 content.requirements 的 id 逐一对应，不能遗漏或保留旧键。"
             "优先使用任务内结构化判断、验证方法和候选方案立场；把反对和有条件赞同的理由保留在 disagreements。"
             "从现有要求补全普通验收条件，给出触发操作和可观察结果。可逆且低风险的默认值写入 assumptions，说明依据。"
@@ -1742,7 +1766,12 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             unique(ids, "response issue IDs")
             if set(ids) != {issue.issue_id for issue in request.issues}:
                 raise RoleRuleError("responses must include exactly one entry for each assigned issue_id")
+            from discussion_orchestration.validation import empty_remedy
+            assigned = {issue.issue_id: issue for issue in request.issues}
             for index, response in enumerate(output.responses):
+                issue = assigned[response.issue_id]
+                if issue.severity == "blocking" and empty_remedy(response.treatment, response.verification, issue.description):
+                    raise RoleRuleError(f"responses/{index} 需给出可写回原条款的整改和可观察的验证结果")
                 check_sources(response.source_seqs, visible, f"responses/{index}/source_seqs")
         elif any(issue.severity == "blocking" for issue in request.issues) and not output.verification:
             raise RoleRuleError("blocking responses need a verification procedure")
@@ -1783,6 +1812,16 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             first = report.errors[0]
             hint = " (limit 1 MiB)" if first.code.value == "EXPORT_TOO_LARGE" else ""
             raise RoleRuleError(f"delivery preflight: {first.code.value} at {first.path}{hint}")
+        from discussion_orchestration.candidate_scope import candidate_scope_problem
+        from backend.initial_drafts.delivery import delivery_conflict
+        if delivery_conflict(candidate.get("delivery_requirements", ())):
+            raise RoleRuleError("交付平台和制品冲突，请按当前有效的用户要求统一")
+        if problem := candidate_scope_problem(
+            candidate, request.draft.content if request.draft else None,
+            same_input=bool(request.draft and request.draft.input_version == request.input_version),
+            users={m.seq: m.text for m in request.messages if m.role == "user"}, roots=request.user_roots,
+        ):
+            raise RoleRuleError(problem)
     elif isinstance(output, IntegrationOutput):
         if not output.source_seqs:
             raise RoleRuleError("integration source_seqs must cite at least one snapshot message")

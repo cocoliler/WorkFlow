@@ -599,6 +599,9 @@ class DraftDivergenceTest(unittest.TestCase):
             disagreements=("是否支持匿名预约尚未达成一致",),
         )
 
+        self.assertFalse(self.engine.submit_output(session, output).ok)
+        output = replace(output, draft_content={"schema_version": "1.0", "requirements": [
+            {"id": "FR-01", "text": "预约会议室", "source_seqs": [1]}]})
         decision = self.engine.submit_output(session, output)
 
         self.assertTrue(decision.ok, decision.code)

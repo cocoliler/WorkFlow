@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from backend.initial_drafts.contracts import ClarificationQuestion, DraftModel, VersionRef
-from backend.initial_drafts.delivery import ARTIFACTS, PLATFORMS, global_network_clauses, positive_delivery_clauses
+from backend.initial_drafts.delivery import ARTIFACTS, PLATFORMS, explicit_web_delivery, global_network_clauses, positive_delivery_clauses
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, DesignDepth
 from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, MINIMAL_SOFTWARE_TEMPLATE
@@ -193,8 +193,7 @@ def _engineering_checks(session, draft, raw, reqs, present, check=None):
     artifacts = {kind for kind, pattern in ARTIFACTS.items() if re.search(pattern, text, re.I)}
     # Match the deliverable itself, allowing modifiers but not a screenshot
     # or document about a web page. The shared filter excludes proposals.
-    if any(re.fullmatch(r"(?:交付|提交|提供)(?:一个)?(?:[^，。；]*的)?(?:单页|静态)?网页(?:文件)?", line)
-           for line in positive_delivery_clauses(delivery)):
+    if explicit_web_delivery(delivery):
         artifacts.add("web")
 
     def labelled(lines):
