@@ -1,5 +1,6 @@
 """Review invariants shared by model results and manual submissions."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -70,6 +71,7 @@ class ReviewBinding:
     successors: tuple[str, ...]
     # None means ordinary historical citations suffice. Empty means keep open.
     proofs: frozenset[int] | None
+    original_criteria: tuple[str, ...] = ()
 
 
 def _requirements(content):
@@ -104,6 +106,33 @@ def _assertions(row):
     return tuple(normalize_issue_text(s) for s in (row.get("text", ""), *row.get("acceptance_criteria", ())))
 
 
+def _collection_proofs(issue, condition, previous, current, changes, implemented):
+    """Limit a collection assertion to named items, never infer scope from a response number."""
+    if not issue or not issue.response:
+        return set()
+    mentioned = f"{issue.summary} {condition}"
+    keys = previous.keys() | current.keys()
+    refs = {ref for ref in keys if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(ref) + r"(?![A-Za-z0-9_-])",
+                                              mentioned)}
+    refs.update(ref for ref in issue.draft_refs if ref != "requirements")
+    if not refs or not refs <= keys:
+        return set()
+    checks = {normalize_issue_text(s) for s in (condition, issue.response.verification)} - {""}
+    common = None
+    for ref in sorted(refs):
+        successors = _successors(ref, previous, current, changes)
+        if not successors:
+            return set()
+        for key in successors:
+            criteria = _assertions(current[key])[1:]
+            old = _assertions(previous[ref])[1:] if ref in previous else ()
+            if not any(check in criterion for criterion in criteria if criterion not in old for check in checks):
+                return set()
+            sources = set(implemented.get(key, ()))
+            common = sources if common is None else common & sources
+    return common or set()
+
+
 def review_binding(session, draft, target, issue, condition):
     """Resolve an original review target once for both prompt projection and submission."""
     unchanged = ReviewBinding(target, (target,), None)
@@ -122,7 +151,10 @@ def review_binding(session, draft, target, issue, condition):
         target = next(iter(refs or implemented), target)
     if target == "requirements":
         proofs = set()
-        if any(word in condition.lower() for word in ("重复", "去重", "唯一", "duplicate", "unique")):
+        # Duplicate submissions and unique business keys are not duplicate requirements.
+        list_subject = re.search(r"清单|需求|条目|规格|requirement|list", condition, re.I)
+        uniqueness = re.search(r"重复|去重|唯一|duplicate|unique", condition, re.I)
+        if uniqueness and (list_subject or condition.strip() in {"去重", "无重复", "不得重复"}):
             texts = [_assertions(row)[0] for row in current.values()]
             covered = all(_successors(key, previous, current, changes) for key in previous)
             if (previous and current and covered and all(texts) and len(set(texts)) == len(texts)
@@ -131,6 +163,8 @@ def review_binding(session, draft, target, issue, condition):
                     if key not in previous or _assertions(row) != _assertions(previous[key]) or any(
                             key in _successors(old, previous, current, changes) for old in previous.keys() - current.keys()):
                         proofs.update(implemented.get(key, ()) if issue else row.get("source_seqs", ()))
+        else:
+            proofs = _collection_proofs(issue, condition, previous, current, changes, implemented)
         return ReviewBinding(target, (target,), frozenset(proofs))
     if target not in previous and target not in current:
         decisions = {d.get("id"): d for d in draft.content.get("design_decisions", ()) if isinstance(d, Mapping)}
@@ -142,6 +176,13 @@ def review_binding(session, draft, target, issue, condition):
     ids = _successors(target, previous, current, changes)
     if not ids:
         return ReviewBinding(target, (), frozenset())
+    if ids == (target,) and target in previous and _assertions(current[target]) == _assertions(previous[target]):
+        # No edit: only the original source and an independent refutation can close a false alarm.
+        sources = set(previous[target].get("source_seqs", ())) & set(current[target].get("source_seqs", ()))
+        if issue:
+            sources.discard(issue.response_seq)
+        criteria = tuple(c for c in current[target].get("acceptance_criteria", ()) if c.strip())
+        return ReviewBinding(target, ids, frozenset(sources if criteria else ()), criteria)
     if not issue and ids == (target,):
         return unchanged
     proofs = set()
@@ -161,7 +202,7 @@ def review_binding(session, draft, target, issue, condition):
         migrated = key != target
         same_subject = old and old[0] and old[0] in assertions[0]
         if (not row.get("acceptance_criteria") or not evidence or
-                (shared or len(ids) > 1 or assertions == old or migrated and not same_subject) and not specific):
+                (shared or len(ids) > 1 or migrated and not same_subject) and not specific):
             return ReviewBinding(ids[0], ids, frozenset())
         proofs.update(evidence)
     return ReviewBinding(ids[0], ids, frozenset(proofs))
@@ -259,6 +300,13 @@ def review_problem(session, draft, review):
             proofs = binding.proofs - superseded
             if not proofs.intersection(item.source_seqs):
                 return mismatch, "阻断问题的关闭必须引用回应证据及有落实记录的冻结规格条目"
+        if binding.original_criteria:
+            explanation = item.summary
+            for criterion in binding.original_criteria:
+                explanation = explanation.replace(criterion.strip(), "")
+            counterexample = re.search(r"(?:反例|反证|counterexample)\s*[:：]?\s*([^。；;\n]+)", explanation, re.I)
+            if explanation == item.summary or not counterexample or len(normalize_issue_text(counterexample[1])) < 4:
+                return mismatch, "未修改条目的误报复核须引用原验收条文并说明具体反例"
         relevant = set(original.source_seqs if original else ()) - superseded
         if issue:
             relevant.update((*issue.source_seqs, *issue.response.source_seqs))

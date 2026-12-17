@@ -273,8 +273,12 @@ def combine_reviews(global_result, local, issues):
 
     for item in global_result["findings"]:
         register(item)
+    # A later module may upgrade a shared advisory to a blocker.
+    registered = []
     for mid, report in sorted(local, key=lambda pair: pair[0]):
         keys = list(dict.fromkeys(register(item, True) for item in report["findings"]))
+        registered.append((mid, report, keys))
+    for mid, report, keys in registered:
         blocked = any(by_id[key]["status"] == "open" and by_id[key]["severity"] == "blocking" for key in keys)
         needs_input = blocked and report["verdict"] == "NEEDS_INPUT"
         if needs_input:

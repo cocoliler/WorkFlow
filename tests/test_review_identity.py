@@ -153,3 +153,57 @@ def test_module_review_uses_history_and_global_cannot_lose_new_failure():
     assert old["issue_id"] == "old" and old["status"] == "closed"
     for mid in ("m1", "m2"):
         assert result["module_reviews"][mid]["finding_ids"] == ["old", new["issue_id"]]
+
+
+def test_later_blocking_finding_upgrades_all_module_verdicts():
+    from backend.roles.design_stages import combine_reviews
+    clean = dict(verdict="PASS", findings=[], questions=[], source_seqs=[1])
+    issue = dict(issue_id="x", description="超时失败", severity="advisory", status="open",
+                 target_item="a", closure_condition="失败重试", source_seqs=[1], owner_role="product")
+    merged = combine_reviews(clean, [
+        ("a", dict(clean, findings=[issue])),
+        ("b", dict(clean, verdict="REVISE", findings=[dict(issue, severity="blocking", issue_id="y")])),
+    ], [])
+    assert merged["verdict"] == "REVISE"
+    assert [m["verdict"] for m in merged["module_reviews"].values()] == ["REVISE", "REVISE"]
+
+
+def test_unchanged_acceptance_requires_original_citation_and_specific_counterexample():
+    original = dict(row("a", "保存", "超时后自动回滚"), source_seqs=[1])
+    session, (finding,) = scenario([original], [original], [("a", "超时后自动回滚")])
+    checked = replace(finding, source_seqs=(1,), summary="误报。验收原文「超时后自动回滚」。反例：断网超时仍写入，违反原文。")
+    assert jobs(session)[0].closure_source_seqs == [1]
+    assert problem(session, [checked]) is None
+    assert problem(session, [replace(checked, summary="已复核超时后自动回滚")])
+    assert problem(session, [replace(checked, summary="反例：断网时仍写入")])
+    assert problem(session, [replace(checked, source_seqs=(2,))])
+    assert problem(session, [replace(checked, summary="反例：超时后自动回滚")])
+    session.current_draft.content["requirements"] = [dict(original, source_seqs=[1, 2])]
+    assert problem(session, [finding])
+
+
+def test_collection_requires_each_named_assertion_and_ignores_other_edits():
+    before = [row("A1", "上传"), row("A2", "下载"), row("A3", "编辑")]
+    after = [row("A1", "上传", "超时重试"), row("A2", "下载", "正常完成"), row("A3", "编辑", "超时重试")]
+    session, findings = scenario(before, after, [("requirements", "超时重试")])
+    issue = session.issues["issue-0"]
+    assert problem(session, findings)
+    issue.draft_refs = ("A1", "A2")
+    assert problem(session, findings)
+    after[1]["acceptance_criteria"].append("超时重试")
+    assert problem(session, findings) is None
+    assert jobs(session)[0].closure_source_seqs == [2]
+    issue.draft_refs = ()
+    issue.summary = "A1 和 A2 缺少超时重试"
+    assert problem(session, findings) is None
+    after[1]["source_seqs"] = [1]
+    assert problem(session, findings)
+
+
+def test_duplicate_submission_is_a_behavior_not_list_uniqueness():
+    session, findings = scenario([row("A1", "提交")], [row("A1", "提交申请", "成功显示")],
+                                 [("requirements", "重复提交只写一条")])
+    session.issues["issue-0"].draft_refs = ("A1",)
+    assert problem(session, findings)
+    session.current_draft.content["requirements"][0]["acceptance_criteria"] = ["重复提交只写一条"]
+    assert problem(session, findings) is None
