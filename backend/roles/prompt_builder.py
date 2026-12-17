@@ -441,7 +441,14 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
     scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
     scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
-    if diagnostic == "output_truncated" and kind == "draft":
+    if kind == "draft" and diagnostic.startswith("仅有一个独立操作 "):
+        feedback["format_instruction"] = (
+            "重新返回完整候选稿。content.requirements 数组长度必须为 1。"
+            "这一项的 text 描述操作本身，acceptance_criteria 逐条列出初始界面、每次操作结果、"
+            "重复操作、重开状态和否定约束，带齐原数值与反例。合并所有相关的来源、模块和约束引用。"
+            "允许一项引用多个模块。不要照着模块个数生成需求，也不要删减原条件。"
+        )
+    elif diagnostic == "output_truncated" and kind == "draft":
         feedback["format_instruction"] = (
             "上次输出截断。按原任务重新返回单个完整 JSON 对象，不续写或分页。"
             "只压缩重复说明，不得遗漏需求 ID、否定约束、决定、来源、优先级与验收。"

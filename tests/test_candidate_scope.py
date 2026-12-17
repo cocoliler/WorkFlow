@@ -153,6 +153,11 @@ def test_display_and_restart_around_one_action_are_not_three_features():
     rows = [entry, button, reset, dict(id="N", text="不保存数据。", source_seqs=[1])]
     error = problem(dict(requirements=rows))
     assert error and "B" in error
+    from backend.roles.prompt_builder import retry_messages
+    retry = json.loads(retry_messages([], error, kind="draft")[-1]["content"])
+    assert retry["previous_validation_error"] == error
+    assert "requirements" in retry["format_instruction"]
+    assert "acceptance_criteria" in retry["format_instruction"]
     assert not problem(dict(requirements=[dict(button, acceptance_criteria=[entry["text"], reset["text"]])]))
     assert not problem(dict(requirements=[*rows, dict(id="X", text="导出选中的色块。", source_seqs=[1])]))
     assert not problem(dict(requirements=[entry, button, dict(reset, text="刷新后用户可选择是否从首个色块开始。")]))
