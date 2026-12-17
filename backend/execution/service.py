@@ -11,7 +11,7 @@ from spec_handoff import content_hash
 from . import controls, delivery_build, delivery_manifest, delivery_profile, git_base, journal, model_nodes
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
-                       digest, dump, validate_executor)
+                       digest, dump, node_budget, run_budget_limits, validate_executor)
 from .evidence import load_checkpoint, matches_outputs, read_evidence, stage_inputs
 from .graph_runner import execute_graph
 from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
@@ -715,7 +715,15 @@ class ExecutionService:
         if cancelled():
             raise ExecutionFailure(CANCELED)
         resource = resources[ir_node["resource_binding_id"]]
-        profile, budget = resource["profile_revision"], ir_node.get("model_budget", resource["budget"])
+        profile = resource["profile_revision"]
+        if profile in {DEEPSEEK_PROFILE, DELEGATION_PROFILE}:
+            budget = node_budget(
+                len(ir_node.get("output_ports", ())),
+                allow_delegation=profile == DELEGATION_PROFILE,
+            )
+        else:
+            budget = ir_node.get("model_budget", resource["budget"])
+        reservation_limits = run_budget_limits(ir)
         subject = None
         delivery = ir.get("delivery")
         is_build = delivery is not None and node_id == delivery["build_node_id"]
@@ -750,7 +758,9 @@ class ExecutionService:
                                                child.id if child else attempt["agent_id"]):
                     return
                 journal.track_intent(conn, run, attempt, event_type, payload, activity_id)
-                journal.track_model_reservation(conn, run, event_type, payload, activity_id)
+                journal.track_model_reservation(
+                    conn, run, event_type, payload, activity_id, limits=reservation_limits,
+                )
                 if not is_agent or profile == PROFILE:
                     journal.append(conn, run, event_type, payload, node=node, attempt=attempt,
                                    activity_id=activity_id)

@@ -16,10 +16,12 @@ from .delegation import Budget, DelegationManager
 from .runtime import ExecutionFailure, _Workspace, _check_deadline, _file_name, _json_bytes, prepare_workspace
 
 
-MAX_ARTIFACT_BYTES = 8192
+MAX_ARTIFACT_BYTES = 16384
 MAX_PUBLIC_BYTES = 1600
 MAX_DIFF_BYTES = 4096
-MAX_CONTEXT_BYTES = 32768
+MAX_CONTEXT_TOKENS = 65536
+OUTPUT_TOKEN_LIMIT = 8192
+BYTES_PER_TOKEN = 3
 TOKEN_ENVELOPE_RESERVE = 128
 CHECK_EXTENSIONS = {"python": "py", "json": "json"}
 CREDENTIAL = re.compile(
@@ -281,22 +283,32 @@ def _prompt_bytes(messages, wire_tools):
     return len(_json_bytes({"messages": messages, "tools": wire_tools}))
 
 
+def _token_estimate(byte_size):
+    return max(1, (byte_size + BYTES_PER_TOKEN - 1) // BYTES_PER_TOKEN)
+
+
 def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
     guard()
     try:
         context_size = _prompt_bytes(messages, wire_tools)
     except (TypeError, UnicodeError):
         raise ExecutionFailure("MODEL_CONTEXT_INVALID") from None
-    if context_size > MAX_CONTEXT_BYTES:
+    context_tokens = _token_estimate(context_size)
+    if context_tokens > MAX_CONTEXT_TOKENS:
         raise ExecutionFailure("MODEL_CONTEXT_BUDGET_EXCEEDED")
-    max_tokens = min(budget.output_tokens, budget.tokens - context_size - TOKEN_ENVELOPE_RESERVE)
+    max_tokens = min(
+        budget.output_tokens,
+        OUTPUT_TOKEN_LIMIT,
+        budget.tokens - context_tokens - TOKEN_ENVELOPE_RESERVE,
+    )
     if max_tokens <= 0:
         raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
     activity_id = new_id()
     start = monotonic()
     identity = {"model": provider.model, "turn": budget.take_model(), "max_tokens": max_tokens,
                 "prompt_bytes": context_size,
-                "reservation_tokens": context_size + TOKEN_ENVELOPE_RESERVE + max_tokens}
+                "context_tokens": context_tokens,
+                "reservation_tokens": context_tokens + TOKEN_ENVELOPE_RESERVE + max_tokens}
     emit("model.started", identity, activity_id)
     usage = {}
     sent = False
@@ -373,6 +385,16 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
                                 "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
         if conflict:
             return conflict
+        if error.code == "CANDIDATE_SIZE_INVALID" and target_id is not None:
+            return {
+                "code": error.code,
+                "deliverable_id": target_id,
+                "max_bytes": MAX_ARTIFACT_BYTES,
+                "message": (
+                    f"Write rejected: output is larger than {MAX_ARTIFACT_BYTES} bytes. "
+                    "Return a complete but more concise single-file implementation."
+                ),
+            }
         if call.name in DELEGATION_NAMES and error.code not in {"EXECUTION_CANCELED", "NODE_DEADLINE_EXCEEDED", "TOKEN_BUDGET_EXCEEDED"}:
             return {"code": error.code}
         raise
@@ -596,9 +618,10 @@ def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes,
     """Replace completed history with host state, preserving the two frozen messages."""
     if len(messages) <= 2:
         return False
-    before = _prompt_bytes(messages, wire_tools)
-    limit = min(MAX_CONTEXT_BYTES, budget.tokens - TOKEN_ENVELOPE_RESERVE - budget.output_tokens)
-    if before <= limit:
+    before_bytes = _prompt_bytes(messages, wire_tools)
+    before_tokens = _token_estimate(before_bytes)
+    limit = min(MAX_CONTEXT_TOKENS, budget.tokens - TOKEN_ENVELOPE_RESERVE - budget.output_tokens)
+    if before_tokens <= limit:
         return False
     candidates = tools.list_workspace()["candidates"]
     state = {"workspace_now": {"candidates": candidates}}
@@ -619,17 +642,25 @@ def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes,
         return [*messages[:2], {"role": "user", "content": "Current work state: " + _json_bytes(state).decode("utf-8")}]
 
     compacted = render()
-    after = _prompt_bytes(compacted, wire_tools)
-    while after > limit and recent:
+    after_bytes = _prompt_bytes(compacted, wire_tools)
+    after_tokens = _token_estimate(after_bytes)
+    while after_tokens > limit and recent:
         recent.pop(0)
         if not recent:
             del state["recent_tool_results"]
         compacted = render()
-        after = _prompt_bytes(compacted, wire_tools)
-    if after >= before:
+        after_bytes = _prompt_bytes(compacted, wire_tools)
+        after_tokens = _token_estimate(after_bytes)
+    if after_tokens >= before_tokens:
         return False
     messages[:] = compacted
-    emit("agent.context.compacted", {"before_bytes": before, "after_bytes": after, "model_calls": 0}, None)
+    emit("agent.context.compacted", {
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "before_tokens": before_tokens,
+        "after_tokens": after_tokens,
+        "model_calls": 0,
+    }, None)
     return True
 
 

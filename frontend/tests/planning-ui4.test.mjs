@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compareTasks } from '../src/planning/change-model.ts';
-import { coverageLabel, diagnosticTasks, freezeReasons, requirementLinks } from '../src/planning/review-model.ts';
+import { coverageLabel, diagnosticTasks, freezeReasons, requirementLinks, resolveCriticalAssumption } from '../src/planning/review-model.ts';
 
 test('review comparison uses task identity and shows added, removed and edited fields', () => {
   const row = (id, name) => ({ task_id:id, name, dependencies:[] });
@@ -35,4 +35,21 @@ test('freeze requires current server checks and the version-specific human decis
   assert.equal(freezeReasons({...base,canFreeze:undefined}).length,1);
   assert.equal(freezeReasons({...base,canFreeze:false}).length,1);
   assert.equal(freezeReasons({...base,dirty:true,stale:true}).length,2);
+});
+
+test('critical assumption resolution changes only the selected assumption and preserves the task', () => {
+  const proposal = { tasks: [
+    { task_id:'A', assumptions:[{id:'keep',text:'keep',impact:'low'}] },
+    { task_id:'B', assumptions:[{id:'confirm',text:'confirm',impact:'critical'}] },
+  ] };
+  const resolved = resolveCriticalAssumption(proposal, {
+    code:'CRITICAL_ASSUMPTION', path:'/tasks/1/assumptions/0', message:'confirm',
+  });
+  assert.equal(resolved.assumption.id, 'confirm');
+  assert.equal(resolved.proposal.tasks[1].assumptions[0].impact, 'low');
+  assert.equal(resolved.proposal.tasks[0].assumptions[0].impact, 'low');
+  assert.notEqual(resolved.proposal, proposal);
+  assert.equal(resolveCriticalAssumption(proposal, {
+    code:'DUPLICATE_ID', path:'/tasks/1/assumptions/0', message:'wrong issue',
+  }), null);
 });
