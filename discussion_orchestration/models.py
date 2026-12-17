@@ -469,8 +469,8 @@ class DiscussionSession:
     max_revision_rounds: int | None = None
     focused_collaboration: bool = False
     adaptive_convergence: bool = False
-    call_budget: int = 96
-    token_budget: int = 600_000
+    call_budget: int | None = 96
+    token_budget: int | None = 600_000
     budget_pause: str | None = None
     response_dispatches: set[str] = field(default_factory=set)
     dispatch_units: int = 0
