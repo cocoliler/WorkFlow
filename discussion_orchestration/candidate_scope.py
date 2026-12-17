@@ -18,11 +18,38 @@ def _topics(value):
     return tokens
 
 
-def candidate_scope_problem(content, parent=None, *, same_input=False, users=None, roots=None):
+def _withdrawn(rid, users):
+    # A model's change reason is not a user authorization. Match the entire ID.
+    pattern = r"(?:请)?(?:撤销|取消|删除|移除)\s*(?:需求\s*)?[`「]?" + re.escape(rid) + r"[`」]?[。！!]?"
+    return any(re.fullmatch(pattern, line.strip()) for line in (users or {}).values())
+
+
+def _capabilities(line):
+    for clause in re.split(r"[。；;，,\n]", line):
+        if re.search(r"不(?:可|允许|支持|提供|需要)|禁止|拒绝|无需|不得|失败|异常", clause):
+            continue
+        marker = re.search(r"可(?:以)?(?=使用|进行|发起|查看|创建|导出|购买)|支持|提供|增加|新增|允许|开通|必须实现|应实现|要求实现", clause)
+        if marker:
+            yield clause[marker.end():]
+        elif re.match(r"^(?:用户|管理员|员工|访客|成员)在.+", clause):
+            yield clause
+
+
+def candidate_scope_problem(content, parent=None, *, same_input=False, users=None, roots=None, withdrawals=(), authorized_changes=None):
     """A non-empty message is not itself authorization to enlarge the scope."""
     prior = {r["id"]: r for r in (parent or {}).get("requirements", ())}
     from .review_validation import _successors
-    current = {r["id"]: r for r in content.get("requirements", ())}
+    rows = content.get("requirements", ())
+    if not isinstance(rows, (tuple, list)) or any(
+        not isinstance(r, Mapping) or not isinstance(r.get("id"), str) or not isinstance(r.get("text"), str)
+        or not isinstance(r.get("acceptance_criteria", ()), (tuple, list))
+        or any(not isinstance(line, str) for line in r.get("acceptance_criteria", ()))
+        for r in rows
+    ):
+        return "候选需求或验收条件格式无效"
+    current = {r["id"]: r for r in rows}
+    if len(rows) != len(current):
+        return "需求 ID 重复"
     changes = content.get("requirement_changes") or ()
     if not isinstance(changes, (list, tuple)) or any(not isinstance(r, Mapping) for r in changes):
         return "需求变更记录格式无效"
@@ -32,6 +59,8 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
         if not ids and any(isinstance(row, Mapping) and row.get("previous_id") == old
                            and row.get("replacement_ids") for row in changes):
             return f"{old} 后继需求必须保留关联的原始证据、类型和模块，不能循环或指向无关对象"
+        if not ids and old not in withdrawals and not _withdrawn(old, users):
+            return f"{old} 缺少用户明确删除的依据，请保留原条目或标记合并去向"
         replacements.update(ids)
     seen = {}
     for item in content.get("requirements", ()):
@@ -62,15 +91,14 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
             return f"{rid} 缺少用户目标依据，请引用原始需求消息或并回已有需求"
         clauses = [s for k in user_ids for s in re.split(r"[，。；;、\n]", users[k])
                    if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除|沿用讨论中|先采用最小", s)]
+        if approved := (authorized_changes or {}).get(rid):
+            clauses.extend(s for s in re.split(r"[，。；;、\n]", approved)
+                           if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除", s))
         anchors = _topics(" ".join(clauses))
         # Do not mistake an observable outcome in an acceptance test for an additional feature.
         for line in statements:
-            for clause in re.split(r"[。；;\n]", line):
-                if not re.search(r"可(?:以)?(?:使用|进行|发起|查看|创建|导出|购买)|支持|提供|增加|新增|允许|开通|必须实现|应实现|要求实现", clause):
-                    continue
-                if re.search(r"不(?:可|允许|支持|提供|需要)|禁止|拒绝|无需|不得|失败|异常", clause):
-                    continue
-                words = _topics(clause)
+            for capability in _capabilities(line):
+                words = _topics(capability)
                 if words and not words.intersection(anchors):
                     return f"{rid} 的新增能力在所引用户原话中没有对应对象，请改为有依据的目标或并入原需求验收"
     return None

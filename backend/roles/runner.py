@@ -254,5 +254,9 @@ class RoleRunner:
             return result
         finally:
             self._active.remove(task_id)
-            if result.error not in (None, "cancelled") or result.output is not None:
+            # An explicit task cancellation is terminal. Only an interrupted
+            # draft provider may restart the same write without a partial result.
+            interrupted = (request.kind == "draft" and result.error == "cancelled"
+                           and not asyncio.current_task().cancelling())
+            if not interrupted and (result.error or result.output is not None):
                 self._completed[task_id] = result.model_copy(deep=True)

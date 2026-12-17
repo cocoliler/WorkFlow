@@ -349,7 +349,7 @@ def candidate_delivery_fields(content: dict, constraints) -> dict:
 
 # Only a positive, standalone deliverable assertion can override missing labels.
 _WEB_DELIVERY = re.compile(
-    r"(?:交付|提供|提交)(?:为|一个|一份)?\s*(?:可(?:直接)?(?:运行|部署)(?:的)?\s*)?"
+    r"(?:交付|提供|提交)(?:为|一个|一份)?\s*(?:(?:[^，。；]{1,36}的|可(?:直接)?(?:运行|部署))\s*)?"
     r"(?:单页|静态)?\s*(?:Web\s*应用|网页(?:应用|文件)?)", re.I)
 
 

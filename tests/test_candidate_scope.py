@@ -100,3 +100,21 @@ def test_replacing_only_the_citation_loses_user_evidence():
     r = dict(id="r", text="用户管理预约", priority="must", kind="functional", source_seqs=[1])
     assert candidate_scope_problem({"requirements": [dict(r, source_seqs=[2])]}, {"requirements": [r]},
                                    users={1: "用户管理预约"}, roots={2: set()})
+
+
+@pytest.mark.parametrize("claim", ["预约页面支持商城支付", "用户在商城下单", "预约成功后，用户可购买奖品"])
+def test_subject_overlap_or_an_implicit_verb_cannot_authorize_a_new_capability(claim):
+    with pytest.raises(RoleRuleError):
+        submit(claim)
+
+
+def test_deletion_requires_a_user_decision_and_structurally_valid_content():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem as problem
+    r = dict(id="FR-1", text="预约", source_seqs=[1])
+    s = dict(r, id="FR-10", text="取消预约")
+    before = dict(requirements=[r, s])
+    after = dict(requirements=[s], requirement_changes=[dict(previous_id="FR-1", replacement_ids=[], reason="用户要求删除")])
+    for text in ("预约", "删除 FR-10", "不要删除 FR-1"):
+        assert problem(after, before, users={1: text})
+    assert not problem(after, before, users={1: "请删除 FR-1。"})
+    assert problem(dict(requirements=[dict(s, acceptance_criteria=[{}])]))

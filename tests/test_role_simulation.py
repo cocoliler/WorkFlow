@@ -127,5 +127,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
             dict(self.base["messages"][0], seq=3, text="目标用户：学生、图书馆员。"),
         ]
         out = await self.run_role("scribe", messages=messages, consensus=[fact])
-        self.assertEqual(out["source_map"], {"FR-01": [1], "FR-02": [2]})
+        self.assertEqual(out["source_map"], {"FR-01": [1]})  # 专家建议不能自行确认范围
+        messages[1]["role"] = "user"
+        confirmed = await self.run_role("scribe", messages=messages, consensus=[fact])
+        self.assertEqual(confirmed["source_map"], {"FR-01": [1], "FR-02": [2]})
         self.assertEqual(out["content"]["target_users"], ["学生", "图书馆员"])

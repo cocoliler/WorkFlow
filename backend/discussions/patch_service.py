@@ -149,8 +149,16 @@ def _preview(session, change, report, draft, operations, challenger_issues=()):
             if not quality.can_publish:
                 yield from (f"{issue.path}: {issue.message}" for issue in quality.findings if issue.blocks_publication)
         else:
-            from discussion_orchestration.candidate_scope import candidate_scope_problem
-            if problem := candidate_scope_problem(result, draft.content):
+            from discussion_orchestration.candidate_scope import candidate_scope_problem, user_roots
+            withdrawals = {op.target_id for op in operations if op.operation_type == "REMOVE_OBJECT"
+                           and change.source == "requirement_change"
+                           and explicitly_revokes(change.description, op.target_id)}
+            if problem := candidate_scope_problem(
+                result, draft.content, users=users, withdrawals=withdrawals,
+                authorized_changes={op.target_id: change.description for op in operations
+                                    if change.source in {"requirement_change", "candidate_revision", "review_remediation"}},
+                roots=user_roots(m for m in session.messages if m.seq in visible),
+            ):
                 yield problem
             if delivery_conflict(result.get("delivery_requirements", ())):
                 yield "目标平台与交付物冲突，请明确是否更换平台并同步修改旧交付要求"

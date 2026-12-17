@@ -236,6 +236,8 @@ def test_reject_foreign_report_and_stale_baseline(live):
 
 
 @pytest.mark.parametrize("project,criterion,valid", [
+    ("温度转换", "传入 101 时抛出 ValueError", True),
+    ("温度转换", "传入 101 时抛出异常", False),
     ("简单计数器", "快速连续点击两次后，页面显示数字 2", True),
     ("个人记账系统", "用户点击保存按钮", False),
     ("个人记账系统", "导出后仅生成一份月度汇总.csv。", True),

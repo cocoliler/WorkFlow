@@ -282,7 +282,8 @@ def _new_draft(req):
                 supplemental_text="", confirmed_assumptions=[])
     mapping = {"FR-01": [source.seq]}
     for agreement in dict.fromkeys(req.consensus):
-        evidence = [m.seq for m in req.messages if agreement in m.text]
+        evidence = [m.seq for m in req.messages if agreement in m.text and (
+            m.role == "user" or req.user_roots.get(m.seq))]
         if evidence and agreement != goal and len(mapping) < 200:
             key = f"FR-{len(mapping) + 1:02d}"
             mapping[key] = sorted(evidence)

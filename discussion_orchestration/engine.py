@@ -1647,6 +1647,11 @@ class DiscussionEngine:
                 return (ReasonCode.DRAFT_CONTENT_MISSING, "候选稿缺少正文内容")
             if output.draft_content.get("schema_version") and "requirements" in output.draft_content:
                 from .candidate_scope import candidate_scope_problem, user_roots
+                from backend.initial_drafts.delivery import delivery_conflict
+                delivery = output.draft_content.get("delivery_requirements", ())
+                if (not isinstance(delivery, (tuple, list)) or any(not isinstance(line, str) for line in delivery)
+                        or delivery_conflict(delivery)):
+                    return (ReasonCode.CONTRACT_MISMATCH, "交付平台和制品冲突，请明确交付目标")
                 prior = session.drafts[-1] if session.drafts else None
                 superseded = replaced_answer_seqs(session)
                 visible = [m for m in session.messages if m.seq not in superseded
