@@ -1115,7 +1115,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         )
         instructions.append(
             "每个用户可观察的独立行为只保留一个稳定 ID。边界、异常、性能和跨模块结果写回该条验收，"
+            "同一操作的初始状态、重复执行、重新打开、失败重试和防重复提交属于该操作的验收条件，不单列需求。"
             "一个行为覆盖多个模块时在同一 requirement_scopes 条目列出全部模块。"
+            "新需求和设计决定分配独立 ID，不可占用模块或约束 ID。已有 ID 不得重编号。"
             "逐条核对原始用户授权，source_map 包含支持本条的具体用户消息；角色建议和用户要求继续推进不授权扩展。"
             "只在用户新增范围时新增功能。未决定的方案和验证任务留在 assumptions 或 alternatives，不能写入正式验收。"
             "退修只改命中问题的条款，其他条款和依据保持原样；每项处理须在对应条款写出可以观察的结果。"
@@ -1182,7 +1184,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "把推荐答案放在首位。勿把未经用户选择的建议写成已确认事实，也勿加入自由填写选项。没有问题时用空对象。"
         )
     schema_model = output_model(request)
-    schema, output_fields = _serialized_schema(schema_model, SCHEMA_VERSION, request.adaptive_convergence)
+    schema, output_fields = _serialized_schema(
+        schema_model, SCHEMA_VERSION, request.adaptive_convergence,
+        no_history=schema_model is ReviewReport and not request.issues,
+    )
     if schema_model is CriticOutput:
         # The shared schema still documents legacy decoder compatibility.
         output_fields = tuple(field for field in output_fields
@@ -1207,8 +1212,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
 
 
 @lru_cache(maxsize=32)
-def _serialized_schema(model, version, compact=False):
+def _serialized_schema(model, version, compact=False, *, no_history=False):
     schema = model.model_json_schema()
+    if no_history:
+        schema["properties"]["reassessments"]["maxItems"] = 0
     if compact:
         # Remove only annotation strings, preserving properties named "title".
         def strip_titles(node):
