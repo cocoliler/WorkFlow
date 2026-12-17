@@ -26,7 +26,7 @@ from discussion_orchestration import (
 )
 from discussion_orchestration.enums import NAMABLE_ROLES, RoundKind
 from discussion_orchestration.review_validation import (
-    answered_blockers, implemented_blocker_targets, provisional_blocker_target, review_parent,
+    answered_blockers, review_binding, review_parent,
 )
 from discussion_orchestration.models import SpeakerTask
 from discussion_orchestration.validation import blocking_issue_ids, competing_write_targets, issue_fingerprint
@@ -879,24 +879,20 @@ class AgentExecution:
 
     def _pending_review_issues(self, session, parent_id, history) -> list[PriorIssue]:
         issues = self._review_issues(session, parent_id, history)
-        positions = {issue.issue_id: index for index, issue in enumerate(issues)}
+        tracked = {prior.issue_id for prior in issues}
         visible = {m.seq: m for m in history}
-        for issue in answered_blockers(session).values():
-            index = positions.get(issue.issue_id)
-            if index is None:
-                prior = self._prior_issue(visible, issue, issue.assignee.value if issue.assignee else "recorder")
-            else:
-                prior = issues[index]
-            targets = implemented_blocker_targets(session.current_draft, issue)
-            target = prior.target_item
-            if index is None or provisional_blocker_target(issue, target):
-                target = next((ref for ref in issue.draft_refs if ref in targets), next(iter(targets), target))
-            proofs = sorted(set(targets.get(target, ())).intersection(visible))
-            mapped = prior.model_copy(update={"target_item": target, "closure_source_seqs": proofs})
-            if index is None:
-                issues.append(mapped)
-            else:
-                issues[index] = mapped
+        answered = answered_blockers(session)
+        for issue in answered.values():
+            if issue.issue_id not in tracked:
+                issues.append(self._prior_issue(visible, issue, issue.assignee.value if issue.assignee else "recorder"))
+        for index, prior in enumerate(issues):
+            binding = review_binding(session, session.current_draft, prior.target_item,
+                                     answered.get(prior.issue_id), prior.closure_condition)
+            proofs = None if binding.proofs is None else sorted(binding.proofs.intersection(visible))
+            issues[index] = prior.model_copy(update={
+                "target_item": binding.target, "original_target": prior.target_item,
+                "successor_ids": list(binding.successors), "closure_source_seqs": proofs,
+            })
         return issues
 
     def _review_issues(self, session, draft_id, history) -> list[PriorIssue]:
@@ -946,8 +942,11 @@ class AgentExecution:
                                      source_map={req.requirement_id: list(req.source_seqs) for req in spec.requirements},
                                      analysis=AgentExecution._message_analysis(draft),
                                      design_context=review_context(session, draft) if kind == "review" else
-                                     {"requirement_scopes": review_context(session, draft)["requirement_scopes"]}
+                                     {"requirement_scopes": review_context(session, draft)["requirement_scopes"],
+                                      "design_decisions": draft.content.get("design_decisions", [])}
                                      if kind == "draft" else None)
+            if kind == "review" and draft.content.get("requirement_changes"):
+                snapshot.design_context["requirement_changes"] = list(draft.content["requirement_changes"])
             if kind == "review" and draft.parent_id and (draft.patch_metadata or {}).get("review_scope") == "targeted":
                 previous = session.review_of(draft.parent_id)
                 if previous and previous.session_id == session.session_id and previous.module_reviews:
@@ -1037,6 +1036,7 @@ class AgentExecution:
         included = {m.seq for m in messages if eligible.get(m.seq) == m}
         if invalid := (required - included) | {m.seq for m in messages if m.seq not in included}:
             raise DispatchEvidenceMissing(session, task_id, role, kind, invalid)
+        from discussion_orchestration.candidate_scope import user_roots
         link_clarifications = session.adaptive_convergence and kind in {"statement", "challenge", "integration", "scoring", "stance"}
         request = RoleRequest(
             role=ROLE_ALIASES.get(role, role), kind=kind,
@@ -1044,6 +1044,7 @@ class AgentExecution:
             input_version=session.input_version, topic_id=topic_id, topic=topic, user_input=idea,
             round=max(1, session.round_no),
             previous_requirement_ids=list(previous_ids),
+            user_roots={k: sorted(v) for k, v in user_roots(messages).items()} if kind == "draft" else {},
             revision_focus=revision_focus,
             candidate_options=[CandidateOption(option_id=option.option_id, title=option.title) for option in candidates],
             consensus=list(dict.fromkeys(agreement for message in messages for agreement in message.agreements

@@ -506,27 +506,44 @@ class DesignStages:
             if mid not in detail:
                 module_details.insert(0, module)
             source_map = {rid: seqs for rid, seqs in request.draft.source_map.items() if mid in scopes.get(rid, {}).get("module_ids", ())}
+            # A split is one historical issue. Include every successor in each affected review.
+            local_ids = set(source_map)
+            for issue in request.issues:
+                if local_ids.intersection(issue.successor_ids or ()):
+                    for rid in issue.successor_ids:
+                        if rid in request.draft.source_map:
+                            source_map[rid] = request.draft.source_map[rid]
             context = {"module_index": [module], "module_details": module_details,
-                       "requirement_scopes": {rid: scopes[rid] for rid in source_map},
+                       "requirement_scopes": {rid: scopes.get(rid, {}) for rid in source_map},
                        "flow_index": [item for item in design.get("flow_index", ()) if mid in item.get("module_ids", ())],
                        "design_decisions": [item for item in design.get("design_decisions", ()) if mid in item.get("module_ids", ())]}
+            changes = [change for change in design.get("requirement_changes", ())
+                       if isinstance(change, dict) and source_map.keys() & set(change.get("replacement_ids", ()))]
+            if changes:
+                context["requirement_changes"] = changes
             draft = request.draft.model_copy(update={"design_context": context, "source_map": source_map,
                 "content": {**request.draft.content, "requirements": [item for item in request.draft.content["requirements"]
                                                                     if item["id"] in source_map]}})
             seqs = {seq for group in source_map.values() for seq in group}
             seqs.update(seq for field in ("module_details", "design_decisions", "flow_index")
                         for item in context[field] for seq in draft_entry_source_seqs(item))
-            sub = request.model_copy(update={"draft": draft, "issues": [], "logical_task_id": f"{request.logical_task_id}:module:{mid}",
+            allowed = {mid, *source_map, *(item["id"] for item in context["design_decisions"])}
+            local_targets = allowed - (source_map.keys() - local_ids)
+            issues = [issue for issue in request.issues if issue.target_item in local_targets
+                      or local_ids.intersection(issue.successor_ids or ())]
+            for issue in issues:
+                seqs.update(issue.source_seqs)
+                seqs.update(issue.closure_source_seqs or ())
+            sub = request.model_copy(update={"draft": draft, "issues": issues, "logical_task_id": f"{request.logical_task_id}:module:{mid}",
                 "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
                 "protected_source_seqs": sorted(seqs),
                 "messages": [m for m in request.messages if m.seq in seqs or m.role == "user"]})
             def validate(raw):
                 output = validate_output(sub, raw)
                 report = output.model_dump(mode="json")
-                allowed = {mid, *source_map, *(item["id"] for item in context["design_decisions"])}
                 for item in report["findings"]:
                     if item["target_item"] not in allowed:
-                        item["target_item"] = mid
+                        raise RoleRuleError("module finding must identify a local target")
                 return report
             prompt = build_messages(sub)
             return mid, await run_unit(f"review:{mid}", lambda feedback: send_role(
@@ -535,11 +552,10 @@ class DesignStages:
         local = await parallel(module_review(module) for module in modules)
         def global_review(raw):
             return validate_output(request, raw).model_dump(mode="json")
-        def issue_key(mid, finding):
-            return f"module-{sha256(_json([mid, finding['issue_id']]).encode()).hexdigest()[:24]}"
+        prior = {issue.issue_id for issue in request.issues}
 
         overview = [{"module_id": mid, "verdict": review["verdict"], "source_seqs": review["source_seqs"],
-                     "findings": [{**item, "issue_id": issue_key(mid, item)} for item in review["findings"]
+                     "findings": [{**item, "issue_id": _module_key(item, prior)} for item in review["findings"]
                                   if item["status"] == "open"]}
                     for mid, review in local]
         async def send_global(feedback):
@@ -551,27 +567,77 @@ class DesignStages:
             return await send_role(request, prompt)
 
         global_result = await run_unit("review:global", send_global, global_review)
-        combined = {**global_result, "findings": list(global_result["findings"]), "module_reviews": {}}
-        tracked = {item["issue_id"]: index for index, item in enumerate(combined["findings"])}
-        for mid, review in local:
-            finding_ids = []
-            new_blocker = False
-            for finding in review["findings"]:
-                key = issue_key(mid, finding)
-                finding_ids.append(key)
-                blocking = finding["severity"] == "blocking" and finding["status"] == "open"
-                if key not in tracked:
-                    combined["findings"].append({**finding, "issue_id": key})
-                    new_blocker |= blocking
-                elif blocking:
-                    combined["findings"][tracked[key]] = {**finding, "issue_id": key}
-                    new_blocker = True
-            combined["module_reviews"][mid] = {"verdict": review["verdict"], "finding_ids": finding_ids,
-                                               "source_seqs": review["source_seqs"]}
-            if review["verdict"] == "NEEDS_INPUT" and new_blocker:
-                combined["verdict"] = "NEEDS_INPUT"
-                combined["questions"] = list(dict.fromkeys([*combined["questions"], *review["questions"]]))
-        if combined["verdict"] == "PASS" and any(item["severity"] == "blocking" and item["status"] == "open"
-                                                 for item in combined["findings"]):
-            combined["verdict"] = "REVISE"
+        combined = combine_reviews(global_result, local, request.issues)
         return ReviewOutput.model_validate(combined).model_dump(mode="json")
+
+
+def _failure(item):
+    # Keep case, operators, permissions and counterexamples. Never merge by similarity.
+    return tuple(" ".join(item[field].split()) for field in ("target_item", "closure_condition", "description"))
+
+
+def _module_key(item, prior):
+    if item["issue_id"] in prior:
+        return item["issue_id"]
+    return "module-" + digest(_failure(item))[:24]
+
+
+def combine_reviews(global_result, local, issues):
+    """Preserve every historical assessment. Group only identical new failures."""
+    prior = {issue.issue_id for issue in issues}
+    by_id = {}
+    by_failure = {}
+    reports = {}
+    questions = list(global_result["questions"])
+    options = dict(global_result.get("question_options", {}))
+    for item in global_result["findings"]:
+        if item["issue_id"] in prior:
+            by_id[item["issue_id"]] = item
+    for issue in issues:
+        if issue.issue_id not in by_id:
+            raise RoleRuleError("missing global reassessment")
+        by_failure[_failure(issue.model_dump())] = issue.issue_id
+        by_failure[_failure(by_id[issue.issue_id])] = issue.issue_id
+
+    def register(item, module=False):
+        failure = _failure(item)
+        key = item["issue_id"]
+        if key in prior:
+            return key  # Global reassessment has seen every module and the frozen evidence.
+        if failure in by_failure:
+            key = by_failure[failure]
+            existing = by_id[key]
+            if key in prior and (existing["severity"] == "blocking" or item["severity"] != "blocking"):
+                return key
+            if key not in prior:
+                sources = sorted(set(existing["source_seqs"]) | set(item["source_seqs"]))
+                severity = "blocking" if "blocking" in (existing["severity"], item["severity"]) else "advisory"
+                by_id[key] = {**existing, "source_seqs": sources, "severity": severity}
+                return key
+        if module or key in by_id:
+            key = _module_key(item, prior)
+        if key in by_id:
+            raise RoleRuleError("distinct module findings must not share an ID")
+        by_id[key] = {**item, "issue_id": key}
+        by_failure[failure] = key
+        return key
+
+    for item in global_result["findings"]:
+        register(item)
+    for mid, report in sorted(local, key=lambda pair: pair[0]):
+        keys = list(dict.fromkeys(register(item, True) for item in report["findings"]))
+        blocked = any(by_id[key]["status"] == "open" and by_id[key]["severity"] == "blocking" for key in keys)
+        needs_input = blocked and report["verdict"] == "NEEDS_INPUT"
+        if needs_input:
+            for question in report["questions"]:
+                if question not in questions:
+                    questions.append(question)
+                    if question in report.get("question_options", {}):
+                        options[question] = report["question_options"][question]
+        reports[mid] = {"verdict": "NEEDS_INPUT" if needs_input else "REVISE" if blocked else "PASS",
+                        "finding_ids": keys, "source_seqs": report["source_seqs"]}
+    blocked = any(item["severity"] == "blocking" and item["status"] == "open" for item in by_id.values())
+    revise = blocked or global_result["verdict"] == "REVISE"
+    verdict = "NEEDS_INPUT" if blocked and questions else "REVISE" if revise else "PASS"
+    return {**global_result, "findings": list(by_id.values()), "module_reviews": reports,
+            "questions": questions if blocked else [], "question_options": options if blocked else {}, "verdict": verdict}
