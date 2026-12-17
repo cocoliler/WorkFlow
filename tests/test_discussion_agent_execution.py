@@ -1128,8 +1128,12 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             response = await complete(provider, request, messages)
             output = json.loads(response.content)
             if request.kind == "draft" and request.draft:
-                output["content"]["requirements"][0]["acceptance_criteria"].append(
-                    f"并发上限为 {request.draft.revision + 1} 时，返回明确的受理结果。"
+                # Exercise 18 distinct, relevant revisions. An unrelated change is
+                # not evidence for closing the outstanding acceptance finding.
+                item = output["content"]["requirements"][0]
+                condition = next(i.closure_condition for i in request.issues if i.target_item == item["id"])
+                item["acceptance_criteria"].append(
+                    f"并发上限为 {request.draft.revision + 1} 时，{condition}"
                 )
             if request.role == "reviewer":
                 review_requests.append(request)
