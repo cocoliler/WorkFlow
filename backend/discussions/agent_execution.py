@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 import logging
-from math import ceil
 import os
 import re
 from collections import OrderedDict
@@ -225,7 +224,7 @@ class AgentExecution:
         if len(self._prompt_meters) > 2 * self.MAX_ACTIVE_SESSIONS:
             self._prompt_meters.popitem(last=False)
         from backend.roles.adaptive_draft import AdaptiveDraftEngine, DiscussionBudgetProvider
-        from backend.roles.design_stages import DesignStages, SEGMENTED_MODULE_COUNT, needs_segmented_review
+        from backend.roles.design_stages import DesignStages, needs_segmented_review
 
         adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS,
                                         token_limit=session.token_budget)
@@ -268,11 +267,6 @@ class AgentExecution:
                     yield
 
             def staged(job):
-                if job.kind == "draft" and not job.request.revision_focus and (adaptive or job.request.working_review and (
-                    job.request.working_review.from_staged_outline or
-                    sum(item.section == "modules" for item in job.request.working_review.entries) >= SEGMENTED_MODULE_COUNT
-                )):
-                    return design_stages
                 if job.kind == "review":
                     draft = job.request.draft
                     modules = (draft.design_context or {}).get("module_index", ())
@@ -352,9 +346,7 @@ class AgentExecution:
     @staticmethod
     def _can_review_optionally(service, session, job, provider):
         from backend.roles.contracts import build_messages
-        from backend.roles.design_stages import (
-            REQUIREMENT_PAGE_SIZE, SEGMENTED_DRAFT_REQUIREMENT_COUNT, SEGMENTED_MODULE_COUNT, needs_segmented_review,
-        )
+        from backend.roles.design_stages import needs_segmented_review
         from backend.roles.prompt_builder import estimate_prompt_tokens
 
         unfinished = sum(item.topic_id not in session.closed_topics for item in session.agenda.items)
@@ -369,15 +361,7 @@ class AgentExecution:
         module_count = len(module_ids)
         previous = session.drafts[-1].content if session.drafts else {}
         requirement_count = len(set(DraftSpec.parse(previous).requirement_ids)) if previous else 0
-        complex_draft = module_count >= SEGMENTED_MODULE_COUNT or content.get("generation_strategy") == "staged"
         extra_calls = 0
-        if complex_draft or requirement_count > SEGMENTED_DRAFT_REQUIREMENT_COUNT:
-            # 未选定父稿时，旧需求 ID 可能全部进入全局页，各模块仍需一个起始页。
-            pages = module_count + max(1, ceil(requirement_count / REQUIREMENT_PAGE_SIZE))
-            # 全局规格替代基础成稿调用。另估算必需需求页、一次续页和一次分段重试。
-            extra_calls += pages + 2
-            if complex_draft:
-                extra_calls += module_count  # 模块预分析
         if needs_segmented_review(module_count, requirement_count):
             extra_calls += module_count + 1  # 模块独立评审和一次分段重试
         if job.host_decision:
