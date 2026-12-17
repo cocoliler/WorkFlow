@@ -471,7 +471,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                                                 "options": ["行政人员", "研发人员", "客服人员", "所有员工"]}],
                 })
                 self.assertTrue(answer.json()["decision"]["ok"], answer.text)
-                resumed = client.get(path).json()
+                resumed = self.wait_for_confirmation(client, path)
                 self.assertEqual(resumed["input_version"], state["input_version"] + 1)
                 session, _ = service._load(state["id"])
                 second = session.drafts[1]
@@ -508,7 +508,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 }
                 replacement = client.post(f"{path}/messages", headers={"Idempotency-Key": str(uuid4())}, json=revision)
                 self.assertTrue(replacement.json()["decision"]["ok"], replacement.text)
-                updated = client.get(path).json()
+                updated = self.wait_for_confirmation(client, path)
                 self.assertEqual(updated["active_draft"]["content"]["target_users"], ["研发人员"])
                 self.assertIn(original["seq"], updated["superseded_answer_seqs"])
                 history = client.get(f"{path}/messages?limit=100").json()["items"]

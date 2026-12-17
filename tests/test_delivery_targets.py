@@ -1,3 +1,4 @@
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -37,7 +38,14 @@ def start_discussion(client, path, state):
         "type": "run_agents", "expected_state_version": state["state_version"], "payload": {},
     })
     assert result.status_code == 200, result.text
-    return client.get(path).json()
+    # Recovery may claim the run before the HTTP background task.
+    deadline = monotonic() + 12
+    state = client.get(path).json()
+    while state["status"] in {"discussing", "reviewing"} and monotonic() < deadline:
+        sleep(0.05)
+        state = client.get(path).json()
+    assert state["waiting_for"] == "user_input", state
+    return state
 
 
 @pytest.mark.parametrize(("idea", "expected"), [
