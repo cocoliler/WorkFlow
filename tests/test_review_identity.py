@@ -42,7 +42,7 @@ def problem(session, closed, remaining=()):
 
 
 def jobs(session):
-    return AgentExecution._pending_review_issues(AgentExecution.__new__(AgentExecution), session, "old", session.messages)
+    return AgentExecution._pending_review_issues(AgentExecution.__new__(AgentExecution), session, session.current_draft.parent_id, session.messages)
 
 
 def change(old, *new):
@@ -207,3 +207,57 @@ def test_duplicate_submission_is_a_behavior_not_list_uniqueness():
     assert problem(session, findings)
     session.current_draft.content["requirements"][0]["acceptance_criteria"] = ["重复提交只写一条"]
     assert problem(session, findings) is None
+
+
+def next_version(session, pending, rows, changes=()):
+    parent = session.current_draft
+    session.reviews.append(ReviewResult("r-" + parent.draft_id, "session", parent.draft_id, 1, Verdict.REVISE,
+                                        findings=(pending,)))
+    parent.current = False
+    content = dict(schema_version=1, requirements=rows, requirement_changes=changes)
+    session.drafts.append(DraftRevision("d-" + parent.draft_id, parent.version + 1, 1, content,
+                                        parent_id=parent.draft_id))
+
+
+def test_split_keeps_all_successors_and_requires_later_repair_after_rename():
+    from backend.discussions.agent_execution import _revision_focus
+    branch_a = row("a", "保存", "失败重试")
+    branch_b = row("b", "提交", "显示成功")
+    session, (finding,) = scenario([row("old", "保存提交")], [branch_a, branch_b],
+                                   [("old", "失败重试")], [change("old", "a", "b")])
+    pending = replace(finding, target_item="a")
+    next_version(session, pending, [row("a", "保存", "失败重试", "显示时间"), branch_b])
+    previous = AgentExecution.__new__(AgentExecution)._review_issues(session, "new", session.messages)
+    assert previous[0].successor_ids == ["a", "b"]
+    assert _revision_focus([pending], {"a": [1], "b": [1]}, previous) == ["a", "b"]
+    assert jobs(session)[0].successor_ids == ["a", "b"]
+    assert problem(session, [pending])
+    next_version(session, pending, [branch_a, row("c", "提交", "显示成功")], [change("b", "c")])
+    job, = jobs(session)
+    assert job.original_target == "old" and job.successor_ids == ["a", "c"]
+    assert problem(session, [pending])
+    session.current_draft.content["requirements"][1]["acceptance_criteria"].append("失败重试")
+    assert problem(session, [pending]) is None
+
+
+def test_missing_successor_stays_open_in_later_round():
+    session, (finding,) = scenario([row("old", "保存")], [row("other", "刷新", "正常")],
+                                   [("old", "失败重试")], [change("old")])
+    next_version(session, finding, [row("other", "刷新", "失败重试")])
+    assert jobs(session)[0].successor_ids == []
+    assert problem(session, [], [finding]) is None
+    assert problem(session, [finding])
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("old_criteria", [(), ("失败重试",)])
+def test_unrelated_changes_do_not_prove_fix_even_with_an_old_matching_assertion(batch, old_criteria):
+    checks = [("a", "失败重试")]
+    if batch:
+        checks.append(("a", "显示时间"))
+    session, findings = scenario([row("a", "保存", *old_criteria)],
+                                 [row("a", "保存", *old_criteria, "显示时间")], checks)
+    assert jobs(session)[0].closure_source_seqs == []
+    assert problem(session, findings)
+    if batch:
+        assert problem(session, findings[1:], findings[:1]) is None

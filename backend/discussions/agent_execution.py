@@ -25,7 +25,7 @@ from discussion_orchestration import (
 )
 from discussion_orchestration.enums import NAMABLE_ROLES, RoundKind
 from discussion_orchestration.review_validation import (
-    answered_blockers, review_binding, review_parent,
+    answered_blockers, requirement_lineage, review_binding, review_parent,
 )
 from discussion_orchestration.models import SpeakerTask
 from discussion_orchestration.validation import blocking_issue_ids, competing_write_targets, issue_fingerprint
@@ -67,16 +67,23 @@ OPTIONAL_CONTEXT_CHARS = 16000
 HOST_DECISION = "host_decision"
 
 
-def _revision_focus(findings, source_map):
+def _revision_focus(findings, source_map, issues=()):
     """Keep isolated edits local. Cross-references may require changing shared clauses."""
     blockers = [item for item in findings if item.severity == Severity.BLOCKING]
-    targets = {item.target_item for item in blockers}
+    scopes = {issue.issue_id: issue.successor_ids for issue in issues if issue.successor_ids is not None}
+    targets = set()
+    for item in blockers:
+        scope = scopes.get(item.issue_id or item.finding_id, (item.target_item,))
+        if not scope:
+            return []
+        targets.update(scope)
     if not targets or not targets <= source_map.keys():
         return []
     for item in blockers:
         text = f"{item.summary}\n{item.close_condition}"
+        scope = scopes.get(item.issue_id or item.finding_id, (item.target_item,))
         for rid in source_map:
-            if rid != item.target_item and rid in text and re.search(
+            if rid not in scope and rid in text and re.search(
                 rf"(?<![A-Za-z0-9_.-]){re.escape(rid)}(?![A-Za-z0-9_.-])", text
             ):
                 return []
@@ -749,15 +756,18 @@ class AgentExecution:
                 issues = [findings.get(issue_id) or self._prior_issue(visible, session.issues[issue_id], owner)
                           for issue_id in task.issue_ids if issue_id in session.issues]
                 if findings:
-                    targets = {issue.target_item for issue in issues if issue.issue_id in findings}
+                    targets = {rid for issue in issues if issue.issue_id in findings
+                               for rid in (issue.successor_ids or [issue.target_item])}
                     requirements = {req.requirement_id: req for req in DraftSpec.parse(draft.content).requirements
                                     if req.requirement_id in targets}
                     draft_excerpt = [f"{req.requirement_id} {req.text}\n验收：{'；'.join(req.acceptance_criteria)}"
                                      for req in requirements.values()]
                     for index, issue in enumerate(issues):
-                        if issue.issue_id in findings and (req := requirements.get(issue.target_item)):
+                        if issue.issue_id in findings:
+                            refs = [seq for rid in (issue.successor_ids or [issue.target_item]) if rid in requirements
+                                    for seq in requirements[rid].source_seqs]
                             issues[index] = issue.model_copy(update={
-                                "source_seqs": list(dict.fromkeys((*issue.source_seqs, *req.source_seqs))),
+                                "source_seqs": list(dict.fromkeys((*issue.source_seqs, *refs))),
                             })
             previous_ids = ()
             if task.kind == TaskKind.DRAFT and previous and parent is None:
@@ -819,10 +829,10 @@ class AgentExecution:
                 issues.append(self._prior_issue(visible, issue, issue.assignee.value if issue.assignee else "recorder"))
         for index, prior in enumerate(issues):
             binding = review_binding(session, session.current_draft, prior.target_item,
-                                     answered.get(prior.issue_id), prior.closure_condition)
+                                     answered.get(prior.issue_id), prior.closure_condition, issue_id=prior.issue_id)
             proofs = None if binding.proofs is None else sorted(binding.proofs.intersection(visible))
             issues[index] = prior.model_copy(update={
-                "target_item": binding.target, "original_target": prior.target_item,
+                "target_item": binding.target, "original_target": prior.original_target or prior.target_item,
                 "successor_ids": list(binding.successors), "closure_source_seqs": proofs,
             })
         return issues
@@ -834,6 +844,7 @@ class AgentExecution:
         visible = {m.seq: m for m in history}
         superseded = {m.replaces_answer_seq for m in session.messages if m.replaces_answer_seq is not None}
         result = []
+        draft = next((d for d in session.drafts if d.draft_id == draft_id), None)
         for finding in review.findings:
             # NEEDS_INPUT 的发现存在评审记录中，只有 REVISE 会创建定向整改任务。
             key = finding.issue_id or finding.finding_id
@@ -849,7 +860,10 @@ class AgentExecution:
                 refs.extend((*response.source_seqs, related.response_seq))
             if message:
                 refs.append(message.seq)
+            lineage = requirement_lineage(session, draft, key, finding.target_item) if draft else None
             result.append(PriorIssue(issue_id=key, target_item=finding.target_item, description=finding.summary,
+                                     original_target=lineage.origin if lineage else None,
+                                     successor_ids=list(lineage.successors) if lineage else None,
                                      severity="blocking" if finding.severity.value == "blocking" else "advisory",
                                      owner_role=ROLE_ALIASES.get(owner, owner), closure_condition=finding.close_condition,
                                      treatment=response.treatment if response else message.text if message else None,
@@ -892,7 +906,7 @@ class AgentExecution:
                                 and m.round_no >= session.round_no - 1 for m in messages)):
                 prior = session.review_of(draft.draft_id)
                 if prior:
-                    revision_focus = _revision_focus(prior.findings, snapshot.source_map)
+                    revision_focus = _revision_focus(prior.findings, snapshot.source_map, issues)
         initial = getattr(session, "initial_draft", None)
         targets_frozen = focus and task and task.focus_draft_id and task.focus_draft_id != task.working_draft_id
         if (kind in {"agenda", "initial_outline", "review", HOST_DECISION} or targets_frozen or directed_prompt
