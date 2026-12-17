@@ -1127,9 +1127,6 @@ class DiscussionEngine:
         if (type(extra_calls) is not int or type(extra_tokens) is not int
                 or not 0 <= extra_calls <= 32 or not 0 <= extra_tokens <= 600_000):
             return self._reject(session, ReasonCode.CONTRACT_MISMATCH, "追加额度超出单次授权范围")
-        if ((session.budget_pause == "calls" and not extra_calls)
-                or (session.budget_pause == "tokens" and not extra_tokens)):
-            return self._reject(session, ReasonCode.REASON_REQUIRED, "当前暂停需要用户明确授权追加对应额度")
         if (extra_calls or extra_tokens) and session.budget_pause is None:
             return self._reject(session, ReasonCode.INVALID_STATUS, "当前暂停未要求追加额度")
         legacy_dispatch_pause = next(
@@ -1146,11 +1143,9 @@ class DiscussionEngine:
         session.waiting_for = session.paused_waiting_for or fallback.get(
             session.status, WaitingFor.ROLE_RESULTS if session.tasks else WaitingFor.HOST_DECISION)
         session.paused_waiting_for = None
-        session.call_budget += extra_calls
-        session.token_budget += extra_tokens
+        # Accept the legacy resume payload, without reinstating cumulative ceilings.
         session.budget_pause = None
-        note = f"，追加调用 {extra_calls} 次、token {extra_tokens}" if extra_calls or extra_tokens else ""
-        self._append(session, Role.HOST, MessageKind.SYSTEM, f"已恢复讨论{note}")
+        self._append(session, Role.HOST, MessageKind.SYSTEM, "已恢复讨论")
         if legacy_dispatch_pause and session.status == SessionStatus.DISCUSSING and not session.tasks and session.phase:
             return self._enter_phase(session, session.phase)
         return self._result(session, ReasonCode.OK)
@@ -1656,11 +1651,12 @@ class DiscussionEngine:
                 superseded = replaced_answer_seqs(session)
                 visible = [m for m in session.messages if m.seq not in superseded
                            and (task.cutoff_seq is None or m.seq <= task.cutoff_seq)]
+                visible_seqs = {m.seq for m in visible}
                 rows = output.draft_content["requirements"]
-                if (not isinstance(rows, (tuple, list)) or any(not isinstance(r, Mapping)
+                if (not isinstance(rows, (tuple, list)) or not rows or any(not isinstance(r, Mapping)
                         or not isinstance(r.get("id"), str) or not isinstance(r.get("text"), str)
                         or not isinstance(r.get("source_seqs"), (tuple, list)) or not r["source_seqs"]
-                        or any(type(i) is not int or i not in {m.seq for m in visible} for i in r["source_seqs"])
+                        or any(type(i) is not int or i not in visible_seqs for i in r["source_seqs"])
                         for r in rows)):
                     return (ReasonCode.CONTRACT_MISMATCH, "候选需求须绑定当前快照内的来源")
                 if problem := candidate_scope_problem(
@@ -2061,15 +2057,16 @@ class DiscussionEngine:
             })
 
         def affected(result):
-            return {(finding.issue_id, finding.target_item, finding.severity, tuple(sorted(finding.source_seqs)))
+            return {(finding.target_item, normalize(finding.close_condition), tuple(sorted(finding.source_seqs)))
                     for finding in result.findings if finding.severity == Severity.BLOCKING}
 
         current_requirements = {
             item.get("id") for item in current_content.get("requirements", ()) if isinstance(item, Mapping)
         }
         current_substance = substance(draft)
-        if any(scope(prior_reviews[prior.draft_id]) == current_scope
-               and evidence(prior_reviews[prior.draft_id]) == evidence(review)
+        if any((affected(prior_reviews[prior.draft_id]) == affected(review)
+                or (scope(prior_reviews[prior.draft_id]) == current_scope
+                    and evidence(prior_reviews[prior.draft_id]) == evidence(review)))
                and substance(prior) == current_substance for prior in previous):
             return True
         recent = [

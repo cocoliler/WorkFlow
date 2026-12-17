@@ -226,26 +226,16 @@ class AgentExecution:
         from backend.roles.adaptive_draft import AdaptiveDraftEngine, DiscussionBudgetProvider
         from backend.roles.design_stages import DesignStages, needs_segmented_review
 
-        adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS,
-                                        token_limit=session.token_budget)
+        adaptive = (AdaptiveDraftEngine(provider, service.repo, owner, self.LEASE_SECONDS)
                     if self.mode == "real" and hasattr(provider, "complete_draft") else None)
         if adaptive:
-            provider = DiscussionBudgetProvider(provider, service.repo, owner, token_limit=session.token_budget)
+            provider = DiscussionBudgetProvider(provider, service.repo, owner)
         design_stages = DesignStages(provider, service.repo, owner)
         runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
         while jobs:
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)
             first = jobs[0]
             optional = first.host_decision is not None or (bool(first.request.peer_review_refs) and self.mode == "real")
-            if optional and self.mode == "real" and not self._can_review_optionally(service, session, first, provider):
-                if first.host_decision:
-                    number, _ = self._start(service, first, owner)
-                    self._finish(service, first, owner, number, "IGNORED", error={"code": "OPTIONAL_BUDGET_RESERVE"})
-                elif not self._skip_peer_review(service, first, owner):
-                    return
-                session, _ = service._load(session_id)
-                jobs = self._next_jobs(service, session, owner, steps=steps)
-                continue
             # Keep each task and its retry in one batch. Recompute pending jobs from
             # committed state so rolling over cannot replay successful tasks.
             if runner.call_limit - runner.calls_used < runner.MAX_ATTEMPTS:
@@ -260,7 +250,7 @@ class AgentExecution:
                     self._record(service, job, owner, attempt_no)
                 with provider_context(service.repo, session_id, price_book=self.price_book,
                                       admit=lambda: service.repo.reserve_model_call(
-                                          session_id, owner, session.call_budget),
+                                          session_id, owner),
                                       logical_task_id=job.request.logical_task_id,
                                       attempt_no=attempt_no, input_version=job.request.input_version,
                                       role=job.role, task_kind=job.kind):
@@ -281,7 +271,6 @@ class AgentExecution:
                                                        **self._directed_run_options(service, job))
                                              for job, (number, diagnostic) in zip(jobs, starts)), return_exceptions=True)
             failed = False
-            exhausted = None
             optional_applied = False
             for job, (number, _), result in zip(jobs, starts, results):
                 if isinstance(result, BaseException):
@@ -311,15 +300,9 @@ class AgentExecution:
                 if optional:
                     optional_applied = applied
                 failed |= bool(error) and job.request.directed is None
-                if error in {"discussion_budget_exhausted", "discussion_call_budget_exhausted"}:
-                    exhausted = "calls" if error == "discussion_call_budget_exhausted" else "tokens"
             if optional and not optional_applied:
                 if not first.host_decision and not self._skip_peer_review(service, first, owner):
                     return
-            elif exhausted:
-                reason = "会话模型调用额度已耗尽。" if exhausted == "calls" else "会话 token 额度不足。"
-                self._pause_run(service, session_id, owner, first.request.input_version, reason, exhausted)
-                return
             elif failed:
                 return
             session, _ = service._load(session_id)
@@ -342,41 +325,6 @@ class AgentExecution:
                     )
                 return
             jobs = next_jobs
-
-    @staticmethod
-    def _can_review_optionally(service, session, job, provider):
-        from backend.roles.contracts import build_messages
-        from backend.roles.design_stages import needs_segmented_review
-        from backend.roles.prompt_builder import estimate_prompt_tokens
-
-        unfinished = sum(item.topic_id not in session.closed_topics for item in session.agenda.items)
-        # 用必要议题的首批意见、质疑和整合估算保留调用，另保留冻结稿与独立评审。
-        reserved_calls = 4 + sum(len(item.required_roles) + 2 for item in session.agenda.items
-                                 if item.topic_id not in session.closed_topics and item.topic_id != session.topic_id)
-        working = session.initial_draft
-        content = (working.content if working and working.working_schema_version == 2
-                   and working.input_version == session.input_version else {})
-        modules = (content.get("content") or {}).get("modules") or ()
-        module_ids = {item["id"] for item in modules if isinstance(item, Mapping) and isinstance(item.get("id"), str)}
-        module_count = len(module_ids)
-        previous = session.drafts[-1].content if session.drafts else {}
-        requirement_count = len(set(DraftSpec.parse(previous).requirement_ids)) if previous else 0
-        extra_calls = 0
-        if needs_segmented_review(module_count, requirement_count):
-            extra_calls += module_count + 1  # 模块独立评审和一次分段重试
-        if job.host_decision:
-            # Host 可能拆分原有派发组，保留各组必要回应的调用和 token。
-            groups = job.host_decision.assignments.values()
-            extra_calls += min(len(groups) + any(len(ids) > 1 for ids in groups), len(job.request.allowed_roles))
-        quote = estimate_prompt_tokens(build_messages(job.request)) + provider.output_budget(job.request)
-        available_calls = session.call_budget - service.repo.charged_model_calls(session.session_id)
-        available_tokens = session.token_budget - service.repo.adaptive_session_reservations(session.session_id)
-        # Both candidate and review carry the full user record. A flat page
-        # estimate can be smaller than that record alone on long sessions.
-        user_bytes = sum(len(m.text.encode("utf-8")) for m in job.request.messages if m.role == "user")
-        stage_reserve = max(12_000, user_bytes + provider.output_budget(job.request))
-        return (available_calls > reserved_calls + extra_calls
-                and available_tokens >= quote + 12_000 * (unfinished + extra_calls) + 2 * stage_reserve)
 
     def _skip_peer_review(self, service, job, owner):
         return self._commit(service, job.request.session_id, "skip_peer_review", {"task_id": job.task.task_id},
@@ -1021,7 +969,7 @@ class AgentExecution:
         if invalid := (required - included) | {m.seq for m in messages if m.seq not in included}:
             raise DispatchEvidenceMissing(session, task_id, role, kind, invalid)
         from discussion_orchestration.candidate_scope import user_roots
-        link_clarifications = session.adaptive_convergence and kind in {"statement", "challenge", "integration", "scoring", "stance"}
+        link_clarifications = session.adaptive_convergence and kind in {"statement", "challenge", "integration", "scoring", "stance", "draft", "review"}
         request = RoleRequest(
             role=ROLE_ALIASES.get(role, role), kind=kind,
             logical_task_id=task_id, session_id=session.session_id,

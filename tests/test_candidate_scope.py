@@ -80,3 +80,23 @@ def test_scope_cannot_be_bypassed_by_replacing_the_previous_id_with_an_unrelated
     after = {"requirements": [dict(row, id="B", text="导出奖品", source_seqs=[2])],
              "requirement_changes": [{"previous_id": "A", "replacement_ids": ["B"], "reason": "合并"}]}
     assert candidate_scope_problem(after, previous, same_input=True)
+
+def test_edits_do_not_authorize_new_business_actions_or_dangling_ownership():
+    with pytest.raises(RoleRuleError):
+        submit(previous=True, edit=lambda rows: rows[0].update(text="支持购买会员。"))
+    with pytest.raises(RoleRuleError):
+        submit(previous=True, edit=lambda rows: rows[0]["acceptance_criteria"].append("必须实现会员支付。"))
+    with pytest.raises(RoleRuleError):
+        submit("支持导出员工薪资。", user="员工预约会议室。")
+    with pytest.raises(RoleRuleError):
+        submit("支持管理员购买积分。", user="员工预约会议室。")
+    with pytest.raises(RoleRuleError):
+        submit("同一会议室的有效预约时段不得重叠。", previous=True)
+    assert submit(previous=True, edit=lambda rows: rows[1]["acceptance_criteria"].append("冲突时显示重试提示。"))
+
+
+def test_replacing_only_the_citation_loses_user_evidence():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+    r = dict(id="r", text="用户管理预约", priority="must", kind="functional", source_seqs=[1])
+    assert candidate_scope_problem({"requirements": [dict(r, source_seqs=[2])]}, {"requirements": [r]},
+                                   users={1: "用户管理预约"}, roots={2: set()})

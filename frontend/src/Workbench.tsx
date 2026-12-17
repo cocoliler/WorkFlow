@@ -1292,12 +1292,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const agentRunning = hostWorking || session?.participants.some((person) => isWorkingRole(person.role) && person.status === 'running');
   const failedAgent = session?.participants.find((person) => person.status === 'failed' && (
     isWorkingRole(person.role)));
-  const discussionBudgetReached = discussionBudgetError(failedAgent?.error_code);
-  const resume = session?.budget_pause === 'calls'
-    ? { label: '追加 16 次调用并恢复', payload: { extra_calls: 16 } }
-    : session?.budget_pause === 'tokens'
-      ? { label: '追加 100,000 token 并恢复', payload: { extra_tokens: 100_000 } }
-      : { label: '恢复讨论', payload: {} };
+  const resume = { label: '恢复讨论', payload: {} };
   const pendingAnalysis = currentTasks.find((task) => task.focus_seq != null);
   const pendingQuestion = pendingAnalysis && messages.find((message) => message.seq === pendingAnalysis.focus_seq)
     ?.interaction_type === 'question';
@@ -1313,13 +1308,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       items: [{ topic_id: 'T1', title: question.split(/\r?\n/, 1)[0].slice(0, 80), question }],
     }, () => setAgendaDraft(null));
   };
-  const nextStep = paused && session?.budget_pause === 'calls' ? '模型调用次数已用完，讨论已暂停'
-    : paused && session?.budget_pause === 'tokens' ? '剩余 token 不足，讨论已暂停'
-    : paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
+  const nextStep = paused ? '讨论已暂停' : terminal ? statusLabels[session!.status]
     : session?.awaiting_draft_direction ? '工作草稿已就绪'
     : waitingForAgenda && agentRunning ? '主持人正在生成初稿'
     : draftBudgetReached ? '初稿生成已达到预算上限'
-    : discussionBudgetReached ? discussionBudgetReached
     : draftInterrupted ? '初稿生成已暂停'
     : agentsEnabled && (waitingForAgenda || autoExchange) && failedAgent && !agentRunning ? '有 Agent 执行失败'
       : waitingForAgenda ? (agentsEnabled ? '主持人正在整理议题' : '准备开始讨论')
@@ -1722,7 +1714,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 {!draftProgress && failedAgent?.error_code === 'output_truncated' && <p>
                   {waitingForAgenda ? '本次初稿输出已截断，当前没有可恢复的章节记录。点击「重试 Agent」重新开始初稿任务。' : '模型输出超过长度上限。'}
                 </p>}
-                {!discussionBudgetReached && failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
+                {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
                 {session.design_progress?.stage === 'module_review' && session.design_progress.status !== 'complete' && <p>
                   模块独立评审
                   {' · '}已保存 {session.design_progress.completed} 项
@@ -1730,7 +1722,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 </p>}
                 {session.waiting_for === 'role_results' && !paused && !autoExchange && <p>收到角色结果后，会显示在讨论中。</p>}
               </div></div>
-              {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && !discussionBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? readiness?.next_action === 'retry_review' ? '重试评审' : '重试 Agent' : '继续执行 Agent'}</button>}
+              {!paused && agentsEnabled && !session.awaiting_draft_direction && (waitingForAgenda || autoExchange) && !agentRunning && !draftBudgetReached && <button disabled={busy} onClick={() => act('run_agents')}>{draftInterrupted ? '继续生成' : failedAgent ? readiness?.next_action === 'retry_review' ? '重试评审' : '重试 Agent' : '继续执行 Agent'}</button>}
               {!paused && pendingAnalysis && <button disabled={busy} onClick={() =>
                 act('abandon_task', { task_id: pendingAnalysis.task_id })}>取消问答或分析</button>}
               {readiness?.next_action === 'revise' && canRevise && !revision && !readingHistory && !showWorking &&

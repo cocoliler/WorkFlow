@@ -1160,6 +1160,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已迁移，按 original_target 核对全部 successor_ids 的具体改动和验收，缺一项保留 open。"
             "新增阻断以需要修改的实际需求或模块为目标，未采纳的设计建议不能作为落实依据。"
             "提供 closure_source_seqs 时关闭必须引用其中实际支持整改的一条，列表为空时务必保留 open。"
+            "若原文已满足条件且未修改，复核误报时在说明中逐字引用原验收条文，并附“反例：具体输入与核对结果”，引用原始来源。"
             "有 treatment 的阻断项，只有在冻结条目中找到对应处理及验收内容，且能引用实际回应或新增依据时才关闭。"
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
             "PASS 不可含开放阻断项。若冻结稿已满足已确认的交付条件，剩余问题可以延期，只列为 advisory 并给 PASS。"

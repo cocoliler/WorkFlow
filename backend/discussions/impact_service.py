@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 
 from starlette.concurrency import run_in_threadpool
 
-from backend.roles.adaptive_draft import SESSION_TOKENS
 from backend.platform.config import ModelSettings
 from backend.roles.provider import ProviderError
 
@@ -24,7 +23,7 @@ BUDGET_ERRORS = {"discussion_budget_exhausted", "discussion_call_budget_exhauste
 def analysis_context(service, session, **references):
     # The provider invokes admission immediately before each physical request.
     return provider_context(service.repo, session.session_id,
-                            admit=lambda: service.repo.reserve_model_call(session.session_id, None, session.call_budget),
+                            admit=lambda: service.repo.reserve_model_call(session.session_id, None),
                             **references)
 
 
@@ -168,8 +167,7 @@ async def _model_call(service, session_id, messages, size, *, output_tokens=COMP
     except ValueError as exc:
         raise ProviderError("impact_model_config") from exc
     reserved = size + 64 + output_tokens
-    if not await run_in_threadpool(service.repo.reserve_role_tokens, session_id, None, reserved, SESSION_TOKENS):
-        raise ProviderError("discussion_budget_exhausted")
+    await run_in_threadpool(service.repo.reserve_role_tokens, session_id, None, reserved)
     used = reserved
     try:
         with provider_context(service.repo, session_id, task_kind="design_analysis"):

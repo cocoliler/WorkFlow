@@ -293,7 +293,7 @@ def test_unopposed_integration_records_blocking_gap_and_asks_user(tmp_path, monk
 
 
 @pytest.mark.parametrize(("call_budget", "token_budget"), [(5, 600_000), (96, 40_000)])
-def test_host_decision_yields_to_required_work_with_limited_budget(tmp_path, monkeypatch, call_budget, token_budget):
+def test_host_decision_is_not_skipped_by_legacy_session_limits(tmp_path, monkeypatch, call_budget, token_budget):
     monkeypatch.setenv("DISCUSSION_ROUTING_MODE", "active")
     engine = DiscussionEngine()
     topic = AgendaItem("receipt", "收据", "怎样核对办理结果", required_roles=(Role.PRODUCT,))
@@ -320,6 +320,13 @@ def test_host_decision_yields_to_required_work_with_limited_budget(tmp_path, mon
     async def model(request):
         prompt = json.loads(request.content)["messages"]
         body = json.loads(prompt[1]["content"])
+        if "没有负责人的重大事实问题" in prompt[0]["content"]:
+            requests.append("host_decision")
+            output = dict(action="name_responses", issue_id="receipt-lost", target_role="product",
+                          text="由产品角色核对收据", source_seqs=[1])
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": json.dumps(output)}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}})
         body.pop("_task_constraints", None)
         role_request = RoleRequest.model_validate_json(json.dumps(body))
         requests.append(role_request.kind)
@@ -341,7 +348,7 @@ def test_host_decision_yields_to_required_work_with_limited_budget(tmp_path, mon
 
     saved, _ = service.repo.load_state(session.session_id)
     assert saved.status == SessionStatus.AWAITING_CONFIRMATION, service.repo.list_attempts(session.session_id)
-    assert requests == ["response", "integration", "draft", "review"]
-    assert service.repo.charged_model_calls(session.session_id) == 4
+    assert requests == ["host_decision", "response", "integration", "draft", "review"], [a["error"] for a in service.repo.list_attempts(session.session_id)]
+    assert service.repo.charged_model_calls(session.session_id) == 5
     attempt, = [row for row in service.repo.list_attempts(session.session_id) if row["task_kind"] == "host_decision"]
-    assert attempt["status"] == "IGNORED" and attempt["error"]["code"] == "OPTIONAL_BUDGET_RESERVE"
+    assert (attempt["error"] or {}).get("code") != "OPTIONAL_BUDGET_RESERVE"

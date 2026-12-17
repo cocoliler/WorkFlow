@@ -11,7 +11,7 @@ def _text(value):
 def _topics(value):
     # Only use vocabulary to flag an *unanchored positive capability*, never
     # to discard/merge similar requirements or infer equivalent permissions.
-    value = re.sub(r"用户|系统|允许|支持|可以|能够|需要|提供|功能|新增|使用|首版|管理员", " ", value)
+    value = re.sub(r"用户|系统|允许|支持|可以|能够|需要|提供|功能|新增|使用|首版|管理员|员工|成员|访客|实现|必须|选择|相关", " ", value)
     tokens = set(re.findall(r"[a-z][a-z0-9_]{2,}", value.lower()))
     for word in re.findall(r"[\u3400-\u9fff]+", value):
         tokens.update(word[i:i+2] for i in range(len(word)-1))
@@ -24,6 +24,8 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
     from .review_validation import _successors
     current = {r["id"]: r for r in content.get("requirements", ())}
     changes = content.get("requirement_changes") or ()
+    if not isinstance(changes, (list, tuple)) or any(not isinstance(r, Mapping) for r in changes):
+        return "需求变更记录格式无效"
     replacements = set()
     for old in prior.keys() - current.keys():
         ids = _successors(old, prior, current, changes)
@@ -39,31 +41,38 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
         if key in seen:
             return f"{rid} 与 {seen[key]} 正文重复，请合并为一条，汇总验收、来源及模块，保留旧 ID 去向"
         seen[key] = rid
-        if old and text == _text(old["text"]) and old.get("priority") == item.get("priority"):
+        previous_text = _text(old["text"]) if old else ""
+        new_criteria = set(item.get("acceptance_criteria", ())) - set((old or {}).get("acceptance_criteria", ()))
+        unchanged = old and text == previous_text and old.get("priority") == item.get("priority")
+        if unchanged and not new_criteria and set(old.get("source_seqs", ())) == set(item.get("source_seqs", ())):
             continue
-        if re.search(r"^(?:待验证|待确认|未确认|候选方案|备选方案|暂定方案)\s*[:：]|^若.+(?:被推翻|未通过验证)", text):
-            return f"{rid} 是未决方案，请移至 assumptions 或 alternatives，仅在需求中保留已确认行为"
         if not old and same_input and prior and rid not in replacements:
             return f"{rid} 缺少范围变更，退修请在原 ID 补充条件或验收，拆分需明确来源与去向"
+        statements = [*sorted(new_criteria)]
+        if not unchanged:
+            statements.insert(0, text)
+        if any(re.search(r"^(?:待验证|待确认|未确认|候选方案|备选方案|暂定方案)\s*[:：]|^若.+(?:被推翻|未通过验证)",
+                         _text(line)) for line in statements):
+            return f"{rid} 是未决方案，请移至 assumptions 或 alternatives，仅在需求中保留已确认行为"
         if not users:
             continue
         sources = item.get("source_seqs", ())
         user_ids = {k for seq in sources for k in (roots or {}).get(seq, (seq,)) if k in users}
-        if not user_ids and not old:
+        if not user_ids:
             return f"{rid} 缺少用户目标依据，请引用原始需求消息或并回已有需求"
-        if not user_ids or item.get("kind") != "functional":
-            continue
-        # The independent reviewer decides paraphrases and omissions in context.
-        # Check clear proposals for new functionality against the cited user scope.
-        if not re.search(r"可(?:以)?(?:使用|进行|发起|查看|创建|导出|购买)|支持|提供|增加|新增|允许|开通", text):
-            continue
-        if re.search(r"不(?:可|允许|支持|提供|需要)|禁止|拒绝|无需|不得|失败|异常", text):
-            continue
-        words = _topics(text)
         clauses = [s for k in user_ids for s in re.split(r"[，。；;、\n]", users[k])
                    if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除|沿用讨论中|先采用最小", s)]
-        if words and not words.intersection(_topics(" ".join(clauses))):
-            return f"{rid} 的新增能力在所引用户原话中没有对应对象，请改为有依据的目标或并入原需求验收"
+        anchors = _topics(" ".join(clauses))
+        # Do not mistake an observable outcome in an acceptance test for an additional feature.
+        for line in statements:
+            for clause in re.split(r"[。；;\n]", line):
+                if not re.search(r"可(?:以)?(?:使用|进行|发起|查看|创建|导出|购买)|支持|提供|增加|新增|允许|开通|必须实现|应实现|要求实现", clause):
+                    continue
+                if re.search(r"不(?:可|允许|支持|提供|需要)|禁止|拒绝|无需|不得|失败|异常", clause):
+                    continue
+                words = _topics(clause)
+                if words and not words.intersection(anchors):
+                    return f"{rid} 的新增能力在所引用户原话中没有对应对象，请改为有依据的目标或并入原需求验收"
     return None
 
 

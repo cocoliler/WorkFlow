@@ -305,11 +305,9 @@ class DiscussionRepository(SQLiteStore):
             (session_id, session_id),
         ).fetchone()[0]
 
-    def reserve_role_tokens(self, session_id, owner, tokens, limit) -> bool:
+    def reserve_role_tokens(self, session_id, owner, tokens) -> bool:
         with self._write() as conn:
             self._check_lease(conn, session_id, owner)
-            if self._session_token_charge(conn, session_id) + tokens > limit:
-                return False
             conn.execute(
                 "INSERT INTO discussion_role_token_budget(session_id, charged_tokens) VALUES (?,?) ON CONFLICT(session_id)"
                 " DO UPDATE SET charged_tokens=charged_tokens+excluded.charged_tokens", (session_id, tokens),
@@ -333,13 +331,11 @@ class DiscussionRepository(SQLiteStore):
         with self.connect() as conn:
             return self._charged_model_calls(conn, session_id)
 
-    def reserve_model_call(self, session_id, owner, limit) -> bool:
-        """每次真实请求在发出前持久化占用一次额度。重启后沿用同一计数。"""
+    def reserve_model_call(self, session_id, owner) -> bool:
+        """每次真实请求在发出前原子登记一次调用。重启后沿用同一计数。"""
         with self._write() as conn:
             self._check_lease(conn, session_id, owner)
             used = self._charged_model_calls(conn, session_id)
-            if used >= limit:
-                return False
             conn.execute(
                 "INSERT INTO discussion_role_token_budget(session_id, charged_tokens, charged_calls) VALUES (?,0,?)"
                 " ON CONFLICT(session_id) DO UPDATE SET charged_calls=excluded.charged_calls",
