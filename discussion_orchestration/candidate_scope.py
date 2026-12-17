@@ -35,6 +35,23 @@ def _capabilities(line):
             yield clause
 
 
+def _detached_condition(rows):
+    """Ask the writer to retain the condition on its unique owner. Never drop a row."""
+    for item in rows:
+        text = _text(item["text"])
+        if not re.search(r"^.{1,18}(?:时|后|则)", text) or re.search(r"手动|权限|用户可|管理员|人工|独立", text):
+            continue
+        retry = re.match(r"^([\u4e00-\u9fff]{2,8})(?:失败|超时)(?:时|后).*(?:重试|重传)", text)
+        owners = [row for row in rows if row is not item and (
+            (retry and retry[1] in row["text"] and not re.search(r"失败|超时|禁止|不得", row["text"]))
+            or any(_text(line) == text for line in row.get("acceptance_criteria", ()))
+        )]
+        if len(owners) == 1:
+            return (f"{item['id']} 是 {owners[0]['id']} 的补充条件，请保留全部条件、验收、来源及模块，"
+                    "合并到该行为的 acceptance_criteria，独立操作须写明不同的触发者或结果")
+    return None
+
+
 def candidate_scope_problem(content, parent=None, *, same_input=False, users=None, roots=None, withdrawals=(), authorized_changes=None):
     """A non-empty message is not itself authorization to enlarge the scope."""
     prior = {r["id"]: r for r in (parent or {}).get("requirements", ())}
@@ -50,6 +67,8 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
     current = {r["id"]: r for r in rows}
     if len(rows) != len(current):
         return "需求 ID 重复"
+    if not prior and (problem := _detached_condition(rows)):
+        return problem
     changes = content.get("requirement_changes") or ()
     if not isinstance(changes, (list, tuple)) or any(not isinstance(r, Mapping) for r in changes):
         return "需求变更记录格式无效"

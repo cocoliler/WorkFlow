@@ -118,3 +118,27 @@ def test_deletion_requires_a_user_decision_and_structurally_valid_content():
         assert problem(after, before, users={1: text})
     assert not problem(after, before, users={1: "请删除 FR-1。"})
     assert problem(dict(requirements=[dict(s, acceptance_criteria=[{}])]))
+
+
+def test_first_candidate_joins_recovery_with_a_unique_action_not_an_independent_flow():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem as problem
+
+    action = dict(id="A", text="恢复网络时自动同步待办。", source_seqs=[1])
+    recovery = dict(id="B", text="同步失败时保留本地记录并在下次联网时重试。", source_seqs=[1])
+    split = dict(requirements=[recovery, action])
+    error = problem(split)
+    assert error and "A" in error and "B" in error
+    assert not problem(dict(requirements=[dict(action, acceptance_criteria=[recovery["text"]])]))
+    assert not problem(dict(requirements=[dict(recovery, text="同步失败时管理员可手动重试。"), action]))
+    assert not problem(dict(requirements=[dict(recovery, text="付款失败时保留订单并自动重试。"), action]))
+    assert not problem(dict(requirements=[recovery, action, dict(action, id="C", text="同步日程")]))
+    assert not problem(split, split, same_input=True)
+
+
+def test_repeated_conditional_criterion_does_not_become_a_new_requirement():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem as problem
+
+    state = dict(id="S", text="刷新页面后回到初始值。", source_seqs=[1])
+    owner = dict(id="A", text="点击后修改数值。", source_seqs=[1], acceptance_criteria=["刷新页面后回到初始值"])
+    assert problem(dict(requirements=[owner, state]))
+    assert not problem(dict(requirements=[owner, dict(state, text="刷新页面后回到上次保存的数值。")]))

@@ -899,6 +899,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "根据信息写整体骨架，略过技术细节；未经确认的用户、范围和流程标明为暂定，勿写成已批准的规格。"
             "只有无法判断核心目标或不同理解会根本改变项目时才选 ASK_USER，此时 questions 只列必要的问题，省略 initial_outline。"
         )
+        instructions.append(MODULE_GUIDANCE)
         instructions.append("当 agenda_only 为 true，只排议程或澄清，省略 initial_outline。")
     if request.initial_task:
         instructions = [
@@ -1084,7 +1085,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                             "只对会改变约定结果的实质问题提出阻断。复核通过的旧问题照原编号关闭，"
                             "同一根因不要换编号重提。避免要求未采纳的备选或新功能。")
     if request.kind == "integration":
-        instructions.append("已派发并收到处理方案的问题，等待成稿落实和独立评审复核。"
+        instructions.append("按独立业务动作汇总共识，每个动作合并展示、异常恢复与约束，保留具体数值和反例。"
+                            "已派发并收到处理方案的问题，等待成稿落实和独立评审复核。"
                             "异议的 divergence 仅用 fact、value、tradeoff 或 routine，严重性只写入 severity。"
                             "仅因尚未生成修订稿，不要再把相同问题作为新 objections 派发。"
                             "如有新证据或方案仍有具体缺口，仍须明确提出。")
@@ -1114,7 +1116,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "每条只写一个完整约束。超长时拆成各自可读的完整约束，或精简措辞并保留条件、例外和数值。"
         )
         instructions.append(
-            "每个用户可观察的独立行为只保留一个稳定 ID。边界、异常、性能和跨模块结果写回该条验收，"
+            "先列独立业务动作，再把每个动作的前置状态、步骤、边界和结果写入它的 acceptance_criteria。"
+            "若用户只需一个操作，requirements 就只有一条，包含初始显示、操作效果和刷新行为的所有验收。"
+            "禁止照抄模块、步骤或约束逐个建需求。不同权限或独立业务结果必须保留。"
             "同一操作的初始状态、重复执行、重新打开、失败重试和防重复提交属于该操作的验收条件，不单列需求。"
             "一个行为覆盖多个模块时在同一 requirement_scopes 条目列出全部模块。"
             "新需求和设计决定分配独立 ID，不可占用模块或约束 ID。已有 ID 不得重编号。"
