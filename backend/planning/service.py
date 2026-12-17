@@ -9,7 +9,7 @@ from .orchestration import build_plan
 from .pm.planner import GraphFailure, ProposalKind, generate_validated_proposal
 from .pm.providers.deepseek import _contains_credential
 from .pm.staged import StagedPlanner, choose_strategy
-from .provider import FIXTURES, open_provider
+from .provider import FIXTURES, offline_real_fixture, open_provider
 from .queue import PlanningQueue, PlanningQueueFull
 from .repository import QUEUE_CAPACITY
 from .se_contracts import PlanningConfig, PlanningMode, SpecRevision, TaskProposal, canonical_json
@@ -71,12 +71,17 @@ class PlanningService:
 
     def options(self, pid):
         self.repo.projects.get(pid)
-        return {"real_configured": bool(self.settings.api_key), "model": self.settings.planning_model,
+        return {"real_configured": bool(self.settings.api_key) or bool(offline_real_fixture()),
+                "model": self.settings.planning_model,
+                "offline_real_fixture": offline_real_fixture() or None,
                 "fixtures": sorted(FIXTURES)}
 
     def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id, constraints=(), *, strategy="auto"):
         if mode == "TEST" and fixture_id not in FIXTURES:
             raise ApiError("VALIDATION_FAILED", "未登记的规划 fixture")
+        if mode == "REAL" and offline_real_fixture() and offline_real_fixture() not in FIXTURES:
+            raise ApiError("VALIDATION_FAILED", "离线真实规划样例未登记",
+                           detail={"fixture": offline_real_fixture()})
         source = self.spec_handoff.planning_source(pid, spec_id)
         config = PlanningConfig(model=self.settings.planning_model if mode == "REAL" else "fixture",
                                 granularity=granularity, planning_constraints=list(constraints))
@@ -183,7 +188,8 @@ class PlanningService:
                 raise asyncio.CancelledError()
             incremental = run.get("incremental")
             needs_model = not incremental or incremental["impact"]["needs_model"]
-            if run["mode"] == "REAL" and needs_model and not self.settings.api_key:
+            if (run["mode"] == "REAL" and needs_model and not self.settings.api_key
+                    and not offline_real_fixture()):
                 return "FAILED", _failure("MODEL_AUTH", "后端未配置 DEEPSEEK_API_KEY")
             source = self._source(run)
             spec = self._revision_model(source.revision)
@@ -197,9 +203,10 @@ class PlanningService:
                     async with self.provider_factory(self.settings, "REAL", None) as provider:
                         return await replan(parent, incremental["impact"], source, spec, config, provider,
                                             secret=self.settings.api_key)
-            if run["mode"] == "REAL" and any(_contains_credential(value, self.settings.api_key)
-                                                for value in (spec.content.to_json(), config.to_json(),
-                                                              canonical_json(design_context))):
+            if (run["mode"] == "REAL" and self.settings.api_key and
+                    any(_contains_credential(value, self.settings.api_key)
+                        for value in (spec.content.to_json(), config.to_json(),
+                                      canonical_json(design_context)))):
                 return "FAILED", _failure("MODEL_INPUT_CREDENTIAL", "规划输入含模型凭据，请修订并重新签收")
             async with asyncio.timeout(PLANNING_DEADLINE_SECONDS):
                 async with self.provider_factory(self.settings, run["mode"], run["fixture_id"]) as provider:

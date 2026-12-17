@@ -95,6 +95,30 @@ class DiscussionRepository(SQLiteStore):
         self._planning_ready = planning_ready
         self._register_handoff = register_handoff
 
+    def write_test_handoff(self, conn, project_id, session_id, draft_id, review_id, now, digest, record):
+        """Create the minimal discussion shadow rows for a test-only signed handoff.
+
+        Planning reads the discussion session only for foreign-key integrity and
+        source alignment; it never reads discussion messages or reviews.
+        """
+        from discussion_orchestration import DiscussionSession
+
+        session = DiscussionSession(
+            session_id=session_id, project_id=project_id, input_version=1,
+        )
+        conn.execute(
+            """INSERT INTO discussion_sessions
+               (id,project_id,status,input_version,round_no,last_seq,active_draft_id,config_snapshot,
+                session_state,codec_version,state_version,created_at,updated_at,deleted_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (session_id, project_id, "completed", 1, 0, 0, draft_id, "{}",
+             self._dump(session), 1, 1, now, now, None),
+        )
+        conn.execute(
+            "INSERT INTO spec_handoff_versions VALUES (?,?,?,?,?,?,?)",
+            (session_id, draft_id, review_id, 1, now, digest, record["content_json"]),
+        )
+
     @staticmethod
     def iter_legacy_projects(conn):
         return conn.execute(

@@ -25,12 +25,55 @@ RESOURCE = {
 
 DEEPSEEK_PROFILE = "engineering.native.deepseek/v1"
 DELEGATION_PROFILE = "engineering.native.deepseek.delegation/v1"
-DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 16000,
-                   "output_tokens": 512, "duration_seconds": 90, "max_repairs": 2}
+DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 32000,
+                   "output_tokens": 8192, "duration_seconds": 90, "max_repairs": 2}
 
 
 DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 10, "tool_calls": 28,
-                     "total_tokens": 24000, "duration_seconds": 120}
+                     "total_tokens": 48000, "duration_seconds": 120}
+
+
+RUN_MODEL_CALLS_FLOOR = 28
+RUN_TOKENS_FLOOR = 96000
+EXTRA_DELIVERABLE_MODEL_CALLS = 8
+EXTRA_DELIVERABLE_TOOL_CALLS = 10
+EXTRA_DELIVERABLE_TOKENS = 24000
+
+
+def node_budget(deliverables, *, allow_delegation=False):
+    """Derive one node budget from the number of independently verified outputs."""
+    if type(deliverables) is not int or deliverables < 1:
+        raise invalid_graph("节点预算需要至少一个产物端口")
+    base = DELEGATION_BUDGET if allow_delegation else DEEPSEEK_BUDGET
+    extra = deliverables - 1
+    return {
+        **base,
+        "model_calls": base["model_calls"] + extra * EXTRA_DELIVERABLE_MODEL_CALLS,
+        "tool_calls": base["tool_calls"] + extra * EXTRA_DELIVERABLE_TOOL_CALLS,
+        "total_tokens": base["total_tokens"] + extra * EXTRA_DELIVERABLE_TOKENS,
+    }
+
+
+def run_budget_limits(ir):
+    """Return the whole-run limits implied by the frozen agent-node budgets."""
+    resources = {item["binding_id"]: item for item in ir["resource_bindings"]}
+    model_calls, total_tokens = 0, 0
+    for node in ir["nodes"]:
+        if node.get("kind") != "agent":
+            continue
+        resource = resources[node["resource_binding_id"]]
+        if resource["profile_revision"] not in {DEEPSEEK_PROFILE, DELEGATION_PROFILE}:
+            continue
+        budget = node_budget(
+            len(node.get("output_ports", ())),
+            allow_delegation=resource["profile_revision"] == DELEGATION_PROFILE,
+        )
+        model_calls += budget["model_calls"]
+        total_tokens += budget["total_tokens"]
+    return {
+        "model_calls": max(RUN_MODEL_CALLS_FLOOR, model_calls),
+        "total_tokens": max(RUN_TOKENS_FLOOR, total_tokens),
+    }
 
 
 def deepseek_resource(model, allow_delegation=False):
