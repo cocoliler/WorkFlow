@@ -1,0 +1,144 @@
+{
+  "schema_version": "1.0",
+  "design": {
+    "product_name": "离线待办清单",
+    "positioning": {
+      "id": "pos-1",
+      "text": "面向个人用户的离线优先待办应用，断网可用、联网同步。",
+      "status": "confirmed",
+      "source_seqs": [1]
+    },
+    "goals": [
+      { "id": "goal-1", "text": "离线新增、完成并查看待办", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "actors": [
+      { "id": "actor-1", "text": "个人用户", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "scenarios": [
+      {
+        "id": "scn-add",
+        "text": "断网时新增待办",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-1"],
+        "trigger": "用户在没有网络时输入待办标题",
+        "outcome": "待办写入本地存储并在列表中可见"
+      },
+      {
+        "id": "scn-sync",
+        "text": "恢复网络后同步完成状态",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-1"],
+        "trigger": "网络恢复后用户标记待办为完成",
+        "outcome": "本地状态同步到服务端且重复重试结果一致"
+      }
+    ],
+    "business_flows": [
+      {
+        "id": "flow-add",
+        "text": "新增待办流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-add-1", "text": "校验标题并写入本地", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-store", "actor_id": "actor-1", "outcome": "本地出现一条待办" }
+        ]
+      },
+      {
+        "id": "flow-sync",
+        "text": "完成并同步流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-sync-1", "text": "读取本地待办", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-store", "actor_id": "actor-1", "outcome": "得到待办快照" },
+          { "id": "step-sync-2", "text": "幂等上报完成状态", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-sync", "actor_id": "actor-1", "outcome": "服务端状态更新" }
+        ]
+      }
+    ],
+    "scope_in": [
+      { "id": "scope-in-1", "text": "单设备离线待办与同步", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "scope_out": [
+      { "id": "scope-out-1", "text": "多端账号登录", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "boundaries": [
+      { "id": "boundary-1", "text": "同步结果以服务端为准", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "external_dependencies": [
+      { "id": "dep-sqlite", "text": "本地 SQLite 存储", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "constraints": [
+      { "id": "con-1", "text": "同步任务支持幂等重试", "origin": "user", "rule_ref": null, "source_seqs": [1] }
+    ],
+    "suggestions": [],
+    "assumptions": [
+      { "id": "asm-1", "text": "用户使用单台设备", "status": "assumed", "source_seqs": [1] }
+    ],
+    "risks": [
+      { "id": "risk-atomic", "text": "本地写入中断可能留下半条记录", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-retry", "text": "重复同步可能产生重复数据", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "open_questions": [],
+    "custom_sections": {
+      "project_type": "离线桌面应用",
+      "technical_architecture": "SQLite 本地存储 + 幂等同步队列"
+    }
+  },
+  "modules": [
+    {
+      "id": "mod-store", "name": "本地存储", "text": "负责待办的本地持久化与标题去重。", "status": "confirmed",
+      "parent_id": null, "depends_on": [], "interacts_with": ["mod-sync"], "objective": "提供可依赖的本地数据层",
+      "non_responsibilities": [], "interfaces": ["TodoStore"], "local_constraints": [],
+      "acceptance_criteria": ["断网新增后刷新仍可见"],
+      "scenario_ids": ["scn-add"], "boundary_ids": [], "external_dependency_ids": ["dep-sqlite"],
+      "risk_ids": ["risk-atomic"], "source_seqs": [1],
+      "child_ids": [], "requirement_ids": ["R1"], "flow_ids": ["flow-add"], "decision_ids": ["dec-storage"]
+    },
+    {
+      "id": "mod-sync", "name": "同步与重试", "text": "负责完成状态上报、失败保留与幂等重试。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-store"], "interacts_with": ["mod-store"], "objective": "保证同步可靠且可重试",
+      "non_responsibilities": [], "interfaces": ["SyncQueue"], "local_constraints": [],
+      "acceptance_criteria": ["同步重试后服务端状态一致"],
+      "scenario_ids": ["scn-sync"], "boundary_ids": ["boundary-1"], "external_dependency_ids": [],
+      "risk_ids": ["risk-retry"], "source_seqs": [1],
+      "child_ids": [], "requirement_ids": ["R2", "R3"], "flow_ids": ["flow-sync"], "decision_ids": ["dec-idempotent"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "dec-storage", "topic": "本地存储选型", "conclusion": "使用 SQLite 作为本地存储",
+      "rationale": "事务保证写入原子性", "alternatives": ["纯文件"], "tradeoffs": [],
+      "module_ids": ["mod-store"], "requirement_ids": ["R1"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-idempotent", "topic": "同步幂等策略", "conclusion": "以本地事件 ID 做幂等键",
+      "rationale": "重复请求不产生重复数据", "alternatives": ["按时间戳去重"], "tradeoffs": [],
+      "module_ids": ["mod-sync"], "requirement_ids": ["R2", "R3"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    }
+  ],
+  "review": {
+    "status": "PASS",
+    "verdict": "pass",
+    "source_seqs": [1],
+    "summary": "设计结构完整，需求均有模块承载。",
+    "findings": [],
+    "verified_findings": [],
+    "questions": [],
+    "module_reviews": {}
+  },
+  "traceability": {
+    "source_seqs": [1],
+    "requirements": {
+      "R1": { "module_ids": ["mod-store"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R2": { "module_ids": ["mod-sync"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R3": { "module_ids": [], "constraint_ids": [], "scope": "global", "source_seqs": [1], "covers": [] }
+    },
+    "module_changes": {},
+    "module_topics": {}
+  }
+}

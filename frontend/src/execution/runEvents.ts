@@ -52,6 +52,39 @@ const technicalEvents = new Set([
   'agent.context.compacted', 'agent.context.reused',
 ]);
 
+// 节点全部完成后仍在收尾：组装、宿主检查、独立验证、打包与冷复验。这些阶段没有
+// 节点活动，只能靠 Run 事件本身告诉界面“现在进行到哪一步”。
+const assemblyPhases: Record<string, string> = {
+  'assembly.started': '正在组装产物',
+  'assembly.host.completed': '宿主检查已完成',
+  'assembly.agent.started': '正在独立验证',
+  'assembly.agent.completed': '独立验证已完成',
+  'assembly.cold.started': '正在复验交付包',
+  'assembly.cold.completed': '复验已完成',
+  'rework.started': '正在返工修复',
+  'rework.stalled': '返工熔断，失败与上轮相同',
+  'rework.exhausted': '返工轮次用尽',
+};
+
+export function assemblyPhase(events: RunEvent[]) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const label = assemblyPhases[events[index].type];
+    if (label) return label;
+  }
+  return null;
+}
+
+export function assemblyChecks(event: RunEvent) {
+  const value = event.payload.checks;
+  if (!event.type.startsWith('assembly.') || !Array.isArray(value)) return [];
+  return value.flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    return typeof row.case_id === 'string' && typeof row.status === 'string'
+      ? [{ caseId: row.case_id, status: row.status }] : [];
+  });
+}
+
 export function activityRows(events: RunEvent[], includeTechnical: boolean) {
   const rows: { main: RunEvent; start?: RunEvent }[] = [];
   for (const event of events) {

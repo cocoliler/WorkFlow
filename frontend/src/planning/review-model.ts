@@ -1,4 +1,4 @@
-import type { Assumption, Draft, Frozen, Issue, Task, WorkPackage } from './plan';
+import type { Assumption, Draft, Frozen, Issue, Plan, Task, WorkPackage } from './plan';
 
 export function versionTitle(version: Draft | Frozen) {
   return 'frozen_plan_id' in version
@@ -25,6 +25,28 @@ export function diagnosticTasks(issue: Issue, tasks: Task[]) {
   const edges = issue.edges?.flatMap(edge => [edge.source, edge.target]) ?? [];
   const direct = [...edges, ...issue.task_ids ?? []].filter(id => ids.has(id));
   return [...new Set(direct.length ? direct : index && tasks[Number(index[1])] ? [tasks[Number(index[1])].task_id] : [])];
+}
+
+export function resolveCriticalAssumption(proposal: Plan, issue: Issue) {
+  if (issue.code !== 'CRITICAL_ASSUMPTION') return null;
+  const match = /^\/tasks\/(\d+)\/assumptions\/(\d+)(?:\/|$)/.exec(issue.path);
+  if (!match) return null;
+  const taskIndex = Number(match[1]);
+  const assumptionIndex = Number(match[2]);
+  const task = proposal.tasks[taskIndex];
+  const assumption = task?.assumptions[assumptionIndex];
+  if (!assumption || assumption.impact !== 'critical') return null;
+  return {
+    assumption,
+    proposal: {
+      ...proposal,
+      tasks: proposal.tasks.map((row, index) => index === taskIndex ? {
+        ...row,
+        assumptions: row.assumptions.map((item, position) =>
+          position === assumptionIndex ? { ...item, impact: 'low' as const } : item),
+      } : row),
+    },
+  };
 }
 
 export function freezeReasons(options: {

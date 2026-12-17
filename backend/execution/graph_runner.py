@@ -9,6 +9,21 @@ from .runtime import ExecutionFailure
 
 SKIPPED = "skipped"
 REVIEW_VERDICTS = {"pass", "changes_required"}
+MAX_PARALLEL_NODES = 8
+
+
+def parallel_limit(ir):
+    """IR 声明的并发上限：显式工作流至少并行两个，计划派生按 max_parallel 取值。
+
+    任何大于 1 的声明都按数值生效，不再用 ``== 2`` 精确匹配——否则配置成 3 或 4
+    会静默退化回串行。
+    """
+    declared = ir.get("max_parallel")
+    if isinstance(declared, bool) or not isinstance(declared, int):
+        declared = 1
+    if ir["source"].get("workflow_revision_id"):
+        declared = max(declared, 2)
+    return max(1, min(declared, MAX_PARALLEL_NODES))
 
 
 def stage_predecessors(ir):
@@ -62,7 +77,7 @@ def execute_graph(ir, run_node, skip_node, *, cancelled, abort, checkpoint=None,
     verified_replacements = defaultdict(set)
     if not pending:
         raise ExecutionFailure("WORKFLOW_STALLED")
-    workers = 2 if ir["source"]["workflow_revision_id"] or ir.get("max_parallel") == 2 else 1
+    workers = min(parallel_limit(ir), len(nodes))
 
     def matched_edges(node_id):
         return [edge for edge in incoming[node_id] if edge_matches(edge, outcomes[edge["from"]], review_ids, routers)]

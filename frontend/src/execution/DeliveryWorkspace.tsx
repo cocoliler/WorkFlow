@@ -20,6 +20,27 @@ type Delivery = {
   status: 'NOT_DELIVERED' | 'AWAITING_ACCEPTANCE' | 'ACCEPTED'; reason?: string | null;
   manifest: Manifest | null; manifest_hash: string | null; accepted_at: string | null;
   acceptance_block?: { code: string; message: string };
+  artifacts?: Artifact[];
+  assembly?: Assembly | null;
+  verification?: VerificationCase[];
+  verification_agent?: AgentVerification | null;
+};
+type AssemblyFile = {
+  node_id: string; deliverable_id: string; target_path: string; sha256: string; size_bytes: number; inferred?: boolean;
+  role?: 'CODE' | 'TEST' | 'DOC' | 'DATA'; self_authored?: boolean;
+};
+type Assembly = {
+  status: 'PASSED' | 'FAILED'; files: AssemblyFile[]; archive: string | null; archive_sha256: string | null;
+  issues: { code: string; message?: string; node_id?: string; deliverable_id?: string; target_path?: string }[];
+};
+type VerificationCase = {
+  case_id: string; status: 'PASS' | 'FAIL' | 'NOT_RUN'; exit_code: number | null; duration_ms: number | null;
+  stdout_tail: string; stderr_tail: string; origin?: 'HOST' | 'AGENT' | 'COLD';
+};
+type AgentVerification = {
+  status: 'PASSED' | 'FAILED' | 'ERROR'; route: string | null; attempts: number;
+  input_tokens: number; output_tokens: number; message: string;
+  files: { path: string; sha256: string; size_bytes: number }[];
 };
 
 export function DeliveryWorkspace({ openExecution }: { openExecution: () => void }) {
@@ -74,6 +95,18 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
   const error = deliveryError || acceptError || listError;
   const packageFile = manifest?.artifacts.find(item => item.deliverable_id === 'package');
   const download = (artifact: Artifact) => '/api/v1' + path + '/artifacts/' + encodeURIComponent(artifact.id) + '?download=true';
+  const archiveDownload = '/api/v1' + path + '/delivery/archive';
+  const agentLabel = (status: AgentVerification['status']) =>
+    status === 'PASSED' ? '通过' : status === 'FAILED' ? '未通过' : '执行失败';
+  const routeLabel = (route: string) => ({
+    PASSED: '两套测试一致通过',
+    SELF_TEST_DEFECT: '自带测试有缺陷，独立测试通过',
+    TEST_DEFECT: '独立测试有缺陷，自带测试通过',
+    IMPLEMENTATION_DEFECT: '两套测试均失败，疑似实现缺陷',
+    AGENT_ERROR: '独立验证未完成',
+  } as Record<string, string>)[route] ?? route;
+  const originLabel = (origin?: VerificationCase['origin']) =>
+    origin === 'AGENT' ? '独立测试' : origin === 'COLD' ? '交付包复验' : '自带测试';
   function artifactLabel(artifact: Artifact) {
     if (artifact.id === packageFile?.id) return artifact.path?.endsWith('.zip') ? '软件包（ZIP）' : '软件包';
     if (manifest?.checks.some(check => check.evidence_id === artifact.id)) return '验证报告';
@@ -129,11 +162,74 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     </label>}
     {runs?.length && runId && !run ? <p role="status">这个 Run 暂无可查看的原生交付。请选择已有工程运行。</p> : null}
     {run && !record && !deliveryError && <p role="status">正在读取交付状态…</p>}
-    {record?.status === 'NOT_DELIVERED' && <div className="execution-empty">
+    {record?.status === 'NOT_DELIVERED' && (record.artifacts?.length ? <div className="execution-delivery-body">
+      <div className="execution-delivery-result">
+        <div><p role="status">本次运行{run ? ' · ' + runStatus(run.status) : ''}</p>
+          <h2>{project.name} · 运行产物</h2>
+          <p>{record.artifacts.length} 个产物已登记，可直接下载。</p>
+        </div>
+        <div className="execution-actions">
+          <button type="button" onClick={openExecution}>查看运行详情</button>
+        </div>
+      </div>
+      <section className="execution-section"><h2>产物文件</h2>
+        <ul className="execution-list">{record.artifacts.map(item => <li key={item.id}>
+          <a href={download(item)}>{item.deliverable_id}</a>
+          <small>{item.node_id} · {item.size_bytes.toLocaleString('zh-CN')} B · <code>{item.sha256.slice(0, 12)}</code></small>
+        </li>)}</ul>
+      </section>
+      {record.assembly && <section className="execution-section"><h2>组装结果</h2>
+        <p role="status" data-tone={record.assembly.status === 'PASSED' ? 'ok' : 'bad'}>
+          {record.assembly.status === 'PASSED'
+            ? <>按目标路径组装 {record.assembly.files.length} 个文件，命名与结构检查通过。</>
+            : record.assembly.issues.length
+              ? <>组装未通过，{record.assembly.issues.length} 个路径问题阻止交付。</>
+              : <>组装完成，但{record.verification_agent ? '独立验证' : '验证'}未通过，暂不可交付。</>}
+        </p>
+        {!!record.assembly.issues.length && <ul className="execution-list">{record.assembly.issues.map((issue, index) => <li key={issue.code + ':' + index}>
+          <code>{issue.code}</code>{issue.target_path && <> · <code>{issue.target_path}</code></>}
+          <small>{issue.message ?? [issue.node_id, issue.deliverable_id].filter(Boolean).join(' / ')}</small>
+        </li>)}</ul>}
+        <ul className="execution-list">{record.assembly.files.map(file => <li key={file.target_path}>
+          <code>{file.target_path}</code>
+          <small>{file.node_id} · {file.size_bytes.toLocaleString('zh-CN')} B
+            {file.role === 'TEST' ? (file.self_authored ? ' · 实现者自测' : ' · 独立测试') : ''}
+            {file.inferred ? ' · 路径由宿主推断' : ''}</small>
+        </li>)}</ul>
+        {record.assembly.status === 'PASSED' && record.assembly.archive
+          ? <a className="execution-download" href={archiveDownload}>下载组装包（ZIP）</a>
+          : <p><small>验证未通过时不提供组装包下载。</small></p>}
+      </section>}
+      {!!(record.verification?.length || record.verification_agent) && <section className="execution-section"><h2>验证结果</h2>
+        {record.verification_agent && <div>
+          <p role="status" data-tone={record.verification_agent.status === 'PASSED' ? 'ok' : 'bad'}>
+            独立验证代理：{agentLabel(record.verification_agent.status)}
+            {record.verification_agent.route ? ' · ' + routeLabel(record.verification_agent.route) : ''}
+            {record.verification_agent.status === 'ERROR' ? ' · ' + record.verification_agent.message : ''}
+          </p>
+          {!!record.verification_agent.files.length && <ul className="execution-list">
+            {record.verification_agent.files.map(file => <li key={file.path}>
+              <code>{file.path}</code>
+              <small>{file.size_bytes.toLocaleString('zh-CN')} B · <code>{file.sha256.slice(0, 12)}</code></small>
+            </li>)}
+          </ul>}
+        </div>}
+        {!!record.verification?.length && <ul className="execution-list">{record.verification.map(item => <li key={(item.origin ?? 'HOST') + ':' + item.case_id}>
+          <span><small data-tone={item.status === 'PASS' ? 'ok' : 'bad'}>
+            {item.status === 'PASS' ? 'PASS' : item.status === 'NOT_RUN' ? '未执行' : 'FAIL'}</small> · <code>{item.case_id}</code></span>
+          <small>{originLabel(item.origin)} · {item.exit_code === null ? '无退出码' : '退出码 ' + item.exit_code}
+            {item.duration_ms !== null ? ' · ' + item.duration_ms + ' ms' : ''}</small>
+          {!!(item.stdout_tail || item.stderr_tail) && <details><summary>{item.status === 'PASS' ? '输出尾部' : '失败输出'}</summary>
+            {item.stderr_tail && <pre><code>{item.stderr_tail}</code></pre>}
+            {item.stdout_tail && <pre><code>{item.stdout_tail}</code></pre>}
+          </details>}
+        </li>)}</ul>}
+      </section>}
+    </div> : <div className="execution-empty">
       <h2>{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付产物完整性检查失败' : '尚无交付产物'}</h2>
       <p role="status">{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付文件缺失或摘要已变化。'
         : <>本次运行{run ? ' · ' + runStatus(run.status) : ''}{record.reason && <> · <code>{record.reason}</code></>}</>}</p>
-      <button type="button" onClick={openExecution}>查看运行详情</button></div>}
+      <button type="button" onClick={openExecution}>查看运行详情</button></div>)}
     {!!manifest && <div className="execution-delivery-body">
       <div className="execution-delivery-result">
         <div><p role="status" data-tone={record?.status === 'ACCEPTED' ? 'ok' : undefined}>

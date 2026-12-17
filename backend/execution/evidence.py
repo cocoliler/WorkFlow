@@ -5,7 +5,8 @@ from pathlib import PurePosixPath
 from uuid import UUID
 
 from . import journal
-from .runtime import ExecutionFailure, _Workspace, prepare_workspace
+from .real_runtime import _candidate_stem
+from .runtime import ExecutionFailure, _Workspace, _file_name, prepare_workspace
 
 
 def matches_outputs(node, artifacts):
@@ -34,6 +35,31 @@ def read_evidence(workspace, artifact, *, isolated=False):
     return data
 
 
+def retract_outputs(workspace, nodes, node_ids, baseline=None):
+    """删除被撤回节点在共享工作区里的旧产物文件。
+
+    非隔离工作区的文件由节点身份确定性派生，写入又是独占创建：返工重跑前
+    若不清掉上一轮残留，节点会撞上自己的旧文件而被拒绝为 PATH_DENIED。
+    只清理本轮会被重写的节点，其他节点的已验证证据保持不动。
+    """
+    files = _Workspace(workspace)
+    for node_id in node_ids:
+        node = nodes.get(node_id)
+        if node is None:
+            continue
+        files.discard(_file_name("request", node_id))
+        files.discard(_file_name("model-output", node_id))
+        files.discard(_file_name("builtin-report", node_id))
+        files.discard(_file_name("builtin-package", node_id).removesuffix(".json") + ".zip")
+        if baseline is not None:
+            for port in baseline.files_for(node_id):
+                files.discard(_file_name("git-base", baseline.snapshot["sha256"], port))
+        for port in node.get("output_ports", ()):
+            deliverable_id = port["id"]
+            files.discard(_file_name("artifact", node_id, deliverable_id))
+            files.discard_prefix(_candidate_stem(node_id, deliverable_id) + ".v")
+
+
 def stage_inputs(run_workspace, node_workspace, artifacts):
     """Copy verified, explicitly bound artifacts into the current attempt only."""
     destination = _Workspace(node_workspace)
@@ -58,6 +84,11 @@ def load_checkpoint(store, root, run, ir):
             WHERE n.run_id=? AND (n.status='SUCCEEDED' OR n.outcome='skipped')""", (run_id,)).fetchall()
         resumed = bool(completed) or conn.execute("""SELECT 1 FROM run_events WHERE run_id=?
             AND json_extract(body_json,'$.type')='run.started' LIMIT 1 OFFSET 1""", (run_id,)).fetchone() is not None
+        if not resumed:
+            # 返工轮会先撤回节点证据：此时可能没有任何 SUCCEEDED 节点，但工作区与
+            # 台账行仍在，必须按恢复运行打开已有目录，否则会误报 WORKSPACE_UNAVAILABLE。
+            resumed = conn.execute("SELECT 1 FROM execution_rework WHERE run_id=? LIMIT 1",
+                                   (run_id,)).fetchone() is not None
         artifacts = journal.artifacts(conn, run_id)
 
     workspace = prepare_workspace(root, run_id, resume=resumed)

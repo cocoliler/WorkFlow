@@ -28,6 +28,7 @@ from .planning.engineering_package import EngineeringPlanPackages
 from .planning.lock import InstanceLock
 from .planning.provider import open_provider
 from .planning.repository import PlanningRepository
+from .planning.sample_handoff import SampleHandoffService, create_router as create_sample_router
 from .planning.review_api import create_router as create_review_router
 from .planning.review import PlanningReview
 from .planning.service import PlanningService
@@ -85,6 +86,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
         services.specs, repository.engineering_state,
         lambda session_id, draft_id: read_frozen(repository, session_id, draft_id),
     )
+    sample_handoff = SampleHandoffService(store, services, spec_handoff, repository)
     discussion = DiscussionService(
         repository, engineering=LocalEngineering(services, spec_handoff), model_settings=settings.models,
     )
@@ -182,6 +184,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
 
     app.include_router(create_project_router(services, spec_handoff, discussion))
     app.include_router(create_planning_router(planning))
+    app.include_router(create_sample_router(sample_handoff))
     app.include_router(create_review_router(review, engineering_packages))
     app.include_router(create_workflow_router(workflows))
     app.include_router(create_spec_router())

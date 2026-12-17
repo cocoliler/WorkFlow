@@ -3,9 +3,10 @@ from collections import Counter, defaultdict
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
+import re
 
 from backend.discussions.errors import ApiError
-from backend.planning.se_contracts.constants import MAX_TASK_DELIVERABLES
+from backend.planning.se_contracts.constants import MAX_NODE_DELIVERABLES, MAX_TASK_DELIVERABLES
 from .runtime import NODE_DEADLINE_SECONDS
 
 
@@ -25,12 +26,83 @@ RESOURCE = {
 
 DEEPSEEK_PROFILE = "engineering.native.deepseek/v1"
 DELEGATION_PROFILE = "engineering.native.deepseek.delegation/v1"
-DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 16000,
-                   "output_tokens": 512, "duration_seconds": 90, "max_repairs": 2}
+# 每次模型调用都会重发累计上下文；实测单轮 8k–12k token（读过上游产物、写大文件时最高）。
+# 按 9k 标定时，19 次调用就吃掉 204k，24 次调用授权 (216k) 会先于调用次数耗尽。
+# 调用次数已经授权，token 额度就必须覆盖这些调用，否则节点会在调用次数还没用完时先耗尽额度。
+TOKENS_PER_MODEL_CALL = 12_000
+DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 6 * TOKENS_PER_MODEL_CALL,
+                   "output_tokens": 8192, "duration_seconds": 90, "max_repairs": 2}
 
 
-DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 10, "tool_calls": 28,
-                     "total_tokens": 24000, "duration_seconds": 120}
+DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 16, "tool_calls": 44,
+                     "total_tokens": 16 * TOKENS_PER_MODEL_CALL, "duration_seconds": 150}
+
+MODEL_CALLS_PER_EXTRA_OUTPUT = 8
+TOOL_CALLS_PER_EXTRA_OUTPUT = 10
+TOKENS_PER_EXTRA_OUTPUT = 32_000
+TOKENS_PER_INPUT_ARTIFACT = 8_000
+
+
+def node_budget(output_count, input_count=0, *, allow_delegation=False):
+    """按节点产物数与输入数派生预算：多一个产物就要多几轮读写、修复与复验。
+
+    固定预算会让「产物越多、越容易撞调用上限」的节点必然失败；预算必须跟着
+    任务粒度走，否则规划层无论怎么拆都无法在执行器里收敛。
+
+    委派模式下父子会话各自持有上下文，同一产物会被处理两遍（子代理写、父代理
+    合并与复验），额度必须同时覆盖子会话预留和父会话等待/合并的轮次。
+
+    汇总类任务（如验收演示）要读完所有上游产物，每份都会进入上下文并随轮次累积；
+    只按产物数给额度会让它在最后一轮前耗尽。调用次数一旦授权，token 额度必须够
+    这些轮次全部执行，否则会出现「还有调用次数、却连一次完整输出都发不出」的失败。
+    """
+    base = DELEGATION_BUDGET if allow_delegation else DEEPSEEK_BUDGET
+    extra = max(0, int(output_count) - 1)
+    inputs = max(0, int(input_count))
+    calls = base["model_calls"] + MODEL_CALLS_PER_EXTRA_OUTPUT * extra
+    return {**base,
+            "model_calls": calls,
+            "tool_calls": base["tool_calls"] + TOOL_CALLS_PER_EXTRA_OUTPUT * extra,
+            # 追加产物与输入带来的读写开销之外，再按已授权的调用数兜底每次调用的上下文成本；
+            # 输入额度单独叠加，避免按调用数兜底后把「读更多上游产物」的增量吃掉。
+            "total_tokens": max(base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra,
+                                calls * TOKENS_PER_MODEL_CALL) + TOKENS_PER_INPUT_ARTIFACT * inputs}
+
+
+RUN_MODEL_CALLS_FLOOR = 28
+RUN_TOKENS_FLOOR = 96_000
+
+
+def inferred_target_path(deliverable_id):
+    """旧计划没有 target_path 时的兜底文件名。
+
+    只是可用的唯一名字，不保证与模型代码里的 import 一致；清单会标记 inferred，
+    提醒重新规划时补上真实路径。
+    """
+    stem = re.sub(r"[^a-z0-9]+", "_", str(deliverable_id).casefold()).strip("_")
+    return (stem or "artifact") + ".py"
+
+
+def run_budget_limits(ir, attempts=1):
+    """整轮上限取各节点预算之和，并保留原有下限。
+
+    每个节点已受 model_budget 限制，总和才是这笔 run 真正被授权的上界。固定上限会
+    先于节点预算耗尽（单节点 4 个产物就要 30 次调用），把合法计划在中途拦下。返工
+    会重跑生产节点，每次尝试都各自持有一份节点预算，整轮上限必须按尝试次数放大，
+    否则第二次尝试会被整轮额度提前拦下。
+    """
+    budgets = [node["model_budget"] for node in ir.get("nodes", ())
+               if isinstance(node.get("model_budget"), dict)]
+    rounds = max(1, int(attempts))
+    return {"model_calls": max(RUN_MODEL_CALLS_FLOOR, sum(item["model_calls"] for item in budgets)) * rounds,
+            "total_tokens": max(RUN_TOKENS_FLOOR, sum(item["total_tokens"] for item in budgets)) * rounds}
+
+
+def granularity_issues(tasks):
+    """单节点产物数量必须落在预算覆盖的范围内。"""
+    return [{"path": f"/tasks/{task_id}/deliverables", "task_id": task_id,
+             "message": f"{task_id} 声明了 {len(task.deliverables)} 个产物，超过单节点预算 {MAX_NODE_DELIVERABLES}"}
+            for task_id, task in sorted(tasks.items()) if len(task.deliverables) > MAX_NODE_DELIVERABLES]
 
 
 def deepseek_resource(model, allow_delegation=False):
@@ -239,6 +311,52 @@ def _package_graph(content):
     return tasks
 
 
+def derive_batches(dependencies):
+    """按冻结依赖重算 Kahn 批次，与规划层 ``kahn_batches`` 同语义。
+
+    每轮冻结当前 frontier 作为一批；处理数小于任务总数说明存在环。
+    """
+    children = defaultdict(list)
+    indegree = {task_id: 0 for task_id in dependencies}
+    for task_id, parents in dependencies.items():
+        for parent in parents:
+            if parent not in dependencies:
+                raise invalid_graph("任务依赖引用未知任务")
+            children[parent].append(task_id)
+            indegree[task_id] += 1
+    frontier = sorted(node for node, degree in indegree.items() if degree == 0)
+    batches, processed = [], 0
+    while frontier:
+        batch = list(frontier)
+        batches.append(batch)
+        processed += len(batch)
+        upcoming = []
+        for node in batch:
+            for target in children.get(node, ()):
+                indegree[target] -= 1
+                if indegree[target] == 0:
+                    upcoming.append(target)
+        frontier = sorted(upcoming)
+    if processed != len(indegree):
+        raise invalid_graph("任务控制依赖存在环")
+    return batches
+
+
+def verify_parallel_batches(declared, dependencies):
+    """冻结计划声明的批次必须等于其冻结依赖的重算结果。
+
+    ``parallel_batches`` 是派生字段，不参与计划内容哈希；冻结后一旦任务依赖或
+    批次声明被人为改动，这里必须在绑定阶段拦截，而不是等到调度时静默串行。
+    """
+    if not declared:
+        return
+    actual = derive_batches(dependencies)
+    expected = [sorted(batch) for batch in declared]
+    if [sorted(batch) for batch in actual] != expected:
+        raise ApiError("EXECUTION_BATCH_MISMATCH", "冻结计划的并行批次与任务依赖不一致", status=409,
+                       detail={"declared_batches": expected, "derived_batches": actual})
+
+
 def compile_package(package, resource, *, workflow=None):
     """Freeze the planning package into the existing internal execution IR."""
     from backend.planning.se_contracts import sha256_hex
@@ -252,6 +370,11 @@ def compile_package(package, resource, *, workflow=None):
         raise ApiError("EXECUTION_SOURCE_NOT_CURRENT", "工程规划交付包不可绑定",
                        status=409, detail={"reasons": package.handoff.reasons})
     tasks = _package_graph(content)
+    verify_parallel_batches(content.derivation.parallel_batches,
+                            {task_id: task.dependencies for task_id, task in tasks.items()})
+    if issues := granularity_issues(tasks):
+        raise ApiError("EXECUTION_PLAN_GRANULARITY", "任务粒度过大，请按单节点产物预算拆分后重新冻结",
+                       status=422, issues=issues)
     spec, plan = content.source_spec, content.frozen_plan
     if (plan.origin_mode != "REAL" or spec.signoff.get("content_hash") != spec.content_hash
             or any(not spec.signoff.get(key) for key in ("draft_id", "review_id", "confirmed_at"))):
@@ -280,6 +403,11 @@ def compile_package(package, resource, *, workflow=None):
         ir["max_parallel"] = 2
     ir["source"].update(package_hash=package.package_hash, package_schema_version=content.schema_version,
                         engineering_workflow_hash=content.engineering_workflow.content_hash)
+    delegation = resource["profile_revision"] == DELEGATION_PROFILE
+    for node in ir["nodes"]:
+        if node.get("kind") in {"agent", "llm"} and "model_budget" not in node:
+            node["model_budget"] = node_budget(len(node["output_ports"]), len(node.get("input_ports", ())),
+                                               allow_delegation=delegation)
     modules_by_task = defaultdict(list)
     for module in sorted(content.modules, key=lambda row: row.id):
         for task_id in module.task_ids:
@@ -290,8 +418,13 @@ def compile_package(package, resource, *, workflow=None):
         task = tasks[task_id]
         modules = modules_by_task[task_id]
         upstream = sorted({(ref.task_id, ref.deliverable_id) for ref in task.inputs if ref.kind == "task"})
-        node["output_ports"] = [{**port, "description": next(item.text for item in task.deliverables if item.id == port["id"])}
-                                for port in node["output_ports"]]
+        ports = []
+        for port in node["output_ports"]:
+            item = next(entry for entry in task.deliverables if entry.id == port["id"])
+            ports.append({**port, "description": item.text,
+                          "target_path": item.target_path or inferred_target_path(port["id"]),
+                          "target_path_inferred": item.target_path is None})
+        node["output_ports"] = ports
         understanding = content.blueprint.understanding
         node["task_context"] = {
             "capability": capabilities[task_id],

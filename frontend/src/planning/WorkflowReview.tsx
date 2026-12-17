@@ -12,7 +12,7 @@ import { linkError, listSpecs, removeTask, workPackages, type Draft, type Frozen
 import { BatchPanel, TaskNavigator } from './workspace-panels';
 import { ChangePanel } from './ChangePanel';
 import { PlanningReviewCenter, useReviewValidation, type ReviewTab } from './PlanningReviewCenter';
-import { freezeReasons, versionTitle } from './review-model';
+import { freezeReasons, resolveCriticalAssumption, versionTitle } from './review-model';
 import { WorkspaceDialog } from './WorkspaceDialog';
 
 const WorkflowCanvas = lazy(() => import('./canvas').then(module => ({ default: module.WorkflowCanvas })));
@@ -188,23 +188,32 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
     finally { setBusy(false); }
   }
 
-  function acceptDraft(updated: Draft, nextSelection = selected) {
+  function acceptDraft(updated: Draft, nextSelection = selected, nextAccepted: string[] = []) {
     setDrafts(rows => rows.map(row => row.id === updated.id ? updated : row));
     const ids = new Set(updated.proposal.tasks.map(row => row.task_id));
     setLayout(previous => ({ ...previous, positions: Object.fromEntries(
       Object.entries(previous.positions).filter(([id]) => ids.has(id)),
     ) }));
     setEditing(null); setQuestions(null); setSelected(nextSelection && ids.has(nextSelection) ? nextSelection : null);
-    setAssumptions([]); setDiagnostic(null); setOverlay(null);
+    setAssumptions(nextAccepted); setDiagnostic(null); setOverlay(null);
   }
 
-  function saveProposal(proposal: Plan, nextSelection = selected, packageId?: string) {
+  function saveProposal(proposal: Plan, nextSelection = selected, packageId?: string, nextAccepted: string[] = []) {
     if (!draft || applyingChange) return;
     void perform(async () => {
       const updated = await api<Draft>(root + '/planning-drafts/' + draft.id + '/tasks',
         { expected_revision: draft.revision, proposal, package_id: packageId });
-      acceptDraft(updated, nextSelection); setNotice('已更新任务与依赖。');
+      acceptDraft(updated, nextSelection, nextAccepted); setNotice('已更新任务与依赖。');
     });
+  }
+
+  function confirmCriticalAssumption(issue: Issue) {
+    if (!draft || busy) return;
+    const resolved = resolveCriticalAssumption(draft.proposal, issue);
+    if (!resolved) return;
+    if (!window.confirm(`确认关键假设“${resolved.assumption.text}”？\n\n只有在你已确认该业务事实时才应继续。确认后将转为一般假设并自动勾选。`)) return;
+    const accepted = [...new Set([...assumptions, resolved.assumption.id])];
+    saveProposal(resolved.proposal, selected, undefined, accepted);
   }
 
   function select(id: string | null) {
@@ -497,7 +506,7 @@ export function WorkflowReview({ root, origin, onOpenOrigin, traceRequirement, o
             <button type="button" disabled={busy || applyingChange} onClick={() => setEditing(task)}>编辑</button>}>
           {inspection === 'issues' ? <>
             <InspectIssues issues={inspectionIssues} />
-            <Issues issues={report.errors} focus={focusIssue} />
+            <Issues issues={report.errors} focus={focusIssue} resolveCritical={confirmCriticalAssumption} />
             <Issues issues={report.warnings} focus={focusIssue} warning />
           </> : relation ? <RelationDetails relation={relation} tasks={item.proposal.tasks} locate={locateTask} />
             : task ? editing ? <TaskEditor key={task.task_id} task={task} tasks={item.proposal.tasks} readonly={!draft || busy} issues={[

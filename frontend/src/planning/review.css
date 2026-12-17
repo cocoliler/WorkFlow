@@ -148,6 +148,9 @@
   .planning-run-panel :is(form, label, .planning-advanced[open]) { display: grid; gap: 8px; }
   .planning-run-panel form { gap: 14px; }
   .planning-run-panel form button[type="submit"] { justify-self: end; }
+  .planning-sample-install { display: grid; gap: 4px; padding: 10px 12px; margin-bottom: 14px;
+    border: 1px dashed var(--border); border-radius: 8px; background: color-mix(in srgb, var(--surface) 86%, var(--accent)); }
+  .planning-sample-install small { color: var(--text-muted); }
   .planning-advanced { border-block: 1px solid var(--border); padding: 8px 0; }
   .planning-advanced > summary { cursor: pointer; }
   .planning-history-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 16px; }

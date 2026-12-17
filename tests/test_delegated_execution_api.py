@@ -5,6 +5,7 @@ import json
 from fastapi.testclient import TestClient
 import pytest
 
+from backend.execution.delegation import _child_tokens
 from backend.execution.model import ModelReply, ToolCall
 from backend.main import create_app
 from backend.planning.pm.providers.fixture import TestFixtureProvider as FixtureProvider
@@ -118,8 +119,11 @@ def test_dynamic_delegation_and_session_scope(tmp_path, monkeypatch, scenario):
             assert "agent.spawned" not in {event["type"] for event in events}
         else:
             [child] = children
-            assert child["budget"]["total_tokens"] == 6200
-            assert child["usage"]["total_tokens"] == 70
+            # 宿主按子会话自己的调用轮次给足额度，调用方请求的 6200 只是下限。
+            assert child["budget"]["total_tokens"] == _child_tokens("implementation", {"helper"}, 6200)
+            assert child["budget"]["total_tokens"] >= 6200
+            # 额度不再因过小而在第一次调用后耗尽，被拒写入的子会话会再试一次才失败。
+            assert child["usage"]["model_calls"] >= 1 and child["usage"]["total_tokens"] > 0
             assert child["status"] == ("SUCCEEDED" if scenario == "delegated" else "FAILED")
             child_events = [event for event in events if event["agent_id"] == child["id"]]
             assert all(event["parent_agent_id"] == parent["id"] for event in child_events)

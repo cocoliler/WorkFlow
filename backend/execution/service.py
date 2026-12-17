@@ -1,19 +1,24 @@
 """执行绑定、顺序调度和可信本地工作区的应用服务。"""
 import asyncio
+from hashlib import sha256
 import json
 import logging
+import os
+import shutil
 from threading import Event, Lock
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import controls, delivery_build, delivery_manifest, delivery_profile, git_base, journal, model_nodes
+from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
+               journal, model_nodes, rework, verification_agent)
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
-                       digest, dump, validate_executor)
-from .evidence import load_checkpoint, matches_outputs, read_evidence, stage_inputs
-from .graph_runner import execute_graph
+                       digest, dump, run_budget_limits, validate_executor)
+from .evidence import load_checkpoint, matches_outputs, read_evidence, retract_outputs, stage_inputs
+from .graph_runner import execute_graph, parallel_limit
 from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
 from .runtime import ExecutionFailure, execute_node, prepare_workspace
 from .workflow import workflow_resources
@@ -24,6 +29,12 @@ logger = logging.getLogger("flowstudio.execution")
 MAX_PENDING = 25
 MAX_DEEPSEEK_NODES = 4
 CANCELED = "EXECUTION_CANCELED"
+
+
+def _checklist(results):
+    """把一轮检查压成进度事件载荷：界面只需要用例名与通过与否。"""
+    return {"status": "PASSED" if all(item["status"] == "PASS" for item in results) else "FAILED",
+            "checks": [{"case_id": item["case_id"], "status": item["status"]} for item in results]}
 
 
 class ExecutionService:
@@ -393,12 +404,13 @@ class ExecutionService:
             if row is None or at_seq is not None and registration is None:
                 raise ApiError("NOT_FOUND", "当前运行或回放位置没有此产物", status=404)
             artifact = dict(row)
+            isolated = parallel_limit(self._binding(conn, pid, run["binding_id"])["ir"]) > 1
             if registration and registration[0]:
                 artifact["git_change"] = json.loads(registration[0])
         if not download:
             return artifact, None
         try:
-            return artifact, read_evidence(self.root / run_id, artifact)
+            return artifact, read_evidence(self.root / run_id, artifact, isolated=isolated)
         except ExecutionFailure:
             raise ApiError("ARTIFACT_INTEGRITY_FAILED", "产物无法读取或文件摘要已经变化", status=409) from None
 
@@ -407,15 +419,24 @@ class ExecutionService:
             conn.execute("BEGIN")
             run = journal.require_run(conn, pid, run_id)
             record = delivery_manifest.status(conn, run)
+            isolated = parallel_limit(self._binding(conn, pid, run["binding_id"])["ir"]) > 1
             if record["status"] == "AWAITING_ACCEPTANCE":
                 try:
                     self._require_delivery_source(conn, pid, run)
                 except ApiError as error:
                     record["acceptance_block"] = {"code": error.code, "message": error.message}
+            if record["manifest"] is None:
+                # 计划派生运行不产出 python.web.build 交付清单，但每个节点的产物都已登记；
+                # 交付页需要同一份证据才能展示和下载它们。
+                record["artifacts"] = journal.artifacts(conn, run_id)
+                record["assembly"] = self._assembly(conn, run_id)
+                record["verification"] = self._verification(conn, run_id)
+                record["verification_agent"] = self._agent(conn, run_id)
+                record["rework"] = self._rework(conn, run_id)
         if record["manifest"] is not None:
             try:
                 for item in record["manifest"]["artifacts"]:
-                    read_evidence(self.root / run_id, item)
+                    read_evidence(self.root / run_id, item, isolated=isolated)
             except ExecutionFailure:
                 return {"status": "NOT_DELIVERED", "manifest": None, "manifest_hash": None,
                         "accepted_at": None, "reason": "ARTIFACT_INTEGRITY_FAILED"}
@@ -427,12 +448,78 @@ class ExecutionService:
         if run["status"] != "SUCCEEDED":
             raise ApiError("REVISION_CONFLICT", "当前运行暂无可验收的对应版本产物", status=409)
 
+    @staticmethod
+    def _assembly(conn, run_id):
+        row = conn.execute("SELECT * FROM execution_assemblies WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        files = json.loads(row["entries_json"])
+        roles = {}
+        for item in files:
+            # 旧记录没有 role：按文件名补算，交付页对新旧运行保持一致。
+            item.setdefault("role", assembly.classify(item["target_path"]))
+            roles.setdefault(item["node_id"], set()).add(item["role"])
+        for item in files:
+            item.setdefault("self_authored", item["role"] == "TEST" and bool(roles[item["node_id"]] - {"TEST"}))
+        return {"status": row["status"], "files": files,
+                "issues": json.loads(row["issues_json"]),
+                "archive": row["archive_path"], "archive_sha256": row["archive_sha256"]}
+
+    @staticmethod
+    def _verification(conn, run_id):
+        return [{"case_id": row["case_id"], "status": row["status"], "exit_code": row["exit_code"],
+                 "duration_ms": row["duration_ms"], "stdout_tail": row["stdout_tail"],
+                 "stderr_tail": row["stderr_tail"], "origin": row["origin"]}
+                for row in conn.execute(
+                    """SELECT * FROM execution_verifications WHERE run_id=?
+                       ORDER BY CASE case_id WHEN 'compile' THEN 0 WHEN 'unittest' THEN 1 WHEN 'entry' THEN 2
+                                             WHEN 'agent:compile' THEN 3 WHEN 'agent:unittest' THEN 4
+                                             WHEN 'cold:compile' THEN 5 WHEN 'cold:unittest' THEN 6
+                                             WHEN 'cold:entry' THEN 7 WHEN 'cold:agent' THEN 8 ELSE 9 END""",
+                    (run_id,))]
+
+    @staticmethod
+    def _agent(conn, run_id):
+        row = conn.execute("SELECT * FROM execution_verification_agent WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return {"status": row["status"], "route": row["route"], "attempts": row["attempts"],
+                "input_tokens": row["input_tokens"], "output_tokens": row["output_tokens"],
+                "files": json.loads(row["files_json"]), "message": row["message"]}
+
+    @staticmethod
+    def _rework(conn, run_id):
+        """返工台账：每次尝试的状态、失败签名与影响节点，供交付页核对上限与熔断。"""
+        return [{"attempt": row["attempt"], "status": row["status"], "signature": row["signature"],
+                 "failures": json.loads(row["failures_json"]), "nodes": json.loads(row["nodes_json"]),
+                 "created_at": row["created_at"]}
+                for row in conn.execute("SELECT * FROM execution_rework WHERE run_id=? ORDER BY attempt", (run_id,))]
+
+    def assembly_archive(self, pid, run_id):
+        """下载组装包；摘要不符时拒绝返回内容。"""
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            journal.require_run(conn, pid, run_id)
+            row = conn.execute("SELECT archive_path,archive_sha256 FROM execution_assemblies WHERE run_id=?",
+                               (run_id,)).fetchone()
+        if row is None or not row["archive_path"]:
+            raise ApiError("NOT_FOUND", "当前运行没有可下载的组装包", status=404)
+        try:
+            data = (self.root / run_id / row["archive_path"]).read_bytes()
+        except OSError:
+            raise ApiError("ARTIFACT_INTEGRITY_FAILED", "组装包缺失", status=409) from None
+        if sha256(data).hexdigest() != row["archive_sha256"]:
+            raise ApiError("ARTIFACT_INTEGRITY_FAILED", "组装包摘要已变化", status=409)
+        return data, row["archive_sha256"]
+
     def accept_delivery(self, pid, run_id, manifest_hash):
         with self.store._write() as conn:
             run = journal.require_run(conn, pid, run_id)
             self._require_delivery_source(conn, pid, run)
+            isolated = parallel_limit(self._binding(conn, pid, run["binding_id"])["ir"]) > 1
             return delivery_manifest.accept(conn, run, manifest_hash,
-                                            lambda item: read_evidence(self.root / run_id, item))
+                                            lambda item: read_evidence(self.root / run_id, item,
+                                                                       isolated=isolated))
 
     def agent(self, pid, run_id, agent_id):
         with self.store.connect() as conn:
@@ -672,8 +759,11 @@ class ExecutionService:
         run_workspace, checkpoint = load_checkpoint(self.store, self.root, run, ir)
         nodes = {node["node_id"]: node for node in ir["nodes"]}
         resources = {item["binding_id"]: item for item in ir["resource_bindings"]}
-        isolated = bool(source["workflow_revision_id"]) or ir.get("max_parallel") == 2
+        isolated = parallel_limit(ir) > 1
         abort = Event()
+        # 返工是宿主的有界修复步骤：上限、失败证据与熔断都在 rework 模块里定义。
+        attempts = rework.attempt_limit()
+        failures = {}
 
         def cancelled():
             return token.is_set() or abort.is_set()
@@ -681,37 +771,325 @@ class ExecutionService:
         def run_node(node_id, inputs):
             return self._execute_node(run, nodes[node_id], ir, resources, configuration, requirements,
                                       run_workspace, inputs, isolated=isolated, cancelled=cancelled,
-                                      baseline=baseline)
+                                      baseline=baseline, previous_failures=failures.get(node_id),
+                                      rework_attempts=attempts)
 
         def pausing():
             with self.store.connect() as conn:
                 return journal.require_run(conn, run["project_id"], run["id"])["status"] == "PAUSING"
 
-        deferred = execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
-                                 cancelled=cancelled, abort=abort, checkpoint=checkpoint, pausing=pausing)
+        attempt = self._next_attempt(run["id"])
+        while attempt is not None:
+            if attempt > attempts:
+                with self.store._write() as conn:
+                    conn.execute("""UPDATE execution_rework SET status='EXHAUSTED',updated_at=?
+                                    WHERE run_id=? AND attempt=?""", (timestamp(), run["id"], attempt))
+                break
+            failures, checkpoint = self._prepare_attempt(run, ir, attempt, checkpoint, baseline)
+            try:
+                deferred = execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
+                                         cancelled=cancelled, abort=abort, checkpoint=checkpoint, pausing=pausing)
+            except BaseException:
+                # 节点硬失败时这一轮没有验证结论；台账要停在 FAILED，不能留一条 RUNNING。
+                with self.store._write() as conn:
+                    conn.execute("""UPDATE execution_rework SET status='FAILED',updated_at=?
+                                    WHERE run_id=? AND attempt=? AND status='RUNNING'""",
+                                 (timestamp(), run["id"], attempt))
+                raise
+            with self.store._write() as conn:
+                self._require_not_canceled(conn, run["id"])
+                self._require_current(conn, source)
+                current = journal.require_run(conn, run["project_id"], run["id"])
+                if current["status"] == "PAUSING":
+                    journal.update_run(conn, current, "PAUSED")
+                    return
+                if deferred:
+                    ids = {item.approval_id for item in deferred}
+                    resolved = any(row["id"] in ids and row["status"] != "PENDING"
+                                   for row in journal.approvals(conn, run["id"]))
+                    journal.update_run(conn, current, "QUEUED" if resolved else "WAITING_USER")
+                    return
+                journal.close_instructions(conn, run)
+            # 收尾要跑真实子进程，可能持续数分钟。先把节点事实提交，再按阶段写进度事件，
+            # 界面才能在 Run 仍为 RUNNING 时看到组装与验证的推进，而不是只等最终结果。
+            if "delivery" in ir:
+                with self.store._write() as conn:
+                    delivery_manifest.create(conn, run, binding, spec["content"],
+                                             lambda item: read_evidence(run_workspace, item, isolated=isolated))
+                break
+            outcome = self._assemble_and_verify(run, binding, run_workspace, isolated)
+            decision = rework.decide(passed=outcome["status"] == "PASSED", attempt=attempt,
+                                     attempts=attempts, current=outcome["signature"],
+                                     previous=self._previous_signature(run["id"], attempt))
+            if decision == "rework" and not (outcome["node_ids"]
+                                            and any(item.get("status") == "FAIL" for item in outcome["checks"])):
+                # 清单类问题、或只有 NOT_RUN（缺测试/缺入口）时重写节点不会改变结论。
+                decision = "exhausted"
+            with self.store._write() as conn:
+                self._settle_rework(conn, run, attempt, rework.DECISION_STATUS[decision], outcome)
+                journal.append(conn, run, "rework.completed",
+                               {"attempt": attempt, "status": rework.DECISION_STATUS[decision],
+                                "signature": outcome["signature"], "nodes": len(outcome["node_ids"])})
+                if decision in {"stalled", "exhausted"}:
+                    journal.append(conn, run, f"rework.{decision}", {"attempt": attempt})
+            if decision != "rework":
+                break
+            attempt += 1
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
-            current = journal.require_run(conn, run["project_id"], run["id"])
-            if current["status"] == "PAUSING":
-                journal.update_run(conn, current, "PAUSED")
-            elif deferred:
-                ids = {item.approval_id for item in deferred}
-                resolved = any(row["id"] in ids and row["status"] != "PENDING"
-                               for row in journal.approvals(conn, run["id"]))
-                journal.update_run(conn, current, "QUEUED" if resolved else "WAITING_USER")
-            else:
-                journal.close_instructions(conn, run)
-                if "delivery" in ir:
-                    delivery_manifest.create(conn, run, binding, spec["content"],
-                                             lambda item: read_evidence(run_workspace, item))
-                journal.update_run(conn, current, "SUCCEEDED")
+            journal.update_run(conn, journal.require_run(conn, run["project_id"], run["id"]), "SUCCEEDED")
+
+    def _assemble_and_verify(self, run, binding, run_workspace, isolated):
+        """计划派生的收尾：按 target_path 组装，再在组装目录内独立执行检查。
+
+        验证结论只影响交付资格与是否返工，不改变本次执行事实；返工重写产物，
+        但 Run 的状态仍由节点执行本身决定。每个阶段各用一个短事务写进度，
+        长任务期间事件立即可见。返回本轮结论（含失败签名），由调用方决定是否返工。
+        """
+        try:
+            outcome = self._assemble_and_verify_strict(run, binding, run_workspace, isolated)
+        except (ExecutionFailure, OSError) as error:
+            # 宿主自身的组装或校验失败同样只影响交付资格，不回滚已完成的执行事实。
+            code = getattr(error, "code", "ASSEMBLY_FAILED")
+            with self.store._write() as conn:
+                self._record_assembly(conn, run, "FAILED", [], [{"code": code}], None, None)
+                journal.append(conn, run, "assembly.failed", {"code": code, "status": "FAILED"})
+            outcome = {"status": "FAILED", "checks": [], "issues": [{"code": code}],
+                       "node_ids": [], "agent": None}
+        outcome["signature"] = rework.failure_signature(outcome.get("checks", ()), outcome.get("issues", ()),
+                                                        outcome.get("agent"))
+        return outcome
+
+    def _settle_rework(self, conn, run, attempt, status, outcome=None):
+        """记录一次尝试的结论；签名与失败证据是下一轮熔断和提示的唯一依据。"""
+        self._record_rework(conn, run, attempt, status,
+                            None if outcome is None else outcome.get("signature"),
+                            [] if outcome is None else rework.evidence(outcome.get("checks", ()),
+                                                                      outcome.get("issues", ()), attempt),
+                            [] if outcome is None else outcome.get("node_ids", ()))
+
+    @staticmethod
+    def _record_rework(conn, run, attempt, status, signature, failures, nodes):
+        now = timestamp()
+        conn.execute("""INSERT INTO execution_rework
+                        (run_id,attempt,status,signature,failures_json,nodes_json,created_at,updated_at)
+                        VALUES (?,?,?,?,?,?,?,?)
+                        ON CONFLICT(run_id,attempt) DO UPDATE SET status=excluded.status,
+                        signature=excluded.signature, failures_json=excluded.failures_json,
+                        nodes_json=excluded.nodes_json, updated_at=excluded.updated_at""",
+                     (run["id"], attempt, status, signature, dump(failures), dump(nodes), now, now))
+
+    def _next_attempt(self, run_id):
+        """下一轮编号：首轮从 1 开始，重启时接着未完成的尝试，终态后不再返工。"""
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute("SELECT attempt,status FROM execution_rework WHERE run_id=? ORDER BY attempt",
+                                (run_id,)).fetchall()
+        if not rows:
+            return 1
+        last = rows[-1]
+        if last["status"] in rework.TERMINAL:
+            return None
+        return last["attempt"] if last["status"] == "RUNNING" else last["attempt"] + 1
+
+    def _previous_signature(self, run_id, attempt):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT signature FROM execution_rework WHERE run_id=? AND attempt=?",
+                               (run_id, attempt - 1)).fetchone()
+        return None if row is None else row["signature"]
+
+    @staticmethod
+    def _rework_scope(ir, node_ids):
+        """返工范围：失败产物所在节点，加上全部下游——上游变了，下游旧证据不再可信。"""
+        children = {}
+        for edge in ir.get("control_edges", ()):
+            children.setdefault(edge["from"], set()).add(edge["to"])
+        for ref in ir.get("data_bindings", ()):
+            if ref.get("type") == "artifact_ref":
+                children.setdefault(ref["from_node"], set()).add(ref["to_node"])
+        scope, stack = set(node_ids), list(node_ids)
+        while stack:
+            for child in children.get(stack.pop(), ()):
+                if child not in scope:
+                    scope.add(child)
+                    stack.append(child)
+        kinds = {node["node_id"]: node.get("kind") for node in ir["nodes"]}
+        return sorted(node_id for node_id in scope if kinds.get(node_id) not in {"human", "build"})
+
+    def _prepare_attempt(self, run, ir, attempt, checkpoint, baseline=None):
+        """开始一轮尝试：首轮沿用检查点；返工轮先撤回目标节点的证据，再把失败证据交给它们。"""
+        if attempt == 1:
+            with self.store._write() as conn:
+                self._settle_rework(conn, run, 1, "RUNNING")
+            return {}, checkpoint
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT failures_json,nodes_json FROM execution_rework WHERE run_id=? AND attempt=?",
+                               (run["id"], attempt - 1)).fetchone()
+        previous = json.loads(row["nodes_json"]) if row is not None else []
+        evidence = json.loads(row["failures_json"]) if row is not None else {}
+        scope = self._rework_scope(ir, previous)
+        with self.store._write() as conn:
+            self._require_not_canceled(conn, run["id"])
+            self._settle_rework(conn, run, attempt, "RUNNING")
+            for node_id in scope:
+                conn.execute("DELETE FROM execution_evidence WHERE run_id=? AND node_id=?", (run["id"], node_id))
+                conn.execute("""UPDATE execution_nodes SET status='PENDING',outcome=NULL,error_code=NULL
+                                WHERE run_id=? AND node_id=? AND status='SUCCEEDED'""", (run["id"], node_id))
+            journal.append(conn, run, "rework.started", {"attempt": attempt, "nodes": len(scope)})
+        workspace, checkpoint = load_checkpoint(self.store, self.root, run, ir)
+        retract_outputs(workspace, {node["node_id"]: node for node in ir["nodes"]}, scope, baseline)
+        return {node_id: evidence for node_id in scope}, checkpoint
+
+    def _progress(self, run, event_type, payload):
+        with self.store._write() as conn:
+            journal.append(conn, run, event_type, payload)
+
+    def _assemble_and_verify_strict(self, run, binding, run_workspace, isolated):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            items = journal.artifacts(conn, run["id"])
+        if not items:
+            return {"status": "PASSED", "checks": [], "issues": [], "node_ids": [], "agent": None}
+        entries, issues = assembly.plan(items, assembly.port_paths(binding))
+        root = run_workspace / assembly.ASSEMBLY_DIR
+        if issues:
+            with self.store._write() as conn:
+                self._record_assembly(conn, run, "FAILED", [], issues, None, None)
+                journal.append(conn, run, "assembly.failed", {"issues": issues[:10], "status": "FAILED"})
+            return {"status": "FAILED", "checks": [], "issues": issues, "node_ids": [], "agent": None}
+        self._progress(run, "assembly.started", {"files": len(entries)})
+        # 组装目录必须是本次产物的完整快照，避免恢复运行时残留旧文件进入交付包。
+        if root.exists():
+            shutil.rmtree(root)
+        assembly.materialize(root, entries, lambda item: read_evidence(run_workspace, item, isolated=isolated))
+        results = assembly_verify.run(root)
+        host_passed = all(item["status"] == "PASS" for item in results)
+        self._progress(run, "assembly.host.completed", _checklist(results))
+        if verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
+            self._progress(run, "assembly.agent.started", {})
+        agent = self._agent_verification(binding, root, entries, run_workspace, isolated)
+        if agent is not None:
+            self._progress(run, "assembly.agent.completed", {
+                "status": agent["status"], "attempts": agent["attempts"], "files": len(agent["files"]),
+                "route": None if agent["status"] == "ERROR" else verification_agent.route(host_passed, agent),
+                "code": agent["message"] if agent["status"] == "ERROR" else None})
+        assembly_verify.cleanup(root)
+        agent_passed = agent is None or agent["status"] == "PASSED"
+        paths = [entry["target_path"] for entry in entries]
+        if agent is not None and agent["status"] != "ERROR":
+            paths.extend(item["path"] for item in agent["files"])
+        archive, archive_sha = self._archive(root, paths)
+        cold = self._cold_verify(run, archive, run_workspace) if archive else []
+        passed = host_passed and agent_passed and all(item["status"] == "PASS" for item in cold)
+        with self.store._write() as conn:
+            self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
+            for item in results:
+                self._record_check(conn, run["id"], item, "HOST")
+            if agent is not None:
+                self._record_agent(conn, run, agent, host_passed)
+                for item in agent["checks"]:
+                    self._record_check(conn, run["id"], item, "AGENT")
+            for item in cold:
+                self._record_check(conn, run["id"], item, "COLD")
+            journal.append(conn, run, "assembly.created", {
+                "status": "PASSED" if passed else "FAILED", "files": len(entries),
+                "checks": [{"case_id": item["case_id"], "status": item["status"]} for item in results],
+                "independent": None if agent is None else {
+                    "status": agent["status"], "route": verification_agent.route(host_passed, agent),
+                    "files": len(agent["files"])},
+                "cold": [{"case_id": item["case_id"], "status": item["status"]} for item in cold],
+                "archive_sha256": archive_sha})
+        checks = list(results)
+        if agent is not None and agent["status"] != "ERROR":
+            checks.extend(agent["checks"])
+        checks.extend(cold)
+        return {"status": "PASSED" if passed else "FAILED", "checks": checks, "issues": [],
+                "node_ids": sorted({entry["node_id"] for entry in entries}),
+                "agent": None if agent is None else agent["status"]}
+
+    def _cold_verify(self, run, archive, run_workspace):
+        """把刚封好的 ZIP 解到干净目录重跑，证明交付包本身可复现。"""
+        directory = run_workspace / "cold-verify"
+        self._progress(run, "assembly.cold.started", {})
+        try:
+            results = assembly_verify.cold_run(run_workspace / archive, directory)
+        except (ExecutionFailure, OSError) as error:
+            results = [{"case_id": "cold:archive", "status": "FAIL", "exit_code": None, "duration_ms": 0,
+                        "stdout_tail": "", "stderr_tail": getattr(error, "code", "COLD_VERIFY_FAILED")}]
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        self._progress(run, "assembly.cold.completed", _checklist(results))
+        return results
+
+    def _agent_verification(self, binding, root, entries, run_workspace, isolated):
+        if not verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
+            return None
+        try:
+            return verification_agent.execute(
+                self.model, self.model_secret, root, entries, binding,
+                lambda item: read_evidence(run_workspace, item, isolated=isolated))
+        except Exception as error:  # 独立验证是附加证据，自身故障不能兜底成产物缺陷。
+            logger.warning("verification_agent_failed error_type=%s", type(error).__name__)
+            return {"status": "ERROR", "checks": [], "files": [],
+                    "usage": {"input_tokens": 0, "output_tokens": 0}, "attempts": 0,
+                    "message": "AGENT_INTERNAL_ERROR"}
+
+    @staticmethod
+    def _record_check(conn, run_id, item, origin):
+        conn.execute("""INSERT INTO execution_verifications
+            (run_id,case_id,status,exit_code,duration_ms,stdout_tail,stderr_tail,origin) VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT(run_id,case_id) DO UPDATE SET status=excluded.status, exit_code=excluded.exit_code,
+            duration_ms=excluded.duration_ms, stdout_tail=excluded.stdout_tail, stderr_tail=excluded.stderr_tail,
+            origin=excluded.origin""",
+                     (run_id, item["case_id"], item["status"], item.get("exit_code"),
+                      item.get("duration_ms"), item.get("stdout_tail", ""), item.get("stderr_tail", ""), origin))
+
+    @staticmethod
+    def _record_agent(conn, run, agent, host_passed):
+        conn.execute("""INSERT INTO execution_verification_agent
+            (run_id,status,route,attempts,input_tokens,output_tokens,files_json,checks_json,message,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, route=excluded.route,
+            attempts=excluded.attempts, input_tokens=excluded.input_tokens,
+            output_tokens=excluded.output_tokens, files_json=excluded.files_json,
+            checks_json=excluded.checks_json, message=excluded.message, created_at=excluded.created_at""",
+                     (run["id"], agent["status"], verification_agent.route(host_passed, agent),
+                      agent["attempts"], agent["usage"]["input_tokens"], agent["usage"]["output_tokens"],
+                      dump(agent["files"]), dump(agent["checks"]), agent["message"], timestamp()))
+
+    @staticmethod
+    def _record_assembly(conn, run, status, entries, issues, archive, archive_sha):
+        files = [{"node_id": row["node_id"], "deliverable_id": row["deliverable_id"],
+                  "target_path": row["target_path"], "sha256": row["sha256"], "size_bytes": row["size_bytes"],
+                  "inferred": row.get("target_path_inferred", False),
+                  "role": row.get("role", "CODE"), "self_authored": bool(row.get("self_authored"))}
+                 for row in entries]
+        conn.execute("""INSERT INTO execution_assemblies
+            (run_id,status,entries_json,issues_json,archive_path,archive_sha256,created_at) VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, entries_json=excluded.entries_json,
+            issues_json=excluded.issues_json, archive_path=excluded.archive_path,
+            archive_sha256=excluded.archive_sha256, created_at=excluded.created_at""",
+                     (run["id"], status, dump(files), dump(issues), archive, archive_sha, timestamp()))
+
+    @staticmethod
+    def _archive(root, paths):
+        """只打包计划内条目与独立测试：验证过程产生的临时文件不得进入交付包。"""
+        path = root.parent / "assembly.zip"
+        with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+            for item in sorted(set(paths)):
+                archive.write(root / item, item)
+        return path.name, sha256(path.read_bytes()).hexdigest()
 
     def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,
-                      isolated, cancelled, baseline=None):
+                      isolated, cancelled, baseline=None, previous_failures=None, rework_attempts=1):
         source = ir["source"]
         node_id = ir_node["node_id"]
         is_agent = ir_node["kind"] == "agent"
+        # 整轮上限由 IR 的节点预算派生，避免固定额度先于节点预算耗尽；返工时按尝试次数放大。
+        run_limits = run_budget_limits(ir, rework_attempts)
         if cancelled():
             raise ExecutionFailure(CANCELED)
         resource = resources[ir_node["resource_binding_id"]]
@@ -750,7 +1128,7 @@ class ExecutionService:
                                                child.id if child else attempt["agent_id"]):
                     return
                 journal.track_intent(conn, run, attempt, event_type, payload, activity_id)
-                journal.track_model_reservation(conn, run, event_type, payload, activity_id)
+                journal.track_model_reservation(conn, run, event_type, payload, activity_id, run_limits)
                 if not is_agent or profile == PROFILE:
                     journal.append(conn, run, event_type, payload, node=node, attempt=attempt,
                                    activity_id=activity_id)
@@ -820,6 +1198,7 @@ class ExecutionService:
                                              profile_guidance=guidance, post_verify=checker, port_checks=port_checks,
                                              check=configuration["check"], cancelled=cancelled,
                                              secret=self.model_secret, user_messages=user_messages,
+                                             previous_failures=previous_failures,
                                              record_child=record_child if profile == DELEGATION_PROFILE else None)
             outcome = "success"
         elif ir_node["kind"] == "llm" or ir_node.get("review_mode") == "semantic":

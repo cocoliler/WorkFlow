@@ -4,7 +4,7 @@ import json
 
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
-from .compiler import PROFILE, dump
+from .compiler import PROFILE, RUN_MODEL_CALLS_FLOOR, RUN_TOKENS_FLOOR, dump
 from .runtime import ExecutionFailure
 
 
@@ -359,13 +359,15 @@ def track_intent(conn, run, attempt, event_type, payload, activity_id):
                      (payload["status"], run["id"], attempt["id"], activity_id))
 
 
-def track_model_reservation(conn, run, event_type, payload, activity_id):
+def track_model_reservation(conn, run, event_type, payload, activity_id, limits=None):
     if event_type == "model.started" and "reservation_tokens" in payload:
         # 预留计入同一个 Run，多个节点或重试也共用总额度。
         count, tokens = conn.execute("""SELECT COUNT(*), COALESCE(SUM(COALESCE(settled_tokens,reservation_tokens)),0)
             FROM execution_model_reservations WHERE run_id=?""", (run["id"],)).fetchone()
         reservation = payload["reservation_tokens"]
-        if count >= 28 or tokens + reservation > 96000:
+        ceiling_calls, ceiling_tokens = ((limits["model_calls"], limits["total_tokens"]) if limits
+                                        else (RUN_MODEL_CALLS_FLOOR, RUN_TOKENS_FLOOR))
+        if count >= ceiling_calls or tokens + reservation > ceiling_tokens:
             raise ExecutionFailure("RUN_MODEL_BUDGET_EXCEEDED")
         conn.execute("INSERT INTO execution_model_reservations VALUES (?,?,?,NULL)", (run["id"], activity_id, reservation))
     elif event_type == "model.completed" and type(payload.get("total_tokens")) is int:
