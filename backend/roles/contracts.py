@@ -171,6 +171,8 @@ class PriorIssue(Issue):
     verification: Text | None = None
     source_seqs: Seqs = Field(default_factory=list)
     closure_source_seqs: Seqs | None = None
+    original_target: Text | None = None
+    successor_ids: list[Text] | None = None
 
 
 class DraftSnapshot(Contract):
@@ -686,6 +688,9 @@ class Finding(NewFinding):
         if isinstance(value, dict) and isinstance(issue_id := value.get("issue_id"), str):
             original = (info.context or {}).get("prior_issues", {}).get(issue_id.strip())
             if original is not None:
+                if (original.original_target and original.original_target != original.target_item
+                        and value.get("target_item", original.target_item) != original.target_item):
+                    raise ValueError("historical target must match the resolved target_item")
                 return {**value, **original.model_dump(include=HISTORICAL_FINDING_FIELDS)}
         return value
 
@@ -1128,7 +1133,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "severity 仅 blocking/advisory。"
             "历史项只放入 reassessments，逐项复制 issues 中的 issue_id，按原关闭条件填 open 或 closed，"
             "在 description 说明复核结果并引用证据。关闭时，如果该问题有 issues.source_seqs 或当前需求的 draft.source_map，"
-            "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已移除，核对移除是否实际解决问题。"
+            "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已迁移，按 original_target 核对全部 successor_ids 的具体改动和验收，缺一项保留 open。"
             "新增阻断以需要修改的实际需求或模块为目标，未采纳的设计建议不能作为落实依据。"
             "提供 closure_source_seqs 时关闭必须引用其中实际支持整改的一条，列表为空时务必保留 open。"
             "有 treatment 的阻断项，只有在冻结条目中找到对应处理及验收内容，且能引用实际回应或新增依据时才关闭。"
@@ -1285,7 +1290,8 @@ def check_review(request, output, visible):
     for index, finding in enumerate(output.findings):
         check_sources(finding.source_seqs, visible, f"findings/{index}/source_seqs")
         historical_closure = finding.issue_id in previous and finding.status == "closed"
-        if finding.target_item not in targets and not historical_closure:
+        unresolved = finding.issue_id in previous and previous[finding.issue_id].successor_ids == []
+        if finding.target_item not in targets and not historical_closure and not unresolved:
             raise RoleRuleError(f"findings/{index}/target_item: finding targets an unknown draft item")
         if finding.issue_id not in previous:
             if finding.owner_role not in request.allowed_roles:
