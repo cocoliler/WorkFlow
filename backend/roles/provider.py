@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import httpx
 
 from .telemetry import USAGE_FIELDS
-from .prompt_builder import CONTEXT_MARGIN, estimate_prompt_tokens
+from .prompt_builder import CONTEXT_MARGIN, candidate_output_estimate, estimate_prompt_tokens
 
 
 _CHAT_URL = "https://api.deepseek.com/chat/completions"
@@ -29,7 +29,6 @@ class Completion:
 
     content: str
     usage: Usage | None = None
-    module_topics: Mapping[str, dict] | None = None
 
 
 class ProviderError(Exception):
@@ -129,7 +128,7 @@ class DeepSeekProvider:
 
     def __init__(
         self, *, api_key: str, model: str, max_tokens: int = 2048,
-        transport: httpx.AsyncBaseTransport | None = None,
+        candidate_max_tokens: int | None = None, transport: httpx.AsyncBaseTransport | None = None,
     ):
         if not isinstance(api_key, str) or not api_key or not all(33 <= ord(c) <= 126 for c in api_key):
             raise ValueError("DeepSeek API 凭据缺失或格式无效")
@@ -137,6 +136,10 @@ class DeepSeekProvider:
             raise ValueError("DeepSeek 模型名缺失或格式无效")
         if type(max_tokens) is not int or not 1 <= max_tokens <= 393216:
             raise ValueError("max_tokens 超出 DeepSeek 接口范围")
+        if candidate_max_tokens is not None and (type(candidate_max_tokens) is not int
+                                                 or not max_tokens <= candidate_max_tokens <= 393216):
+            raise ValueError("候选稿输出上限无效")
+        self.candidate_max_tokens = candidate_max_tokens or max_tokens
         self.model = model
         self.max_tokens = max_tokens
         self._api_key = api_key
@@ -146,6 +149,8 @@ class DeepSeekProvider:
         initial_task = getattr(request, "initial_task", None)
         directed = getattr(request, "directed", None)
         budget = self.max_tokens
+        if getattr(request, "kind", None) == "draft" and self.candidate_max_tokens > budget:
+            budget = min(self.candidate_max_tokens, max(budget, candidate_output_estimate(request)))
         if initial_task:
             budget = min(budget, initial_task.policy.output_token_budget)
         if getattr(request, "kind", None) == "host_decision":
