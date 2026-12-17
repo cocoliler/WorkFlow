@@ -95,20 +95,16 @@ class RoundLimitTest(unittest.TestCase):
         self.assertEqual(session.issues["host-gap"].status, IssueStatus.OPEN)
         self.assertFalse(self.engine.submit_candidate_draft(session).ok)
 
-    def test_legacy_budget_pause_resumes_without_extension(self):
-        from backend.discussions.codec import dump_session, load_session
-
+    def test_legacy_pause_resumes_with_no_surcharge_and_preserves_tasks(self):
         for kind in ("calls", "tokens"):
             session = build_session(self.engine)
             outstanding = dict(session.tasks)
-            session.call_budget, session.token_budget = 96, 600_000
-            self.assertTrue(self.engine.pause(session, "legacy quota", budget_kind=kind).ok)
-            session = load_session(dump_session(session))
-            self.assertIsNone(session.call_budget)
-            self.assertIsNone(session.token_budget)
+            self.assertTrue(self.engine.pause(session, "旧版额度已耗尽", budget_kind=kind).ok)
             self.assertTrue(self.engine.resume(session).ok)
             self.assertEqual(session.tasks, outstanding)
             self.assertIsNone(session.budget_pause)
+            self.assertFalse(self.engine.resume(session).ok)
+
 
     def test_unresolved_topic_only_yields_to_a_declared_independent_topic(self):
         session = self.engine.create_session(session_id="yield", project_id="p", idea=IDEA)
@@ -465,6 +461,22 @@ class RoundLimitTest(unittest.TestCase):
         self.assertIn(feedback, session.messages[-1].text)
         self.assertEqual(session.issues["F1"].closure_condition, finding.close_condition)
 
+    def test_renumbering_same_unfixed_condition_does_not_buy_another_round(self):
+        session = build_session(self.engine)
+        for version in (1, 2):
+            draft = DraftRevision(f"d{version}", version, session.input_version,
+                                  {"requirements": [{"id": "A", "text": "预约会议室"}]})
+            finding = ReviewFinding(f"local{version}", Severity.BLOCKING, "A", "遗漏并发验收",
+                                    "并发时仅一次成功", Role.PRODUCT, issue_id=f"new{version}", source_seqs=(1,))
+            review = ReviewResult(f"r{version}", session.session_id, draft.draft_id, session.input_version,
+                                  Verdict.REVISE, findings=(finding,))
+            session.drafts.append(draft)
+            if version == 1:
+                session.reviews.append(review)
+        self.assertTrue(self.engine._revision_stalled(session, draft, review))
+        different = replace(review, findings=(replace(finding, close_condition="权限不足时拒绝"),))
+        self.assertFalse(self.engine._revision_stalled(session, draft, different))
+
     def test_cosmetic_changes_stall_but_new_acceptance_rules_do_not(self):
         session = build_session(self.engine)
         finding = ReviewFinding("issue-1", Severity.BLOCKING, "FR-1", "验收含糊", "说明验收条件", Role.PRODUCT)
@@ -602,6 +614,9 @@ class DraftDivergenceTest(unittest.TestCase):
             disagreements=("是否支持匿名预约尚未达成一致",),
         )
 
+        self.assertFalse(self.engine.submit_output(session, output).ok)
+        output = replace(output, draft_content={"schema_version": "1.0", "requirements": [
+            {"id": "FR-01", "text": "预约会议室", "source_seqs": [1]}]})
         decision = self.engine.submit_output(session, output)
 
         self.assertTrue(decision.ok, decision.code)

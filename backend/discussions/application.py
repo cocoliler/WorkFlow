@@ -1219,7 +1219,7 @@ class DiscussionService:
         picks = {}
         for question in questions:
             entries = list(dict.fromkeys(option.strip() for option in options.get(question, ()) if option.strip()))
-            if len(entries) >= 4 or (question in details and entries):
+            if entries:
                 picks[question] = entries[:4]
         return {"message_seq": message.seq, "questions": questions, "options": picks, "details": details}
 

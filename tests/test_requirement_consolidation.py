@@ -76,17 +76,19 @@ def test_no_progress_only_counts_consecutive_revisions_of_same_input():
 
 
 def test_historical_review_follows_declared_replacement_without_closing_the_issue():
-    from discussion_orchestration.review_validation import revision_target
+    from discussion_orchestration.review_validation import _successors
 
-    change = {"previous_id": "old", "replacement_ids": ["A"]}
-    draft = Obj(content={"requirements": [{"id": "A"}, {"id": "B"}],
-                         "removed_requirement_ids": ["old"], "requirement_changes": [change]})
-    assert revision_target(draft, "old") == "A"
-    assert revision_target(draft, "unknown") == "unknown"
+    previous = {"old": {"source_seqs": [1]}}
+    current = {"A": {"source_seqs": [1]}, "B": {"source_seqs": [1]}}
+    change = {"previous_id": "old", "replacement_ids": ["A"], "reason": "merge"}
+    assert _successors("old", previous, current, [change]) == ("A",)
+    assert not _successors("unknown", previous, current, [change])
     change["replacement_ids"] = ["A", "B"]
-    assert revision_target(draft, "old") == "requirements"
+    assert _successors("old", previous, current, [change]) == ("A", "B")
+    current["B"]["source_seqs"] = [2]
+    assert not _successors("old", previous, current, [change])
     change["replacement_ids"] = []
-    assert revision_target(draft, "old") == "requirements"
+    assert not _successors("old", previous, current, [change])
 
 
 def test_review_dedup_keeps_separate_history_and_merges_only_new_identical_conditions():
@@ -94,7 +96,7 @@ def test_review_dedup_keeps_separate_history_and_merges_only_new_identical_condi
 
     def finding(key, seq, condition="只保留一套同步规则", status="open"):
         return dict(issue_id=key, severity="blocking", target_item="requirements", owner_role="architect",
-                    description=key, closure_condition=condition, source_seqs=[seq], status=status)
+                    description="same failure" if key == "new" or key == "original" else key, closure_condition=condition, source_seqs=[seq], status=status)
 
     review = ReviewOutput.model_validate(dict(
         draft_id="d", verdict="REVISE", text="复核", source_seqs=[1], questions=[],

@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from backend.initial_drafts.contracts import ClarificationQuestion, DraftModel, VersionRef
-from backend.initial_drafts.delivery import ARTIFACTS, PLATFORMS, global_network_clauses, positive_delivery_clauses
+from backend.initial_drafts.delivery import ARTIFACTS, PLATFORMS, explicit_web_delivery, global_network_clauses, positive_delivery_clauses
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY, DesignDepth
 from backend.initial_drafts.validation import EvidenceContext, InitialDraftQualityGate
 from backend.initial_drafts.template import DEFAULT_SOFTWARE_TEMPLATE, MINIMAL_SOFTWARE_TEMPLATE
@@ -23,8 +23,8 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=9)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=4)
+RULESET = VersionRef(id="design-gaps", version=11)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=6)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -145,6 +145,11 @@ EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开
 _GENERIC_ACCEPTANCE = re.compile(r"^(?:完成目标|满足需求|符合预期|测试通过|功能正常|正常运行)\s*[:：。\s]", re.I)
 _UI_INVENTORY = re.compile(r"(?:页面|界面)中?(?:仅|只)?提供[^。；，]{0,40}(?:输入框|文本框|按钮|复选框|下拉框)$")
 _RESULT = re.compile(
+    r"(?:增加|减少|递增|递减|加上|减去)\s*[-+]?\d|"
+    r"(?:标记|标注|设置|更新)为(?:已|未)[\u4e00-\u9fff]{1,8}|"
+    r"(?:数据|内容|记录|修改|条目)(?:仍然|仍)?(?:不丢失|不会丢失|不丢弃|不消失)|"
+    r"(?:回到|归为|重置为|看到)\s*(?:初始)?(?:数字|数值|值)?\s*[-+]?\d|"
+    r"(?:抛出|\braises?\s+)\s*[`\"]?[a-z_][\w.]*(?:Error|Exception)(?![a-zA-Z0-9_])|"
     r"(?:离线|断网|无网络|本地)(?:环境)?(?:下)?(?:仍|也)?(?:可|能)(?:直接|本地)?(?:打开|运行|启动|读取)|"
     r"(?:仅|只)(?:有|包含|交付|生成|输出|保留|产生)\s*(?:[一二两三四五六七八九十]+|\d+)\s*"
     r"(?:个|份|条|行|张|封)?\s*(?:文件|记录|消息|报表|附件|通知|[`“\"]?[\w.-]+\.\w+)|"
@@ -193,8 +198,7 @@ def _engineering_checks(session, draft, raw, reqs, present, check=None):
     artifacts = {kind for kind, pattern in ARTIFACTS.items() if re.search(pattern, text, re.I)}
     # Match the deliverable itself, allowing modifiers but not a screenshot
     # or document about a web page. The shared filter excludes proposals.
-    if any(re.fullmatch(r"(?:交付|提交|提供)(?:一个)?(?:[^，。；]*的)?(?:单页|静态)?网页(?:文件)?", line)
-           for line in positive_delivery_clauses(delivery)):
+    if explicit_web_delivery(delivery):
         artifacts.add("web")
 
     def labelled(lines):

@@ -18,7 +18,7 @@ import re
 from dataclasses import asdict, dataclass, replace
 from typing import Mapping
 
-from .models import question_key
+from .models import distinct_questions
 from .continuity import completed_evidence, reusable_topics
 from .enums import (
     NAMABLE_ROLES,
@@ -241,6 +241,7 @@ class DiscussionEngine:
 
         # The artifact has a single copy in the session snapshot.
         session.topic_evidence = reusable_topics(session, agenda)
+        agenda = replace(agenda, missing_facts=distinct_questions(agenda.missing_facts))
         session.agenda = replace(agenda, working_draft=None) if working else agenda
         for tid in session.topic_evidence:
             session.closed_topics.add(tid)
@@ -460,10 +461,7 @@ class DiscussionEngine:
                     session, ReasonCode.ISSUE_ALREADY_CLOSED, f"问题 {issue_id} 已处理"
                 )
 
-        unique_questions = {}
-        for question in questions:
-            unique_questions.setdefault(question_key(question), question)
-        questions = tuple(unique_questions.values())
+        questions = distinct_questions(questions)
         for issue_id in issue_ids:
             session.issues[issue_id].needs_user = True
         self._transition(session, SessionStatus.CLARIFYING)
@@ -936,7 +934,7 @@ class DiscussionEngine:
             session.round_kind = None
             session.phase = None
             session.round_challenged = False
-            questions = review.questions
+            questions = distinct_questions(review.questions)
             prompt = "；".join(questions)
             self._append(
                 session,
@@ -1166,10 +1164,9 @@ class DiscussionEngine:
         session.waiting_for = session.paused_waiting_for or fallback.get(
             session.status, WaitingFor.ROLE_RESULTS if session.tasks else WaitingFor.HOST_DECISION)
         session.paused_waiting_for = None
-        # Legacy clients may still send extensions when resuming a paused snapshot.
+        # Accept the legacy resume payload, without reinstating cumulative ceilings.
         session.budget_pause = None
-        note = f"，追加调用 {extra_calls} 次、token {extra_tokens}" if extra_calls or extra_tokens else ""
-        self._append(session, Role.HOST, MessageKind.SYSTEM, f"已恢复讨论{note}")
+        self._append(session, Role.HOST, MessageKind.SYSTEM, "已恢复讨论")
         if legacy_dispatch_pause and session.status == SessionStatus.DISCUSSING and not session.tasks and session.phase:
             return self._enter_phase(session, session.phase)
         return self._result(session, ReasonCode.OK)
@@ -1616,6 +1613,10 @@ class DiscussionEngine:
                     return (ReasonCode.ISSUE_ALREADY_CLOSED, f"问题 {issue_id} 已处理")
                 response = responses.get(issue_id)
                 if response:
+                    from .validation import empty_remedy
+                    if issue.severity == Severity.BLOCKING and empty_remedy(
+                            response.treatment, response.verification, issue.summary):
+                        return (ReasonCode.MISSING_EVIDENCE, "请给出可落实的整改条文、触发条件与预期结果")
                     if not response.treatment.strip() or not response.verification.strip():
                         return (ReasonCode.MISSING_EVIDENCE, "逐条回应必须包含处理方式和验证方法")
                     problem = citation_problem(session, response.source_seqs, None)
@@ -1665,6 +1666,31 @@ class DiscussionEngine:
         if task.kind == TaskKind.DRAFT:
             if not output.draft_content:
                 return (ReasonCode.DRAFT_CONTENT_MISSING, "候选稿缺少正文内容")
+            if output.draft_content.get("schema_version") and "requirements" in output.draft_content:
+                from .candidate_scope import candidate_scope_problem, user_roots
+                from backend.initial_drafts.delivery import delivery_conflict
+                delivery = output.draft_content.get("delivery_requirements", ())
+                if (not isinstance(delivery, (tuple, list)) or any(not isinstance(line, str) for line in delivery)
+                        or delivery_conflict(delivery)):
+                    return (ReasonCode.CONTRACT_MISMATCH, "交付平台和制品冲突，请明确交付目标")
+                prior = session.drafts[-1] if session.drafts else None
+                superseded = replaced_answer_seqs(session)
+                visible = [m for m in session.messages if m.seq not in superseded
+                           and (task.cutoff_seq is None or m.seq <= task.cutoff_seq)]
+                visible_seqs = {m.seq for m in visible}
+                rows = output.draft_content["requirements"]
+                if (not isinstance(rows, (tuple, list)) or not rows or any(not isinstance(r, Mapping)
+                        or not isinstance(r.get("id"), str) or not isinstance(r.get("text"), str)
+                        or not isinstance(r.get("source_seqs"), (tuple, list)) or not r["source_seqs"]
+                        or any(type(i) is not int or i not in visible_seqs for i in r["source_seqs"])
+                        for r in rows)):
+                    return (ReasonCode.CONTRACT_MISMATCH, "候选需求须绑定当前快照内的来源")
+                if problem := candidate_scope_problem(
+                    output.draft_content, prior.content if prior else None,
+                    same_input=bool(prior and prior.input_version == session.input_version),
+                    users={m.seq: m.text for m in visible if m.role == Role.USER}, roots=user_roots(visible),
+                ):
+                    return (ReasonCode.CONTRACT_MISMATCH, problem)
             blockers = draft_blockers(session)
             if blockers:
                 return (
@@ -2057,15 +2083,16 @@ class DiscussionEngine:
             })
 
         def affected(result):
-            return {(finding.issue_id, finding.target_item, finding.severity, tuple(sorted(finding.source_seqs)))
+            return {(finding.target_item, normalize(finding.close_condition), tuple(sorted(finding.source_seqs)))
                     for finding in result.findings if finding.severity == Severity.BLOCKING}
 
         current_requirements = {
             item.get("id") for item in current_content.get("requirements", ()) if isinstance(item, Mapping)
         }
         current_substance = substance(draft)
-        if any(scope(prior_reviews[prior.draft_id]) == current_scope
-               and evidence(prior_reviews[prior.draft_id]) == evidence(review)
+        if any((affected(prior_reviews[prior.draft_id]) == affected(review)
+                or (scope(prior_reviews[prior.draft_id]) == current_scope
+                    and evidence(prior_reviews[prior.draft_id]) == evidence(review)))
                and substance(prior) == current_substance for prior in previous):
             return True
         recent = [

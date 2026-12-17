@@ -15,6 +15,7 @@ from backend.initial_drafts.generation import initial_strategy
 from backend.main import create_app
 from backend.planning.pm.providers.fixture import TestFixtureProvider as FixtureProvider
 from backend.planning.pm.types import ProviderResponse
+from backend.planning.se_contracts import TokenUsage
 from backend.roles.provider import Completion
 from backend.roles.simulation import SimulationProvider
 from backend.discussions.project_design import validate_design
@@ -266,7 +267,7 @@ def test_design_freeze_export_planning_and_restart(database, monkeypatch, name, 
             assert child["interacts_with"] == [module_id]
             assert candidate["decisions"][0]["status"] == "proposed"
         if len(names) >= 4:
-            assert scoped["module_topic"]["text"]
+            assert not scoped.get("module_topic")
             assert scoped["module_review"]["verdict"] == "PASS"
             assert len(candidate["review"]["module_reviews"]) == len(names)
         report = check(client, path, state)
@@ -433,7 +434,8 @@ def test_architecture_approval_creates_reviewed_version_with_user_evidence(datab
             material = json.loads(messages[1]["content"])
             observed.append(material)
             if len(observed) == 1:
-                return ProviderResponse(content="{", finish_reason="length")
+                return ProviderResponse(content="{", finish_reason="length",
+                                        usage=TokenUsage(prompt_tokens=100, completion_tokens=1, total_tokens=101))
             ids = [item["id"] for item in material["spec"]["requirements"]]
             task = load_fixture("course-selection")["tasks"][0]
             task.update(name="通信功能与验收", description="实现并验收项目通信场景。", source_requirement_ids=ids,
@@ -621,7 +623,7 @@ def test_counter_design_review_converges_and_preserves_handoff(database, monkeyp
         assert await_status(client, project, job)["status"] == "SUCCEEDED"
 
 
-def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(database, monkeypatch):
+def test_independent_module_blocker_prevents_signoff_and_reviews_run_in_parallel(database, monkeypatch):
     name, names, criterion = CASES[-1]
     use_fixture_provider(monkeypatch, names, criterion)
     base = SimulationProvider.complete
@@ -629,15 +631,17 @@ def test_independent_module_blocker_prevents_signoff_and_topics_run_in_parallel(
 
     async def complete(self, request, messages):
         nonlocal active, maximum
-        if ":topic:" in request.logical_task_id:
+        assert ":topic:" not in request.logical_task_id
+        if request.kind == "review" and ":module:" in request.logical_task_id:
             active += 1
             maximum = max(active, maximum)
             try:
                 await asyncio.sleep(0.01)
-                return await base(self, request, messages)
+                result = await base(self, request, messages)
             finally:
                 active -= 1
-        result = await base(self, request, messages)
+        else:
+            result = await base(self, request, messages)
         if request.kind == "review" and request.issues:
             body = json.loads(result.content)
             body.update(verdict="REVISE", findings=[{

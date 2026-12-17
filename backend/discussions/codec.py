@@ -249,10 +249,7 @@ def dump_session(session: Any) -> str:
 
 
 def load_session(raw: str) -> Any:
-    session = loads(raw, _engine().DiscussionSession)
-    # Old snapshots include cumulative quotas. Keep historical usage and manual pause state.
-    session.call_budget = session.token_budget = None
-    return session
+    return loads(raw, _engine().DiscussionSession)
 
 
 def dump_output(output: Any) -> str:

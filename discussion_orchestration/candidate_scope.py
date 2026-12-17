@@ -1,0 +1,160 @@
+"""Conservative scope checks shared by candidate writers, patches and freezing."""
+from collections.abc import Mapping
+import re
+import unicodedata
+
+
+def _text(value):
+    return " ".join(unicodedata.normalize("NFKC", value).split()).rstrip("。.!！?？；;")
+
+
+def _topics(value):
+    # Only use vocabulary to flag an *unanchored positive capability*, never
+    # to discard/merge similar requirements or infer equivalent permissions.
+    value = re.sub(r"用户|系统|允许|支持|可以|能够|需要|提供|功能|新增|使用|首版|管理员|员工|成员|访客|实现|必须|选择|相关", " ", value)
+    tokens = set(re.findall(r"[a-z][a-z0-9_]{2,}", value.lower()))
+    for word in re.findall(r"[\u3400-\u9fff]+", value):
+        tokens.update(word[i:i+2] for i in range(len(word)-1))
+    return tokens
+
+
+def _withdrawn(rid, users):
+    # A model's change reason is not a user authorization. Match the entire ID.
+    pattern = r"(?:请)?(?:撤销|取消|删除|移除)\s*(?:需求\s*)?[`「]?" + re.escape(rid) + r"[`」]?[。！!]?"
+    return any(re.fullmatch(pattern, line.strip()) for line in (users or {}).values())
+
+
+def _capabilities(line):
+    for clause in re.split(r"[。；;，,\n]", line):
+        if re.search(r"不(?:可|允许|支持|提供|需要)|禁止|拒绝|无需|不得|失败|异常", clause):
+            continue
+        marker = re.search(r"可(?:以)?(?=使用|进行|发起|查看|创建|导出|购买)|支持|提供|增加|新增|允许|开通|必须实现|应实现|要求实现", clause)
+        if marker:
+            yield clause[marker.end():]
+        elif re.match(r"^(?:用户|管理员|员工|访客|成员)在.+", clause):
+            yield clause
+
+
+def _single_control(rows):
+    """Identify a sole action surrounded only by passive states with shared evidence."""
+    if len(rows) < 2 or not any(re.search(r"按钮|按键|开关", row["text"]) for row in rows):
+        return None
+    action = None
+    for row in rows:
+        text = _text(row["text"])
+        if re.search(r"手动|权限|可选择|管理员|导出|导入|独立|或可", text):
+            return None
+        if re.search(r"点击|单击|点按|按下", text):
+            if action:
+                return None
+            action = row
+        elif not (re.search(r"(?:显示|展示|可见).*(?:按钮|按键|开关)", text)
+                  or re.search(r"^(?:页面|应用|文件)?(?:刷新|重载|重启|重新打开).{0,16}(?:回到|从|恢复|重置|归零|清空)", text)
+                  or re.fullmatch(r"(?:页面|应用)?不(?:保存|持久化)(?:任何)?数据", text)):
+            return None
+    if action and any(all(seq in row.get("source_seqs", ()) for row in rows)
+                      for seq in action.get("source_seqs", ())):
+        return action["id"]
+
+
+def _detached_condition(rows):
+    """Ask the writer to retain the condition on its unique owner. Never drop a row."""
+    if rid := _single_control(rows):
+        return (f"仅有一个独立操作 {rid}，请只保留这一条需求，初始显示、操作结果和重开状态"
+                "均写入其验收，保留所有数值、来源和模块引用，禁止存储等条件同时保留为约束")
+    for item in rows:
+        text = _text(item["text"])
+        if not re.search(r"^.{1,18}(?:时|后|则)", text) or re.search(r"手动|权限|用户可|管理员|人工|独立", text):
+            continue
+        retry = re.match(r"^([\u4e00-\u9fff]{2,8})(?:失败|超时)(?:时|后).*(?:重试|重传)", text)
+        owners = [row for row in rows if row is not item and (
+            (retry and retry[1] in row["text"] and not re.search(r"失败|超时|禁止|不得", row["text"]))
+            or any(_text(line) == text for line in row.get("acceptance_criteria", ()))
+        )]
+        if len(owners) == 1:
+            return (f"{item['id']} 是 {owners[0]['id']} 的补充条件，请保留全部条件、验收、来源及模块，"
+                    "合并到该行为的 acceptance_criteria，独立操作须写明不同的触发者或结果")
+    return None
+
+
+def candidate_scope_problem(content, parent=None, *, same_input=False, users=None, roots=None, withdrawals=(), authorized_changes=None):
+    """A non-empty message is not itself authorization to enlarge the scope."""
+    prior = {r["id"]: r for r in (parent or {}).get("requirements", ())}
+    from .review_validation import _successors
+    rows = content.get("requirements", ())
+    if not isinstance(rows, (tuple, list)) or any(
+        not isinstance(r, Mapping) or not isinstance(r.get("id"), str) or not isinstance(r.get("text"), str)
+        or not isinstance(r.get("acceptance_criteria", ()), (tuple, list))
+        or any(not isinstance(line, str) for line in r.get("acceptance_criteria", ()))
+        for r in rows
+    ):
+        return "候选需求或验收条件格式无效"
+    current = {r["id"]: r for r in rows}
+    if len(rows) != len(current):
+        return "需求 ID 重复"
+    if not prior and (problem := _detached_condition(rows)):
+        return problem
+    changes = content.get("requirement_changes") or ()
+    if not isinstance(changes, (list, tuple)) or any(not isinstance(r, Mapping) for r in changes):
+        return "需求变更记录格式无效"
+    replacements = set()
+    for old in prior.keys() - current.keys():
+        ids = _successors(old, prior, current, changes)
+        if not ids and any(isinstance(row, Mapping) and row.get("previous_id") == old
+                           and row.get("replacement_ids") for row in changes):
+            return f"{old} 后继需求必须保留关联的原始证据、类型和模块，不能循环或指向无关对象"
+        if not ids and old not in withdrawals and not _withdrawn(old, users):
+            return f"{old} 缺少用户明确删除的依据，请保留原条目或标记合并去向"
+        replacements.update(ids)
+    seen = {}
+    for item in content.get("requirements", ()):
+        rid, text = item["id"], _text(item["text"])
+        old = prior.get(rid)
+        key = re.sub(r"\s+", "", text)
+        if key in seen:
+            return f"{rid} 与 {seen[key]} 正文重复，请合并为一条，汇总验收、来源及模块，保留旧 ID 去向"
+        seen[key] = rid
+        previous_text = _text(old["text"]) if old else ""
+        new_criteria = set(item.get("acceptance_criteria", ())) - set((old or {}).get("acceptance_criteria", ()))
+        unchanged = old and text == previous_text and old.get("priority") == item.get("priority")
+        if unchanged and not new_criteria and set(old.get("source_seqs", ())) == set(item.get("source_seqs", ())):
+            continue
+        if not old and same_input and prior and rid not in replacements:
+            return f"{rid} 缺少范围变更，退修请在原 ID 补充条件或验收，拆分需明确来源与去向"
+        statements = [*sorted(new_criteria)]
+        if not unchanged:
+            statements.insert(0, text)
+        if any(re.search(r"^(?:待验证|待确认|未确认|候选方案|备选方案|暂定方案)\s*[:：]|^若.+(?:被推翻|未通过验证)",
+                         _text(line)) for line in statements):
+            return f"{rid} 是未决方案，请移至 assumptions 或 alternatives，仅在需求中保留已确认行为"
+        if not users:
+            continue
+        sources = item.get("source_seqs", ())
+        user_ids = {k for seq in sources for k in (roots or {}).get(seq, (seq,)) if k in users}
+        if not user_ids:
+            return f"{rid} 缺少用户目标依据，请引用原始需求消息或并回已有需求"
+        clauses = [s for k in user_ids for s in re.split(r"[，。；;、\n]", users[k])
+                   if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除|沿用讨论中|先采用最小", s)]
+        if approved := (authorized_changes or {}).get(rid):
+            clauses.extend(s for s in re.split(r"[，。；;、\n]", approved)
+                           if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除", s))
+        anchors = _topics(" ".join(clauses))
+        # Do not mistake an observable outcome in an acceptance test for an additional feature.
+        for line in statements:
+            for capability in _capabilities(line):
+                words = _topics(capability)
+                if words and not words.intersection(anchors):
+                    return f"{rid} 的新增能力在所引用户原话中没有对应对象，请改为有依据的目标或并入原需求验收"
+    return None
+
+
+def user_roots(messages):
+    """Follow only backwards edges within this visible, non-superseded snapshot."""
+    result = {}
+    for message in sorted(messages, key=lambda m: m.seq):
+        if getattr(message.role, "value", message.role) == "user":
+            result[message.seq] = {message.seq}
+        else:
+            result[message.seq] = {i for seq in message.source_seqs if seq < message.seq
+                                   for i in result.get(seq, ())}
+    return result

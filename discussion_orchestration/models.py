@@ -7,6 +7,7 @@ DraftRevision / ReviewResult 等持久化记录。
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -176,7 +177,23 @@ class Issue:
 
 
 def question_key(question: str) -> str:
-    return " ".join(question.split()).rstrip("？?。").strip()
+    text = " ".join(question.split()).rstrip("？?。").strip()
+    # Keep object and qualifiers (e.g. role) in the key. Collapse only explicit
+    # refresh/reset alternatives, where word order need not imply a new choice.
+    if ("刷新" in text and "保留" in text and re.search(r"归零|回到\s*0|重置为\s*0", text)
+            and not re.search(r"不保留|不归零|不能|禁止|或是|另外", text)):
+        subject = re.sub(r"首版|刷新(?:页面)?(?:后|时)?|页面|计数器?读数|计数值?|回到\s*0|重置为\s*0|归零|"
+                         r"保留|应该|还是|可以接受吗|要求|当前数值|当前值|即可|需要|[，、,？?\s]",
+                         lambda m: "计数" if m[0].startswith("计数") else "", text)
+        return "刷新后保留或归零/" + subject
+    return text
+
+
+def distinct_questions(items):
+    unique = {}
+    for item in items:
+        unique.setdefault(question_key(item), item)
+    return tuple(unique.values())
 
 
 @dataclass(frozen=True)

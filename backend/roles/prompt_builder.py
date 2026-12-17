@@ -56,10 +56,30 @@ def estimate_prompt_tokens(messages):
     return sum(len(message["content"].encode("utf-8")) + 8 for message in messages) + 16
 
 
+def candidate_output_estimate(request):
+    """Plan a single JSON response, including lineage and acceptance, without counting history twice."""
+    if request.kind != "draft" or request.revision_focus:
+        return 0
+    working = request.working_review
+    modules = sum(item.section == "modules" for item in working.entries) if working else 0
+    count = max(len(request.previous_requirement_ids), len(request.draft.source_map) if request.draft else 0)
+    # Allow global fields plus per-item criteria, source map and scope. These
+    # are estimates, never instructions to produce a fixed number of items.
+    estimate = 1024 + max(256 * count, 1024 * modules)
+    if request.draft:
+        baseline = {"content": request.draft.content, "source_map": request.draft.source_map}
+        for key in ("requirement_scopes", "design_decisions"):
+            baseline[key] = (request.draft.design_context or {}).get(key, [])
+        estimate = max(estimate, len(_encode(baseline).encode("utf-8")) + 512)
+    return estimate
+
+
 def required_context_seqs(request):
     required = set(request.protected_source_seqs)
     required.update(message.seq for message in request.messages if message.role == "user")
     required.update(seq for issue in request.issues for seq in issue.source_seqs)
+    if request.kind == "draft":
+        required.update(seq for issue in request.issues for seq in issue.closure_source_seqs or ())
     if request.focus_reference_seq:
         required.add(request.focus_reference_seq)
     if request.draft:
@@ -226,7 +246,7 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
             estimated = estimate_prompt_tokens(messages)
         read_prompt_data(messages, expected=envelope or data)
         if estimated + reserved_output + CONTEXT_MARGIN > limit:
-            raise ContextProblem("context_exhausted", "必需上下文和预留输出超过模型容量")
+            raise ContextProblem("context_exhausted", f"必需上下文与预留输出共需约 {estimated + reserved_output + CONTEXT_MARGIN} token，模型容量为 {limit}")
     visible = request.model_copy(update={"messages": [message for message in request.messages if message.seq in included]})
     return messages, visible, {
         "input_version": request.input_version,
@@ -343,6 +363,10 @@ def encode_task(request, *, review_targets=None):
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
         frozen.pop("analysis", None)
+    if request.kind == "draft" and request.working_review:
+        working = request.working_review
+        constraints["allowed_module_ids"] = [e.target_id for e in working.entries if e.section == "modules"]
+        constraints["allowed_constraint_ids"] = [e.target_id for e in working.constraints]
     if review_targets is not None or request.kind == "draft":
         protected = required_context_seqs(request)
         for message in data["messages"]:
@@ -422,7 +446,20 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
     scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
     scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
-    if diagnostic == "output_truncated" and simple_outline:
+    if kind == "draft" and diagnostic.startswith("仅有一个独立操作 "):
+        feedback["format_instruction"] = (
+            "重新返回完整候选稿。content.requirements 数组长度必须为 1。"
+            "这一项的 text 描述操作本身，acceptance_criteria 逐条列出初始界面、每次操作结果、"
+            "重复操作、重开状态和否定约束，带齐原数值与反例。合并所有相关的来源、模块和约束引用。"
+            "允许一项引用多个模块。不要照着模块个数生成需求，也不要删减原条件。"
+        )
+    elif diagnostic == "output_truncated" and kind == "draft":
+        feedback["format_instruction"] = (
+            "上次输出截断。按原任务重新返回单个完整 JSON 对象，不续写或分页。"
+            "只压缩重复说明，不得遗漏需求 ID、否定约束、决定、来源、优先级与验收。"
+            "有 revision_focus 时仅返回指定条目的修订。"
+        )
+    elif diagnostic == "output_truncated" and simple_outline:
         feedback["format_instruction"] = (
             "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
             "优先保留用户明确要求、硬约束、核心模块、主流程和来源引用。"

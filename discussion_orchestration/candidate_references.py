@@ -69,9 +69,13 @@ def bound_design(session, draft):
     working = linked.content["content"] if linked else {}
     updates = draft.content.get("module_updates", {})
     if updates:
-        working = {**working, "modules": [
-            {**module, **updates.get(module["id"], {})} for module in working.get("modules", ())
-        ]}
+        modules = []
+        for module in working.get("modules", ()):
+            if update := updates.get(module["id"]):
+                sources = dict.fromkeys([*module.get("source_seqs", ()), *update["source_seqs"]])
+                module = {**module, **update, "source_seqs": list(sources)}
+            modules.append(module)
+        working = {**working, "modules": modules}
     if draft.patch_metadata:
         return {**working, "constraints": effective_constraints(session, draft, working.get("constraints", ()))}
     return working

@@ -1737,8 +1737,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   {waitingForAgenda ? '本次初稿输出已截断，当前没有可恢复的章节记录。点击「重试 Agent」重新开始初稿任务。' : '模型输出超过长度上限。'}
                 </p>}
                 {failedAgent?.diagnostic && <p>{describeAgentDiagnostic(failedAgent.role, failedAgent.diagnostic)}</p>}
-                {session.design_progress && session.design_progress.status !== 'complete' && <p>
-                  {session.design_progress.stage === 'candidate' ? '分段成稿' : '模块独立评审'}
+                {session.design_progress?.stage === 'module_review' && session.design_progress.status !== 'complete' && <p>
+                  模块独立评审
                   {' · '}已保存 {session.design_progress.completed} 项
                   {session.design_progress.status === 'paused' && '，重试会继续未完成项。'}
                 </p>}

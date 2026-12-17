@@ -66,7 +66,8 @@ def automatic(rows, prior):
             continue
         key = behavior_key(item)
         target = seen.setdefault(key, rid)
-        if target != rid:
+        # Existing IDs require an explicit merge decision and lineage.
+        if target != rid and rid not in prior:
             choices[rid] = target
     return choices
 
@@ -117,4 +118,3 @@ def selected(content, ids):
             or len(set(ids)) != len(ids) or len(ids) >= len(rows)):
         raise ApiError("VALIDATION_FAILED", "请重新核对整理项，并至少保留一条正式需求", status=422)
     return consolidate(content, {i["id"] for i in rows}, {i: options[i] for i in ids}, revision=True)
-

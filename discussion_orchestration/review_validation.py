@@ -1,6 +1,8 @@
 """Review invariants shared by model results and manual submissions."""
 
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from .candidate_references import bound_design, candidate_review_targets
 from .enums import IssueStatus, ReasonCode, Role, Severity, Verdict
@@ -15,19 +17,6 @@ def review_parent(session, draft):
     # Older snapshots predate explicit parent links.
     parent = next((item for item in session.drafts if item.version == draft.version - 1), None)
     return session.review_of(parent.draft_id) if parent else None
-
-
-def revision_target(draft, original):
-    """Follow an explicit merge, or review the whole requirement set after a split/deletion."""
-    if original not in draft.content.get("removed_requirement_ids", ()):
-        return original
-    for change in draft.content.get("requirement_changes", ()):
-        if change.get("previous_id") == original:
-            refs = change.get("replacement_ids", ())
-            if len(refs) == 1 and any(row["id"] == refs[0] for row in draft.content["requirements"]):
-                return refs[0]
-            return "requirements"
-    return original
 
 
 def finding_key(finding):
@@ -79,6 +68,219 @@ def implemented_blocker_targets(draft, issue):
 def provisional_blocker_target(issue, target):
     """旧的讨论问题在找不到具体规格条目时沿用背景占位，独立评审项始终保留原目标。"""
     return issue.raised_by != Role.REVIEWER and target == "background"
+
+
+@dataclass(frozen=True)
+class ReviewBinding:
+    target: str
+    successors: tuple[str, ...]
+    # None means ordinary historical citations suffice. Empty means keep open.
+    proofs: frozenset[int] | None
+    original_criteria: tuple[str, ...] = ()
+
+
+def _requirements(content):
+    return {r["id"]: r for r in content.get("requirements", ()) if isinstance(r, Mapping) and r.get("id")}
+
+
+def _successors(target, previous, current, changes):
+    rows = [r for r in changes if isinstance(r, Mapping) and r.get("previous_id") == target]
+    if not rows:
+        return (target,) if target in current else ()
+    if len(rows) != 1 or target not in previous or target in current or not rows[0].get("reason"):
+        return ()
+    ids = rows[0].get("replacement_ids")
+    if (not isinstance(ids, (list, tuple)) or not all(isinstance(k, str) for k in ids)
+            or len(set(ids)) != len(ids)):
+        return ()
+    old = previous[target]
+    for key in ids:
+        new = current.get(key)
+        if not new or any(isinstance(r, Mapping) and r.get("previous_id") == key for r in changes):
+            return ()
+        # Explicit lineage alone cannot redirect an issue to an unrelated module or source.
+        for field in ("module_ids", "source_seqs"):
+            if old.get(field) and new.get(field) and set(old[field]).isdisjoint(new[field]):
+                return ()
+        if old.get("kind", "functional") != new.get("kind", "functional"):
+            return ()
+    return tuple(sorted(ids))
+
+
+def _assertions(row):
+    return tuple(normalize_issue_text(s) for s in (row.get("text", ""), *row.get("acceptance_criteria", ())))
+
+
+def _collection_proofs(issue, condition, previous, current, changes, implemented):
+    """Limit a collection assertion to named items, never infer scope from a response number."""
+    if not issue or not issue.response:
+        return set()
+    mentioned = f"{issue.summary} {condition}"
+    keys = previous.keys() | current.keys()
+    refs = {ref for ref in keys if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(ref) + r"(?![A-Za-z0-9_-])",
+                                              mentioned)}
+    refs.update(ref for ref in issue.draft_refs if ref != "requirements")
+    if not refs or not refs <= keys:
+        return set()
+    checks = {normalize_issue_text(s) for s in (condition, issue.response.verification)} - {""}
+    common = None
+    for ref in sorted(refs):
+        successors = _successors(ref, previous, current, changes)
+        if not successors:
+            return set()
+        for key in successors:
+            criteria = _assertions(current[key])[1:]
+            old = _assertions(previous[ref])[1:] if ref in previous else ()
+            if not any(check in criterion for criterion in criteria if criterion not in old for check in checks):
+                return set()
+            sources = set(implemented.get(key, ()))
+            common = sources if common is None else common & sources
+    return common or set()
+
+
+@dataclass(frozen=True)
+class RequirementLineage:
+    origin: str
+    successors: tuple[str, ...]
+    initial: tuple[str, ...]
+    # Last transition can be a merge. Do not count inherited text as a fresh edit.
+    inherited: dict[str, set[str]]
+
+
+def _parent_draft(session, draft):
+    if draft.parent_id:
+        return next((d for d in session.drafts if d.draft_id == draft.parent_id), None)
+    return next((d for d in session.drafts if d.version == draft.version - 1), None)
+
+
+def requirement_lineage(session, draft, issue_id, target):
+    """Replay only this issue's ancestor chain. A displayed ID is just one branch."""
+    chain = [draft]
+    seen = {draft.draft_id}
+    while issue_id and (parent := _parent_draft(session, chain[-1])):
+        if parent.draft_id in seen:
+            return RequirementLineage(target, (), (), {})
+        review = session.review_of(parent.draft_id)
+        prior = next((f for f in review.findings if finding_key(f) == issue_id), None) if review else None
+        if not prior:
+            break
+        target = prior.target_item
+        chain.append(parent)
+        seen.add(parent.draft_id)
+    previous = _requirements(chain[-1].content)
+    if target not in previous:
+        return None
+    initial = _assertions(previous[target])
+    ids = (target,)
+    inherited = {}
+    for version in reversed(chain[:-1]):
+        current = _requirements(version.content)
+        changes = version.content.get("requirement_changes") or ()
+        inherited = {}
+        for ref in ids:
+            mapped = _successors(ref, previous, current, changes)
+            if not mapped:
+                return RequirementLineage(target, (), initial, {})
+            for key in mapped:
+                inherited.setdefault(key, set()).update(_assertions(previous[ref]))
+                if key in previous:
+                    inherited[key].update(_assertions(previous[key]))
+        ids = tuple(sorted(inherited))
+        previous = current
+    return RequirementLineage(target, ids, initial, inherited)
+
+
+def _matches_check(assertion, checks):
+    if any(check in assertion for check in checks):
+        return True
+    # A named action and a concrete outcome may instantiate an abstract acceptance check.
+    for check in checks:
+        if not re.search(r"状态|结果|数值", check) or re.search(r"\d|不得|禁止|不能", check):
+            continue
+        for action in re.findall(r"([一-鿿]{2})后", check):
+            if re.search(re.escape(action) + r"后?(?:显示|返回|变为|为)[一-鿿]{0,4}[0-9]+", assertion):
+                return True
+    return False
+
+
+def review_binding(session, draft, target, issue, condition, *, issue_id=None):
+    """Resolve an original review target once for both prompt projection and submission."""
+    unchanged = ReviewBinding(target, (target,), None)
+    if not draft.content.get("schema_version"):
+        return unchanged
+    parent = _parent_draft(session, draft)
+    previous = _requirements(parent.content) if parent else {}
+    current = _requirements(draft.content)
+    changes = draft.content.get("requirement_changes") or ()
+    if not isinstance(changes, (list, tuple)):
+        changes = ()
+    implemented = implemented_blocker_targets(draft, issue) if issue else {}
+    if issue and provisional_blocker_target(issue, target):
+        refs = [ref for ref in issue.draft_refs if ref in implemented]
+        target = next(iter(refs or implemented), target)
+    if target == "requirements":
+        proofs = set()
+        # Duplicate submissions and unique business keys are not duplicate requirements.
+        list_subject = re.search(r"清单|需求|条目|规格|requirement|list", condition, re.I)
+        uniqueness = re.search(r"重复|去重|唯一|duplicate|unique", condition, re.I)
+        if uniqueness and (list_subject or condition.strip() in {"去重", "无重复", "不得重复"}):
+            texts = [_assertions(row)[0] for row in current.values()]
+            covered = all(_successors(key, previous, current, changes) for key in previous)
+            if (previous and current and covered and all(texts) and len(set(texts)) == len(texts)
+                    and all(row.get("acceptance_criteria") for row in current.values())):
+                for key, row in current.items():
+                    if key not in previous or _assertions(row) != _assertions(previous[key]) or any(
+                            key in _successors(old, previous, current, changes) for old in previous.keys() - current.keys()):
+                        proofs.update(implemented.get(key, ()) if issue else row.get("source_seqs", ()))
+        else:
+            proofs = _collection_proofs(issue, condition, previous, current, changes, implemented)
+        return ReviewBinding(target, (target,), frozenset(proofs))
+    lineage = requirement_lineage(session, draft, issue_id or (issue.issue_id if issue else None), target)
+    if lineage is not None and not lineage.successors:
+        return ReviewBinding(target, (), frozenset())
+    if not lineage and target not in previous and target not in current:
+        decisions = {d.get("id"): d for d in draft.content.get("design_decisions", ()) if isinstance(d, Mapping)}
+        if target in decisions and decisions[target].get("status") != "accepted":
+            return ReviewBinding(target, (target,), frozenset())
+        if issue:
+            return ReviewBinding(target, (target,), frozenset(implemented.get(target, ())))
+        return unchanged
+    ids = lineage.successors if lineage else _successors(target, previous, current, changes)
+    if not ids:
+        return ReviewBinding(target, (), frozenset())
+    if ids == (target,) and target in previous and _assertions(current[target]) == _assertions(previous[target]):
+        # No edit: only the original source and an independent refutation can close a false alarm.
+        sources = set(previous[target].get("source_seqs", ())) & set(current[target].get("source_seqs", ()))
+        if issue:
+            sources.discard(issue.response_seq)
+        criteria = tuple(c for c in current[target].get("acceptance_criteria", ()) if c.strip())
+        return ReviewBinding(target, ids, frozenset(sources if criteria else ()), criteria)
+    if not issue and ids == (target,):
+        return unchanged
+    proofs = set()
+    checks = [condition]
+    if issue and issue.response:
+        checks.extend((issue.response.treatment, issue.response.verification))
+    checks = {normalize_issue_text(check) for check in checks} - {""}
+    for key in ids:
+        row = current[key]
+        assertions = set(_assertions(row))
+        old = lineage.inherited.get(key, set()) if lineage else set()
+        matching = {text for text in assertions if _matches_check(text, checks)}
+        if not row.get("acceptance_criteria") or not matching:
+            return ReviewBinding(ids[0], ids, frozenset())
+        if not matching - old:
+            # A sibling repaired in an earlier split revision remains covered, but
+            # never supplies proof for the current response or a different branch.
+            if (len(ids) > 1 and lineage and matching - set(lineage.initial)
+                    and row.get("source_seqs")):
+                continue
+            return ReviewBinding(ids[0], ids, frozenset())
+        evidence = implemented.get(key, ()) if issue else row.get("source_seqs", ())
+        if not evidence:
+            return ReviewBinding(ids[0], ids, frozenset())
+        proofs.update(evidence)
+    return ReviewBinding(ids[0], ids, frozenset(proofs))
 
 
 def review_problem(session, draft, review):
@@ -134,23 +336,28 @@ def review_problem(session, draft, review):
             return problem
         if superseded.intersection(report["source_seqs"]):
             return ReasonCode.CROSS_SESSION_REFERENCE, "模块评审不能引用已替换的回答"
+    bindings = {}
     for item in findings:
         key = finding_key(item)
         original = historical.get(key)
         issue = answered.get(key)
         if key not in tracked and key in session.issues:
             return mismatch, "新评审发现不能复用其他讨论问题的 ID"
-        historical_closure = key in tracked and item in review.verified_findings
-        if draft.content.get("schema_version") and not historical_closure and (
-            item.target_item not in targets or not item.source_seqs
+        binding = None
+        if key in tracked:
+            binding = review_binding(session, draft, original.target_item if original else "background",
+                                     issue, original.close_condition if original else issue.closure_condition or "", issue_id=key)
+            bindings[key] = binding
+            if draft.content.get("schema_version") and item.target_item != binding.target:
+                return mismatch, "复核必须沿用上一版评审的目标或可追溯的后继目标"
+        unresolved = binding and not binding.successors
+        if draft.content.get("schema_version") and item not in review.verified_findings and (
+            (item.target_item not in targets and not unresolved) or not item.source_seqs
         ):
             return mismatch, "新评审发现必须引用冻结稿中的条目与可追溯依据"
         if original:
-            matches_target = item.target_item in (original.target_item, revision_target(draft, original.target_item)) or (
-                issue and provisional_blocker_target(issue, original.target_item)
-                and item.target_item in implemented_blocker_targets(draft, issue)
-            )
-            if not matches_target or (item.severity, item.close_condition) != (original.severity, original.close_condition):
+            if (item.target_item, item.severity, item.close_condition) != (
+                    binding.target, original.severity, original.close_condition):
                 return mismatch, "复核必须沿用上一版评审的目标、严重程度和关闭条件"
         if issue and item.severity != issue.severity:
             return mismatch, "复核不能改变待验证问题的严重程度"
@@ -163,11 +370,18 @@ def review_problem(session, draft, review):
             return mismatch, "通过的复核必须关联已跟踪的问题和证据"
         issue = answered.get(key)
         original = historical.get(key)
-        if issue and draft.content.get("schema_version"):
-            implemented = implemented_blocker_targets(draft, issue)
-            proofs = implemented.get(item.target_item, set()) - superseded
+        binding = bindings[key]
+        if binding.proofs is not None:
+            proofs = binding.proofs - superseded
             if not proofs.intersection(item.source_seqs):
                 return mismatch, "阻断问题的关闭必须引用回应证据及有落实记录的冻结规格条目"
+        if binding.original_criteria:
+            explanation = item.summary
+            for criterion in binding.original_criteria:
+                explanation = explanation.replace(criterion.strip(), "")
+            counterexample = re.search(r"(?:反例|反证|counterexample)\s*[:：]?\s*([^。；;\n]+)", explanation, re.I)
+            if explanation == item.summary or not counterexample or len(normalize_issue_text(counterexample[1])) < 4:
+                return mismatch, "未修改条目的误报复核须引用原验收条文并说明具体反例"
         relevant = set(original.source_seqs if original else ()) - superseded
         if issue:
             relevant.update((*issue.source_seqs, *issue.response.source_seqs))

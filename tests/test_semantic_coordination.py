@@ -276,7 +276,7 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
     assert report["semantic_status"] == "failed"
 
 
-def test_physical_call_limit_refunds_reservation(workspace, monkeypatch):
+def test_analysis_ignores_legacy_session_ceiling_and_settles_usage(workspace, monkeypatch):
     from backend.roles.model_observation import may_send_model_call
     service, client, _ = workspace
     path, state = prepare_session(service, client)
@@ -285,21 +285,21 @@ def test_physical_call_limit_refunds_reservation(workspace, monkeypatch):
     session, meta = service._load(sid)
     session.call_budget = 1
     service.repo.save_after_decision(session, meta["state_version"])
-    assert service.repo.reserve_model_call(sid, None, 1)
+    assert service.repo.reserve_model_call(sid, None)
     before = service.repo.adaptive_session_reservations(sid)
 
     async def complete(_, messages):
-        if not may_send_model_call():
-            raise ProviderError("discussion_call_budget_exhausted", usage={"total_tokens": 0})
-        pytest.fail("physical call was admitted after budget exhaustion")
+        assert may_send_model_call()
+        from backend.roles.provider import Completion
+        return Completion('{"findings": []}', {"total_tokens": 25})
 
     monkeypatch.setattr(ModelSettings, "discussion_provider", lambda *a, **kw: SimpleNamespace(complete=complete))
     body = GapAnalysisRequest(kind="working_draft", semantic=True,
                               expected_state_version=service._load(sid)[1]["state_version"])
     _, report = asyncio.run(analyze_gaps(service, sid, body, (path, "budget", "hash")))
-    assert report["semantic_status"] == "budget_exhausted" and report["model_calls"] == 0
-    assert service.repo.adaptive_session_reservations(sid) == before
-    assert service.repo.charged_model_calls(sid) == 1
+    assert report["semantic_status"] != "budget_exhausted" and report["model_calls"] == 1
+    assert service.repo.adaptive_session_reservations(sid) == before + 25
+    assert service.repo.charged_model_calls(sid) == 2
 
 
 def test_bounded_risk_selection_with_late_conflict(live, monkeypatch):
