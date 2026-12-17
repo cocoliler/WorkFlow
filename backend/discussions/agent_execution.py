@@ -211,7 +211,7 @@ class AgentExecution:
             return
         try:
             provider = (DeepSeekProvider(api_key=self.model_settings.api_key,
-                                         model=self.model_settings.model, max_tokens=8192)
+                                         model=self.model_settings.model, max_tokens=8192, candidate_max_tokens=65536)
                         if self.mode == "real" else SimulationProvider())
         except ValueError:
             for job in jobs:
@@ -1354,8 +1354,6 @@ class AgentExecution:
                 ]
             elif task.kind == TaskKind.DRAFT:
                 payload["draft_content"] = build_draft_content(output)
-                if output.get("module_topics"):
-                    payload["draft_content"]["module_topics"] = output["module_topics"]
                 payload["item_refs"] = list(output["source_map"])
                 # 分歧记录随草稿版本落库，导出 DesignSpecContent 时不会带出。
                 payload["agreements"] = output.get("agreements", [])
@@ -1437,7 +1435,7 @@ class AgentExecution:
             error = previous["error"] or {}
             if error.get("code") == "invalid_output":
                 diagnostic = error.get("diagnostic")
-            elif error.get("code") == "output_truncated" and job.request.kind == "initial_outline":
+            elif error.get("code") == "output_truncated" and job.request.kind in {"initial_outline", "draft"}:
                 diagnostic = "output_truncated"
             elif error.get("code") in CONTEXT_ERRORS and job.request.kind == "integration":
                 diagnostic = error["code"]

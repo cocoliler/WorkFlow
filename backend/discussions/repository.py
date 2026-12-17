@@ -386,7 +386,7 @@ class DiscussionRepository(SQLiteStore):
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT state FROM adaptive_drafts WHERE session_id=? AND input_version=?"
-                " AND json_extract(state, '$.design_stage') IS NOT NULL ORDER BY changed_at DESC LIMIT 1",
+                " AND json_extract(state, '$.design_stage') = 'module_review' ORDER BY changed_at DESC LIMIT 1",
                 (session_id, input_version),
             ).fetchone()
         if row is None:
