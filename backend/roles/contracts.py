@@ -738,6 +738,10 @@ class ReviewReport(ReviewSummary):
     reassessments: list[Reassessment]
 
 
+class InitialReviewReport(ReviewReport):
+    reassessments: list[Reassessment] = Field(max_length=0)
+
+
 OUTPUT_MODELS: dict[str, type[RoleOutput]] = {
     **dict.fromkeys(get_args(Specialist), OpinionOutput),
     "host": HostOutput,
@@ -752,6 +756,8 @@ OPINION_TASK_FIELDS = {"response": "responses", "stance": "stances"}
 def output_model(request: RoleRequest) -> type[RoleOutput]:
     if request.directed:
         return DirectedAnswer
+    if request.kind == "review" and not request.issues:
+        return InitialReviewReport
     if request.kind == "initial_outline":
         return InitialDraftModelOutput
     if request.kind == "agenda":
@@ -1188,10 +1194,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "把推荐答案放在首位。勿把未经用户选择的建议写成已确认事实，也勿加入自由填写选项。没有问题时用空对象。"
         )
     schema_model = output_model(request)
-    schema, output_fields = _serialized_schema(
-        schema_model, SCHEMA_VERSION, request.adaptive_convergence,
-        no_history=schema_model is ReviewReport and not request.issues,
-    )
+    schema, output_fields = _serialized_schema(schema_model, SCHEMA_VERSION, request.adaptive_convergence)
     if schema_model is CriticOutput:
         # The shared schema still documents legacy decoder compatibility.
         output_fields = tuple(field for field in output_fields
@@ -1216,10 +1219,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
 
 
 @lru_cache(maxsize=32)
-def _serialized_schema(model, version, compact=False, *, no_history=False):
+def _serialized_schema(model, version, compact=False):
     schema = model.model_json_schema()
-    if no_history:
-        schema["properties"]["reassessments"]["maxItems"] = 0
     if compact:
         # Remove only annotation strings, preserving properties named "title".
         def strip_titles(node):
