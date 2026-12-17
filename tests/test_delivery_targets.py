@@ -41,10 +41,12 @@ def start_discussion(client, path, state):
     # Recovery may claim the run before the HTTP background task.
     deadline = monotonic() + 12
     state = client.get(path).json()
-    while state["status"] in {"discussing", "reviewing"} and monotonic() < deadline:
+    while state["status"] in {"discussing", "reviewing"}:
+        if any(p["status"] == "failed" for p in state["participants"]):
+            break  # Negative cases inspect the validation error instead of signing.
+        assert monotonic() < deadline, state
         sleep(0.05)
         state = client.get(path).json()
-    assert state["waiting_for"] == "user_input", state
     return state
 
 
