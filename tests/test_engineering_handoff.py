@@ -517,3 +517,58 @@ def test_shallow_check_cannot_clear_engineering_conflict(delivery_room, monkeypa
     assert client.get(new_url).json()["handoff_ready"]
     assert act(client, new_url, client.get(path).json(), renewed).status_code == 200
     assert client.get(path + "/export", params={"draft_id": original}).content == signed
+
+
+def test_repair_omission_is_corrected_before_review_and_optional_work_keeps_handoff(delivery_room, monkeypatch):
+    client, _ = delivery_room
+    raw = SimulationProvider.complete
+    criterion = "初始余额为零，输入有效金额 20 元并保存后，界面显示余额 20 元。"
+    seen = []
+    attempts = []
+    key_id = "balance-check"
+
+    async def complete(self, request, messages):
+        result = await raw(self, request, messages)
+        data = json.loads(result.content)
+        if request.kind == "review":
+            rid = next(iter(request.draft.source_map))
+            seen.append(request.draft.revision)
+            finding = dict(issue_id=key_id, severity="blocking", target_item=rid, owner_role="product",
+                           description="缺少可核对的保存结果", closure_condition="明确保存后余额", source_seqs=[1],
+                           status="open", delivery_impact="acceptance")
+            if request.draft.revision == 1:
+                data.update(verdict="REVISE", findings=[finding], questions=[])
+            else:
+                issue = next(i for i in request.issues if i.issue_id == key_id)
+                assert criterion in request.draft.content["requirements"][0]["acceptance_criteria"]
+                assert issue.closure_source_seqs
+                finding.update(status="closed", description=criterion, source_seqs=issue.closure_source_seqs)
+                optional = dict(finding, issue_id="color", status="open", description="余额可增加配色",
+                                closure_condition="增强对比度", delivery_impact="optimization")
+                data.update(verdict="REVISE", findings=[finding, optional], questions=[])
+        elif request.kind == "response" and any(i.issue_id == key_id for i in request.issues):
+            for response in data["responses"]:
+                if response["issue_id"] == key_id:
+                    response.update(treatment="保存成功立即显示新余额", verification="验收条文：" + criterion)
+        elif request.kind == "draft" and request.draft:
+            plan = json.loads(messages[1]["content"])["_task_constraints"]["repair_plan"]
+            row = data["content"]["requirements"][0]
+            attempts.append(plan[row["id"]][key_id])
+            # The first response omits the test. The retry supplies it but omits its citation.
+            row["acceptance_criteria"] = [criterion] if len(attempts) > 1 else ["按要求显示"]
+            data["source_map"][row["id"]] = [1]
+        else:
+            return result
+        return Completion(json.dumps(data, ensure_ascii=False), result.usage)
+
+    monkeypatch.setattr(SimulationProvider, "complete", complete)
+    path, state = open_room(client, IDEA)
+    state = start_discussion(client, path, state)
+    assert len(attempts) == 2 and seen == [1, 2], (attempts, seen, state["status"])
+    assert state["signoff_readiness"]["can_sign"], state["signoff_readiness"]
+    report = check(client, path, state)
+    assert sign(client, path, state)["decision"]["ok"]
+    state = client.get(path).json()
+    url = endpoint(path, state)
+    assert client.get(url).json()["handoff_ready"]
+    assert act(client, url, state, report).status_code == 200

@@ -950,6 +950,15 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const currentReview = reviews?.filter((review) => review.draft_id === activeDraft?.draft_id).at(-1);
   const [readingHistory, setReadingHistory] = useState(false);
   const readiness = session?.signoff_readiness;
+  const newBlockers = readiness?.blockers.filter(b => b.repair?.stage === 'new').length ?? 0;
+  const repairLabels = {
+    new: '本版新增，待分派',
+    pending: '待责任角色整改',
+    missing_target: '原需求去向不明，请先核实删除或合并关系',
+    unchanged: '目标条款未改，需补充修订或核实原文是否已满足',
+    missing_proof: '已回应，规格缺少能证明整改的条文或来源',
+    review_open: '已有整改依据，独立评审仍未通过',
+  };
   const mismatch = !!readiness && (readiness.draft_id !== activeDraft?.draft_id ||
     readiness.state_version !== session?.state_version || readiness.input_version !== session?.input_version ||
     readiness.review_id !== (currentReview?.review_id ?? null));
@@ -1718,10 +1727,14 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                     ? `V${activeDraft?.version} 仍有 ${readiness.blockers.length} 项阻断，${stopLabels[readiness.stop_reason] ?? '请查看证据并修订'}`
                     : nextStep}</h2>
                 {!mismatch && readiness && readiness.blockers.length > 0 && session.status === 'awaiting_confirmation' &&
-                  <details><summary>查看阻断及关闭条件</summary><ul>{readiness.blockers.map((b, i) =>
+                  <details><summary>查看阻断及关闭条件{newBlockers > 0 && ` · 本版新增 ${newBlockers} 项`}</summary><ul>{readiness.blockers.map((b, i) =>
                     <li key={i}>{b.issue_id || b.finding_id} {b.target_item || b.path} · {b.summary}
                       {b.responsible_role && <p>负责角色 · {roleLabels[b.responsible_role] ?? b.responsible_role}</p>}
+                      {b.repair && <p>整改进度 · {repairLabels[b.repair.stage]}
+                        {b.repair.response_seq && <button type="button" onClick={() => b.repair?.response_seq && locate(b.repair.response_seq)}>
+                          角色回应 #{b.repair.response_seq}</button>}</p>}
                       {b.close_condition && <p>关闭条件 · {b.close_condition}</p>}
+                      {b.repair?.verification && <p>验证方法 · {b.repair.verification}</p>}
                       {b.source_seqs.map(seq => <button type="button" key={seq} onClick={() => locate(seq)}>依据 #{seq}</button>)}
                     </li>)}</ul></details>}
                 {failedAgent?.error_code === 'AGENT_NO_PROGRESS' && <p>这次执行没有推进待处理任务，已停止自动重复调用。</p>}

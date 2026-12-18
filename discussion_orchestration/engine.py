@@ -978,7 +978,7 @@ class DiscussionEngine:
             review = reviews.get(draft.draft_id) if draft else None
             if not review or review.verdict != Verdict.REVISE:
                 return False
-            scores.append((sum(f.severity == Severity.BLOCKING for f in review.findings), len(review.findings)))
+            scores.append(sum(f.severity == Severity.BLOCKING for f in review.findings))
             draft = drafts.get(draft.parent_id)
         return scores[0] >= scores[1] >= scores[2]
 

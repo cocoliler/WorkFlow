@@ -7,7 +7,7 @@ from hashlib import sha256
 from pydantic import ValidationError
 
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
-from .contracts import _recover_role_json, ReviewOutput, RoleRuleError, build_messages, validate_output
+from .contracts import _recover_role_json, ReviewOutput, RoleRuleError, build_messages, finding_identity, validate_output
 from .prompt_builder import ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .review_reuse import digest, seed_reviews
@@ -265,7 +265,7 @@ class DesignStages:
 
 def _failure(item):
     # Keep case, operators, permissions and counterexamples. Never merge by similarity.
-    return tuple(" ".join(item[field].split()) for field in ("target_item", "closure_condition", "description"))
+    return finding_identity(item["target_item"], item["closure_condition"], item["description"])
 
 
 def _module_key(item, prior):
@@ -304,7 +304,10 @@ def combine_reviews(global_result, local, issues):
             if key not in prior:
                 sources = sorted(set(existing["source_seqs"]) | set(item["source_seqs"]))
                 severity = "blocking" if "blocking" in (existing["severity"], item["severity"]) else "advisory"
-                by_id[key] = {**existing, "source_seqs": sources, "severity": severity}
+                # Preserve the blocking assessment's impact when a local reviewer
+                # supplies a counterexample to a global optimization.
+                strongest = item if item["severity"] == "blocking" and existing["severity"] != "blocking" else existing
+                by_id[key] = {**strongest, "issue_id": key, "source_seqs": sources, "severity": severity}
                 return key
         if module or key in by_id:
             key = _module_key(item, prior)

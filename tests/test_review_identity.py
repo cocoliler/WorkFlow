@@ -261,3 +261,60 @@ def test_unrelated_changes_do_not_prove_fix_even_with_an_old_matching_assertion(
     assert problem(session, findings)
     if batch:
         assert problem(session, findings[1:], findings[:1]) is None
+
+
+def test_retained_id_in_legacy_change_log_keeps_history_but_needs_actual_repair():
+    before = [row("a", "保存", "显示结果")]
+    after = [row("a", "保存", "显示结果", "写入失败时保留输入")]
+    session, findings = scenario(before, after, [("a", "写入失败时保留输入")], [change("a", "a")])
+    assert jobs(session)[0].successor_ids == ["a"]
+    assert problem(session, findings) is None
+    after[0]["acceptance_criteria"].pop()
+    assert problem(session, findings)
+
+
+def test_shared_response_cannot_close_a_second_unimplemented_result():
+    from backend.discussions.readiness import repair_state
+    session, (fixed, missing) = scenario([row("a", "上传")], [row("a", "上传", "超时返回错误")],
+                                         [("a", "上传"), ("a", "上传")])
+    for i, expected in enumerate(("超时返回错误", "拒绝重复提交")):
+        issue = session.issues[f"issue-{i}"]
+        issue.response = IssueResponse(issue.issue_id, "上传", "验收条文：" + expected, (1,))
+    assert [item.closure_source_seqs for item in jobs(session)] == [[2], []]
+    assert problem(session, [fixed], [missing]) is None
+    assert problem(session, [fixed, missing])
+    assert repair_state(session, session.current_draft, missing, session.issues["issue-1"])["stage"] == "missing_proof"
+
+
+def test_historical_blocker_cannot_be_downgraded_as_optimization():
+    from backend.roles.contracts import ReviewOutput, apply_delivery_impact, coalesce_findings
+    base = dict(target_item="a", status="open", owner_role="product", severity="blocking",
+                closure_condition="写入失败不显示成功", source_seqs=[1])
+    old = SimpleNamespace(issue_id="old", description="失败仍提示成功")
+    review = ReviewOutput.model_validate(dict(
+        draft_id="d", verdict="REVISE", text="复核", source_seqs=[1], questions=[],
+        findings=[dict(base, issue_id="old", delivery_impact="optimization", description="已整改一部分"),
+                  dict(base, issue_id="repeat", description="失败仍提示成功。", source_seqs=[2]),
+                  dict(base, issue_id="different", description="断电后仍提示成功"),
+                  dict(base, issue_id="style", delivery_impact="optimization", description="可改善配色")]))
+    apply_delivery_impact(review, [old])
+    coalesce_findings(review, [old])
+    assert [(i.issue_id, i.severity) for i in review.findings] == [
+        ("old", "blocking"), ("different", "blocking"), ("style", "advisory")]
+    assert review.findings[0].source_seqs == [1, 2]
+    assert review.verdict == "REVISE"
+
+
+def test_module_fix_cannot_borrow_evidence_from_a_linked_requirement(monkeypatch):
+    from discussion_orchestration import review_validation
+    updated = dict(row("a", "保存", "失败时保留输入"), module_ids=["ui"])
+    session, _ = scenario([row("a", "保存")], [updated], [("ui", "提交失败")])
+    issue = session.issues["issue-0"]
+    issue.response = IssueResponse(issue.issue_id, "保留输入", "验收条文：失败时保留输入", (1,))
+    monkeypatch.setattr(review_validation, "bound_design", lambda *_: {"modules": [{"id": "ui"}]})
+    assert jobs(session)[0].closure_source_seqs == []
+    update = dict(depends_on=[], interacts_with=[], acceptance_criteria=["成功时显示记录"], source_seqs=[2])
+    session.current_draft.content["module_updates"] = {"ui": update}
+    assert jobs(session)[0].closure_source_seqs == []
+    update["acceptance_criteria"].append("失败时保留输入")
+    assert jobs(session)[0].closure_source_seqs == [2]

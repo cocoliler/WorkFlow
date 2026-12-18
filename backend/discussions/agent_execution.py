@@ -758,10 +758,23 @@ class AgentExecution:
                 if findings:
                     targets = {rid for issue in issues if issue.issue_id in findings
                                for rid in (issue.successor_ids or [issue.target_item])}
+                    # A collection or module finding needs its actual scope, not just a reviewer summary.
+                    context = review_context(session, draft)
+                    scopes = context["requirement_scopes"]
+                    local_ids = {rid for rid, scope in scopes.items() if targets.intersection(scope.get("module_ids", ()))}
                     requirements = {req.requirement_id: req for req in DraftSpec.parse(draft.content).requirements
                                     if req.requirement_id in targets}
                     draft_excerpt = [f"{req.requirement_id} {req.text}\n验收：{'；'.join(req.acceptance_criteria)}"
                                      for req in requirements.values()]
+                    for module in context["module_details"]:
+                        if module["id"] in targets:
+                            draft_excerpt.append(json.dumps(module, ensure_ascii=False))
+                    for row in draft.content.get("requirements", ()):
+                        if row["id"] not in requirements and ("requirements" in targets or row["id"] in local_ids):
+                            draft_excerpt.append(f"{row['id']} [{row.get('priority', '')}] {row['text']}")
+                    for field in sorted(targets.intersection({"delivery_requirements", "technical_constraints",
+                                                             "acceptance_criteria", "development_constraints"})):
+                        draft_excerpt.append(f"{field}: {json.dumps(draft.content.get(field, []), ensure_ascii=False)}")
                     for index, issue in enumerate(issues):
                         if issue.issue_id in findings:
                             refs = [seq for rid in (issue.successor_ids or [issue.target_item]) if rid in requirements
@@ -905,7 +918,8 @@ class AgentExecution:
                 ]
             if kind == "review" and draft.content.get("requirement_changes"):
                 snapshot.design_context["requirement_changes"] = list(draft.content["requirement_changes"])
-            if kind == "review" and draft.parent_id and (draft.patch_metadata or {}).get("review_scope") == "targeted":
+            if kind == "review" and draft.parent_id and (
+                    not draft.patch_metadata or draft.patch_metadata.get("review_scope") == "targeted"):
                 previous = session.review_of(draft.parent_id)
                 if previous and previous.session_id == session.session_id and previous.module_reviews:
                     snapshot.review_parent = {"task": previous.review_id, "draft": draft.parent_id,
@@ -915,7 +929,9 @@ class AgentExecution:
                     and draft.based_on_working_draft_id == (
                         session.initial_draft.draft_id if session.initial_draft else None)
                     and not any(m.kind == MessageKind.DECISION and m.role == Role.USER
-                                and m.round_no >= session.round_no - 1 for m in messages)):
+                                and m.round_no >= session.round_no - 1
+                                and (draft.draft_id not in m.item_refs or f"user-revision-{m.seq}" in session.issues)
+                                for m in messages)):
                 prior = session.review_of(draft.draft_id)
                 if prior:
                     revision_focus = _revision_focus(prior.findings, snapshot.source_map, issues)

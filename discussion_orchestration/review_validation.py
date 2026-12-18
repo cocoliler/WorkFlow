@@ -84,9 +84,18 @@ def _requirements(content):
 
 
 def _successors(target, previous, current, changes):
+    # Older candidates recorded ordinary edits as A -> A. The row still
+    # exists on both sides, so this is continuity, never evidence of repair.
+    def is_rewrite(entry):
+        key = entry.get("previous_id")
+        return (isinstance(key, str) and key in previous and key in current
+                and entry.get("replacement_ids") in ([key], (key,)))
+
     rows = [r for r in changes if isinstance(r, Mapping) and r.get("previous_id") == target]
     if not rows:
         return (target,) if target in current else ()
+    if len(rows) == 1 and is_rewrite(rows[0]):
+        return (target,)
     if len(rows) != 1 or target not in previous or target in current or not rows[0].get("reason"):
         return ()
     ids = rows[0].get("replacement_ids")
@@ -96,7 +105,8 @@ def _successors(target, previous, current, changes):
     old = previous[target]
     for key in ids:
         new = current.get(key)
-        if not new or any(isinstance(r, Mapping) and r.get("previous_id") == key for r in changes):
+        if not new or any(isinstance(r, Mapping) and r.get("previous_id") == key and not is_rewrite(r)
+                          for r in changes):
             return ()
         # Explicit lineage alone cannot redirect an issue to an unrelated module or source.
         for field in ("module_ids", "source_seqs"):
@@ -111,6 +121,19 @@ def _assertions(row):
     return tuple(normalize_issue_text(s) for s in (row.get("text", ""), *row.get("acceptance_criteria", ())))
 
 
+def verification_clause(verification):
+    """A role can supply one ready-to-use test, separately from its rationale."""
+    if not verification:
+        return ""
+    return re.sub(r"^验收条文\s*[:：]\s*", "", verification.strip())
+
+
+def requested_criterion(verification):
+    """Free-form legacy notes never become binding acceptance text."""
+    clause = verification_clause(verification)
+    return clause if clause and clause != verification.strip() else None
+
+
 def _collection_proofs(issue, condition, previous, current, changes, implemented):
     """Limit a collection assertion to named items, never infer scope from a response number."""
     if not issue or not issue.response:
@@ -122,7 +145,7 @@ def _collection_proofs(issue, condition, previous, current, changes, implemented
     refs.update(ref for ref in issue.draft_refs if ref != "requirements")
     if not refs or not refs <= keys:
         return set()
-    checks = {normalize_issue_text(s) for s in (condition, issue.response.verification)} - {""}
+    checks = {normalize_issue_text(s) for s in (condition, verification_clause(issue.response.verification))} - {""}
     common = None
     for ref in sorted(refs):
         successors = _successors(ref, previous, current, changes)
@@ -218,6 +241,21 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
     if issue and provisional_blocker_target(issue, target):
         refs = [ref for ref in issue.draft_refs if ref in implemented]
         target = next(iter(refs or implemented), target)
+    criterion = requested_criterion(issue.response.verification) if issue and issue.response else None
+    if criterion and target not in current and target != "requirements":
+        updates = draft.content.get("module_updates", {})
+        if target in updates or any(module["id"] == target for module in bound_design(session, draft).get("modules", ())):
+            # A requirement citing the same batched response cannot prove a module change.
+            update = updates.get(target, {})
+            evidence = implemented.get(target, set()).intersection(update.get("source_seqs", ()))
+            if criterion not in update.get("acceptance_criteria", ()):
+                evidence.clear()
+            if evidence and parent:
+                prior = next((m for m in bound_design(session, parent).get("modules", ()) if m["id"] == target), {})
+                if all(prior.get(field) == update.get(field)
+                       for field in ("acceptance_criteria", "depends_on", "interacts_with")):
+                    return ReviewBinding(target, (target,), frozenset(prior.get("source_seqs", ())), (criterion,))
+            return ReviewBinding(target, (target,), frozenset(evidence))
     if target == "requirements":
         proofs = set()
         # Duplicate submissions and unique business keys are not duplicate requirements.
@@ -260,13 +298,18 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
     proofs = set()
     checks = [condition]
     if issue and issue.response:
-        checks.extend((issue.response.treatment, issue.response.verification))
+        checks.extend((issue.response.treatment, verification_clause(issue.response.verification)))
     checks = {normalize_issue_text(check) for check in checks} - {""}
     for key in ids:
         row = current[key]
         assertions = set(_assertions(row))
         old = lineage.inherited.get(key, set()) if lineage else set()
-        matching = {text for text in assertions if _matches_check(text, checks)}
+        if criterion:
+            # A batch of issues can share one response seq. Only this issue's
+            # observable result is evidence for this item.
+            matching = {normalize_issue_text(criterion)} if criterion in row.get("acceptance_criteria", ()) else set()
+        else:
+            matching = {text for text in assertions if _matches_check(text, checks)}
         if not row.get("acceptance_criteria") or not matching:
             return ReviewBinding(ids[0], ids, frozenset())
         if not matching - old:

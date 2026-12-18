@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v26"
+PROMPT_VERSION = "role-prompt/v27"
 SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
@@ -363,6 +363,10 @@ def encode_task(request, *, review_targets=None):
         constraints["review_target_ids"] = review_targets
         frozen = data["draft"]
         frozen.pop("analysis", None)
+    if request.kind == "draft":
+        from .repair_plan import repair_plan
+        if plan := repair_plan(request):
+            constraints["repair_plan"] = plan
     if request.kind == "draft" and request.working_review:
         working = request.working_review
         constraints["allowed_module_ids"] = [e.target_id for e in working.entries if e.section == "modules"]

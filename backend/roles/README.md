@@ -58,10 +58,18 @@
 .\.venv\Scripts\python.exe -m backend.roles backend/fixtures/role-host-input.json --mode real --timeout 45 --call-limit 2
 ```
 
+## 以交接为目标的修订
+
+- 同一轮用户输入下，成稿保留原需求 ID。负责角色可决定已有授权范围内的可逆实现，并把可直接验收的具体结果写入 `verification`，格式为“验收条文：触发条件和可观察结果”。涉及产品范围或冲突的业务规则时，明确要求用户裁决。
+- `_task_constraints.repair_plan` 按目标、问题 ID、实际回应序号列出待办。成稿预检查找对应验收条文和来源。若冲突导致无法落实，须在 `disagreements` 写明“问题ID：具体原因”。此记录不关闭问题。旧版自由文本仍走原有证据复核。
+- 独立评审按原问题 ID、关闭条件和冻结版本复核。新发现的 `delivery_impact` 可为 `goal`、`implementation`、`acceptance`、`optimization`。只有明确归为优化的新发现可以据此转为建议。历史阻断不得降级。必需的产品裁决、用户签收和工程交接各自保留校验。
+- 仅比较同一输入、连续父版本上的阻断数。连续两次修订未减少阻断时停止自动修订。一般建议和模板完成度不计入进展。
+
 ## 代码入口
 
 | 文件 | 职责 |
 | --- | --- |
+| [repair_plan.py](repair_plan.py) | 整改清单、成稿前验收覆盖检查和精确引用恢复 |
 | [contracts.py](contracts.py) | 任务快照、角色表达指令、输出 Schema 与来源校验 |
 | [prompt_builder.py](prompt_builder.py) | 提示与 Schema 版本、稳定请求编码和校验反馈 |
 | [runner.py](runner.py) | 执行、快照去重、重试、调用预算和用量记录 |

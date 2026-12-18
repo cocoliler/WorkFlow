@@ -122,3 +122,11 @@ def test_global_requirement_finding_requires_cited_response_and_acceptance():
     assert implemented_blocker_targets(draft, issue)["requirements"] == {8}
     item["acceptance_criteria"] = []
     assert "requirements" not in implemented_blocker_targets(draft, issue)
+
+
+def test_reducing_advisories_does_not_mask_stalled_delivery():
+    drafts = [Obj(draft_id=i, parent_id=i-1, input_version=1) for i in range(1, 4)]
+    reviews = [Obj(draft_id=i, verdict=Verdict.REVISE, input_version=1,
+                   findings=[Obj(severity=Severity.BLOCKING)] + [Obj(severity=Severity.MAJOR)] * (3-i))
+               for i in range(1, 4)]
+    assert DiscussionEngine._two_stalled_revisions(Obj(drafts=drafts, reviews=reviews), drafts[-1])

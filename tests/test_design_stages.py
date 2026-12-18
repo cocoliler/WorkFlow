@@ -497,3 +497,25 @@ def test_large_review_waits_for_retry_and_preserves_validation_feedback():
     assert len(provider.prompts) == 2
     assert len(json.loads(response.content)["findings"]) == 12
     assert not repo.completed_review("room", "review")["validation_feedback"]
+
+
+def test_missing_module_repair_requires_its_own_evidence_or_explicit_dispute():
+    from backend.roles.contracts import PriorIssue, RoleRuleError
+    task, output = _candidate(count=1)
+    clause = "预约冲突时拒绝第二次提交"
+    issue = PriorIssue(issue_id="check", severity="blocking", target_item="M0", description="互斥冲突",
+                       closure_condition="不能重复预约", owner_role="architect", treatment="按房间和时段互斥",
+                       verification="验收条文：" + clause, source_seqs=[1, 2], closure_source_seqs=[2])
+    task.issues = [issue]
+    task.messages.append(SourceMessage(session_id="s", seq=2, input_version=1, role="architect", text=clause))
+    output["disagreements"] = ["other：其他事项尚未确认"]
+    with pytest.raises(RoleRuleError, match="check→M0"):
+        validate_output(task, json.dumps(output))
+    output["module_updates"] = {"M0": dict(depends_on=[], interacts_with=[], acceptance_criteria=[clause], source_seqs=[1])}
+    with pytest.raises(RoleRuleError, match="check→M0"):
+        validate_output(task, json.dumps(output))
+    output["module_updates"]["M0"]["source_seqs"].append(2)
+    assert validate_output(task, json.dumps(output)).module_updates["M0"].source_seqs == [1, 2]
+    output.pop("module_updates")
+    output["disagreements"].append("check：新规则与已确认的审批顺序冲突，需要裁决")
+    assert not validate_output(task, json.dumps(output)).module_updates

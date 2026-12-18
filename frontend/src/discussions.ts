@@ -269,6 +269,8 @@ export type Session = {
     next_action: 'sign' | 'signed' | 'inspect' | 'resume' | 'answer' | 'retry_review' | 'revise' | 'wait';
     can_sign: boolean; stop_reason: string | null; advisory_count: number;
     blockers: { code: string; summary: string; issue_id?: string; finding_id?: string; path?: string;
+      repair?: { stage: 'new' | 'pending' | 'missing_target' | 'unchanged' | 'missing_proof' | 'review_open';
+        response_seq?: number; verification?: string };
       target_item?: string; close_condition?: string; responsible_role?: string; source_seqs: number[] }[];
   } | null;
   initial_draft?: InitialDraft | null;
