@@ -499,3 +499,50 @@ def test_indexed_omission_can_request_a_fresh_review_but_never_erase_a_conflict(
     for first in ([misplaced, valid], [dict(misplaced, quote="U3-4")], [dict(misplaced, draft_field="missing")]):
         _, usage = run_semantic(monkeypatch, first, data=data)
         assert usage["semantic_status"] == "failed" and usage["model_calls"] == 1
+
+
+def test_padded_literal_requires_its_own_rule_error_and_independent_agreement():
+    from backend.discussions.semantic_evidence import input_comparisons
+    data, _ = _domain_projection(VALIDATION.replace("校验输入为", "校验输入是否为"))
+    data["sources"][0]["text"] += "输入空、a、x 均清空结果并显示“格式错误”。"
+    item = claim(quote=DOMAIN, draft_field="acceptance_criteria/0", basis="opposite")
+    line = "输入含空格（如' 9 '）直接判定无效并显示“格式错误”。"
+    obj = data["objects"][0]
+    obj["acceptance_criteria"] = [line]
+    anchors = input_comparisons(data["sources"], [obj])
+    assert anchors[0]["raw_samples"] == [" 9 "]
+    assert decide(data, EQUAL, item).agrees
+    for changed in (line.replace(" 9 ", "9"), line.replace("无效", "有效"), line.replace("格式错误", "已接受"),
+                    line.replace("直接", "不直接"), line + "但是允许首尾空格。"):
+        obj["acceptance_criteria"] = [changed]
+        with pytest.raises(UnverifiedConflict):
+            decide(data, EQUAL, item)
+    obj["acceptance_criteria"] = [line]
+    obj["title"] = obj["title"].replace("-25", "-26")
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
+
+
+def test_omission_rebuttal_needs_complete_consecutive_acceptance_and_matching_local_result():
+    source = "验收：输入 2 显示 6，4 显示 12，空、bad、9.1、99 均清空结果并显示“格式错误”，再次成功清除提示。"
+    item = claim(quote=source, draft_field="acceptance_criteria/0", basis="omission")
+    data = projection(source=source)
+    data["sources"] = data["sources"][:1]
+    local = "输入空字符串、bad、9.1 或 99 时清空结果并显示“格式错误”。"
+    data["objects"][0]["acceptance_criteria"] = [local]
+    first = "输入 2 显示 6，4 显示 12。"
+    last = "输入空、bad、9.1、99 均清空结果并显示“格式错误”，再次成功清除提示。"
+    data["candidate_rules"] = {"acceptance_criteria": [first, last]}
+    assert decide(data, EQUAL, item).agrees
+    with pytest.raises(UnverifiedConflict):
+        decide(data, dict(EQUAL, relation="uncertain"), item)
+    for entries in ([last], [last, first], [first, "例外。", last], [first, last.replace("99", "9")],
+                    [first.replace("12", "11"), last], [first, last.replace("清除", "不清除")]):
+        data["candidate_rules"]["acceptance_criteria"] = entries
+        with pytest.raises(UnverifiedConflict):
+            decide(data, EQUAL, item)
+    data["candidate_rules"]["acceptance_criteria"] = [first, last]
+    for changed in (local.replace("错误", "成功"), local.replace("9.1", "91"), local.replace("清空", "保留")):
+        data["objects"][0]["acceptance_criteria"] = [changed]
+        with pytest.raises(UnverifiedConflict):
+            decide(data, EQUAL, item)
