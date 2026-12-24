@@ -60,11 +60,12 @@ def input_principle(sources):
 
 def input_comparisons(sources, objects):
     """Expose character evidence for raw digit grammars, never a review verdict."""
-    from discussion_orchestration.candidate_scope import raw_numeric_grammar
+    from discussion_orchestration.candidate_scope import explicit_input_format, raw_numeric_grammar
 
     users = {s["seq"]: s["text"] for s in sources}
     if not raw_numeric_grammar(users):
         return []
+    limits = _integer_limits(_INTEGER_RULE.fullmatch(explicit_input_format(users) or ""))
     comparisons = []
     for obj in objects:
         refs = [seq for seq in obj["evidence"] if seq in users and raw_numeric_grammar({seq: users[seq]})]
@@ -82,6 +83,9 @@ def input_comparisons(sources, objects):
                                 "raw_samples": samples[:2], "character": "U+0020",
                                 "is_ascii_digit": False, "is_minus": False,
                                 "preprocessing": "保留原串，逐位匹配。空格没有合法位置，出现时格式不匹配。"})
+            if limits:
+                # Only compute what the source permits. The candidate may be wrong.
+                comparisons[-1]["accepted_by_source"] = {raw: _accepts(limits, raw) for raw in samples[:2]}
     return comparisons
 
 

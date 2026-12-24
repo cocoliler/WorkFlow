@@ -320,7 +320,8 @@ def _semantic_input(session, index, relevant, critical, *, strict=False):
             hints += ("区分预处理和格式校验。“不去空格”和“保留空格”都指不裁剪原始输入。"
                       "只有原串完全匹配格式且数值在范围内才有效。前导零是数字，空格不属于合法字符。"
                       "显式裁剪空格或让含空格的输入通过均违反约定。input_checks 的 declared 是样例声明，"
-                      "computed 是程序计算值。若行为一致但措辞不清，只用 kind=AMBIGUOUS，不填 basis。")
+                      "computed 是程序计算值。逐个比较 input_comparisons 中原串的预期行为与稿件明示的结果。"
+                      "若两者都拒绝同一原串，则该例行为一致。假设另一种解读不能证明冲突。")
         if checklist and not principle:
             hints += ("按 sources[].sentences 中的验收步骤分别检查每个动作、主体、前提和时点。"
                       "区分共享状态生效与客户界面更新。仅在刷新后观察状态不隐含主动推送。"
@@ -336,9 +337,11 @@ def _semantic_input(session, index, relevant, critical, *, strict=False):
             '输出 {"checks":{"对象ID":"判定"},"findings":[]}。checks 必须逐一覆盖 audit_objects 的所有 ID。'
             "判定可选 match（行为符合）、issue（有具体问题）、uncertain（证据不足无法判定）。"
             "findings 只填写 issue 的具体问题，最多两项。每项包含 object_id、kind、description、action。"
-            "kind 为 CONFLICT 时必须有同条件下结果不同的反例、算错或整稿遗漏，并附 quote（该对象引用的用户原句U编号）、"
-            "basis（opposite、calculation 或 omission）、draft_field（该对象中非空的 title、description 或 acceptance_criteria/数字下标）。"
-            "goals 等全局上下文不能冒充对象字段。建议可用 AMBIGUOUS、UNDERSPECIFIED、SCOPE_DRIFT、FEASIBILITY_RISK。"
+            "行为一致但措辞不清只用 AMBIGUOUS。其他建议可用 UNDERSPECIFIED、SCOPE_DRIFT、FEASIBILITY_RISK。"
+            "CONFLICT 必须另填三个证据字段，不得只在说明中提及。格式如下，按实际证据替换占位。"
+            '{"object_id":"对象ID","kind":"CONFLICT","quote":"该对象引用的用户原句U编号",'
+            '"draft_field":"该对象非空字段键","basis":"opposite","description":"同一输入和前提下，用户要求的结果与稿件明确规定的相反结果","action":"最小修正"}。'
+            "算错用 calculation，整稿遗漏用 omission。draft_field 仅限 title、description 或 acceptance_criteria/数字下标。"
             "各项判定和问题必须一一对应，无问题时 findings 为空数组。"
         )
 
@@ -386,7 +389,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     # in this identity. Never promote an old report to the current report head.
     # The independent verification prompt is built only after a claim is proposed.
     # Version it here too, so an older complete report cannot bypass a new evidence check.
-    fingerprint = content_hash(["gap-semantic/v35" if strict else "gap-semantic/v11",
+    fingerprint = content_hash(["gap-semantic/v36" if strict else "gap-semantic/v11",
                                 sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],

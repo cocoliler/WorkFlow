@@ -410,6 +410,7 @@ def test_raw_grammar_comparison_preserves_literals_and_never_decides_the_finding
     entries = input_comparisons([user], [obj])
     assert [e["raw_samples"] for e in entries] == [["1 0"], [" 5", "5 "]]
     assert all(not e["is_ascii_digit"] and not e["is_minus"] and "verdict" not in e for e in entries)
+    assert all("accepted_by_source" not in e for e in entries)
     assert not input_comparisons([user], [dict(obj, evidence=[3])])
     assert not input_comparisons([user, {"text": "允许前导空格。", "seq": 2}], [obj])
     assert not input_comparisons([{"text": "接收文本，保留原始空格。", "seq": 1}], [obj])
@@ -607,6 +608,7 @@ def test_closed_input_tasks_compare_before_reporting_and_keep_both_sources():
             assert body["clause_index"][0]["draft_field"] == "title"
             assert body["sources"][0]["sentences"]["U1-1"] == DOMAIN
             assert "computed" in rows[0]["content"] and "findings" in rows[0]["content"]
+            assert '"draft_field":' in rows[0]["content"] and '"basis":"opposite"' in rows[0]["content"]
     msg.text = "自由输入文本，保留空格。"
     _, _, rows, *_ = gaps._semantic_input(session, index, [obj], set(), strict=True)
     assert "input_checks" not in json.loads(rows[1]["content"])
@@ -838,3 +840,17 @@ def test_split_steps_keep_the_complete_global_example_visible_to_both_readers():
     data["candidate_rules"]["acceptance_criteria"] = [EXAMPLE.replace("刷新显示甲", "刷新显示乙")]
     rows, _ = verification_input({"C1": bind_claim(issue, data)}, data)
     assert "related_scenario" not in json.loads(rows[1]["content"])["focus"][0]
+
+
+def test_source_computation_preserves_original_spaces_and_never_endorses_candidate():
+    from backend.discussions.semantic_evidence import input_comparisons
+
+    obj = dict(id="a", evidence=[1], title="输入", description="",
+               acceptance_criteria=["输入 ' 05'（含首尾空格）、空字符串被判定为无效。",
+                                    "输入 '05 '（含空格）时视为有效。"])
+    a, b = input_comparisons([{"seq": 1, "text": DOMAIN}], [obj])
+    assert a["accepted_by_source"] == {" 05": False}
+    assert b["accepted_by_source"] == {"05 ": False}
+    assert "verdict" not in a and "verdict" not in b
+    changed = [{"seq": 1, "text": DOMAIN}, {"seq": 2, "text": "另一个控件独立校验。"}]
+    assert all("accepted_by_source" not in e for e in input_comparisons(changed, [obj]))
