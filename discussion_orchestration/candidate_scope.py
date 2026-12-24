@@ -105,7 +105,7 @@ def _detached_condition(rows):
     return None
 
 
-def missing_explicit_rule(rows, users):
+def missing_explicit_rule(rows, users, *, supplement=""):
     """Catch loss of explicit input policies and unit rates. Leave ambiguity to independent review."""
     if not users:
         return None
@@ -120,6 +120,14 @@ def missing_explicit_rule(rows, users):
     spaces = re.compile(r"(?:允许|接受|支持)(?:前导零(?:和|与|及|、))?(?:首尾|前后|前导|尾部)?空格")
     if (any(re.search(r"(?:格式为|仅允许|只接受)[^，。；]{0,48}半角数字[^。；]{0,25}[，,]不(?:去|去除|清除)(?:首尾|前后)?空格", text)
             for text in clauses) and not spaces.search(original)):
+        # Inspect only literal regex notation. Never run a model-supplied expression.
+        for part in re.split(r"[。；;\n]", supplement if isinstance(supplement, str) else ""):
+            if re.search(r"禁止|错误示例|反例|不得|不应|不能|不可|不要|应避免|[?？]\s*$", part):
+                continue
+            for pattern in re.findall(r"\^[^$\n]{1,90}\$", part):
+                if (r"\d" in pattern or "[0-9]" in pattern) and re.search(
+                        r"^\^(?:\\s|\[ \])[*+?]|(?:\\s|\[ \])[*+?]\$$", pattern):
+                    return "supplemental_text 中的数字校验表达式允许空格，与用户的半角数字格式冲突"
         for row in rows:
             if not re.search(r"整数|半角数字|数字输入", row["text"]):
                 continue
@@ -160,7 +168,8 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
         return "需求 ID 重复"
     if not prior and (problem := _detached_condition(rows)):
         return problem
-    if not withdrawals and not authorized_changes and (problem := missing_explicit_rule(rows, users)):
+    if not withdrawals and not authorized_changes and (problem := missing_explicit_rule(
+            rows, users, supplement=content.get("supplemental_text"))):
         return problem
     changes = content.get("requirement_changes") or ()
     if not isinstance(changes, (list, tuple)) or any(not isinstance(r, Mapping) for r in changes):

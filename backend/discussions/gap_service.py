@@ -158,6 +158,45 @@ def _risk_selection(index, draft, previous):
     return sorted(eligible, key=rank), critical
 
 
+_FAILURE_EVENT = re.compile(r"写入.{0,6}(?:失败|拒绝)|保存失败|错误发生时|失败当下")
+_RELOAD_EVENT = re.compile(r"刷新|重新(?:打开|加载)|重启后")
+_PRIOR_FAILURE = re.compile(r"(?:上一步|之前|先前|上次|此前)(?:的)?(?:保存|写入)失败")
+
+
+def _event_comparisons(objects, sources):
+    """Align separately observable events, without judging whether their outcomes agree."""
+    pairs = []
+    for obj in objects:
+        criteria = obj.get("acceptance_criteria", ())
+        if len(criteria) < 2:
+            continue
+        for source in sources:
+            if source["seq"] not in obj["evidence"]:
+                continue
+            clauses = re.split(r"[。；;\n]|(?<!未变)[，,](?=(?:若原值未变|刷新|重新打开|恢复读取后))", source["text"])
+            # Pair adjacent user clauses, never an unrelated successful save from earlier in the brief.
+            transitions = [(first, later) for first, later in zip(clauses, clauses[1:])
+                           if _FAILURE_EVENT.search(first) and not _RELOAD_EVENT.search(first)
+                           and _RELOAD_EVENT.search(later) and not _FAILURE_EVENT.search(later)]
+            if not transitions:
+                continue
+            group = []
+            for event, trigger, other, clause in (("failure", _FAILURE_EVENT, _RELOAD_EVENT, transitions[0][0]),
+                                                   ("reload", _RELOAD_EVENT, _FAILURE_EVENT, transitions[0][1])):
+                # A previous failed write can be a precondition of a later reload.
+                # Exclude that reference from classification only, keeping the verbatim evidence.
+                observed = [line for line in criteria if trigger.search(current := _PRIOR_FAILURE.sub("", line))
+                            and not other.search(current)]
+                if not observed:
+                    break
+                group.extend({"when": event, "object_id": obj["id"], "source_seq": source["seq"],
+                              "source_clause": clause, "criterion": line}
+                             for line in observed[:2])
+            else:
+                pairs.extend(group)
+    return pairs
+
+
 def _semantic_input(session, index, relevant, critical):
     selected = {obj.object_id for obj in relevant}
     linked = {key for ident in selected for key, _ in index.adjacency.get(ident, ())}
@@ -213,7 +252,21 @@ def _semantic_input(session, index, relevant, critical):
         + json.dumps([row["id"] for row in data], ensure_ascii=False) + '.'
     )}, {"role": "user", "content": json.dumps(
         {"objects": data, "constraints": constraints, "sources": sources}, ensure_ascii=False, separators=(",", ":"))}]
-    return role, sources, messages, len(json.dumps(messages, ensure_ascii=False).encode()), missing
+    size = len(json.dumps(messages, ensure_ascii=False).encode())
+    if getattr(session, "scribe_contract", 0) and (pairs := _event_comparisons(data, sources)):
+        # Optional comparisons must never displace the actual requirements or their evidence.
+        prompt = messages[0]["content"] + (
+            " Compare each event_comparisons pair within its own trigger. failure occurs before the user "
+            "chooses to reload; reload starts a new observation. Different outcomes at different times "
+            "are compatible. For CONFLICT name the same trigger and the two incompatible outcomes. "
+            "Check negations and the complete originals even when a pair is provided.")
+        payload = {"objects": data, "constraints": constraints, "sources": sources, "event_comparisons": pairs}
+        enriched = [{"role": "system", "content": prompt},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
+        expanded = len(json.dumps(enriched, ensure_ascii=False).encode())
+        if expanded <= 12500:
+            messages, size = enriched, expanded
+    return role, sources, messages, size, missing
 
 
 async def _semantic(service, session, draft, kind, depth, previous, mode, index, requested, batch):
@@ -232,7 +285,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     model = (service.model_settings or ModelSettings.from_environment()).model
     # Depth controls deterministic checks. Only the actual semantic task belongs
     # in this identity. Never promote an old report to the current report head.
-    fingerprint = content_hash(["gap-semantic/v7", sid, draft.draft_id, draft_revision(draft), draft.input_version,
+    fingerprint = content_hash(["gap-semantic/v8", sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
                                 sorted(content_hash(edge.model_dump(mode="json")) for edge in index.links)])

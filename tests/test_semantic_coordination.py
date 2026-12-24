@@ -257,6 +257,29 @@ def test_conflicting_labels_are_not_silently_resolved():
     assert delivery_values("目标平台：Android。现在改为 Web 应用。") == {"platform": "Web"}
 
 
+def test_failure_and_reload_use_distinct_observations_with_cited_evidence():
+    from backend.discussions.gap_service import _event_comparisons
+
+    source = "成功后刷新显示已保存内容。写入被完全拒绝时提示保存失败，保留当前编辑，若原值未变，刷新恢复原文。"
+    rows = [{"seq": 1, "text": source}, {"seq": 2, "text": "写入失败时清空输入；刷新后仍为空。"}]
+    obj = {"id": "R", "evidence": [1], "acceptance_criteria": [
+        "错误发生时，文本框内保留用户输入的未保存内容（乙）。",
+        "用户刷新页面后，系统重新读取存储，若上一步保存失败且原值未变，显示原值（甲）。",
+    ]}
+    result = _event_comparisons([obj], rows)
+    assert len(result) == 2
+    for i, pair in enumerate(result):
+        assert pair["source_seq"] == 1 and pair["source_clause"] in source
+        assert pair["object_id"] == "R" and pair["criterion"] == obj["acceptance_criteria"][i]
+    assert result[0]["when"] != result[1]["when"]
+    assert "若原值未变" in result[1]["source_clause"]
+    assert not _event_comparisons([{**obj, "evidence": [7]}], rows)
+    assert not _event_comparisons([{**obj, "acceptance_criteria": ["写入失败时，刷新后恢复旧值。"]}], rows)
+    # A real conflict at a single point in time must remain visible, including negation.
+    obj["acceptance_criteria"][0] = "写入失败时，不保留当前编辑，清空内容。"
+    assert "不保留" in _event_comparisons([obj], rows)[0]["criterion"]
+
+
 def test_candidate_conflict_blocks_handoff(live, monkeypatch):
     import json
     from backend.discussions.engineering_handoff import _blocking

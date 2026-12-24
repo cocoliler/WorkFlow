@@ -171,6 +171,18 @@ def test_example_driver_polls_without_retry_or_clarification_answers(monkeypatch
         assert run.wait_for_first_pass(None, "/room") == outcome
 
 
+def test_no_trim_grammar_reaches_the_supplement_but_not_unrelated_or_negative_examples():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+    source = {1: "格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"}
+    doc = {"requirements": [{"id": "R", "text": "输入半角数字，不去空格", "source_seqs": [1]}]}
+    for pattern in (r"校验使用 ^\s*-?0*\d{1,3}\s*$", r"整数按 ^[ ]*[0-9]{1,3}$ 校验"):
+        detail = {**doc, "supplemental_text": pattern}
+        assert "空格" in candidate_scope_problem(detail, users=source)
+        assert not candidate_scope_problem({**doc, "supplemental_text": "禁止使用 " + pattern}, users=source)
+        assert not candidate_scope_problem(detail, users={1: "文本框保留原文和空格。"})
+    assert not candidate_scope_problem({**doc, "supplemental_text": r"校验使用 ^-?[0-9]{1,3}$"}, users=source)
+
+
 def test_raw_numeric_input_does_not_authorize_whitespace_or_forbid_free_text():
     from discussion_orchestration.candidate_scope import missing_explicit_rule
     source = {1: "格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"}
