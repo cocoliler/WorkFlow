@@ -565,7 +565,7 @@ class AdaptiveDraftEngine:
                     directive += " 本片只生成 shard 中列出的 ID，每项一条，保持顺序。"
                 if unit not in state["shards"]:
                     directive += (
-                        " 新建条目的 id 必须跨章节唯一，建议按字段名加序号，例如 scope_in-1。"
+                        " 新建条目的 id 必须跨章节唯一，用所属数组的实际字段名加连字符和序号。"
                         "prior_ids 是已有条目，只可在引用字段使用，不得用作新条目 id。"
                     )
                 if FLOW_FIELDS.intersection(fields):

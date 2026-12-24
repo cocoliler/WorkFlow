@@ -1181,10 +1181,13 @@ def test_duplicate_scope_id_repairs_scope_only_and_identifies_both_paths(draft_s
             return Completion(json.dumps({field: content.get(field, []) for field in adaptive.GROUPS[unit]}))
     class Capture(DraftModel):
         async def complete_draft(self, messages, budget, **options):
-            if json.loads(messages[1]["content"]).get("unit") == "scope" and self.count["scope"]:
+            unit = json.loads(messages[1]["content"]).get("unit")
+            if unit == "flows":
+                assert "scope_in-1" not in messages[0]["content"]
+            if unit == "scope" and self.count["scope"]:
                 prompt = messages[0]["content"]
                 assert "/content/scope_in/0/id" in prompt and "/content/goals/0/id" in prompt
-                assert "仅给本章冲突的新条目重新编号" in prompt and "scope_in-1" in prompt
+                assert "仅给本章冲突的新条目重新编号" in prompt and "duplicate ID:" in prompt
             return await super().complete_draft(messages, budget, **options)
 
     model = Capture(request, faults)

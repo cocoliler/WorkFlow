@@ -794,6 +794,30 @@ def test_s1_local_delta_inherits_provenance_and_notes():
         validate_output(task, json.dumps(patch))
 
 
+def test_patch_schema_follows_frozen_targets_across_calls():
+    from backend.roles.scribe_wire import contract, wire_messages
+
+    task, _ = _candidate(count=2, focused=True)
+    task.scribe_contract = 1
+    first = contract(task, "patch")
+    row = dict(id="FR-0", source_seqs=[1], acceptance_criteria=["预约成功后显示确认记录。"])
+    delta = dict(text="补充验收", requirements=[row])
+    assert first.is_valid(delta)
+    task.revision_focus = ["FR-1"]
+    second = contract(task, "patch")
+    assert not second.is_valid(delta)
+    assert first.is_valid(delta)
+    prompt = wire_messages(task, "patch", None)[0]["content"]
+    assert '["FR-1"]' in prompt
+    other = {**row, "id": "FR-1"}
+    assert second.is_valid({**delta, "requirements": [other]})
+    assert not second.is_valid({**delta, "requirements": [other, other]})
+    task.revision_focus = ["FR-0", "FR-1"]
+    both = contract(task, "patch")
+    assert not both.is_valid(delta)
+    assert both.is_valid({**delta, "requirements": [row, other]})
+
+
 def test_s1_no_sibling_clause_loss_even_within_one_edited_array():
     from backend.roles.contracts import validate_output
     task, _ = _candidate(count=2, focused=True)

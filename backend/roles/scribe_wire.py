@@ -45,7 +45,7 @@ def _bound(request):
 
 
 @lru_cache(maxsize=8)
-def _contract(mode, inherited):
+def _contract(mode, inherited, focus):
     # Reuse the export schema and role properties; no second business schema.
     spec = deepcopy(SPEC_SCHEMA)
     defs = spec["$defs"]
@@ -58,7 +58,12 @@ def _contract(mode, inherited):
     if mode == "patch":
         item["properties"] = {key: props[key] for key in ("id", "text", "acceptance_criteria")}
         item["required"] = ["id", "acceptance_criteria", "source_seqs"]
-        fields["requirements"] = spec["properties"]["requirements"]
+        rows = spec["properties"]["requirements"]
+        if not rows["minItems"] <= len(focus) <= rows["maxItems"] or len(set(focus)) != len(focus):
+            raise RoleRuleError("revision_focus 必须是非空且不重复的可修改需求编号")
+        item["properties"]["id"]["enum"] = list(focus)
+        rows["minItems"] = rows["maxItems"] = len(focus)
+        fields["requirements"] = rows
     else:
         del props["id"]
         item["required"].remove("id")
@@ -81,7 +86,8 @@ def _contract(mode, inherited):
 
 
 def contract(request, mode):
-    return _contract(mode, tuple(_bound(request)) if mode == "initial" else ())
+    return _contract(mode, tuple(_bound(request)) if mode == "initial" else (),
+                     tuple(request.revision_focus) if mode == "patch" else ())
 
 
 def wire_messages(request, mode, sizes):
@@ -101,7 +107,9 @@ def wire_messages(request, mode, sizes):
         )
     else:
         detail = (
-            "只提交 revision_focus 每个原 ID 的完整验收数组与依据，必要时修改 text。保留旧的无关验收和全部有效来源。"
+            "本次唯一允许的需求编号集合为 " + json.dumps(request.revision_focus, ensure_ascii=False) + "。"
+            "每个编号仅交一条完整验收数组和依据。其他需求由程序原样保留，不要回传。"
+            "保留原有验收条文和来源，补充条件直接追加，只有被指出有误的原文才可替换。"
             "逐项落实 _task_constraints.repair_plan 的整改条件，引用对应回应，不能自行关闭问题。"
         )
     system, parts = stable_system(PROMPT_VERSION, "scribe/" + mode + "/v1", policy_version(request),
@@ -117,7 +125,10 @@ def assemble(request, payload, mode):
     if error := next(validator.iter_errors(payload), None):
         path = "/".join(map(str, error.absolute_path)) or "<root>"
         hint = ""
-        if error.validator == "oneOf":
+        if mode == "patch" and error.validator in {"enum", "minItems", "maxItems"} and (
+                path == "requirements" or path.endswith("/id")):
+            hint = " 仅返回 revision_focus 的编号，每个一次 " + json.dumps(request.revision_focus, ensure_ascii=False)
+        elif error.validator == "oneOf":
             hint = " scope=global 不得绑定模块，模块需求必须有非空 module_ids"
         elif error.validator == "required":
             hint = " 缺少 " + ",".join(k for k in error.validator_value if k not in error.instance)
