@@ -1442,7 +1442,10 @@ class AgentExecution:
             error = previous["error"] or {}
             if error.get("code") == "invalid_output":
                 diagnostic = error.get("diagnostic")
-            elif error.get("code") == "output_truncated" and job.request.kind in {"initial_outline", "draft"}:
+            elif error.get("code") == "output_truncated" and (
+                job.request.kind in {"initial_outline", "draft"}
+                or (job.request.kind == "review" and job.request.scribe_contract)
+            ):
                 diagnostic = "output_truncated"
             elif error.get("code") in CONTEXT_ERRORS and job.request.kind == "integration":
                 diagnostic = error["code"]

@@ -124,7 +124,10 @@ class RoleRunner:
             # must never feed a new write or trigger a second retry loop.
             adaptive_draft = None
             max_attempts = min(max_attempts, 1 if validation_diagnostic else self.MAX_ATTEMPTS)
-        retry_truncation = request.kind != "review"
+        s1_review = request.kind == "review" and request.scribe_contract
+        if s1_review:
+            max_attempts = min(max_attempts, 1 if validation_diagnostic else self.MAX_ATTEMPTS)
+        retry_truncation = request.kind != "review" or s1_review
         result = RoleResult(logical_task_id=task_id, session_id=self.session_id, role=request.role,
                             input_version=request.input_version, snapshot_ref=digest,
                             mode=self.mode, model=getattr(self.provider, "model", None), attempts=[])

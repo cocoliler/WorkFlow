@@ -97,6 +97,37 @@ def test_open_blocker_requires_this_target_in_this_revision():
         validate_output(req, json.dumps(review))
 
 
+@pytest.mark.parametrize("contract,budget,success", [(1, 2, True), (1, 1, False), (0, 2, False)])
+def test_truncated_review_stays_on_the_same_snapshot_and_has_one_retry(contract, budget, success):
+    import asyncio
+    from backend.roles.contracts import RoleRequest
+    from backend.roles.provider import Completion, ProviderError
+    from backend.roles.runner import RoleRunner
+    from test_role_contracts import frozen, message
+    from test_role_runner import Fake
+
+    req = RoleRequest(session_id="s", logical_task_id="review", role="reviewer", topic_id="t", kind="review",
+                      input_version=2, user_input=CASE["idea"], messages=[message(role="user", text=CASE["idea"])],
+                      scribe_contract=contract, draft=frozen())
+    fail = ProviderError("output_truncated", partial='{"leaked_partial":')
+    complete = Completion(json.dumps(dict(text="核对完成", draft_id="d2", source_seqs=[7], verdict="PASS",
+                                         questions=[], new_findings=[], reassessments=[])))
+    provider = Fake(fail, complete)
+    runner = RoleRunner("s", provider, mode="real", call_limit=budget)
+    result = asyncio.run(runner.run(req))
+    if not success:
+        assert provider.calls == 1 and not result.output and result.error == "output_truncated"
+        return
+    assert [attempt.error for attempt in result.attempts] == ["output_truncated", None]
+    assert result.output["draft_id"] == "d2" and provider.calls == 2
+    assert provider.prompts[1][:-1] == provider.prompts[0]
+    feedback = json.loads(provider.prompts[1][-1]["content"])
+    assert "leaked_partial" not in str(feedback) and "current_quote" in feedback["format_instruction"]
+    twice = Fake(fail, fail, complete)
+    rejected = asyncio.run(RoleRunner("s", twice, mode="real").run(req))
+    assert twice.calls == 2 and not rejected.output and rejected.error == "output_truncated"
+
+
 def test_review_can_cite_the_actual_module_and_delivery_fields_only():
     from backend.roles.contracts import RoleRequest, RoleRuleError, build_messages, validate_output
     from backend.roles.prompt_builder import ContextProblem, fit_role_prompt

@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v48"
+PROMPT_VERSION = "role-prompt/v49"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -506,6 +506,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "返回完整候选稿。顶层 module_updates 是以已有模块 ID 为键的对象，无改动填 {}。"
             "每项包含 depends_on、interacts_with、acceptance_criteria 和 source_seqs。"
             "依赖和协作只能引用其他已知模块，没有则填 []。保留整改验收原文及来源。"
+        )
+    elif diagnostic == "output_truncated" and kind == "review":
+        feedback["format_instruction"] = (
+            "上次评审被截断。只返回一份紧凑完整的 JSON 评审结果，不续写、不复述全文、不复制字段表。"
+            "逐一复核既有问题，保留每项依据及必要的新发现。阻断项 current_quote 优先填写对应目标的 Q- 编号。"
+            "同一原因只报告一次，闭合对象后立即停止。"
         )
     elif diagnostic == "output_truncated" and kind == "draft":
         feedback["format_instruction"] = (

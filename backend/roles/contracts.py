@@ -1286,6 +1286,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
     if role == "reviewer":
         if request.scribe_contract:
             instructions.append(
+                "只返回紧凑 JSON，不复述原稿或引用表。无需报告逐项通过记录，复审项必须逐个返回。"
                 "每个 blocking 新发现及未关闭的阻断复审项必须填 current_quote。"
                 "从 _task_constraints.quote_refs[target_item] 选择确有问题的具体字段，复制其 Q- 开头的完整编号，"
                 "优先用编号，服务端会还原原文。验收下标从 0 开始。也可逐字复制本版目标的一整条原文。"
