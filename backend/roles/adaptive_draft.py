@@ -864,6 +864,13 @@ class AdaptiveDraftEngine:
                             "Keep external systems in external_dependencies and leave internal references empty if absent."
                         )
             parsed = reconcile_confirmations(content, task.evidence).model_dump(mode="json")
+            # Do not checkpoint a contradicted input rule as context for
+            # downstream units. The complete outline is checked again on exit.
+            if request.scribe_contract and state["mode"] == "create":
+                from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, outline_input_conflict, raw_numeric_grammar
+                if raw_numeric_grammar({m.seq: m.text for m in request.messages if m.role == "user"}):
+                    if path := outline_input_conflict({"content": parsed}):
+                        raise SectionShapeError(f"{path}: {RAW_INPUT_HINT}")
             _check_unit_ids(state, fields, parsed)
             if parsed["custom_sections"].keys() - task.template.extension_fields.keys():
                 raise ValueError("unknown template section")

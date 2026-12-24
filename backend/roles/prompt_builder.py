@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v71"
+PROMPT_VERSION = "role-prompt/v72"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -380,7 +380,8 @@ def input_rules(request, *, bind_format=False):
                 rules.append(RAW_INPUT_HINT)
                 if request.kind == "initial_outline":
                     rules.append(
-                        "摘要、目标、模块和流程引用同一格式原文。验收只引用用户所给例子，不要自行构造带空格的新样例。"
+                        "验收只引用用户所给例子，不要自行构造带空格的新样例。"
+                        "前导零计入位数，含空格的输入无法通过校验。只在输入模块写完整规则，其他步骤引用该模块。"
                         "这是已明确的业务条件，不作为讨论议题。"
                     )
         if separate_reload(users):

@@ -167,14 +167,14 @@ def _accepts_spaced_number(text):
         for part in re.split("[，,]", clause):
             if re.search(r"不|禁止|错误|反例|避免|勿|无效|拒绝|[?？]", part):
                 continue
-            if re.search(r"(?:允许|接受|支持)前导零(?:、[\w -]{1,14}){0,4}(?:和|与|及|、)空格", part):
+            if _SPACES.fullmatch(part.strip()) or re.search(r"(?:允许|接受|支持)前导零(?:、[\w -]{1,14}){0,4}(?:和|与|及|、)空格", part):
                 return True
-        if re.search(r"无效|非法|不应|不可|不能|禁止|反例|错误示例|不(?:再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
+        if re.search(r"无效|非法|不应|不可|不能|禁止|反例|错误示例|未通过|不(?:再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
             continue
         if re.search(r"不(?:能|应|得)(?:认为|判为|判定为|声称|说|写成)?[^，,。]{0,12}不报错|不是不报错|不能不提示", clause):
             continue
         if (re.search(r"""(?:含|包含)(?:前导|尾部|前后|首尾)?空格|['"“‘](?: +-?[0-9]+ *|-?[0-9]+ +|[0-9]+ +[0-9]+)['"”’]""", clause)
-                and re.search(r"(?:判定|视|认定|验证|算)(?:为|作)?(?:有效|合法)|校验通过|换算成功"
+                and re.search(r"(?:判定|视|认定|验证|算)(?:为|作)?(?:有效|合法)|校验通过|通过校验|换算成功"
                               r"|(?:->|→|判为) *(?:有效|合法)|(?:应|可|直接)显示 *-?[0-9]"
                               r"|(?:不|不会|无需)(?:报错|提示错误|显示错误)|无错误提示"
                               r"|(?:解析|转换)为 *-?[0-9]+ *(?:并|后)(?:显示|输出|返回)", clause)):
@@ -201,7 +201,7 @@ def outline_input_conflict(output):
     for key in ("plain_summary", "text"):
         if conflict := visit(output.get(key), key):
             return conflict
-    for section in ("assumptions", "constraints", "modules", "goals", "business_flows", "scope_in"):
+    for section in ("assumptions", "constraints", "modules", "goals", "business_flows", "scope_in", "boundaries"):
         if conflict := visit(output["content"].get(section), "content/" + section):
             return conflict
     return None

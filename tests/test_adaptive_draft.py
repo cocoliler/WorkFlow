@@ -1600,3 +1600,22 @@ def test_outline_rejects_contradictions_in_shared_role_context(draft_setup, fiel
     output = validate_output(request, run(model, service, request, owner).content)
     assert model.count == {"whole": 2}
     assert wrong not in output.model_dump_json()
+
+
+def test_recovered_outline_corrects_invalid_examples_before_other_units_see_them(draft_setup):
+    idea = "用户输入整数。格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    service, job, owner, *_ = draft_setup(long=True, idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    wrong = "输入 ' 10' (含前导空格) 通过校验（不去空格）。"
+
+    def inject(unit, count, prefix, thinking, seed, data):
+        if unit == "foundation" and count == 1:
+            seed["content"]["modules"][0]["acceptance_criteria"] = [wrong]
+        if unit == "flows":
+            assert model.count["foundation"] == 2
+            assert wrong not in json.dumps(data, ensure_ascii=False)
+
+    model = DraftModel(request, inject)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count["foundation"] == 2 and model.count["flows"] == 1
+    assert wrong not in output.model_dump_json()
