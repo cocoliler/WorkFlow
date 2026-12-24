@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v76"
+PROMPT_VERSION = "role-prompt/v77"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -358,7 +358,7 @@ def input_rules(request, *, bind_format=False):
     if request.scribe_contract:
         from discussion_orchestration.candidate_scope import (
             RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, raw_numeric_grammar,
-            separate_reload, sqlite_only, unchanged_storage,
+            separate_reload, specified_reload, sqlite_only, unchanged_storage,
         )
         users = {m.seq: m.text for m in request.messages if m.role == "user"}
         rules = []
@@ -392,6 +392,9 @@ def input_rules(request, *, bind_format=False):
             rules.append(RELOAD_HINT)
         if unchanged_storage(users):
             rules.append(STORED_VALUE_HINT)
+            if specified_reload(users):
+                rules.append("按用户给出的顺序解读验收。恢复读取是测试环境重新可读的前提，刷新是随后触发的操作。"
+                             "观察刷新后的显示结果。不得把恢复读取设计为自动动作或要求用户再保存，不就此追问。")
             if request.kind in {"initial_outline", "integration", "draft"}:
                 rules.append("直接按用户给出的验收顺序推演。已保存值和后来编辑的内容可以不同。"
                              "写入被拒绝当下保留编辑，原存储值未变时重新读取仍得到之前保存的内容。"

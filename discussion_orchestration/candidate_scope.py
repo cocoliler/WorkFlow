@@ -247,6 +247,15 @@ def unchanged_storage(users):
                 and not (_EDIT_COMPARISON.search(source) or re.search(r"撤销|改为|不再要求|[?？]", source)))
 
 
+def specified_reload(users):
+    """Recovery is a precondition only when the user supplies both the condition and the next action."""
+    return unchanged_storage(users) and not any(
+        re.search(r"必须确认|需确认|权限|授权|审批|隐私|敏感|保密|安全|自动刷新|写回|清空存储|再次保存", s)
+        for s in users.values()
+    ) and any(re.search(r"(?:若|当|如果)原值未变[，,]刷新(?:后)?恢复", s)
+              and re.search(r"恢复读取后刷新(?:页面)?(?:显示|恢复)", s) for s in users.values())
+
+
 def separate_reload(users):
     """A later observation after saving need not happen automatically."""
     source = "。".join("".join(text.split()) for text in users.values())

@@ -1693,3 +1693,25 @@ def test_only_already_witnessed_trim_choice_is_deferred(draft_setup, changed):
         assert not result.resolved_questions
     else:
         assert result.action == "ASK_USER" and result.questions[0].question == q
+
+
+@pytest.mark.parametrize("extra,tries", [("", 2), ("必须确认后才能重新读取。", 1), ("必须得到授权。", 1)])
+def test_recheck_distinguishes_recovery_precondition_from_an_extra_action(draft_setup, extra, tries):
+    idea = ("写入被拒绝时提示“失败”，保留当前编辑，若原值未变，刷新恢复原文。"
+            "验收：保存旧文后输入新文，模拟写入被拒绝，仍显示新文与错误，恢复读取后刷新显示旧文。")
+    service, job, owner, *_ = draft_setup(idea=IDEA + idea + extra)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    from backend.roles.prompt_builder import input_rules
+    assert ("重新可读的前提" in "".join(input_rules(request))) == (tries == 2)
+    question = {**SYNC, "question": "刷新页面时系统应自动执行“恢复读取”动作吗？还是必须再次保存？",
+                "reason": "验收中描述“恢复读取后刷新显示旧文”，触发读取的时机需要确认。"}
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [question]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
+    assert result.questions[0].category == "blocking"

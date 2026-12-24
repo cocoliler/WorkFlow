@@ -68,6 +68,11 @@ def implementation_question(request, output, question: ClarificationQuestion, *,
         # Compound transport questions are *only* eligible for a second
         # reading, never automatic deferral. A repeated question still pauses.
         prompt = question.question
+        if ("刷新" in prompt and "恢复读取" in prompt + question.reason
+                and not re.search(r"授权|权限|审批|隐私|敏感|安全|删除|写回|清空存储|冲突", prompt + question.reason)):
+            from discussion_orchestration.candidate_scope import specified_reload
+            if specified_reload({sources[0]: text}):
+                return True
         # Recheck a presentation-only question when both the error message
         # and data boundary were supplied. Never choose a display or mutate data.
         if (re.search(r"读(?:取|回)(?:失败|异常)", prompt)
