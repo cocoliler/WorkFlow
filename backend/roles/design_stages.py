@@ -291,6 +291,10 @@ def combine_reviews(global_result, local, issues):
         by_failure[_failure(issue.model_dump())] = issue.issue_id
         by_failure[_failure(by_id[issue.issue_id])] = issue.issue_id
 
+    # The global reviewer sees local IDs in the overview and may quote one
+    # with different wording. Reserve local IDs for their exact identities.
+    local_keys = {_module_key(item, prior) for _, report in local for item in report["findings"]}
+
     def register(item, module=False):
         failure = _failure(item)
         key = item["issue_id"]
@@ -309,7 +313,7 @@ def combine_reviews(global_result, local, issues):
                 strongest = item if item["severity"] == "blocking" and existing["severity"] != "blocking" else existing
                 by_id[key] = {**strongest, "issue_id": key, "source_seqs": sources, "severity": severity}
                 return key
-        if module or key in by_id:
+        if module or key in local_keys or key in by_id:
             key = _module_key(item, prior)
         if key in by_id:
             raise RoleRuleError("distinct module findings must not share an ID")

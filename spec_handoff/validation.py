@@ -20,6 +20,7 @@ from typing import Any, Mapping, Sequence
 from .codes import Code, Finding, Level, blocking
 from .draft import DraftSpec
 from .export import check_export
+from .numeric_examples import numeric_findings
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ def check_acceptance(draft: DraftSpec) -> tuple[Finding, ...]:
                     )
                 )
             seen.add(criterion)
+    findings.extend(numeric_findings(draft))
     return tuple(findings)
 
 

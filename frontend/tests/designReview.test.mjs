@@ -55,6 +55,17 @@ test('清空回答只取消对应项目', () => {
 });
 
 import { reviewGate, reviewTitle } from '../src/designReview.ts';
+
+test('签收后的下一步随当前版本的工程报告和评审结果变化', () => {
+  const signed = { signed: true, handoff_ready: false, report_id: null, blockers: [] };
+  assert.equal(reviewGate(false, signed).recovery, 'check');
+  assert.equal(reviewGate(false, {...signed, review_accepted: false}).recovery, 'revise');
+  const checked = {...signed, report_id: 'new', blockers: [{ description: '目标平台待确认', target_object_refs: [] }]};
+  assert.equal(reviewGate(false, checked).recovery, 'revise');
+  assert.equal(reviewGate(false, checked).label, '');
+  assert.equal(reviewGate(false, {...checked, handoff_ready: true}).recovery, undefined);
+  assert.equal(reviewGate(true, {...checked, signed: false}).recovery, undefined);
+});
 test('工程报告独立于浅检查，不能绕过签收门禁', () => {
   const gap = {gap_id: 'g', description: 'Windows + APK', target_object_refs: ['delivery_requirements']};
   const status = {report_id: 'r', signed: false, blockers: [gap, gap], handoff_ready: false};

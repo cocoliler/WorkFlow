@@ -162,3 +162,44 @@ def test_display_and_restart_around_one_action_are_not_three_features():
     assert not problem(dict(requirements=[*rows, dict(id="X", text="导出选中的色块。", source_seqs=[1])]))
     assert not problem(dict(requirements=[entry, button, dict(reset, text="刷新后用户可选择是否从首个色块开始。")]))
     assert not problem(dict(requirements=[entry, button, dict(reset, source_seqs=[2])]))
+
+
+def test_unanchored_capability_reports_original_criterion_position():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+
+    req = dict(id="A", text="保存便签", source_seqs=[1], acceptance_criteria=["保存成功", "提供支付订单"])
+    problem = candidate_scope_problem({"requirements": [req]}, users={1: "保存便签"})
+    assert "A/acceptance_criteria/1" in problem
+    assert "支付订单" not in problem
+
+
+def test_simulated_storage_outcome_does_not_grant_user_capabilities():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+
+    user = "保存一条便签，写入被拒绝时保留原文。"
+    condition = "若模拟允许旧值被部分改写"
+    original = dict(id="N", text="保存便签", source_seqs=[1])
+    before = {"requirements": [original]}
+
+    def check(line):
+        edited = dict(original, acceptance_criteria=[line])
+        return candidate_scope_problem({"requirements": [edited]}, before, same_input=True, users={1: user})
+
+    assert not check(condition + "，则仅要求显示保存失败且不再写入。")
+    assert check(condition + "，允许管理员购买积分。")
+    assert check("若模拟允许管理员购买积分，则显示成功。")
+    assert check("允许旧值被部分改写。")
+    assert not check("不新增其他入口。")
+    assert check("不新增其他入口但允许购买积分。")
+
+
+@pytest.mark.parametrize("claim", ["不保留取消历史", "禁止保留取消历史", "必须保留取消历史"])
+def test_relaxed_requirement_is_not_a_ban_or_an_obligation(claim):
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+
+    rule = "只需释放时段，不要求保留取消历史。"
+    req = dict(id="FR-02", text="本人取消后立即释放时段；" + claim + "。", source_seqs=[1])
+    assert "强制或禁止" in candidate_scope_problem({"requirements": [req]}, users={1: rule})
+    assert not candidate_scope_problem({"requirements": [req]}, users={1: rule + claim + "。"})
+    req["text"] = "本人取消后释放时段，不要求保留取消历史。"
+    assert not candidate_scope_problem({"requirements": [req]}, users={1: rule})

@@ -31,6 +31,23 @@ def answered_blockers(session):
     }
 
 
+def contains_criterion(entries, clause):
+    """A split global criterion must match complete consecutive entries, including punctuation."""
+    for start, first in enumerate(entries):
+        if not isinstance(first, str) or not first or not clause.startswith(first):
+            continue
+        combined = first
+        for part in entries[start + 1:]:
+            if combined == clause or not combined.endswith(("。", "！", "？", "；")):
+                break
+            if not isinstance(part, str) or not part or not clause.startswith(part, len(combined)):
+                break
+            combined += part
+        if combined == clause:
+            return True
+    return False
+
+
 def implemented_blocker_targets(draft, issue):
     """为本次回应寻找冻结规格中既有落实内容又可追溯的复核目标。"""
     if not issue.response or issue.response_seq is None:
@@ -59,6 +76,10 @@ def implemented_blocker_targets(draft, issue):
                     "delivery_requirements", "acceptance_criteria", "supplemental_text", "confirmed_assumptions"):
         entries = draft.content.get(section, ())
         entries = (entries,) if isinstance(entries, str) else entries
+        if section == "acceptance_criteria" and (clause := requested_criterion(issue.response.verification)):
+            if contains_criterion(entries, clause):
+                targets[section] = treatment
+            continue
         if any(condition in normalize_issue_text(entry)
                for entry in entries if isinstance(entry, str) for condition in conditions):
             targets[section] = treatment
@@ -131,7 +152,11 @@ def verification_clause(verification):
 def requested_criterion(verification):
     """Free-form legacy notes never become binding acceptance text."""
     clause = verification_clause(verification)
-    return clause if clause and clause != verification.strip() else None
+    if not clause or clause == verification.strip():
+        return None
+    # Keep the full response for review. Editorial cross-checks are not product behaviour.
+    return re.split(r"(?<=。)\s*另(?:逐处|逐项)?核对(?=(?:修订成稿|成稿|规格正文|草稿))",
+                    clause, maxsplit=1)[0]
 
 
 def _collection_proofs(issue, condition, previous, current, changes, implemented):
