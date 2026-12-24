@@ -23,8 +23,8 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=14)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=6)
+RULESET = VersionRef(id="design-gaps", version=15)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=7)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -153,6 +153,15 @@ VAGUE = re.compile(r"尽快|适当|便捷|快速(?!再?(?:连续|点击|输入|�
 EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开|无效|拒绝|库存不足|error|fail|retry|reject|conflict|invalid", re.I)
 _GENERIC_ACCEPTANCE = re.compile(r"^(?:完成目标|满足需求|符合预期|测试通过|功能正常|正常运行)\s*[:：。\s]", re.I)
 _UI_INVENTORY = re.compile(r"(?:页面|界面)中?(?:仅|只)?提供[^。；，]{0,40}(?:输入框|文本框|按钮|复选框|下拉框)$")
+_COUNTED_CONTROL = re.compile(
+    r"^(?:(?:界面|页面|窗口)中?)?不(?:新增|增加|出现)(?:状态栏|图标|输入框|文本框|按钮|复选框|下拉框)(?=$|[、和或，,])|"
+    r"(?:页面|界面|窗口)(?:加载后|打开后|中|上)?[，,\s]*(?:仅|只)?(?:渲染|包含|有|提供)"
+    r"\s*(?:[零一二两三四五六七八九十百]+|\d+)\s*个?\s*(?:多行|单行)?"
+    r"(?:输入框|文本框|按钮|复选框|下拉框|<?(?:textarea|button|select|input)\b>?)", re.I)
+_FILE_OUTCOME = re.compile(
+    r"(?:离线|断网|无网络)(?:环境)?(?:下|时|后)?[，,\s]*(?:双击|打开)"
+    r"(?:\s*(?:[\w.-]+\.\w+|文件))?\s*(?:后)?(?:仍|也)?(?:可|可以|能够|能)(?:直接|本地)?(?:打开|运行|启动)|"
+    r"(?:代码|脚本|样式|资源)(?:均|都)?(?:位于|内联于|包含在|整合在)同一(?:个|份)?\s*[\w.-]+\.\w+", re.I)
 _RESULT = re.compile(
     r"(?:增加|减少|递增|递减|加上|减去)\s*[-+]?\d|"
     r"(?:标记|标注|设置|更新)为(?:已|未)[\u4e00-\u9fff]{1,8}|"
@@ -174,9 +183,9 @@ _ACTION_ONLY = re.compile(r"(?:点击|按下|选择|单击|双击|click|press)\s
 def engineering_acceptance(line):
     """A concrete outcome, measured property or observable invariant supplies the test oracle."""
     line = line.strip().rstrip("。.!！")
-    if not line or VAGUE.search(line) or _GENERIC_ACCEPTANCE.match(line + " "):
+    if not line or line.endswith(("?", "？")) or VAGUE.search(line) or _GENERIC_ACCEPTANCE.match(line + " "):
         return False
-    if _UI_INVENTORY.fullmatch(line):
+    if _UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line):
         return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
         return False
