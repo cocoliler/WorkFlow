@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v53"
+PROMPT_VERSION = "role-prompt/v54"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -481,6 +481,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "仅重交完整决定 JSON，省略重复说明。checks 只列新缺陷，current_quote 用本目标的 Q- 编号，"
             "阻断用 user_quote 的 U 编号、description 对象（scenario、expected、actual）和 closure_condition。旧问题逐条写 reassessments，保留证据，不续写、不补空白。"
         )
+        if diagnostic.startswith(("REVISE requires", "NEEDS_INPUT requires", "PASS cannot")):
+            feedback["format_instruction"] += (
+                "请从冻结稿和原始需求重新判断，不沿用上次结论。先列有证据的阻断，再按开放项选结论。"
+                "没有开放阻断必须 PASS，不能为维持退修结论而补造缺陷。当前没有代码或实测记录是正常现象。"
+            )
         if diagnostic in {"output_truncated", "timeout", "excessive_json_whitespace"}:
             feedback["format_instruction"] += (
                 "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"

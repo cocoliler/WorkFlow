@@ -248,3 +248,23 @@ def test_bound_result_pair_replaces_free_form_transcription_but_never_accepts_us
     for bad in (dict(row, relation="conflict"), dict(row, value="错误"), dict(row, actual="显示原值（甲）")):
         with pytest.raises(UnverifiedConflict):
             decide(data, bad, finding)
+
+
+def test_single_nested_evidence_pair_preserves_the_same_strict_conflict(monkeypatch):
+    from backend.discussions.gap_service import CandidateFinding
+    from pydantic import ValidationError
+
+    source = conflict()
+    nested = {**source, "evidence": [{"field": source["draft_field"], "basis": source["basis"]}]}
+    del nested["draft_field"], nested["basis"]
+    assert CandidateFinding.model_validate(nested) == CandidateFinding.model_validate(source)
+    for bad in (dict(nested, basis="omission"), dict(nested, evidence=[]),
+                dict(nested, evidence=nested["evidence"] * 2),
+                dict(nested, evidence=[{"field": "title", "basis": "opposite", "unexpected": "x"}])):
+        with pytest.raises(ValidationError):
+            CandidateFinding.model_validate(bad)
+    checks, usage = run_semantic(monkeypatch, [nested], [verdict()])
+    assert usage["model_calls"] == 2 and checks[1].rule.rule_id == "semantic.verified_match"
+    invalid = dict(nested, evidence=[{"field": "not_in_projection", "basis": "opposite"}])
+    checks, usage = run_semantic(monkeypatch, [invalid])
+    assert usage["semantic_status"] == "failed" and checks[0].outcome == "pending"

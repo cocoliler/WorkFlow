@@ -270,3 +270,26 @@ def test_truncated_prefix_never_passes_on_exhausted_retry():
     result = asyncio.run(RoleRunner("s", fake, mode="real").run(review_request()))
     assert result.error == "output_truncated" and result.output is None
     assert len(result.attempts) == 2 and sum(a.usage["total_tokens"] for a in result.attempts) == 146
+
+
+def test_numbered_delivery_quote_includes_terminator_but_respects_alternatives():
+    from backend.roles.review_evidence import whole_clause
+
+    source = "目标平台：Web。交付形式：可部署 Web 应用，单个自包含 index.html。运行环境：离线，Chrome。"
+    for line in source.split("。")[:-1]:
+        assert whole_clause(line + "。", source)
+        assert whole_clause(line, source)
+    assert not whole_clause("目标平台：Web。", "以下是备选方案。目标平台：Web。")
+    assert not whole_clause("目标平台：Web。", "当前不支持目标平台：Web。")
+    assert not whole_clause("交付形式：可部署 Web 应用。", source)
+
+
+def test_retry_reconsiders_verdict_without_manufacturing_a_blocker():
+    req = review_request()
+    empty = dict(draft_id=req.draft.id, source_seqs=[7], checks=[], reassessments=[])
+    provider = Fake(Completion(json.dumps(dict(empty, verdict="REVISE"))),
+                    Completion(json.dumps(dict(empty, verdict="PASS"))))
+    result = asyncio.run(RoleRunner("s", provider, mode="real").run(req))
+    assert result.output["verdict"] == "PASS" and result.attempts[0].error == "invalid_output"
+    assert "不能为维持退修结论" in provider.prompts[1][-1]["content"]
+    assert "本阶段无需代码" in provider.prompts[0][0]["content"]

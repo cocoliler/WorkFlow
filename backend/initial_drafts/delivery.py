@@ -126,7 +126,10 @@ def contextual_quote(quote, source):
         return False
     if not delivery_values(quote):
         return True
-    return any(not alternative and quote in sentence and delivery_values(quote).items() <= delivery_values(sentence).items()
+    # The source index includes sentence terminators. scoped_sentences removes them.
+    # Strip only those delimiters, after requiring a verbatim match in the raw source.
+    clause = quote.rstrip("。；;！!\n").strip()
+    return any(not alternative and clause in sentence and delivery_values(quote).items() <= delivery_values(sentence).items()
                for sentence, alternative in scoped_sentences(source))
 
 
@@ -375,6 +378,27 @@ def _runtime_details(constraints, sources):
     return matches[0] if len(matches) == 1 else ()
 
 
+def _runtime_restatements(lines, base, terms):
+    """Recognise only a complete, ordered restatement, never a subset or a version change."""
+    def parts(value):
+        return [part.strip() for part in re.split(r"[，,、]|\s+和\s+", value)]
+
+    expected = parts("，".join(terms))
+    if not all(re.search("[a-zA-Z]", part) for part in expected):
+        return set()
+    grouped = {}
+    for line in lines:
+        match = re.fullmatch(r"(技术栈|运行环境)\s*[:：]\s*(.+)", line.strip().removesuffix("。"))
+        if match and match[2] != base:
+            grouped.setdefault(match[1], []).append((line, parts(match[2])))
+    duplicates = set()
+    for group in grouped.values():
+        actual = [part for _, values in group for part in values]
+        if actual in (expected, [base, *expected]):
+            duplicates.update(line for line, _ in group)
+    return duplicates
+
+
 def candidate_delivery_fields(content: dict, constraints, messages=(), *, initial_contract=False) -> dict:
     """Project the scoped working-draft values into the unmodified v1.0 schema."""
     additions = {}
@@ -415,7 +439,8 @@ def candidate_delivery_fields(content: dict, constraints, messages=(), *, initia
 
         for field in ("delivery_requirements", "technical_constraints"):
             if field in result:
-                result[field] = [line for line in result[field] if not duplicate(line)]
+                repeated = _runtime_restatements(result[field], base, terms)
+                result[field] = [line for line in result[field] if line not in repeated and not duplicate(line)]
         if detail not in result["technical_constraints"]:
             result["technical_constraints"].append(detail)
     return result

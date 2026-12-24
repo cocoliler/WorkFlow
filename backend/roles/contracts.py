@@ -1033,6 +1033,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 f"本轮没有旧稿。CREATE_OUTLINE 先填写非空 target_roles（从 {request.allowed_roles} 逐字选取）"
                 "和 discussion_focus，再写 content。不要返回更新操作。所有条目 ID 跨字段唯一，可按字段名加序号。"
                 "流程步骤的 actor_id 和 module_id 只能引用已列出的 actors 和 modules。系统反馈写在步骤 outcome。"
+                "没有内置 system 角色。每一步从用户动作出发，actor_id 指向发起人；自动处理及异常属于该步结果。"
                 "每个步骤都独立填 source_seqs，不能继承流程的依据。推断的步骤用 proposed。"
                 "生成初稿时 questions 返回 []，无需确认时 open_questions 也返回 []。"
                 "同一对象的一组操作共享模块，在流程步骤和验收条件中区分动作和异常。"

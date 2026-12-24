@@ -324,3 +324,31 @@ def test_joined_environment_details_require_same_active_user_sentence():
         message.text = prefix + tail
         with pytest.raises(ValueError, match="delivery-environment"):
             validate_candidate_delivery(candidate_delivery_fields(content, [entry], [message]), [row])
+
+
+@pytest.mark.parametrize("lines", [
+    ["技术栈：Python 3.11, SQLite, 桌面 Chrome 浏览器"],
+    ["运行环境：Python 3.11", "运行环境：SQLite", "运行环境：桌面 Chrome 浏览器"],
+])
+def test_runtime_terms_can_be_regrouped_only_as_the_complete_supplied_list(lines):
+    from backend.initial_drafts.delivery import candidate_delivery_fields
+    from discussion_orchestration.delivery_constraints import validate_candidate_delivery
+
+    base, terms = "内网 Linux 服务器", "Python 3.11 和 SQLite，桌面 Chrome 浏览器"
+    entry = SimpleNamespace(target_id="delivery-environment", content={"text": base, "source_seqs": [1]})
+    rows = [{"id": entry.target_id, "text": base}]
+    source = SimpleNamespace(role="user", seq=1, text=f"运行环境：{base}，{terms}。")
+
+    def check(values):
+        raw = {"delivery_requirements": ["运行环境：" + base, *values, "无外部依赖。"]}
+        result = candidate_delivery_fields(raw, [entry], [source], initial_contract=True)
+        validate_candidate_delivery(result, rows)
+        return result
+
+    result = check(lines)
+    assert result["technical_constraints"] == ["运行环境：" + base, "运行环境补充：" + terms]
+    assert "无外部依赖。" in result["delivery_requirements"]
+    for changed in (["技术栈：Python 3.11, SQLite"], ["运行环境：Python 3.11"],
+                    [s.replace("3.11", "3.12") for s in lines], [*lines, "技术栈：Redis"]):
+        with pytest.raises(ValueError):
+            check(changed)
