@@ -29,7 +29,7 @@ from discussion_orchestration.review_validation import (
 )
 from discussion_orchestration.models import SpeakerTask
 from discussion_orchestration.validation import (
-    blocking_issue_ids, competing_write_targets, draft_delivery_problem, issue_fingerprint,
+    blocking_issue_ids, draft_delivery_problem, issue_fingerprint,
 )
 from spec_handoff.draft import DraftSpec
 
@@ -39,7 +39,7 @@ from backend.initial_drafts.delivery import (
     DELIVERY_CLARIFICATION, NETWORK_CLARIFICATION, conflicting_delivery_formats, merge_delivery_constraints, network_requirements,
 )
 from backend.initial_drafts.collaboration import (
-    agenda_refs, bind_suggestion, build_review, conflicting_targets, draft_entry_source_seqs, pending_suggestions, plan_working_topics,
+    agenda_refs, bind_suggestion, build_review, business_conflicts, draft_entry_source_seqs, pending_suggestions, plan_working_topics,
 )
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, initial_strategy, prepare_working_draft
 from backend.initial_drafts.policy import MINIMAL_DRAFT_POLICY
@@ -1029,7 +1029,7 @@ class AgentExecution:
             previous_requirement_ids=list(previous_ids),
             user_roots={k: sorted(v) for k, v in user_roots(messages).items()} if kind == "draft" else {},
             revision_focus=revision_focus,
-            scribe_contract=session.scribe_contract if kind == "draft" else 0,
+            scribe_contract=session.scribe_contract if kind in {"draft", "challenge", "integration"} else 0,
             candidate_options=[CandidateOption(option_id=option.option_id, title=option.title) for option in candidates],
             consensus=list(dict.fromkeys(agreement for message in messages for agreement in message.agreements
                                          if len(agreement) <= 600))[-12:],
@@ -1384,10 +1384,9 @@ class AgentExecution:
                    for ref in issue.draft_refs}
         covered.update(ref for issue in objections if issue["divergence"] != "routine" for ref in issue.get("draft_refs", ()))
         result = []
-        conflicts = (competing_write_targets((item.target_id, item.operation, item.agent_role) for item in suggestions)
-                     if request.focused_collaboration else conflicting_targets(suggestions))
+        conflicts = business_conflicts(suggestions)
         for target in sorted(conflicts - covered):
-            competing = [item for item in suggestions if item.target_id == target and item.operation in {"update", "delete"}]
+            competing = [item for item in suggestions if item.target_id == target and item.operation in {"update", "delete", "retain"}]
             refs = sorted({seq for item in competing
                            for seq in (*item.source_seqs, request.working_review.suggestion_message_seqs[item.suggestion_id])})
             changes = "；".join(dict.fromkeys(item.proposed_change for item in competing))
@@ -1400,6 +1399,10 @@ class AgentExecution:
                 "verification": "在评分卡中比较各修改方案，并说明其对用户价值、成本与风险的影响。",
                 "source_seqs": refs, "user_question": None, "draft_refs": [target],
             })
+            if request.scribe_contract:
+                result[-1].update(divergence="value", user_decision_scope="business_policy",
+                                  user_question=f"关于 {target}，请选择可同时执行的业务规则或说明限制：{changes[:145]}",
+                                  verification="按用户选择核对约束和验收，不以评分覆盖业务冲突。")
         return result
 
     @staticmethod

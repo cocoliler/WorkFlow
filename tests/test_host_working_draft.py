@@ -1,5 +1,6 @@
 import json
 import asyncio
+import time
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -531,7 +532,12 @@ class HostWorkingDraftTests(unittest.TestCase):
     def test_complementary_suggestions_do_not_add_specialist_or_scoring_calls(self):
         self._check_same_object_proposals(mutually_exclusive=False)
 
-    def _check_same_object_proposals(self, *, mutually_exclusive):
+    def test_same_target_union_in_both_modes_keeps_individual_authors(self):
+        for mode in ("0", "1"):
+            with self.subTest(mode=mode):
+                self._check_same_object_proposals(mutually_exclusive=False, merge=True, mode=mode)
+
+    def _check_same_object_proposals(self, *, mutually_exclusive, merge=False, mode="1"):
         original = SimulationProvider.complete
         checked = []
 
@@ -559,13 +565,27 @@ class HostWorkingDraftTests(unittest.TestCase):
                     {"suggestion_id": item.suggestion_id, "decision": "accept", "reason": "尝试合并。"}
                     for item in request.working_review.suggestions
                 ]
+                if merge and output["draft_decisions"]:
+                    output["draft_decisions"][0]["merged_text"] = "保留操作日志；注明开始和结束时间"
             return Completion(json.dumps(output), result.usage)
 
-        with patch.dict(os.environ, {"DISCUSSION_FOCUSED_COLLABORATION": "1"}), \
+        with patch.dict(os.environ, {"DISCUSSION_FOCUSED_COLLABORATION": mode}), \
                 patch.object(SimulationProvider, "complete", simulate):
             sid, path = self.create()
-        state = self.client.get(path).json()
-        self.assertEqual(state["status"], "awaiting_confirmation", state)
+            deadline = time.monotonic() + 15
+            state = self.client.get(path).json()
+            while state["status"] == "discussing" and time.monotonic() < deadline:
+                if any(row["status"] == "failed" for row in state["participants"]):
+                    break
+                time.sleep(0.1)
+                state = self.client.get(path).json()
+        self.assertEqual(state["status"], "awaiting_confirmation", state["participants"])
+        if merge:
+            current = state["initial_draft"]
+            edits = current["working_changes"]["edits"]
+            self.assertEqual({item["suggestion"]["agent_role"] for item in edits}, {"product", "architect"})
+            self.assertEqual([item["decision"] for item in edits], ["accept", "accept"])
+            self.assertEqual(current["working_draft"]["content"]["modules"][0]["text"], "保留操作日志；注明开始和结束时间")
         if not mutually_exclusive:
             self.assertEqual(checked, [])
             self.assertIsNone(state["scorecard"])

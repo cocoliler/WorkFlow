@@ -21,7 +21,7 @@ from backend.initial_drafts.generation import (
     InitialDraftModelOutput, InitialDraftOutput, InitialDraftTask, prepare_working_draft, restore_trusted_constraints,
 )
 from backend.initial_drafts.delivery import candidate_delivery_fields, delivery_kind
-from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
+from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, joint_writes, target_index
 from backend.initial_drafts.contracts import DesignDecision, RequirementScope
 from backend.discussions.project_design import validate_design
 from discussion_orchestration.delivery_constraints import validate_candidate_delivery
@@ -1053,7 +1053,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             instructions.append(
                 "先整合本议题已收敛的决定、理由和需要验证的事项。若存在 working_review，"
                 "仅对已达成结论的建议给出 draft_decisions，引用 suggestion_id，说明 accept、reject 或 defer 的理由。"
-                "仅采纳有实际内容变化、符合约束且没有冲突的局部补充。"
+                "同目标的不同 update 只有在前提和结果可同时满足时才可全部 accept，逐项说明理由。"
+                "在其中一项用 merged_text 写完整合并内容，各条原文以中文分号连接，重复项只列一次。"
+                "不确定时 defer 并登记对应异议。不得合并删除、权限、否定和不同数值边界。"
+                "只在影响交付且查无依据时要求用户补充事实。"
                 "未解决的风险、事实和价值分歧保留在现有问题流程中。"
             )
         if request.kind == "draft":
@@ -1185,7 +1188,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             if not request.working_review.suggestions:
                 instructions.append("本版没有待裁决建议，draft_decisions 必须为 []。评审问题和需求 ID 不能当作建议 ID。")
             instructions.append("draft_decisions 只引用 _task_constraints.suggestion_ids 中的 ID，"
-                                "每项仅写 suggestion_id、decision 和 reason。无可裁决建议就填 []。"
+                                "每项写 suggestion_id、decision 和 reason，互补合并可附 merged_text。无可裁决建议就填 []。"
                                 "不输出 action、topic_id、总结对象或评分字段。")
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
                             "引用支持本轮结论的消息，并省略规格正文、来源映射和需求变更记录。")
@@ -2129,6 +2132,14 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             available = {item.suggestion_id for item in request.working_review.suggestions}
             if set(ids) - available:
                 raise RoleRuleError("draft decision must reference an available suggestion from the current revision")
+            decisions = {item.suggestion_id: item for item in output.draft_decisions}
+            joint = joint_writes(request.working_review.suggestions, decisions)
+            for item in request.working_review.suggestions:
+                choice = decisions.get(item.suggestion_id)
+                if choice and choice.merged_text and (item.target_id not in joint or item.operation != "update"):
+                    raise RoleRuleError("draft_decisions/merged_text 须逐项采纳互补更新并保留全部原文，不得改写或扩展")
+                if choice and choice.decision == "accept":
+                    check_sources(item.source_seqs, visible, "draft_decisions/source_seqs")
     elif isinstance(output, ReviewReport):
         output = merge_review_report(output, request.issues)
         check_review(request, output, visible)

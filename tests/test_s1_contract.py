@@ -26,3 +26,15 @@ def test_shipping_reference_and_counterexamples():
     assert not contains_criterion(VERSIONS["3"]["acceptance_criteria"], clause)
     # Baseline a062d18 also rejects v4 even though all six clauses are present.
     assert not contains_criterion(VERSIONS["4"]["acceptance_criteria"], clause)
+
+
+@pytest.mark.parametrize("left,right", [
+    ("限 10 人", "限 20 人"), ("只允许本人查看", "所有人可以查看"), ("保留记录", "不保留记录"),
+])
+def test_unsafe_combinations_cannot_be_accepted_by_vote(left, right):
+    from types import SimpleNamespace
+    from backend.initial_drafts.collaboration import business_conflicts, joint_writes
+    suggestions = [SimpleNamespace(target_id="m", operation="update", proposed_change=t,
+                                   requires_user_confirmation=False, severity="advisory") for t in (left, right)]
+    assert business_conflicts(suggestions) == {"m"}
+    assert not joint_writes(suggestions, {})

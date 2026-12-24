@@ -1924,11 +1924,25 @@ class DiscussionEngine:
                 issue.status = IssueStatus.CLOSED
                 issue.closed_by_seq = decision.seq
                 issue.assignee = Role.HOST
+        # A non-selected implementation option is not a new user decision. Defer only
+        # explicitly reversible work with evidence, never a formal objection or a blocker.
+        if chosen:
+            for issue in self._open_tradeoffs(session):
+                if (issue.severity == Severity.MINOR and not issue.needs_user and not issue.user_question
+                        and not issue.user_decision_scope and not issue.draft_refs and issue.source_seqs
+                        and (issue.proposed_resolution or "").strip() and (issue.reopen_if or "").strip()
+                        and set(issue.source_seqs) <= {m.seq for m in session.messages}
+                        and not any(m.replaces_answer_seq in issue.source_seqs for m in session.messages)):
+                    self._append(session, Role.HOST, MessageKind.DECISION,
+                                 f"暂缓未覆盖的可逆实现建议「{issue.proposed_resolution}」。"
+                                 f"当前方案未采纳。重开条件为{issue.reopen_if}",
+                                 issue_ids=(issue.issue_id,), source_seqs=issue.source_seqs)
+                    issue.status = IssueStatus.DEFERRED
         remaining = self._open_tradeoffs(session)
         if remaining:
             return self.ask_user(
                 session,
-                tuple(f"关于「{issue.summary}」"
+                tuple(issue.user_question or f"关于「{issue.summary}」"
                       + (f"是否采纳以下建议？{issue.proposed_resolution} 如不采纳，请说明限制。"
                          if issue.proposed_resolution else "请选择处理方式或说明限制。")
                       for issue in remaining),

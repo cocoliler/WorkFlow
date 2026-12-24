@@ -66,6 +66,7 @@ class DraftDecision(DraftModel):
     suggestion_id: Identifier
     decision: Literal["accept", "reject", "defer"]
     reason: Text
+    merged_text: Text | None = None
 
 
 def draft_entry_source_seqs(content) -> set[int]:
@@ -404,6 +405,62 @@ def conflicting_targets(suggestions):
     return {key for key, options in changes.items() if len(options) > 1}
 
 
+def _writes(suggestions):
+    groups = {}
+    for item in suggestions:
+        if item.operation in {"update", "delete", "retain"}:
+            groups.setdefault(item.target_id, []).append(item)
+    return groups
+
+
+def requires_choice(items):
+    """Never infer compatibility for destructive writes or business boundaries."""
+    operations = {item.operation for item in items}
+    if "delete" in operations and len(operations) > 1:
+        return True
+    texts = {item.proposed_change.strip() for item in items if item.operation == "update"}
+    if len(texts) < 2:
+        return False
+    if any(s.requires_user_confirmation or s.severity != "advisory" for s in items):
+        return True
+    # Only flag risks here. The integration role must still attest to the complete joint edit.
+    bounds = {tuple(re.findall(r"[-+]?\d+(?:\.\d+)?", text)) for text in texts}
+    if len(bounds) > 1:
+        return True
+    return any(re.search(r"禁止|不得|不允许|不保留|不支持|不能|仅限|权限|授权|才可|只允许|仅允许|不显示|不保存|不删除|"
+                         r"管理员|所有人|仅本人|无需|必须|不可|拒绝访问|\b(?:never|only|not|deny)\b",
+                         text, re.I) for text in texts)
+
+
+def business_conflicts(suggestions):
+    return {target for target, items in _writes(suggestions).items() if requires_choice(items)}
+
+
+def joint_writes(suggestions, decisions):
+    """Coalesce identical writes or an explicitly accepted, lossless union, once per target."""
+    resolved = {}
+    for target, items in _writes(suggestions).items():
+        if len(items) < 2 or requires_choice(items):
+            continue
+        if any(s.operation != "update" or s.requires_user_confirmation or s.severity != "advisory"
+               or s.suggestion_id not in decisions or decisions[s.suggestion_id].decision != "accept"
+               for s in items):
+            continue
+        proposals = list(dict.fromkeys(s.proposed_change for s in items))
+        merged = {decisions[s.suggestion_id].merged_text for s in items} - {None}
+        if len(proposals) > 1 or merged:
+            if len(merged) != 1:
+                continue
+            text, = merged
+            # Compare full clauses, preserving qualifiers, negation and numeric values.
+            if sorted(text.split("；")) != sorted(part for proposal in proposals for part in proposal.split("；")):
+                continue
+        else:
+            text, = proposals
+        resolved[target] = (text, list(dict.fromkeys(seq for s in items for seq in s.source_seqs)))
+    return resolved
+
+
 def revise_working_draft(session, output, task, seq):
     """Resolve only validated advisory changes. Preserve the original on any invalid merge."""
     previous = session.initial_draft
@@ -416,7 +473,9 @@ def revise_working_draft(session, output, task, seq):
         return
     decisions = {entry.suggestion_id: entry for entry in map(DraftDecision.model_validate, output.draft_decisions)}
     index = target_index(draft.content, strict=False)
-    conflicts = conflicting_targets(suggestion for suggestion, _ in pending)
+    suggestions = [s for s, _ in pending]
+    joints = joint_writes(suggestions, decisions)
+    conflicts = (conflicting_targets(suggestions) | business_conflicts(suggestions)) - joints.keys()
     content = draft.content.model_dump(mode="json")
     evidence = set(draft.source_seqs)
     visible_seqs = {message.seq for message in visible}
@@ -426,6 +485,10 @@ def revise_working_draft(session, output, task, seq):
     for suggestion, message_seq in pending:
         decision = decisions.get(suggestion.suggestion_id)
         status, reason = (decision.decision, decision.reason) if decision else ("defer", "尚未采纳，留待后续处理。")
+        original = suggestion
+        joint = joints.get(suggestion.target_id) if suggestion.operation == "update" else None
+        if joint:
+            suggestion = suggestion.model_copy(update={"proposed_change": joint[0], "source_seqs": joint[1]})
         section, item = index.get(suggestion.target_id, (None, None))
         if section is None:
             status, reason = "reject", "该条目没有唯一的工作草稿标识。"
@@ -440,7 +503,8 @@ def revise_working_draft(session, output, task, seq):
             elif not set(suggestion.source_seqs) <= visible_seqs:
                 status, reason = "reject", "修改依据已不在任务快照内。"
             elif suggestion.target_id in applied:
-                status, reason = "reject", "此条目已有采纳的修改。"
+                if not joint:
+                    status, reason = "reject", "此条目已有采纳的修改。"
             else:
                 if suggestion.operation == "add":
                     content["suggestions"].append({
@@ -464,8 +528,9 @@ def revise_working_draft(session, output, task, seq):
                 applied.add(suggestion.target_id)
                 evidence.update(suggestion.source_seqs)
         evidence.add(message_seq)
-        edits.append({"suggestion": suggestion.model_dump(mode="json"), "message_seq": message_seq,
-                      "decision": status, "reason": reason})
+        edits.append({"suggestion": original.model_dump(mode="json"), "message_seq": message_seq,
+                      "decision": status, "reason": reason,
+                      **({"merged_text": joint[0]} if joint and status == "accept" else {})})
 
     revision = draft.revision + 1
     raw = draft.model_dump(mode="json")
