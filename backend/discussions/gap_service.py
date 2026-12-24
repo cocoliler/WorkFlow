@@ -252,7 +252,8 @@ def _semantic_input(session, index, relevant, critical, *, strict=False):
             "以 sources 为用户原文，合读 objects、constraints 和 candidate_rules 中的目标与全局验收。"
             "每条规则在一处说清就够了，模块标题、局部验收、示例无需复述全文。假设实现、未约定分支不作缺陷。"
             "按原文逐个复算。格式、字符集、位数和数值范围同时成立才合法。区分输入预处理与判定有效性。"
-            "如有 input_comparisons，先看原始字符能否匹配该位置。保留原串交给校验和拒绝不匹配的原串可以同时成立。"
+            "input_comparisons 仅作字符分析，不是第三方需求。保留原串不等于接受该输入。"
+            "若在两边用相同原串按相同规则会得到相同判定，不能列为冲突或遗漏。"
             "要报告字符集冲突，description 必须展示同一输入在原规则和候选规则下各自的判定及其差异。"
             "核对公式、单位、舍入、边界、否定、例外。按动作逐步更新状态：分别追踪编辑值与持久值，不能把编辑动作视为已成功保存，"
             "失败当下与恢复后重新读取是两个时点。依据原文与 event_comparisons 区分先后。区分单个用户的界面状态与多用户共享状态。"
@@ -315,7 +316,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     # in this identity. Never promote an old report to the current report head.
     # The independent verification prompt is built only after a claim is proposed.
     # Version it here too, so an older complete report cannot bypass a new evidence check.
-    fingerprint = content_hash(["gap-semantic/v21" if strict else "gap-semantic/v11",
+    fingerprint = content_hash(["gap-semantic/v22" if strict else "gap-semantic/v11",
                                 sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],

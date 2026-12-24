@@ -58,8 +58,11 @@ def input_comparisons(sources, objects):
         for field, line in draft_fields(obj).items():
             if not line or "空格" not in line:
                 continue
-            # A literal example is optional. Never trim or normalize the actual sample.
+            # A derived row belongs only to a literal example, never to the
+            # grammar itself. Do not add a hypothetical input to the brief.
             samples = re.findall(r"""(?:如\s*|[‘'"“])(-?[0-9]+ +[0-9]+| +-?[0-9]+|-?[0-9]+ +)(?=[‘’'"”）)])""", line)
+            if not samples:
+                continue
             comparisons.append({"object_id": obj["id"], "draft_field": field, "source_seqs": refs,
                                 "raw_samples": samples[:2], "character": "U+0020",
                                 "is_ascii_digit": False, "is_minus": False,
@@ -142,6 +145,41 @@ def event_pairs(objects, sources):
     return pairs
 
 
+# Compare the entire predicate, including the subject, trigger and lexical
+# restrictions. Only syntactic spacing is optional; never strip a sign, a zero
+# or a space from an input. Unrecognised clauses have no compact proof.
+_INTEGER_RULE = re.compile(
+    r"(?:提供)?(?:一个)?((?:文本框|输入框)(?:和|与)[\u4e00-\u9fff]{0,10}按钮)[，,]"
+    r"(点击|提交)时(?:只接受|仅接受|校验输入为|仅允许) *"
+    r"(-?[0-9]+) *(?:至|到) *(-?[0-9]+) *的十进制整数[，,]"
+    r"格式为可选半角负号和 *([0-9]+) *(?:至|到) *([0-9]+) *位半角数字[，,]"
+    r"允许前导零[，,]不去空格[。.]?"
+)
+
+
+def _matching_input_rule(item, line, projection):
+    if item.basis not in ("opposite", "omission") or item.draft_field not in ("title", "description"):
+        return False
+    source, target = _INTEGER_RULE.fullmatch(item.quote), _INTEGER_RULE.fullmatch(line)
+    if not source or not target or source.groups() != target.groups() or len(projection["sources"]) != 1:
+        return False
+    # The compact comparison is local. Do not use it to settle a competing
+    # instruction, a second domain or an exception elsewhere in the draft.
+    others = [projection["sources"][0]["text"].replace(item.quote, "", 1)]
+    others.extend(v for obj in projection["objects"] for k, v in draft_fields(obj).items()
+                  if obj["id"] != item.object_id or k != item.draft_field)
+    others.extend(v for lines in projection.get("candidate_rules", {}).values() for v in lines)
+    others.extend(c["text"] for c in projection.get("constraints", ()))
+    for text in others:
+        if re.search(r"改为|改成|取消限制|不再|禁止前导零|不允许前导零|全角|(?:去除|忽略|接受|允许|剔除|保留)"
+                     r"(?:首尾|前后|前导)?空格|含.{0,6}空格|trim\b|[?？]", text, re.I):
+            return False
+        for low, high in re.findall(r"(-?[0-9]+) *(?:到|至) *(-?[0-9]+)", text):
+            if (low, high) not in (source.groups()[2:4], source.groups()[4:6]):
+                return False
+    return True
+
+
 @dataclass(frozen=True)
 class Claim:
     item: "CandidateFinding"
@@ -149,6 +187,7 @@ class Claim:
     line: str
     aligned: bool
     example: str | None
+    matching_input_rule: bool = False
 
 
 def bind_claim(item, projection, *, source_seq=None):
@@ -162,10 +201,11 @@ def bind_claim(item, projection, *, source_seq=None):
     line = draft_line(obj, item.draft_field)
     if len(sources) != 1 or different_events(item.quote, line):
         raise UnverifiedConflict()
+    matching_rule = _matching_input_rule(item, line, projection)
     if item.basis == "calculation":
         if not re.search(r"\d", line):
             raise UnverifiedConflict()
-    elif (item.quote.rstrip("。；;！？") == line.rstrip("。；;！？") or
+    elif not matching_rule and (item.quote.rstrip("。；;！？") == line.rstrip("。；;！？") or
           (item.basis == "omission" and any(whole_clause(item.quote, text)
                                             for text in draft_fields(obj).values() if text))):
         raise UnverifiedConflict()
@@ -188,7 +228,7 @@ def bind_claim(item, projection, *, source_seq=None):
                        and re.search(r"(?:若|如果|且|仅当)" + re.escape(condition) + r"(?:的场景下|时)?[，,]", line))
         if aligned and scenario and scenario not in item.quote and whole_clause(scenario, sources[0]["text"]):
             example = scenario
-    return Claim(item, seq, line, aligned, example)
+    return Claim(item, seq, line, aligned, example, matching_rule)
 
 
 def verification_input(claims, projection):
@@ -273,7 +313,9 @@ def _shared_result(expected, actual, value):
 
 
 def _result_pair(claim):
-    """Bind an explicit terminal value on both sides, never infer a result from prose."""
+    """Bind a whole predicate or an explicit terminal value on both sides."""
+    if claim.matching_input_rule:
+        return {"user": claim.item.quote, "candidate": claim.line}
     if not claim.aligned or claim.item.basis != "opposite":
         return None
     source = claim.example or claim.item.quote

@@ -408,3 +408,50 @@ def test_raw_grammar_comparison_preserves_literals_and_never_decides_the_finding
     assert not input_comparisons([user], [dict(obj, evidence=[3])])
     assert not input_comparisons([user, {"text": "允许前导空格。", "seq": 2}], [obj])
     assert not input_comparisons([{"text": "接收文本，保留原始空格。", "seq": 1}], [obj])
+
+
+DOMAIN = "一个文本框和提交按钮，点击时只接受 -25 到 120 的十进制整数，格式为可选半角负号和1至4位半角数字，允许前导零，不去空格。"
+VALIDATION = "提供文本框和提交按钮，点击时校验输入为 -25 至 120 的十进制整数，格式为可选半角负号和 1 至 4 位半角数字，允许前导零，不去空格。"
+EQUAL = {"id": "C1", "relation": "same_result", "reason": "提交时字符、范围、空格与前导零的约束一致。"}
+
+
+def _domain_projection(line=VALIDATION):
+    data = projection(source=DOMAIN)
+    data["sources"] = data["sources"][:1]
+    data["objects"][0].update(title=line, acceptance_criteria=["空串提示错误。"])
+    return data, claim(quote=DOMAIN, draft_field="title", basis="omission")
+
+
+def test_compact_predicate_proof_requires_independent_agreement():
+    from backend.discussions.semantic_evidence import input_comparisons, verification_input
+
+    data, item = _domain_projection()
+    assert not input_comparisons(data["sources"], data["objects"])
+    bound = bind_claim(item, data)
+    messages, size = verification_input({"C1": bound}, data)
+    assert json.loads(messages[1]["content"])["focus"][0]["results"] == {"user": DOMAIN, "candidate": VALIDATION}
+    assert decide(data, EQUAL, item).agrees and size <= 12500
+    for relation in ("uncertain", "conflict"):
+        with pytest.raises(UnverifiedConflict):
+            decide(data, dict(EQUAL, relation=relation), item)
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, claim(quote=DOMAIN, draft_field="acceptance_criteria/0", basis="omission"))
+
+
+@pytest.mark.parametrize("before,after", [
+    ("-25", "25"), ("120", "12 0"), ("4 位", "3 位"), ("点击时", "提交时"),
+    ("提交按钮", "取消按钮"), ("不去空格", "去空格"), ("允许前导零", "不允许前导零"),
+    ("可选半角负号", "必填半角负号"), ("半角数字", "全角数字"), ("。", "，但空格也有效。"),
+])
+def test_compact_answer_never_clears_a_changed_input_rule(before, after):
+    data, item = _domain_projection(VALIDATION.replace(before, after))
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
+
+
+@pytest.mark.parametrize("conflict", ["自动去除首尾空格。", "范围 -25 至 220。", "允许前导空格。", "禁止前导零。"])
+def test_compact_answer_cannot_overrule_competing_constraints(conflict):
+    data, item = _domain_projection()
+    data["constraints"] = [{"text": conflict}]
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
