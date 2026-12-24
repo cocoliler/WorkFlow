@@ -2298,6 +2298,16 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                     "依据原文保留触发条件，用具体结果说明显示、返回、拒绝或保留什么。不要只写操作或泛称符合预期。"
                 )
     elif isinstance(output, IntegrationOutput):
+        if request.scribe_contract:
+            from discussion_orchestration.candidate_scope import implementation_conflict
+            # Only the published conclusion and agreements are commitments.
+            # Alternatives and disputes may quote a rejected implementation.
+            problem = implementation_conflict(
+                {"technical_constraints": [output.text, output.plain_summary, *output.agreements]},
+                {m.seq: m.text for m in request.messages if m.role == "user"},
+            )
+            if problem:
+                raise RoleRuleError(problem)
         if not output.source_seqs:
             raise RoleRuleError("integration source_seqs must cite at least one snapshot message")
         if output.objections:

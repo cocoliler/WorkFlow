@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v73"
+PROMPT_VERSION = "role-prompt/v74"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -378,6 +378,9 @@ def input_rules(request, *, bind_format=False):
                 )
             else:
                 rules.append(RAW_INPUT_HINT)
+                if request.kind == "integration":
+                    rules.append("只汇总新增决定。不要把前导零与空格并列为可接受字符。"
+                                 "已明确的输入规则在共识中引用用户原句，不自行改写。")
                 if request.kind == "initial_outline":
                     rules.append(
                         "数字规则只在一个业务模块中按 _task_constraints.input_format_source 原句写一次（如有）。"
@@ -557,7 +560,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
                 "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"
                 "不省略独立阻断或历史复核；没有新增缺陷直接写 checks=[]。"
             )
-    elif kind in {"statement", "response"} and diagnostic in {
+    elif kind in {"statement", "response", "integration"} and diagnostic in {
         RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT,
     }:
         feedback["format_instruction"] = (
@@ -604,7 +607,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
         )
     elif kind == "draft" and RAW_INPUT_HINT in diagnostic:
         feedback["format_instruction"] = (
-            "删除讨论中引入的无依据样例。前导零占一位数字，空格与数字不同，保留后格式校验失败。"
+            "同时核对正文、背景、补充说明和共识。删除讨论中引入的无依据样例。前导零占一位数字，空格与数字不同，保留后格式校验失败。"
             "直接使用 input_format_source 及用户验收原文，不要补写正则、实现或自创测试值。"
             "保留 module_ids、source_seqs 和其余规则，按原结构返回完整 JSON。"
         )

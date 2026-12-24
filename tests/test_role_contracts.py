@@ -39,6 +39,23 @@ class RoleContractTests(unittest.TestCase):
     def check(self, req, output):
         return validate_output(req, json.dumps(output, ensure_ascii=False))
 
+    def test_integration_cannot_promote_a_contradicted_input_policy_to_consensus(self):
+        source = "只接受半角数字，允许前导零，不去空格。"
+        wrong = "输入校验严格基于完整字符序列匹配，允许前导零和空格，非整数或越界即报错。"
+        good = "按原始格式校验输入，前导零计入位数，空格导致校验失败。"
+        output = dict(text="已核对输入范围和格式。", source_seqs=[7], agreements=[wrong], alternatives=[],
+                      disagreements=[], assumptions=[], risks=[])
+        for role in ("host", "scribe"):
+            request = task(role, kind="integration", scribe_contract=1, messages=[message(role="user", text=source)])
+            with self.assertRaisesRegex(RoleRuleError, "含空格无效"):
+                self.check(request, output)
+            with self.assertRaisesRegex(RoleRuleError, "含空格无效"):
+                self.check(request, dict(output, agreements=[good], text=wrong))
+            result = self.check(request, dict(output, agreements=[good], disagreements=[wrong]))
+            self.assertEqual(result.disagreements, [wrong])
+            legacy = request.model_copy(update={"scribe_contract": 0})
+            self.assertEqual(self.check(legacy, output).agreements, [wrong])
+
     def test_review_prompt_allows_reassessment_only_for_existing_issues(self):
         for issues in ([], [issue()], []):
             req = task("reviewer", kind="review", draft=frozen(), issues=issues)
