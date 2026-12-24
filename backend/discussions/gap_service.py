@@ -247,7 +247,7 @@ def _semantic_input(session, index, relevant, critical, *, strict=False):
             "不预处理不代表允许非法字符。不可达的舍入边界不是缺陷。示例不能替代通用规则。"
             "按 event_comparisons 的 before_failure、failed_step、after_failure 顺序核对已保存值与编辑值，"
             "不要倒推出前一步也失败，刷新另行判断。未约定分支不作冲突。"
-            '无问题返回 {"findings":[]}。有依据时列最多两项，使用用户语言。只用以下扁平结构，不返回 evidence 数组：'
+            '仅返回 JSON 对象。无问题返回 {"findings":[]}。有依据时列最多两项，使用用户语言。只用以下扁平结构，不返回 evidence 数组：'
             '{"findings":[{"object_id":"对象id","kind":"CONFLICT","description":"条件、预期与不同结果","action":"修正",'
             '"quote":"来源U编号","draft_field":"title","basis":"opposite"}]}。'
             "CONFLICT 仅限同条件结果互斥(opposite)、明确要求缺失(omission)或算例错误(calculation)，"

@@ -268,3 +268,11 @@ def test_single_nested_evidence_pair_preserves_the_same_strict_conflict(monkeypa
     invalid = dict(nested, evidence=[{"field": "not_in_projection", "basis": "opposite"}])
     checks, usage = run_semantic(monkeypatch, [invalid])
     assert usage["semantic_status"] == "failed" and checks[0].outcome == "pending"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_semantic_json_mode_has_an_explicit_json_instruction(strict):
+    session = SimpleNamespace(messages=[])
+    index = SimpleNamespace(objects={}, adjacency={})
+    _, _, prompt, _, _ = gaps._semantic_input(session, index, [], set(), strict=strict)
+    assert "json" in prompt[0]["content"].lower()
