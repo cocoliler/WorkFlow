@@ -1516,3 +1516,22 @@ def test_source_interface_options_can_be_reconsidered_once_but_never_auto_answer
     assert model.count == {"whole": tries}
     assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
     assert result.questions[0].category == "blocking"
+
+
+@pytest.mark.parametrize("extra,tries", [("", 2), ("界面涉及敏感信息。", 1)])
+def test_read_failure_presentation_recheck_never_answers_or_discards_a_question(draft_setup, extra, tries):
+    idea = "读取异常时提示“读取失败”，不覆盖存储值。" + extra
+    service, job, owner, *_ = draft_setup(idea=IDEA + idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    question = {**SYNC, "question": "读取失败时，UI 应显示什么内容？是显示占位符还是留空？",
+                "reason": "未定义剩余 UI 表现。"}
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [question]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
+    assert result.questions[0].category == "blocking"

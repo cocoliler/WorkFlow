@@ -43,6 +43,30 @@ def draft_line(obj, field):
     return fields[field]
 
 
+def input_comparisons(sources, objects):
+    """Expose character evidence for raw digit grammars, never a review verdict."""
+    from discussion_orchestration.candidate_scope import raw_numeric_grammar
+
+    users = {s["seq"]: s["text"] for s in sources}
+    if not raw_numeric_grammar(users):
+        return []
+    comparisons = []
+    for obj in objects:
+        refs = [seq for seq in obj["evidence"] if seq in users and raw_numeric_grammar({seq: users[seq]})]
+        if not refs:
+            continue
+        for field, line in draft_fields(obj).items():
+            if not line or "空格" not in line:
+                continue
+            # A literal example is optional. Never trim or normalize the actual sample.
+            samples = re.findall(r"""(?:如\s*|[‘'"“])(-?[0-9]+ +[0-9]+| +-?[0-9]+|-?[0-9]+ +)(?=[‘’'"”）)])""", line)
+            comparisons.append({"object_id": obj["id"], "draft_field": field, "source_seqs": refs,
+                                "raw_samples": samples[:2], "character": "U+0020",
+                                "is_ascii_digit": False, "is_minus": False,
+                                "preprocessing": "保留原串，逐位匹配。空格没有合法位置，出现时格式不匹配。"})
+    return comparisons
+
+
 def _event_trigger(line):
     # A prohibition on automatic reload is not a reload event. A failed
     # operation in the precondition of a later reload is not its outcome.
@@ -178,7 +202,8 @@ def verification_input(claims, projection):
         if pair := _result_pair(claim):
             entry["results"] = pair
         focus.append(entry)
-    data = {k: projection[k] for k in ("objects", "constraints", "sources", "candidate_rules") if k in projection}
+    data = {k: projection[k] for k in ("objects", "constraints", "sources", "candidate_rules", "input_comparisons")
+            if k in projection}
     if all(c.item.basis == "opposite" for c in claims.values()):
         # For a direct contradiction keep the entire objects, user sources and hard constraints.
         # Missing rules and calculations require the full original projection.

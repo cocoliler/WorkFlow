@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v64"
+PROMPT_VERSION = "role-prompt/v65"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -364,10 +364,14 @@ def input_rules(request):
         rules = []
         if raw_numeric_grammar(users):
             rules.append(RAW_INPUT_HINT)
+            if request.kind == "draft":
+                rules.append("逐字保留用户给出的格式条文和原有验收样例。讨论中试算的其他样例不升格为用户要求。")
         if separate_reload(users):
             rules.append(RELOAD_HINT)
         if unchanged_storage(users):
             rules.append(STORED_VALUE_HINT)
+            if request.kind == "initial_outline":
+                rules.append("已给出异常提示及存储保护时，据此建立失败流程。留待讨论的页面呈现细节不构成用户阻断。")
         if sqlite_only(users):
             if request.kind in {"statement", "response"} and request.role == "architect":
                 rules.append(SQLITE_HINT)

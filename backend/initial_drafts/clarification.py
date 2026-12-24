@@ -15,6 +15,7 @@ SOURCE_GUIDANCE = (
     "将问题保留在 content.open_questions，category=deferred，不擅自指定实现。"
     "区分数据由谁提供和用什么接口传输。能描述操作及结果时，接口形式、缓存实现不作为开题问题。"
     "手动刷新时读到最新状态不等于要求定时同步，不主动索要轮询周期。"
+    "若用户已明确失败提示和数据保护行为，界面布局、占位内容等可逆细节可留待讨论，不能擅自添加数据操作。"
     "来源不明、授权、时效或业务取舍确实影响主流程时仍须澄清。"
 )
 
@@ -37,6 +38,15 @@ def implementation_question(request, output, question: ClarificationQuestion, *,
         # Compound transport questions are *only* eligible for a second
         # reading, never automatic deferral. A repeated question still pauses.
         prompt = question.question
+        # Recheck a presentation-only question when both the error message
+        # and data boundary were supplied. Never choose a display or mutate data.
+        if (re.search(r"读(?:取|回)(?:失败|异常)", prompt)
+                and re.search(r"(?:UI|界面|页面|文本框).{0,10}(?:显示|展示|呈现)", prompt, re.I)
+                and re.search(r"读(?:取|回)(?:失败|异常)[^。；]{0,16}提示[^。；]{1,40}不覆盖[^。；]{0,10}(?:存储|原值)", text)
+                and not re.search(r"权限|隐私|保密|敏感|泄露|认证|授权|审批|写回|删除|清空存储|覆盖存储吗|[?？].*是否",
+                                  prompt + question.reason)
+                and not re.search(r"权限|隐私|保密|敏感|泄露|必须确认|撤销|改为|[?？]", text)):
+            return True
         if (re.search(r"接口|API|文件|视图|缓存", prompt, re.I)
                 and re.search(r"如何提供|接入方式|接口形式|获取方式", prompt)
                 and not re.search(r"授权|权限|审批|时效|必须|延迟|范围|有效期|隐私|合规|安全|可用性|冲突|未确认|不确定",

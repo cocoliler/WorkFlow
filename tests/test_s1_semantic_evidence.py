@@ -394,3 +394,17 @@ def test_singleton_quote_still_requires_a_real_cited_sentence(monkeypatch):
     for refs in (["U2-1"], ["U1-2", "U1-3"], [], ["U1-99"]):
         _, failed = run_semantic(monkeypatch, [conflict(quote=refs)], data=data)
         assert failed["semantic_status"] == "failed"
+
+
+def test_raw_grammar_comparison_preserves_literals_and_never_decides_the_finding():
+    from backend.discussions.semantic_evidence import input_comparisons
+
+    user = {"text": "只接受可选负号和1至3位半角数字，允许前导零，不去空格。", "seq": 1}
+    obj = dict(id="a", evidence=[1], title="输入", description="",
+               acceptance_criteria=["输入包含空格（如 1 0）时视为无效。", "含空格（如' 5'或'5 '）时判为有效。"])
+    entries = input_comparisons([user], [obj])
+    assert [e["raw_samples"] for e in entries] == [["1 0"], [" 5", "5 "]]
+    assert all(not e["is_ascii_digit"] and not e["is_minus"] and "verdict" not in e for e in entries)
+    assert not input_comparisons([user], [dict(obj, evidence=[3])])
+    assert not input_comparisons([user, {"text": "允许前导空格。", "seq": 2}], [obj])
+    assert not input_comparisons([{"text": "接收文本，保留原始空格。", "seq": 1}], [obj])
