@@ -10,10 +10,12 @@ from .codes import Code, Finding
 _FORMULA = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z]\s*=\s*[A-Za-z]\s*[×*]\s*([0-9]{1,9})"
     r"(?:\s*/\s*([1-9][0-9]{0,8}))?\s*([+-])\s*([0-9]{1,9})"
-    r"(?=\s*(?:计算|换算|[。，；,;]|$))")
+    r"(?=\s*(?:计算|换算|显示|输出|保留|并显示|并保留|[。，；,;]|$))")
 _EXAMPLE = re.compile(
-    r"(?:^|[，；。])\s*(?:输入\s*)?(-?[0-9]{1,9}(?:、-?[0-9]{1,9})*)\s*显示\s*"
-    r"(-?[0-9]{1,12}(?:\.[0-9]{1,8})?)\s*(?:°?[A-Za-z])?(?=[。，；]|$)")
+    r"""(?:^|[，；。])\s*(?:输入\s*)?(?P<quote>['"]?)(?P<inputs>-?[0-9]{1,9}(?:、-?[0-9]{1,9})*)(?P=quote)"""
+    r"\s*(?:\(前导零\)|（前导零）)?\s*(?:解析为\s*(?P<parsed>-?[0-9]{1,9})\s*并)?"
+    r"(?:点击(?:按钮)?(?:后)?)?\s*显示\s*(?P<result>-?[0-9]{1,12}(?:\.[0-9]{1,8})?)"
+    r"\s*(?P<unit>°?[A-Za-z])?(?=[。，；]|$)")
 
 
 # One named integer input and one named result, with an explicit reference value.
@@ -100,11 +102,30 @@ def numeric_findings(draft):
             yield from _offset_checks(req, groups)
         if len(matches) != 1 or _OFFSET_FORMULA.search(req.text):
             continue
+        # A single formula may be defined in one requirement and exercised
+        # in another. Only share it for examples with the same explicit unit.
+        shared_unit = None
+        if len(draft.requirements) > 1 and sum(map(len, formulas)) == 1:
+            units = set(re.findall(r"°[A-Za-z]", req.text))
+            if len(units) == 1 and not any(_OFFSET_FORMULA.search(row.text) for row in draft.requirements):
+                shared_unit, = units
+                groups.extend((path, entries) for path, entries, owner in sections if owner != req.requirement_id)
         factor, divisor, sign, offset = matches[0]
         scale = Fraction(int(factor), int(divisor or 1))
         for path, criteria in groups:
             for position, line in enumerate(criteria):
-                for inputs, result in _EXAMPLE.findall(line):
+                for example in _EXAMPLE.finditer(line):
+                    if shared_unit and path != groups[0][0] and example["unit"] != shared_unit:
+                        continue
+                    inputs, result = example["inputs"], example["result"]
+                    if example["parsed"] is not None:
+                        if "、" in inputs:
+                            continue
+                        if int(inputs) != int(example["parsed"]):
+                            yield Finding(Code.INVALID_VALUE, f"{path}/{position}",
+                                          f"输入 {inputs} 按十进制应解析为 {int(inputs)}，请核对验收样例",
+                                          requirement_id=rid)
+                            continue
                     precision = len(result.partition(".")[2])
                     for value in inputs.split("、"):
                         expected = int(value) * scale + int(sign + offset)

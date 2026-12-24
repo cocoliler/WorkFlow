@@ -383,3 +383,47 @@ def test_no_trim_can_be_expressed_by_preserving_the_original_string():
     for equivalent in ("保留空格不进行 trim 处理", "空格直接参与校验，不被自动去除"):
         assert not missing_input_format([{"text": prefix + equivalent}], user)
     assert missing_input_format([{"text": prefix + "保留空格后进行 trim 处理"}], user)
+
+
+def _formula_draft(text, examples):
+    from copy import deepcopy
+    doc = deepcopy(VERSIONS["6"])
+    doc["requirements"][0].update(text=text, acceptance_criteria=examples)
+    doc["acceptance_criteria"] = ["页面展示输入框。"]
+    return DraftSpec.parse(doc)
+
+
+def test_quoted_integer_examples_are_checked_before_freeze():
+    rule = "点击按 F=C×9/5+32 显示一位小数及 °F。"
+    line = "输入 '007' (前导零) 解析为 7 并显示 44.3 °F"
+    wrong = [line, "输入 '-40' 点击显示 40.0 °F。", "输入 0 点击显示 31.0 °F，100 显示 212.0 °F。"]
+    errors = list(numeric_findings(_formula_draft(rule, wrong)))
+    assert [error.path for error in errors] == [f"/requirements/0/acceptance_criteria/{i}" for i in range(3)]
+    assert "44.6" in errors[0].message and "44.3" in errors[0].message
+    assert "-40.0" in errors[1].message and "32.0" in errors[2].message
+    ok = [line.replace("44.3", "44.6"), "输入 -40 显示 -40.0 °F", "输入 0 点击显示 32.0 °F，100 显示 212.0 °F。"]
+    assert not list(numeric_findings(_formula_draft(rule, ok)))
+    assert list(numeric_findings(_formula_draft(rule, [ok[0].replace("解析为 7", "解析为 8")])))
+
+
+def test_explicit_examples_do_not_infer_arbitrary_math_or_rounding():
+    marks = ["输入 ' 7 ' 显示 0。", "禁止输入 7 显示 0。", "输入 '7 显示 0。", "输入 1.7 显示 0。"]
+    assert not list(numeric_findings(_formula_draft("按 y=x*9/5+32 显示。", marks)))
+    for formula in ("按 y=x*1/3+1 显示。", "按 y=x*2+1+x 显示。", "按 y=x*2+1，z=x*3+1。"):
+        assert not list(numeric_findings(_formula_draft(formula, ["输入 7 点击显示 3.3。"])))
+    errors = list(numeric_findings(_formula_draft("按 y=x*2-1 显示。", ["输入 '006' (前导零) 解析为 6 并显示 10。"])))
+    assert len(errors) == 1 and "11" in errors[0].message
+
+
+def test_cross_requirement_examples_need_one_unambiguous_formula_and_unit():
+    from copy import deepcopy
+    doc = deepcopy(VERSIONS["6"])
+    rule = doc["requirements"][0]
+    rule.update(text="按 y=x×2+1 显示结果，单位为 °Z。", acceptance_criteria=["显示计算结果。"])
+    other = dict(rule, id="FR-90", text="输入整数后展示结果。", acceptance_criteria=["输入 '003' 点击显示 8 °Z。"])
+    doc["requirements"].append(other)
+    doc["acceptance_criteria"] = ["输入 3 显示 8 °Z。", "输入 3 显示 9 °X。", "输入 3 显示 9。"]
+    errors = list(numeric_findings(DraftSpec.parse(doc)))
+    assert {e.path for e in errors} == {"/requirements/1/acceptance_criteria/0", "/acceptance_criteria/0"}
+    other["text"] = "按 y=x*2+2 显示，单位为 °Z。"
+    assert not list(numeric_findings(DraftSpec.parse(doc)))
