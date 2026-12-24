@@ -730,3 +730,29 @@ def test_second_reader_sees_other_requirements_defining_the_module_behavior():
     module["description"] = "主动去除首尾空格再判断格式。"
     with pytest.raises(UnverifiedConflict):
         decide(data, EQUAL, item)
+
+
+def test_edit_and_persisted_examples_require_the_same_order_and_error():
+    failed = "模拟写入被拒绝场景，系统显示“保存失败”提示，文本框保留用户输入的乙内容，页面不自动刷新。"
+    later = "在写入被拒绝且保留编辑乙的状态下，用户手动刷新页面，系统读取原存储值甲，文本框显示甲。"
+    criterion = EXAMPLE.replace("验收：", "验收场景：")
+    item = claim(quote=RULE, draft_field="acceptance_criteria/0")
+    same = dict(EQUAL, reason="失败时保留编辑，刷新后显示保存值。")
+
+    def trace(now=failed, refresh=later, witness=criterion, source=RULE + EXAMPLE):
+        data = projection(immediate=now, reload=refresh, source=source)
+        data["candidate_rules"] = {"acceptance_criteria": [witness]}
+        return data
+
+    assert decide(trace(), same, item).agrees
+    assert decide(trace(), same, claim(quote=RULE)).agrees
+    remap = str.maketrans({"甲": "old", "乙": "new"})
+    assert decide(trace(*(s.translate(remap) for s in (failed, later, criterion, RULE + EXAMPLE))), same, item).agrees
+    with pytest.raises(UnverifiedConflict):
+        decide(trace(), dict(same, relation="uncertain"), item)
+    for data in (trace(now=failed.replace("乙", "甲")), trace(now=failed.replace("保存失败", "写入失败")),
+                 trace(now=failed.replace("不自动", "自动")), trace(refresh=later.replace("甲", "乙")),
+                 trace(refresh=later.replace("编辑乙", "编辑甲")), trace(witness=criterion.replace("乙", "甲")),
+                 trace(source=RULE), trace(source=RULE + EXAMPLE + EXAMPLE)):
+        with pytest.raises(UnverifiedConflict):
+            decide(data, same, item)
