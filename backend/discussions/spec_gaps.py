@@ -24,7 +24,7 @@ GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVER
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
 RULESET = VersionRef(id="design-gaps", version=17)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=9)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=10)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -162,6 +162,19 @@ _FILE_OUTCOME = re.compile(
     r"(?:离线|断网|无网络)(?:环境)?(?:下|时|后)?[，,\s]*(?:双击|打开)"
     r"(?:\s*(?:[\w.-]+\.\w+|文件))?\s*(?:后)?(?:仍|也)?(?:可|可以|能够|能)(?:直接|本地)?(?:打开|运行|启动)|"
     r"(?:代码|脚本|样式|资源)(?:均|都)?(?:位于|内联于|包含在|整合在)同一(?:个|份)?\s*[\w.-]+\.\w+", re.I)
+# Zero is a measurable outcome even when written as an empty state or
+# absence of a request. Require an observation target, not just an action.
+_ZERO_OUTCOME = re.compile(
+    r"(?:(?:首次|初次|重新)?(?:打开|加载|启动|进入)(?:应用|文件|页面|界面)?(?:时|后)?|初始(?:状态|时)?)?"
+    r"[，,]?(?:多行|单行)?(?:文本框|输入框|列表|结果区|结果|表格|记录集)(?:中|内)?(?:的)?(?:内容|值|数据)?"
+    r"(?:应|仍|必须)?(?:为|是|保持为?)空(?:白|字符串|列表)?$|"
+    r"(?:(?:浏览器|开发者工具)(?:的)?)?(?:网络面板|网络日志|请求日志|Network\s*面板)(?:中|内|上)?"
+    r"(?:应|必须)?(?:无|没有|未出现|未记录|不存在|未发起|未产生|显示\s*0\s*(?:条|个|次)?)"
+    r"(?:任何)?(?:外部|外网|网络|跨域|远程|HTTP[S]?)?请求(?:记录)?$", re.I)
+_OFFLINE_START = re.compile(
+    r"(?:离线|断网|无网络)(?:环境)?(?:下|时|后)?[，,\s]*(?:直接)?(?:双击|打开)"
+    r"\s*(?:[\w.-]+\.\w+|(?:该|此)?文件)\s*(?:后)?(?:仍|也)?(?:可以|可|能够|能)(?:正常|直接)?"
+    r"(?:打开|启动|运行|(?:显示|展示|进入)(?:应用|操作|主|初始|登录)?(?:界面|页面))$", re.I)
 # A bounded listing and a quantified concurrency invariant both have
 # reproducible outcomes. Generic listing/success descriptions do not.
 _LISTED_SET = re.compile(
@@ -201,7 +214,8 @@ def engineering_acceptance(line):
         return False
     if (_UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line)
             or (not re.search("是否|可能|不确定|希望|不一定|建议", line)
-                and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line) or _PERSISTED.fullmatch(line)))):
+                and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line) or _PERSISTED.fullmatch(line)
+                     or _ZERO_OUTCOME.fullmatch(line) or _OFFLINE_START.fullmatch(line)))):
         return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
         # "点击显示按钮" is an action; "输入 0 点击显示 32" contains

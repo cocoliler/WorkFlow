@@ -148,13 +148,39 @@ def sqlite_only(users):
         r"MySQL|Postgre(?:s|SQL)|MariaDB|SQL Server|Oracle|改为|撤销|不使用|禁止使用|是否|[?？]", text, re.I))
 
 
+SQLITE_HINT = (
+    "SQLite 同一时间只有一个写入者，不支持按行加锁。不要引入锁语法、隔离级别或额外组件。"
+    "如需防止并发重复占用，可建议在事务中按空闲条件原子写入，用受影响行数区分成功与冲突，"
+    "冲突时不覆盖已有记录。只在用户已要求互斥时讨论此方案，验收只写可见结果。"
+)
+RELOAD_HINT = "操作成功后再刷新是另一个触发步骤。保留刷新前后的状态，勿把恢复读取能力或刷新变成自动动作。"
+
+
+def separate_reload(users):
+    """A later observation after saving need not happen automatically."""
+    source = "。".join("".join(text.split()) for text in users.values())
+    return not re.search(r"自动刷新|保存即刷新|触发(?:页面)?刷新|改为|撤销|取消该|是否|[?？]", source) and any(
+        re.search(r"(?:保存|提交)成功后(?:再|用户|手动|主动|重新)?刷新", part)
+        and not re.search(r"不要|禁止|不再|不得|不应|不能", part)
+        for part in re.split(r"[。；;\n]", source))
+
+
+def _adds_reload(part):
+    if re.search(r"不|禁止|无需|避免|取消|禁用|[？?]", part):
+        return False
+    return bool(re.search(
+        r"(?:(?:自动刷新|(?:直接|自动)?触发刷新)(?:当前|整个)?(?:页面|浏览器)"
+        r"|(?:直接|自动)?触发(?:当前|整个)?(?:页面|浏览器)刷新)(?!中的|内的|上的|数据|状态|列表)", part))
+
+
 def implementation_conflict(content, users):
     """Check assertions only. Never execute a generated pattern or SQL string."""
     if not users:
         return None
     raw = raw_numeric_grammar(users)
     sqlite = sqlite_only(users)
-    if not (raw or sqlite):
+    reload = separate_reload(users)
+    if not (raw or sqlite or reload):
         return None
     texts = [content.get("supplemental_text"), content.get("background")]
     for section in ("goals", "acceptance_criteria", "confirmed_assumptions", "development_constraints",
@@ -172,8 +198,11 @@ def implementation_conflict(content, users):
                            for pattern in re.findall(r"\^[^$\n]{1,90}\$", line)
                            if r"\d" in pattern or "[0-9]" in pattern):
                 return RAW_INPUT_HINT
-            if sqlite and re.search(r"\bFOR\s+UPDATE\b", line, re.I):
-                return "指定的 SQLite 不支持 SELECT FOR UPDATE。保留并发结果要求，不要把未经验证的数据库语句写入规格"
+            if sqlite and re.search(r"\bFOR\s+UPDATE\b|行级锁|按行加锁|行级写锁", line, re.I) and not re.search(
+                    r"不(?:再|提供|用|具备|依赖|允许|需要|采用|使用|具有)|无需|避免|没有|未使用|放弃|移除|取消|而非|不可行|无行级锁", line):
+                return SQLITE_HINT
+            if reload and any(_adds_reload(part) for part in re.split(r"[，,]", line)):
+                return RELOAD_HINT
             if raw and re.search(r"\^(?:-\?|\[-\]\?)?0[+*](?:\\d|\[0-9\])\{\d+,\d+\}\$", line):
                 return "额外的零前缀改变了允许输入或总位数。用用户的位数和符号规则及验收例子描述，不另写正则"
     return None
@@ -198,15 +227,9 @@ def missing_explicit_rule(rows, users, *, supplement="", confirmed=()):
         if any(re.search(opposite + r"[^。；;？?]{0,45}(?:显示|保留|恢复|返回|清空)", line)
                and not re.search(r"禁止|不应|未约定|不定义|待确认|[?？]", line) for line in statements):
             return "条件只有一个方向。保留已说明的前提与结果，不得反推相反状态的验收行为"
-    # A subsequent user action is not authorization to reload the page.
-    # Restrict this check to explicit success/refresh sequences, not data refresh.
-    if ("自动刷新" not in original and any(re.search(
-            r"(?:保存|提交)成功后(?:再|用户|手动|主动|重新)?刷新", s) for s in clauses)):
-        for line in statements:
-            for part in re.split(r"[。；;，,\n]", line):
-                if (re.search(r"自动刷新(?:当前|整个)?(?:页面|浏览器)(?!中的|内的|上的|数据|状态|列表)", part)
-                        and not re.search(r"不|禁止|无需|避免|取消|禁用|[？?]", part)):
-                    return "用户描述的是操作成功后再刷新，未要求系统自动刷新页面。请保留触发动作及其后果，不要增加自动动作"
+    if separate_reload(users) and any(
+            _adds_reload(part) for line in statements for part in re.split(r"[。；;，,\n]", line)):
+        return RELOAD_HINT
     # A numeric grammar and a separate no-trim rule jointly exclude whitespace.
     # Free text, ambiguous grammars and changes to that policy need semantic review.
     if raw_numeric_grammar(users):

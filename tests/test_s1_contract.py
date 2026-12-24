@@ -302,3 +302,26 @@ def test_generated_technical_examples_must_not_contradict_the_explicit_platform_
     assert "SQLite" in candidate_scope_problem({**doc, "supplemental_text": sql}, users={1: "运行环境：SQLite。"})
     assert not candidate_scope_problem({**doc, "supplemental_text": sql}, users={1: "运行环境：PostgreSQL。"})
     assert not candidate_scope_problem({**doc, "supplemental_text": "SQLite 不支持 FOR UPDATE。"}, users={1: "SQLite。"})
+
+
+def test_specialist_remedies_respect_the_storage_engine_and_trigger():
+    from discussion_orchestration.candidate_scope import implementation_conflict
+
+    def check(text, user):
+        return implementation_conflict({"technical_constraints": [text]}, {1: user})
+
+    sqlite = "单机 SQLite，两个请求只能有一个成功。"
+    for bad in ("用行级锁保证并发", "基于 SQLite 事务行级锁（或独占锁）处理并发。",
+                "推荐 SELECT ... FOR UPDATE", "选择按行加锁方案"):
+        hint = check(bad, sqlite)
+        assert "按空闲条件原子写入" in hint and "FOR UPDATE" not in hint
+        assert not check(bad, "PostgreSQL 或 SQLite。")
+    for ok in ("SQLite 没有行级锁。", "在事务中按空闲条件原子写入。", "是否支持行级锁？",
+               "不依赖行级锁", "并发占用不允许覆盖。", "不能使用 SELECT FOR UPDATE"):
+        assert not check(ok, sqlite)
+    user = "保存成功后刷新原样恢复。"
+    assert check("点击保存后直接触发页面刷新。", user)
+    assert not check("允许用户刷新页面后继续编辑。", user)
+    assert not check("禁止触发页面刷新。", user)
+    assert not check("自动刷新页面上的数据。", user)
+    assert not check("保存成功后自动刷新页面。", user + "允许自动刷新页面。")

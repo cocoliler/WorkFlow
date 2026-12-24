@@ -1435,3 +1435,46 @@ def test_specialists_receive_the_session_contract_and_grounded_input_rules(draft
             validate_output(work.request, json.dumps(args))
     else:
         assert validate_output(work.request, json.dumps(args))
+
+
+@pytest.mark.parametrize("error", ["output_truncated", "timeout"])
+def test_s1_small_outline_uses_existing_whole_retry_before_section_fallback(draft_setup, error):
+    service, job, owner, *_ = draft_setup()
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompts = []
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget):
+            prompts.append(messages)
+            return await super().complete_draft(messages, budget)
+
+    def fail_once(unit, attempt, *_):
+        if unit == "whole" and attempt == 1:
+            raise ProviderError(error, partial='{"unsafe":')
+
+    model = Capture(request, fail_once)
+    assert validate_output(request, run(model, service, request, owner).content).action == "CREATE_OUTLINE"
+    assert model.count == {"whole": 2}
+    assert prompts[1][:-1] == prompts[0]
+    hint = json.loads(prompts[1][-1]["content"])
+    assert hint["previous_validation_error"] == error and "完整" in hint["format_instruction"]
+    assert "unsafe" not in prompts[1][-1]["content"]
+    assert progress(service, request)["recoveries"] == 1
+
+
+def test_s1_timeout_on_section_keeps_evidence_and_requests_shorter_output(draft_setup):
+    service, job, owner, *_ = draft_setup(long=True)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompts = []
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget):
+            if json.loads(messages[1]["content"]).get("unit") == "foundation":
+                prompts.append(messages)
+                if len(prompts) == 1:
+                    raise TimeoutError
+            return await super().complete_draft(messages, budget)
+
+    assert validate_output(request, run(Capture(request), service, request, owner).content).action == "CREATE_OUTLINE"
+    assert len(prompts) == 2 and prompts[1][1:] == prompts[0][1:]
+    assert "上次生成超时" in prompts[1][0]["content"]

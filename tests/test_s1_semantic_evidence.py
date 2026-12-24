@@ -349,3 +349,15 @@ def test_no_automatic_reload_is_a_failed_step_not_a_trigger_and_unchanged_storag
             decide(projection(immediate=failed, reload=bad), row, finding)
     with pytest.raises(UnverifiedConflict):
         decide(data, dict(row, relation="uncertain"), finding)
+
+
+def test_error_banner_at_reload_is_a_precondition_and_does_not_prove_storage():
+    failure = "模拟写入被拒绝场景，点击保存后界面显示“保存失败”提示，文本框保留用户输入的乙内容。"
+    reload = "在显示“保存失败”且内容为乙的状态下刷新页面，文本框恢复为甲（上次成功保存的值）。"
+    data = projection(immediate=failure, reload=reload)
+    pairs = data["event_comparisons"]
+    assert [(p["when"], p["criterion"]) for p in pairs] == [("failure", failure), ("reload", reload)]
+    assert "shared_precondition" not in pairs[1]
+    with pytest.raises(UnverifiedConflict):
+        decide(data, verdict(), claim())
+    assert not projection(immediate=failure, reload="保存失败时刷新并再次保存失败。")["event_comparisons"]

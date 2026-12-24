@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v60"
+PROMPT_VERSION = "role-prompt/v61"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -356,14 +356,17 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
 def input_rules(request):
     """Only fixed, server-owned instructions may be added to the system prefix."""
     if request.scribe_contract:
-        from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, raw_numeric_grammar, sqlite_only
+        from discussion_orchestration.candidate_scope import (
+            RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, raw_numeric_grammar, separate_reload, sqlite_only,
+        )
         users = {m.seq: m.text for m in request.messages if m.role == "user"}
         rules = []
         if raw_numeric_grammar(users):
             rules.append(RAW_INPUT_HINT)
+        if separate_reload(users):
+            rules.append(RELOAD_HINT)
         if sqlite_only(users):
-            rules.append("按指定的 SQLite 能力讨论。并发要求写成操作、成功次数和冲突结果。"
-                         "保留用户约束，不引入其他数据库的行级锁语法，不写 SQL 代码。")
+            rules.append(SQLITE_HINT)
         return tuple(rules)
     return ()
 
@@ -578,9 +581,10 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "只压缩重复说明，不得遗漏需求 ID、否定约束、决定、来源、优先级与验收。"
             "有 revision_focus 时仅返回指定条目的修订。"
         )
-    elif diagnostic == "output_truncated" and simple_outline:
+    elif diagnostic in {"output_truncated", "timeout"} and simple_outline:
+        reason = "超时" if diagnostic == "timeout" else "超过输出上限"
         feedback["format_instruction"] = (
-            "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
+            f"前一次初稿{reason}。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
             "优先保留用户明确要求、硬约束、核心模块、主流程和来源引用。"
             "省略重复摘要、可选的 discussion_targets 和缺少依据的扩展内容，确保写完对象的闭合符号。"
         )

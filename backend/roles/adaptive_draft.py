@@ -457,7 +457,9 @@ class AdaptiveDraftEngine:
             while state["attempts"].get("whole", 0) < 2:
                 attempt = state["attempts"].get("whole", 0)
                 diagnostic = state["repairs"].get("whole")
-                prompt = retry_messages(messages, diagnostic) if attempt and diagnostic else messages
+                prompt = retry_messages(
+                    messages, diagnostic, simple_outline=bool(request.scribe_contract and not task.base_draft),
+                ) if attempt and diagnostic else messages
                 limit = min(cap, task.policy.retry_output_token_budget or budget) if attempt else budget
                 payload = None
                 try:
@@ -469,9 +471,15 @@ class AdaptiveDraftEngine:
                         if "plan" not in state["compact"]:
                             state["compact"].append("plan")
                         break
-                    if exc.code == "output_truncated":
+                    # For a new S1 outline use the existing second whole attempt
+                    # before falling back to a plan and four section requests.
+                    # Do not send a partial JSON result back into the prompt.
+                    if (exc.code in {"output_truncated", "timeout"} and not attempt
+                            and request.scribe_contract and not task.base_draft):
+                        state["repairs"]["whole"] = exc.code
+                    elif exc.code == "output_truncated":
                         break
-                    if exc.code == "invalid_output":
+                    elif exc.code == "invalid_output":
                         state["repairs"]["whole"] = exc.diagnostic or exc.code
                     else:
                         pause(exc.code, exc.diagnostic)
@@ -673,7 +681,9 @@ class AdaptiveDraftEngine:
                     "目标、角色、流程步骤和测试执行状态沿原章节记录，避免为其他章节逐条创建范围条目。"
                 )
             previous = state["repairs"].get(unit)
-            if previous:
+            if previous == "timeout":
+                directive += " 上次生成超时。直接返回紧凑 JSON，保留所有必填项、用户约束与来源，删去重复叙述，闭合后停止。"
+            elif previous:
                 directive += f" 修复服务端校验路径 {previous}。保留已分配字段及无冲突的有效 ID。"
                 if "duplicate ID:" in previous:
                     directive += " 仅给本章冲突的新条目重新编号，不要复用冲突 ID，也不要改动此前章节。"
@@ -882,6 +892,8 @@ class AdaptiveDraftEngine:
                         raise
                     error = exc.code
                     diagnostic = exc.diagnostic
+                    if error == "timeout" and request.scribe_contract:
+                        state["repairs"][unit] = error
                     if diagnostic == "excessive_json_whitespace":
                         state["repairs"][unit] = "Return compact JSON without padding. Stop at the closing brace."
                     if exc.code in TERMINAL:

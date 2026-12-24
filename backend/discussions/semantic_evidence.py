@@ -39,6 +39,12 @@ def _event_trigger(line):
     # operation in the precondition of a later reload is not its outcome.
     # Use this reduction only for classification; retain the full line for proof.
     current = PRIOR_FAILURE.sub("", line)
+    # An error banner can be visible when a later user action starts.
+    # Only classify the explicit precondition. Keep the original evidence
+    # and never infer that storage is unchanged from a visible message.
+    current = re.sub(
+        r"^在(?:已|仍)?显示[“「‘]保存失败[”」’](?:且内容为[^，。；,;]{1,18})?的状态下[，,]?(?=刷新|重新打开|重新加载)",
+        "", current)
     current = re.sub(r"(?:不|禁止|不会|不得)自动刷新(?:页面)?", "", current)
     return re.sub(r"^在?(?:写入被(?:完全)?拒绝|写入失败|保存失败)且(?=原值未变)", "", current)
 
