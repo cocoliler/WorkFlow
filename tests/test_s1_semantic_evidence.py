@@ -213,3 +213,38 @@ def test_declared_rule_may_be_checked_against_its_unique_linked_example():
     assert decide(projection(), verdict(), claim(quote=RULE)).agrees
     with pytest.raises(UnverifiedConflict):
         decide(projection(source=RULE + EXAMPLE + EXAMPLE), verdict(), claim(quote=RULE))
+
+
+def test_independent_verifier_explicitly_requests_json_for_object_mode():
+    data = projection()
+    messages, size = gaps.verification_input({"C1": bind_claim(claim(), data)}, data)
+    assert "json" in messages[0]["content"].lower()
+    assert len(json.dumps(messages, ensure_ascii=False).encode()) == size <= 12500
+    assert "example" not in json.loads(messages[1]["content"])["focus"][0]
+    assert "模型声称" not in str(messages)
+
+
+def test_bound_result_pair_replaces_free_form_transcription_but_never_accepts_user_as_draft():
+    data = projection()
+    finding = claim(quote=RULE)
+    messages, _ = gaps.verification_input({"C1": bind_claim(finding, data)}, data)
+    assert "JSON" in messages[0]["content"] and "same_result" in messages[0]["content"]
+    assert json.loads(messages[1]["content"])["sources"] == data["sources"]
+    focus, = json.loads(messages[1]["content"])["focus"]
+    assert focus["candidate"] == RELOAD
+    assert focus["results"] == {"user": "恢复读取后刷新显示甲", "candidate": "显示原值（甲）"}
+    row = dict(id="C1", relation="same_result", reason="保存甲之后写乙失败，原值未变，刷新显示甲。")
+    assert decide(data, row, finding).agrees
+    # Qwen reproduced the example as the draft text. Do not trust this malformed response.
+    wrong_side = dict(row, expected="若原值未变，刷新恢复原文。", actual="恢复读取后刷新显示甲。")
+    with pytest.raises(UnverifiedConflict):
+        decide(data, wrong_side, finding)
+    for unsafe in (projection(reload=RELOAD.replace("甲", "乙")), projection(source=RULE),
+                   projection(reload=RELOAD.replace("显示原值", "不显示原值")),
+                   projection(reload=RELOAD.replace("原值未变", "原值已变")),
+                   projection(source=RULE + EXAMPLE + EXAMPLE)):
+        with pytest.raises(UnverifiedConflict):
+            decide(unsafe, row, finding)
+    for bad in (dict(row, relation="conflict"), dict(row, value="错误"), dict(row, actual="显示原值（甲）")):
+        with pytest.raises(UnverifiedConflict):
+            decide(data, bad, finding)

@@ -272,7 +272,9 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     model = (service.model_settings or ModelSettings.from_environment()).model
     # Depth controls deterministic checks. Only the actual semantic task belongs
     # in this identity. Never promote an old report to the current report head.
-    fingerprint = content_hash(["gap-semantic/v13" if strict else "gap-semantic/v11",
+    # The independent verification prompt is built only after a claim is proposed.
+    # Version it here too, so an older complete report cannot bypass a new evidence check.
+    fingerprint = content_hash(["gap-semantic/v14" if strict else "gap-semantic/v11",
                                 sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
