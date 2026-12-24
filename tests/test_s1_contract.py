@@ -287,3 +287,18 @@ def test_padded_number_verdict_cannot_override_raw_input(example, wrong):
     rows = [{"id": "R", "text": "校验输入和范围", "acceptance_criteria": [example]}]
     assert bool(missing_explicit_rule(rows, {1: "只接受半角数字，不去空格。"})) is wrong
     assert not missing_explicit_rule(rows, {1: "原样保存用户输入。"})
+
+
+def test_generated_technical_examples_must_not_contradict_the_explicit_platform_or_grammar():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+
+    source = {1: "格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"}
+    doc = {"requirements": [{"id": "R", "text": "输入整数", "source_seqs": [1]}]}
+    for line in (r"使用 ^-?0+\d{1,3}$", r"格式 ^-?0*[0-9]{1,3}$"):
+        problem = candidate_scope_problem({**doc, "technical_constraints": [line]}, users=source)
+        assert "零前缀" in problem
+    assert not candidate_scope_problem({**doc, "technical_constraints": [r"使用 ^-?[0-9]{1,3}$"]}, users=source)
+    sql = "并发控制采用 SELECT ... FOR UPDATE"
+    assert "SQLite" in candidate_scope_problem({**doc, "supplemental_text": sql}, users={1: "运行环境：SQLite。"})
+    assert not candidate_scope_problem({**doc, "supplemental_text": sql}, users={1: "运行环境：PostgreSQL。"})
+    assert not candidate_scope_problem({**doc, "supplemental_text": "SQLite 不支持 FOR UPDATE。"}, users={1: "SQLite。"})

@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v58"
+PROMPT_VERSION = "role-prompt/v59"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -42,8 +42,8 @@ CANDIDATE_EVIDENCE_RULES = (
     "不要写成已经确认的事实或强制验收口径。用户不要求某行为时，不能自行改成禁止该行为。"
     "同一操作在不同前置状态下有不同结果时，分别写明触发条件和可观察结果，"
     "避免在全局与模块间定义互斥的行为。输入语法、是否预处理、触发时机与错误时的状态分别保留。"
-    "不去除空白表示对原文执行格式校验，不能据此放宽允许字符。保留公式、异常与例外条件。"
-    "区分操作当下与后续主动刷新或重新打开。不得暗加自动刷新。实现选型不能升级为用户硬约束。"
+    "保留公式、异常与例外条件。区分操作当下与用户后续操作。"
+    "development_constraints 和 technical_constraints 只列有项目来源的约束。不要抄写本指令。"
 )
 
 class ContextProblem(ValueError):
@@ -356,9 +356,15 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
 def input_rules(request):
     """Only fixed, server-owned instructions may be added to the system prefix."""
     if request.scribe_contract:
-        from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, raw_numeric_grammar
-        if raw_numeric_grammar({m.seq: m.text for m in request.messages if m.role == "user"}):
-            return (RAW_INPUT_HINT,)
+        from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, raw_numeric_grammar, sqlite_only
+        users = {m.seq: m.text for m in request.messages if m.role == "user"}
+        rules = []
+        if raw_numeric_grammar(users):
+            rules.append(RAW_INPUT_HINT)
+        if sqlite_only(users):
+            rules.append("按指定的 SQLite 能力讨论。并发要求写成操作、成功次数和冲突结果。"
+                         "保留用户约束，不引入其他数据库的行级锁语法，不写 SQL 代码。")
+        return tuple(rules)
     return ()
 
 
@@ -490,6 +496,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "仅重交完整决定 JSON，省略重复说明。checks 只列新缺陷，current_quote 用本目标的 Q- 编号，"
             "阻断用 user_quote 的 U 编号、description 对象（scenario、expected、actual）和 closure_condition。旧问题逐条写 reassessments，保留证据，不续写、不补空白。"
         )
+        if "closure_source_seqs" in diagnostic or "reassessments/" in diagnostic:
+            feedback["format_instruction"] += (
+                "复核项只含 issue_id、status、description、source_seqs，开放阻断另填本目标 current_quote。"
+                "must_remain_open 与 closure_source_seqs 是只读输入，不得作为输出字段。"
+            )
         if diagnostic.startswith(("REVISE requires", "NEEDS_INPUT requires", "PASS cannot")):
             feedback["format_instruction"] += (
                 "请从冻结稿和原始需求重新判断，不沿用上次结论。先列有证据的阻断，再按开放项选结论。"

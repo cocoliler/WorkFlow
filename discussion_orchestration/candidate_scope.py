@@ -108,7 +108,7 @@ def _detached_condition(rows):
 RAW_INPUT_HINT = (
     "半角数字格式与不去空格同时生效。直接对原文校验，含空格无效。"
     "先完整匹配字符和位数，再解析并判断范围。前导零是数字，空格不是数字；不得先 trim、隐式转换或忽略空格。"
-    "议题中的测试输入不等于合法样本，任何角色提出的相反建议均不能采纳。"
+    "议题中的测试输入不等于合法样本。用用户的格式原文和验收例子表达，不另写正则或代码。"
 )
 _SPACES = re.compile(r"(?:允许|接受|支持)(?:前导零(?:和|与|及|、))?(?:首尾|前后|前导|尾部)?空格")
 
@@ -140,6 +140,39 @@ def _accepts_spaced_number(text):
                 and re.search(r"(?:判定|视|认定|验证|算)(?:为|作)?(?:有效|合法)|校验通过|换算成功", clause)):
             return True
     return False
+
+
+def sqlite_only(users):
+    text = " ".join(users.values())
+    return bool(re.search("SQLite", text, re.I) and not re.search(
+        r"MySQL|Postgre(?:s|SQL)|MariaDB|SQL Server|Oracle|改为|撤销|不使用|禁止使用|是否|[?？]", text, re.I))
+
+
+def implementation_conflict(content, users):
+    """Check assertions only. Never execute a generated pattern or SQL string."""
+    if not users:
+        return None
+    raw = raw_numeric_grammar(users)
+    sqlite = sqlite_only(users)
+    if not (raw or sqlite):
+        return None
+    texts = [content.get("supplemental_text"), content.get("background")]
+    for section in ("goals", "acceptance_criteria", "confirmed_assumptions", "development_constraints",
+                    "technical_constraints"):
+        texts.extend(content.get(section) or ())
+    for row in content.get("requirements", ()):
+        texts.extend((row["text"], *row.get("acceptance_criteria", ())))
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        for line in re.split(r"[。；;\n]", text):
+            if re.search(r"不支持|不兼容|禁止|错误示例|反例|不可用|不得|不应|不能|不可|不要|应避免|[?？]\s*$", line):
+                continue
+            if sqlite and re.search(r"\bFOR\s+UPDATE\b", line, re.I):
+                return "指定的 SQLite 不支持 SELECT FOR UPDATE。保留并发结果要求，不要把未经验证的数据库语句写入规格"
+            if raw and re.search(r"\^(?:-\?|\[-\]\?)?0[+*](?:\\d|\[0-9\])\{\d+,\d+\}\$", line):
+                return "额外的零前缀改变了允许输入或总位数。用用户的位数和符号规则及验收例子描述，不另写正则"
+    return None
 
 
 def missing_explicit_rule(rows, users, *, supplement="", confirmed=()):
@@ -224,9 +257,10 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
     if len(rows) != len(current):
         return "需求 ID 重复"
     detached = _detached_condition(rows) if not prior else None
-    if not withdrawals and not authorized_changes and (problem := missing_explicit_rule(
-            rows, users, supplement=content.get("supplemental_text"),
-            confirmed=content.get("confirmed_assumptions") or ())):
+    if not withdrawals and not authorized_changes and (problem := (
+            implementation_conflict(content, users) or missing_explicit_rule(
+                rows, users, supplement=content.get("supplemental_text"),
+                confirmed=content.get("confirmed_assumptions") or ()))):
         return f"{problem.rstrip('。')}。{detached}" if detached else problem
     if detached:
         return detached

@@ -34,6 +34,15 @@ def draft_line(obj, field):
     return fields[field]
 
 
+def _event_trigger(line):
+    # A prohibition on automatic reload is not a reload event. A failed
+    # operation in the precondition of a later reload is not its outcome.
+    # Use this reduction only for classification; retain the full line for proof.
+    current = PRIOR_FAILURE.sub("", line)
+    current = re.sub(r"(?:不|禁止|不会|不得)自动刷新(?:页面)?", "", current)
+    return re.sub(r"^在?(?:写入被(?:完全)?拒绝|写入失败|保存失败)且(?=原值未变)", "", current)
+
+
 def event_pairs(objects, sources):
     """Align separately observable events, without judging whether their outcomes agree."""
     pairs = []
@@ -75,7 +84,7 @@ def event_pairs(objects, sources):
                                                    ("reload", RELOAD_EVENT, FAILURE_EVENT, transitions[0][1])):
                 # A previous failed write can be a precondition of a later reload.
                 # Exclude that reference from classification only, keeping the verbatim evidence.
-                observed = [line for line in criteria if trigger.search(current := PRIOR_FAILURE.sub("", line))
+                observed = [line for line in criteria if trigger.search(current := _event_trigger(line))
                             and not other.search(current)]
                 if not observed:
                     break
@@ -137,7 +146,7 @@ def bind_claim(item, projection, *, source_seq=None):
         aligned = bool(len(pairs) == 1 and sum(p["when"] == pair["when"] for p in events) == 1
                        and condition and pair.get("failed_step")
                        and (scenario == item.quote.rstrip("。；;！？") or pair["source_clause"] in item.quote)
-                       and re.search(r"(?:若|如果|且|仅当)" + re.escape(condition) + "[，,]", line))
+                       and re.search(r"(?:若|如果|且|仅当)" + re.escape(condition) + r"(?:的场景下|时)?[，,]", line))
         if aligned and scenario and scenario not in item.quote and whole_clause(scenario, sources[0]["text"]):
             example = scenario
     return Claim(item, seq, line, aligned, example)
@@ -230,6 +239,18 @@ def _result_pair(claim):
     source = claim.example or claim.item.quote
     expected, actual = (re.split(r"[，,。；;！？\n]", line.rstrip("。；;！？"))[-1].strip()
                         for line in (source, claim.line))
+    # A symbolic result also works when the rule and criterion both
+    # *explicitly* identify the unchanged stored value. Require the full
+    # condition and no competing result. The second reader still has to agree.
+    rule = re.fullmatch(
+        r"(?:写入被(?:完全)?拒绝|写入失败|保存失败)时[^。；！?？]*[，,]若原值未变[，,]"
+        r"(刷新(?:页面)?(?:后)?恢复原文)[。；]?", claim.item.quote)
+    stored = re.fullmatch(
+        r"在?(?:写入被(?:完全)?拒绝|写入失败|保存失败)且原值未变(?:的场景下|时)?[，,]"
+        r"(刷新(?:页面)?后(?:文本框)?显示原值[（(]即上次成功保存的内容[）)])[。；]?", claim.line)
+    if (claim.example and rule and stored and claim.item.quote.count("刷新") == 1
+            and _fragment(rule[1], claim.item.quote) and _fragment(stored[1], claim.line)):
+        return {"user": rule[1], "candidate": stored[1]}
     # A parenthesized literal labels the displayed value, not a second user quotation.
     literal = re.search(r"[（(]([\w.+-]{1,64})[）)]$", actual)
     if not literal or not _fragment(expected, source) or not _fragment(actual, claim.line):

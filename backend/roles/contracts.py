@@ -1280,7 +1280,15 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "本轮只修改列出的 revision_focus 需求。content 只需返回 requirements，逐条给出 ID 和变更字段。"
             "仅在证据变化时补充对应的 source_map；系统会保留其他需求、原有范围与设计决策。"
         )
-    if request.kind == "draft" and any(issue.severity == "blocking" and issue.treatment for issue in request.issues):
+    if request.kind == "draft" and request.scribe_contract and not request.draft and any(
+            issue.severity == "blocking" and issue.treatment and issue.closure_source_seqs for issue in request.issues):
+        instructions.append(
+            "首次成稿前已有人回应阻断。逐项核对 issues 的 verification 与用户原文。以‘验收条文：’开头且有依据时，"
+            "将冒号后的完整条文逐字纳入对应需求的 acceptance_criteria，同时在该需求的 source_map 引用用户和"
+            "本项 closure_source_seqs 中支持它的回应。只纳入有依据的验收行为，勿把回应中的实现建议变成约束。"
+            "若不成立，保留分歧，交独立评审。"
+        )
+    elif request.kind == "draft" and any(issue.severity == "blocking" and issue.treatment for issue in request.issues):
         instructions.append("按 _task_constraints.repair_plan 的目标→问题→整改内容逐项落实，优先修订原 ID。"
                             "把每条 acceptance_criterion 原样复制为目标 acceptance_criteria 的一个独立数组元素，删除与之冲突的旧条文。"
                             "若目标是顶层 acceptance_criteria，按顺序原样复制整改单中已分好的 acceptance_criteria 数组各项，替换旧条文。"

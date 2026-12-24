@@ -839,3 +839,16 @@ def test_s1_unobservable_must_criterion_is_caught_before_freeze():
         validate_output(task, json.dumps(wire))
     row["acceptance_criteria"] = ["服务重启后已成功的预约仍在。"]
     validate_output(task, json.dumps(wire))
+
+
+def test_initial_discussion_blocker_prompt_does_not_refer_to_unassigned_revision_targets():
+    from backend.roles.contracts import PriorIssue
+    task, _, _ = _inline_candidate()
+    task.scribe_contract = 1
+    task.issues = [PriorIssue(issue_id="i1", severity="blocking", target_item="background",
+                              description="时段冲突", closure_condition="同一时段不可重复预约", owner_role="architect",
+                              treatment="拒绝第二个请求", verification="验收条文：冲突返回占用提示。",
+                              source_seqs=[1], closure_source_seqs=[1])]
+    prompt = build_messages(task)
+    assert "首次成稿前" in prompt[0]["content"] and "_task_constraints.repair_plan" not in prompt[0]["content"]
+    assert json.loads(prompt[1]["content"])["issues"][0]["closure_source_seqs"] == [1]

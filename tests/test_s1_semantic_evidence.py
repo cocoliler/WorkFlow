@@ -333,3 +333,19 @@ def test_truncated_first_pass_retains_all_evidence_two_call_limit_and_usage(monk
     assert usage["completion_tokens"] == (900 if isinstance(second, Exception) else 910)
     assert usage["prompt_tokens"] == (21 if isinstance(second, Exception) else 36)
     assert checks[0].outcome == ("pass" if status == "complete" else "pending")
+
+
+def test_no_automatic_reload_is_a_failed_step_not_a_trigger_and_unchanged_storage_is_explicit():
+    failed = "模拟写入被拒绝场景下，系统显示“保存失败”提示，文本框保留当前输入的未保存内容，页面不自动刷新。"
+    reload = "在写入被拒绝且原值未变的场景下，刷新页面后文本框显示原值（即上次成功保存的内容）。"
+    data = projection(immediate=failed, reload=reload)
+    assert [p["when"] for p in data["event_comparisons"]] == ["failure", "reload"]
+    row = dict(id="C1", relation="same_result", reason="拒绝写入，原持久值不变，刷新时恢复上次保存内容。")
+    finding = claim(quote=RULE)
+    assert decide(data, row, finding).agrees
+    for bad in (reload.replace("原值未变", "原值已变"), reload.replace("显示", "不显示"),
+                reload.replace("上次成功保存", "当前未保存"), reload.replace("拒绝", "成功")):
+        with pytest.raises(UnverifiedConflict):
+            decide(projection(immediate=failed, reload=bad), row, finding)
+    with pytest.raises(UnverifiedConflict):
+        decide(data, dict(row, relation="uncertain"), finding)

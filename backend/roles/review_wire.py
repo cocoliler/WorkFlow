@@ -57,7 +57,8 @@ def messages(request, sizes):
         "issues 逐一填 reassessments，每项含 issue_id、status(open/closed)、description、source_seqs。"
         "仍开放的阻断附本版 current_quote。按原关闭条件逐个核对后继目标、验收和有效证据；"
         "须引用 closure_source_seqs 指定的可用证据，must_remain_open 不得关闭。不能凭回应关闭。"
-        "若原文已满足，逐字引用原条文并附具体反例与结果。不把历史项当新问题。"
+        "只返回上述字段。开放阻断另附 current_quote，选该 issue.target_item 的 Q- 编号。"
+        "勿回传 must_remain_open 或 closure_source_seqs。若原文已满足，逐字引用原条文并附具体反例与结果。不把历史项当新问题。"
         if request.issues else "首评 reassessments 必为 []。"
     )
     instructions = (

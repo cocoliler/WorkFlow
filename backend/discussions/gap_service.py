@@ -250,6 +250,7 @@ def _semantic_input(session, index, relevant, critical, *, strict=False):
             "逐个用户场景复算。格式、允许字符、数值范围须同时满足；不预处理就是原样校验，不能扩展字符集。"
             "核对公式、单位、舍入、边界、否定、例外。按动作逐步更新状态：分别追踪编辑值与持久值，不能把编辑动作视为已成功保存，"
             "失败当下与恢复后重新读取是两个时点。依据原文与 event_comparisons 区分先后。区分单个用户的界面状态与多用户共享状态。"
+            "不自动刷新不影响手动操作。验收模拟的故障及解除故障是测试条件，不是产品功能。"
             "先尝试用完整条款反驳每个疑点。仅保留有证据的问题，最多两项，每项含 object_id（objects 内 id）、kind、"
             "description（具体场景、用户期望和稿件规定的结果，80字内）、action（最小修正）。"
             "CONFLICT 还必须给出 basis、quote、draft_field 三个平铺字段。basis 可用 opposite（同条件同时点且结果确实相反）、"
@@ -301,7 +302,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     # in this identity. Never promote an old report to the current report head.
     # The independent verification prompt is built only after a claim is proposed.
     # Version it here too, so an older complete report cannot bypass a new evidence check.
-    fingerprint = content_hash(["gap-semantic/v18" if strict else "gap-semantic/v11",
+    fingerprint = content_hash(["gap-semantic/v19" if strict else "gap-semantic/v11",
                                 sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
