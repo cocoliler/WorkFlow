@@ -692,3 +692,22 @@ def test_reload_explicit_storage_and_editor_must_match_the_linked_scenario():
             decide(projection(reload=reload, source=source), equal, finding)
     with pytest.raises(UnverifiedConflict):
         decide(data, dict(equal, relation="uncertain"), finding)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_explicit_acceptance_separates_shared_state_from_view_refresh(strict):
+    obj = SimpleNamespace(object_id="R", title="取消成功后释放时段。", description="", protected=False,
+                          source_seqs=[1], kind="requirement")
+    index = SimpleNamespace(objects={"R": obj}, adjacency={"R": []})
+    msg = SimpleNamespace(seq=1, replaces_answer_seq=None, substantive=True,
+                          kind=SimpleNamespace(value="user_input"),
+                          text="员工预约。验收：取消后释放时段，刷新显示当时最新状态。")
+    session = SimpleNamespace(messages=[msg])
+    _, _, rows, size, missing = gaps._semantic_input(session, index, [obj], set(), strict=strict)
+    body = json.loads(rows[1]["content"])
+    assert not missing and size <= 12500
+    assert ("audit_objects" in body) is strict
+    if strict:
+        assert body["audit_objects"] == ["R"] and "主动推送" in rows[0]["content"]
+        assert body["sources"][0]["sentences"]["U1-2"] == "验收：取消后释放时段，刷新显示当时最新状态。"
+        assert "主动推送" not in str(body)
