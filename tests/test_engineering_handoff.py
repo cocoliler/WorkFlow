@@ -622,3 +622,13 @@ def test_repair_omission_is_corrected_before_review_and_optional_work_keeps_hand
         assert data["spec_content"] == signed
         assert data["signoff"]["content_hash"] == receipt["content_hash"] == content_hash(signed)
         assert criterion in data["spec_content"]["requirements"][0]["acceptance_criteria"]
+
+
+def test_observable_listing_and_exact_concurrency_outcome_require_a_specific_result():
+    for text in ("页面正确列出指定会议室的所有固定时段", "界面列出全部课程记录",
+                 "两人同时抢同一时段只有一人成功", "两个用户同时提交订单，仅一人提交成功。"):
+        assert engineering_acceptance(text), text
+    for text in ("页面正确列出", "列出所有时段", "页面列出全部内容", "页面列出所有信息", "界面列出所有",
+                 "两人同时抢同一时段", "两人同时抢同一时段成功", "只有一人成功",
+                 "两人同时抢同一时段只有一人成功？", "多人同时提交订单，仅一人操作是否成功"):
+        assert not engineering_acceptance(text), text

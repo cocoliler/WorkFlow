@@ -105,7 +105,28 @@ def _detached_condition(rows):
     return None
 
 
-def missing_explicit_rule(rows, users, *, supplement=""):
+RAW_INPUT_HINT = "半角数字格式与不去空格同时生效。直接对原文校验，含空格无效。不能先 trim 再校验。"
+_SPACES = re.compile(r"(?:允许|接受|支持)(?:前导零(?:和|与|及|、))?(?:首尾|前后|前导|尾部)?空格")
+
+
+def raw_numeric_grammar(users):
+    original = "。".join("".join(text.split()) for text in users.values())
+    return not _SPACES.search(original) and any(
+        re.search(r"(?:格式为|仅允许|只接受)[^，。；]{0,48}半角数字[^。；]{0,25}[，,]不(?:去|去除|清除)(?:首尾|前后)?空格", text)
+        for text in re.split(r"[。；;\n]", original)
+        if not re.search(r"是否|改为|取消|撤销|不要|禁止|不再|不得|不应|不能|[?？]", text))
+
+
+def removes_spaces(text):
+    for part in re.split(r"[，,。；;\n]", text):
+        if re.search(r"不|禁|无需|未|无效|拒绝|避免|错误|[?？]", part):
+            continue
+        if re.search(r"(?:去除|忽略|清除|移除|剔除)(?:这些|所有|前后|首尾|两端)?(?:的)?空格|(?:先|自动|使用|进行|调用|\.)\s*trim\b", part, re.I):
+            return True
+    return False
+
+
+def missing_explicit_rule(rows, users, *, supplement="", confirmed=()):
     """Catch loss of explicit input policies and unit rates. Leave ambiguity to independent review."""
     if not users:
         return None
@@ -115,6 +136,15 @@ def missing_explicit_rule(rows, users, *, supplement=""):
     original = "。".join("".join(text.split()) for text in users.values())
     clauses = [s for s in re.split(r"[。；;\n]", original)
                if not re.search(r"是否|改为|取消|撤销|不要|禁止|不再|不得|不应|不能|[?？]", s)]
+    # A one-way condition does not specify the opposite branch. Only flag
+    # an explicit reversed state and an asserted outcome, never a question.
+    for subject in re.findall(r"(?:若|如果|当)([\u4e00-\u9fff]{2,8})未变[，,]", original):
+        opposite = re.escape(subject) + r"(?:已变|已改变|发生变化)"
+        if re.search(opposite + r"|反之|否则|改为|撤销|[?？]", original):
+            continue
+        if any(re.search(opposite + r"[^。；;？?]{0,45}(?:显示|保留|恢复|返回|清空)", line)
+               and not re.search(r"禁止|不应|未约定|不定义|待确认|[?？]", line) for line in statements):
+            return "条件只有一个方向。保留已说明的前提与结果，不得反推相反状态的验收行为"
     # A subsequent user action is not authorization to reload the page.
     # Restrict this check to explicit success/refresh sequences, not data refresh.
     if ("自动刷新" not in original and any(re.search(
@@ -126,9 +156,9 @@ def missing_explicit_rule(rows, users, *, supplement=""):
                     return "用户描述的是操作成功后再刷新，未要求系统自动刷新页面。请保留触发动作及其后果，不要增加自动动作"
     # A numeric grammar and a separate no-trim rule jointly exclude whitespace.
     # Free text, ambiguous grammars and changes to that policy need semantic review.
-    spaces = re.compile(r"(?:允许|接受|支持)(?:前导零(?:和|与|及|、))?(?:首尾|前后|前导|尾部)?空格")
-    if (any(re.search(r"(?:格式为|仅允许|只接受)[^，。；]{0,48}半角数字[^。；]{0,25}[，,]不(?:去|去除|清除)(?:首尾|前后)?空格", text)
-            for text in clauses) and not spaces.search(original)):
+    if raw_numeric_grammar(users):
+        if any(removes_spaces(text) for text in confirmed if isinstance(text, str)):
+            return "confirmed_assumptions 不能把自动去除空格当成已确认要求。" + RAW_INPUT_HINT
         # Inspect only literal regex notation. Never run a model-supplied expression.
         for part in re.split(r"[。；;\n]", supplement if isinstance(supplement, str) else ""):
             if re.search(r"禁止|错误示例|反例|不得|不应|不能|不可|不要|应避免|[?？]\s*$", part):
@@ -141,9 +171,9 @@ def missing_explicit_rule(rows, users, *, supplement=""):
             if not re.search(r"整数|半角数字|数字输入", row["text"]):
                 continue
             for line in (row["text"], *row.get("acceptance_criteria", ())):
-                if any(spaces.search(part) and not re.search(r"不|禁|无效|拒绝|[?？]", part)
+                if removes_spaces(line) or any(_SPACES.search(part) and not re.search(r"不|禁|无效|拒绝|[?？]", part)
                        for part in re.split(r"[，,。；;]", line)):
-                    return f"{row['id']} 输入格式与原文冲突。按原始半角数字格式校验，不去空格不等于接受带空格的输入"
+                    return f"{row['id']} 输入格式与原文冲突。" + RAW_INPUT_HINT
     # Match an explicit extra-field policy in either word order. A different field or
     # an unrelated "ignore" in another sentence is not evidence.
     extras = r"(?:其他|其它|多余|额外|未定义|未知)(?:的)?字段"
@@ -175,11 +205,13 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
     current = {r["id"]: r for r in rows}
     if len(rows) != len(current):
         return "需求 ID 重复"
-    if not prior and (problem := _detached_condition(rows)):
-        return problem
+    detached = _detached_condition(rows) if not prior else None
     if not withdrawals and not authorized_changes and (problem := missing_explicit_rule(
-            rows, users, supplement=content.get("supplemental_text"))):
-        return problem
+            rows, users, supplement=content.get("supplemental_text"),
+            confirmed=content.get("confirmed_assumptions") or ())):
+        return f"{problem.rstrip('。')}。{detached}" if detached else problem
+    if detached:
+        return detached
     changes = content.get("requirement_changes") or ()
     if not isinstance(changes, (list, tuple)) or any(not isinstance(r, Mapping) for r in changes):
         return "需求变更记录格式无效"

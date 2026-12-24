@@ -2049,6 +2049,12 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                         ), visible)
                 blocking = [f"{finding.rule_id} at {finding.path}" for finding in blockers]
                 raise RoleRuleError("initial_outline quality gate: " + "; ".join(blocking[:5]))
+            if request.scribe_contract and output.action == "CREATE_OUTLINE":
+                from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, raw_numeric_grammar, removes_spaces
+                if raw_numeric_grammar({m.seq: m.text for m in request.messages if m.role == "user"}):
+                    for pos, assumption in enumerate(working.content.assumptions):
+                        if removes_spaces(assumption.text):
+                            raise InitialRoutingError(f"content/assumptions/{pos}", RAW_INPUT_HINT)
         return output
     check_sources(output.source_seqs, visible)
     if isinstance(output, HostDecisionOutput):

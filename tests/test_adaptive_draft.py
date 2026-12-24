@@ -1374,3 +1374,22 @@ def test_outline_question_alias_does_not_replace_an_explicit_id_or_relax_validat
     assert question["question_id"] == "q1"
     with pytest.raises(ValueError):
         WorkingDraftContent.model_validate(data)
+
+
+def test_raw_numeric_brief_blocks_a_conflicting_assumption_before_specialists(draft_setup):
+    idea = "离线换算。格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    service, job, owner, _, _ = draft_setup(idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    task = json.loads(build_messages(request)[1]["content"])
+    assert "含空格无效" in task["_task_constraints"]["input_validation"]
+
+    def fault(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole" and attempt == 1:
+            seed["content"]["assumptions"] = [
+                {"id": "guess", "status": "assumed", "text": "应自动忽略这些空格后再判断数值有效性。"}
+            ]
+
+    model = DraftModel(request, fault)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": 2}
+    assert all(x.id != "guess" for x in output.content.assumptions)

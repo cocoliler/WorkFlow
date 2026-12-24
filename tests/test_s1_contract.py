@@ -247,3 +247,28 @@ def test_raw_numeric_input_does_not_authorize_whitespace_or_forbid_free_text():
     assert missing_explicit_rule([row], source)
     assert not missing_explicit_rule([row], {**source, 2: "改为允许首尾空格。"})
     assert not missing_explicit_rule([{"text": "便签允许空格与换行"}], source)
+
+
+def test_candidates_reject_invented_inverse_but_allow_explicit_branches():
+    from discussion_orchestration.candidate_scope import missing_explicit_rule
+
+    source = {1: "写入被拒绝时，若原值未变，刷新恢复原文。"}
+    for text in ("在写入失败但原值已变（如输入乙）的情况下刷新页面，界面保持显示乙。", "原值已变时保留编辑值。"):
+        rows = [{"text": "保存", "acceptance_criteria": [text]}]
+        assert "反推" in missing_explicit_rule(rows, source)
+        assert not missing_explicit_rule(rows, {**source, 2: "原值已变时保留编辑值。"})
+    assert not missing_explicit_rule([{"text": "若原值未变，刷新后显示原文。"}], source)
+
+
+def test_no_trim_applies_to_declared_assumptions_as_well_as_business_text():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem, removes_spaces
+
+    users = {1: "格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"}
+    claim = "“不去空格”指输入框内允许存在首尾空格，但校验逻辑应自动忽略这些空格后再判断数值有效性。"
+    row = {"id": "R", "text": "用户输入整数，点击按钮时自动去除首尾空格并校验格式", "source_seqs": [1]}
+    assert "原文" in candidate_scope_problem({"requirements": [row]}, users=users)
+    row["text"] = "点击后按原始格式校验输入整数，不去除首尾空格"
+    assert not candidate_scope_problem({"requirements": [row]}, users=users)
+    assert "assumptions" in candidate_scope_problem({"requirements": [row], "confirmed_assumptions": [claim]}, users=users)
+    assert not removes_spaces("禁止先 trim 再校验。")
+    assert not candidate_scope_problem({"requirements": [row], "confirmed_assumptions": [claim]}, users={1:"自定义文本处理器"})

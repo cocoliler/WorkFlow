@@ -23,8 +23,8 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=15)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=7)
+RULESET = VersionRef(id="design-gaps", version=16)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=8)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -162,6 +162,15 @@ _FILE_OUTCOME = re.compile(
     r"(?:离线|断网|无网络)(?:环境)?(?:下|时|后)?[，,\s]*(?:双击|打开)"
     r"(?:\s*(?:[\w.-]+\.\w+|文件))?\s*(?:后)?(?:仍|也)?(?:可|可以|能够|能)(?:直接|本地)?(?:打开|运行|启动)|"
     r"(?:代码|脚本|样式|资源)(?:均|都)?(?:位于|内联于|包含在|整合在)同一(?:个|份)?\s*[\w.-]+\.\w+", re.I)
+# A bounded listing and a quantified concurrency invariant both have
+# reproducible outcomes. Generic listing/success descriptions do not.
+_LISTED_SET = re.compile(
+    r"(?:页面|界面|列表|表格)(?:中|上)?(?:正确|完整)?列出[^，。；？?]{0,28}?(?:所有|全部|每个|每条)"
+    r"(?!内容|信息|数据|结果|功能|需求|项目|详情|字段|项$)[\w-]{2,30}$")
+_CONCURRENT_WINNERS = re.compile(
+    r"(?:两人|多人|双方|(?:[两二三四五六七八九十百]+|[2-9]|[1-9]\d+)(?:个)?(?:人|用户|请求|客户端))"
+    r"(?:同时|并发)[^。；？?]{1,36}?(?:只有|仅有|仅|恰有|恰好)(?:一|1)(?:名用户|人|个请求|个客户端)"
+    r"(?:[\u4e00-\u9fff]{1,6})?成功$")
 _RESULT = re.compile(
     r"(?:增加|减少|递增|递减|加上|减去)\s*[-+]?\d|"
     r"(?:标记|标注|设置|更新)为(?:已|未)[\u4e00-\u9fff]{1,8}|"
@@ -185,7 +194,9 @@ def engineering_acceptance(line):
     line = line.strip().rstrip("。.!！")
     if not line or line.endswith(("?", "？")) or VAGUE.search(line) or _GENERIC_ACCEPTANCE.match(line + " "):
         return False
-    if _UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line):
+    if (_UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line)
+            or (not re.search("是否|可能|不确定|希望|不一定|建议", line)
+                and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line)))):
         return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
         return False
