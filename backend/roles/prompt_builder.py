@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v77"
+PROMPT_VERSION = "role-prompt/v78"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -628,7 +628,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
         feedback["format_instruction"] = (
             "保留原来的需求与引用，仅修正指出的字段。验收写明具体对象、触发动作与可直接观察的结果。"
             "逐条保留 module_ids 和 source_seqs，模块需求用非空 module_ids，只有全局需求使用 scope=global。"
-            "按首稿原有结构返回完整 JSON。"
+            "顶层 acceptance_criteria 必填，逐条需求内的同名数组不能代替它。按首稿原有结构返回完整 JSON。"
         )
     elif kind == "draft" and "delivery-stack" in diagnostic:
         feedback["format_instruction"] = (

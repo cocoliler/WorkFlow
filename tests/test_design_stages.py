@@ -839,6 +839,11 @@ def test_s1_unobservable_must_criterion_is_caught_before_freeze():
         validate_output(task, json.dumps(wire))
     row["acceptance_criteria"] = ["服务重启后已成功的预约仍在。"]
     validate_output(task, json.dumps(wire))
+    row["acceptance_criteria"] = ["服务重启后，数据库中已提交的预约记录依然存在且未被丢失。"]
+    validate_output(task, json.dumps(wire))
+    del wire["acceptance_criteria"]
+    with pytest.raises(ValueError, match="缺少 acceptance_criteria"):
+        validate_output(task, json.dumps(wire))
 
 
 def test_initial_discussion_blocker_prompt_does_not_refer_to_unassigned_revision_targets():
@@ -933,6 +938,7 @@ def test_initial_criterion_repair_retains_module_and_source_instructions(diagnos
     from backend.roles.prompt_builder import retry_messages
     feedback = json.loads(retry_messages([], diagnostic, kind="draft")[-1]["content"])
     assert all(label in feedback["format_instruction"] for label in ("module_ids", "scope=global", "source_seqs"))
+    assert "顶层 acceptance_criteria" in feedback["format_instruction"]
 
 
 def test_initial_format_rule_is_cited_as_data_and_examples_cannot_replace_it():
