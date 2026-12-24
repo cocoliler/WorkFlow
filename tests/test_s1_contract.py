@@ -334,12 +334,12 @@ def test_specialist_remedies_respect_the_storage_engine_and_trigger():
         return implementation_conflict({"technical_constraints": [text]}, {1: user})
 
     sqlite = "单机 SQLite，两个请求只能有一个成功。"
-    for bad in ("用行级锁保证并发", "基于 SQLite 事务行级锁（或独占锁）处理并发。",
+    for bad in ("利用 SQLite 行锁机制避免重复占用。", "用行级锁保证并发", "基于 SQLite 事务行级锁（或独占锁）处理并发。",
                 "推荐 SELECT ... FOR UPDATE", "选择按行加锁方案"):
         hint = check(bad, sqlite)
         assert "按空闲条件原子写入" in hint and "FOR UPDATE" not in hint
         assert not check(bad, "PostgreSQL 或 SQLite。")
-    for ok in ("SQLite 没有行级锁。", "在事务中按空闲条件原子写入。", "是否支持行级锁？",
+    for ok in ("不依赖行锁", "SQLite 无行锁", "执行锁定操作。", "进行锁定操作。", "避免行锁", "SQLite 没有行级锁。", "在事务中按空闲条件原子写入。", "是否支持行级锁？",
                "不依赖行级锁", "并发占用不允许覆盖。", "不能使用 SELECT FOR UPDATE"):
         assert not check(ok, sqlite)
     user = "保存成功后刷新原样恢复。"
@@ -433,3 +433,22 @@ def test_cross_requirement_examples_need_one_unambiguous_formula_and_unit():
     assert {e.path for e in errors} == {"/requirements/1/acceptance_criteria/0", "/acceptance_criteria/0"}
     other["text"] = "按 y=x*2+2 显示，单位为 °Z。"
     assert not list(numeric_findings(DraftSpec.parse(doc)))
+
+
+def test_sqlite_discussion_does_not_ask_product_to_choose_a_lock():
+    from types import SimpleNamespace
+    from backend.roles.prompt_builder import input_rules, retry_messages
+    from discussion_orchestration.candidate_scope import SQLITE_HINT
+
+    source = SimpleNamespace(role="user", text="SQLite 单机。并发时只有一个人成功。", seq=1)
+    req = SimpleNamespace(scribe_contract=1, kind="statement", role="product", messages=[source])
+    for role in ("product", "designer"):
+        req.role = role
+        hint = "".join(input_rules(req))
+        assert "用户可见" in hint and "不设计数据库" in hint and "原子写入" not in hint
+    req.role = "architect"
+    assert SQLITE_HINT in input_rules(req)
+    reply = json.loads(retry_messages([], SQLITE_HINT, kind="statement")[-1]["content"])
+    assert "用户可见" in reply["format_instruction"] and "单行" in reply["format_instruction"]
+    source.text = "PostgreSQL 或 SQLite。"
+    assert SQLITE_HINT not in input_rules(req)

@@ -303,9 +303,14 @@ def implementation_conflict(content, users):
                            for pattern in re.findall(r"\^[^$\n]{1,90}\$", line)
                            if r"\d" in pattern or "[0-9]" in pattern):
                 return RAW_INPUT_HINT
-            if sqlite and re.search(r"\bFOR\s+UPDATE\b|行级锁|按行加锁|行级写锁", line, re.I) and not re.search(
-                    r"不(?:再|提供|用|具备|依赖|允许|需要|采用|使用|具有)|无需|避免|没有|未使用|放弃|移除|取消|而非|不可行|无行级锁", line):
-                return SQLITE_HINT
+            if sqlite:
+                # “避免行锁” rejects the mechanism; “用行锁避免冲突” proposes it.
+                for lock in re.finditer(r"\bFOR\s+UPDATE\b|行级锁|(?<![执进运并])行锁|按行加锁|行级写锁", line, re.I):
+                    prefix = re.split("[，,]", line[:lock.start()])[-1]
+                    if not re.search(
+                            r"不(?:再|提供|用|具备|依赖|允许|需要|采用|使用|具有)|无需|避免|没有|未使用|放弃|移除|取消|而非|无$",
+                            prefix):
+                        return SQLITE_HINT
             if (stored and _EDIT_COMPARISON.search(line)
                     and re.search(r"(?:若|如果|当|仅当|原值未变|条件|否则|则|判定|时[，,]刷新)", line)
                     and not re.search(r"即使|无须|无需|不(?:要求|代表|等于|意味|依赖|以|需要)|无关|无论|即便|并非|而非|不是", line)):

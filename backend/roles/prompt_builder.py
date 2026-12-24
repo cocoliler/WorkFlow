@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v78"
+PROMPT_VERSION = "role-prompt/v79"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -404,6 +404,10 @@ def input_rules(request, *, bind_format=False):
         if sqlite_only(users):
             if request.kind in {"statement", "response"} and request.role == "architect":
                 rules.append(SQLITE_HINT)
+            elif request.kind in {"statement", "response"}:
+                rules.append("只核对本角色相关的用户可见结果。并发要求按参与人、成功或失败、操作后状态描述。"
+                             "不设计数据库的事务、锁和隔离级别。不得补设用户没有要求的资格或期限。"
+                             "使用单行紧凑 JSON，闭合后立即停止。")
             else:
                 rules.append("遵循用户的 SQLite 环境。保留验收中的并发结果，勿自行引入锁语法、数据库隔离级别或刷新机制。")
         return tuple(rules)
@@ -575,6 +579,10 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "按用户原话重新核对。只返回一个简短的 JSON 对象，text 直接给纠正后的纯文字方案和可验证结果。"
             "保留引用和必要回应，不重复错误做法，不写代码，不补空白。"
         )
+        if diagnostic == SQLITE_HINT:
+            feedback["format_instruction"] += (
+                "优先用一句话描述用户可见结果与验证步骤。省略具体锁和隔离级别。单行 JSON，闭合即停止。"
+            )
     elif diagnostic.startswith("initial_outline quality gate:"):
         feedback["format_instruction"] = (
             "按诊断修正完整初稿，保留用户原有范围。核对每一步的 actor_id、module_id 是否已在对应数组声明，"
