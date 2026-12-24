@@ -1433,6 +1433,15 @@ def test_specialists_receive_the_session_contract_and_grounded_input_rules(draft
     if contract:
         with pytest.raises(ValueError, match="含空格无效"):
             validate_output(work.request, json.dumps(args))
+        args["text"] = "按输入格式校验。"
+        target = args if kind == "statement" else args["responses"][0]
+        if kind == "response":
+            target["treatment"] = "按半角数字规则校验。"
+        target["verification"] = "输入 ' 5 ' 解析为 5 并显示 41.0 °F。"
+        with pytest.raises(ValueError, match="含空格无效"):
+            validate_output(work.request, json.dumps(args))
+        target["verification"] = "输入 ' 5 ' 提示无效；输入 '05' 解析为 5 并显示 41.0 °F。"
+        assert validate_output(work.request, json.dumps(args))
     else:
         assert validate_output(work.request, json.dumps(args))
 

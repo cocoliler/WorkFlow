@@ -24,7 +24,7 @@ GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVER
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
 RULESET = VersionRef(id="design-gaps", version=17)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=12)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=13)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -200,6 +200,13 @@ _PERSISTED = re.compile(
     r"(?:已(?:成功|保存|提交|创建|完成)(?:提交|保存|创建)?的?[\w-]{1,20}|[\w-]{0,20}(?:数据|记录|内容|条目|文件))"
     r"(?:仍然?|依然)(?:在|存在|可见|可用|可查|可被?查询)"
     r"(?:(?:并且?|且|同时)(?:仍然?)?可(?:以)?(?:被)?(?:查询|查到|读取|检索|访问|查看))?$")
+_RETAINED_SET = re.compile(
+    r"(?:服务|系统|应用|服务器|设备)?(?:重启|重新启动|重新打开|刷新)后[，,]?"
+    r"(?:[A-Za-z][A-Za-z0-9_.-]{0,31} *)?(?:(?:数据库|文件|存储)中)?"
+    r"(?:已有|原有|此前保存|已保存|已成功提交|已成功)的?"
+    r"(?![^。；;]*(?:如果|未必|或许|能否|也许|假如|只要|不再|不应|怀疑|若|反之|检查|应当|尝试|没有|不完整))"
+    r"[\w-]{0,20}(?:数据|记录|内容|条目|文件)(?:均|仍|全部)?完整保留$")
+
 _CONCURRENT_WINNERS = re.compile(
     r"(?:两人|多人|双方|(?:[两二三四五六七八九十百]+|[2-9]|[1-9]\d+)(?:个)?(?:人|用户|请求|客户端))"
     r"(?:同时|并发)[^。；？?]{1,36}?(?:(?:只有|仅有|仅|恰有|恰好)(?:一|1)(?:名用户|人|个请求|个客户端)"
@@ -231,6 +238,7 @@ def engineering_acceptance(line):
     if (_UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line)
             or (not re.search("是否|可能|不确定|希望|不一定|建议", line)
                 and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line) or _PERSISTED.fullmatch(line)
+                     or _RETAINED_SET.fullmatch(line)
                      or _measured_state(line) or _OFFLINE_START.fullmatch(line)))):
         return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):

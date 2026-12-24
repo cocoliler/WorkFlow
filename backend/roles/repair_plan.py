@@ -5,7 +5,7 @@ import hashlib
 import json
 from typing import TYPE_CHECKING
 
-from discussion_orchestration.review_validation import contains_criterion, requested_criterion
+from discussion_orchestration.review_validation import contains_criterion, matched_criteria, requested_criterion
 
 if TYPE_CHECKING:
     from .contracts import PriorIssue, RoleRequest, ScribeOutput
@@ -146,7 +146,26 @@ def missing_repairs(request: "RoleRequest", output: "ScribeOutput", visible: set
     suggestions into the specification or infer completion from a message ID.
     """
     if not request.draft:
-        return []
+        if not request.scribe_contract or request.directed or request.previous_requirement_ids:
+            return []
+        missing = []
+        for issue in request.issues:
+            if (issue.target_item != "background" or issue.draft_refs or issue.severity != "blocking"
+                    or not issue.closure_source_seqs or not issue.treatment):
+                continue
+            clause = requested_criterion(issue.verification)
+            prefixes = (issue.issue_id + "：", issue.issue_id + ":")
+            if not clause or any(s.startswith(prefixes) and s[len(issue.issue_id) + 1:].strip()
+                                 for s in output.disagreements):
+                continue
+            # Do not choose a target, add a clause or silently attribute a
+            # discussion response. The author must supply one unambiguous pair.
+            witnesses = [row for row in output.content["requirements"]
+                         if matched_criteria(row.get("acceptance_criteria", ()), clause)
+                         and set(issue.closure_source_seqs).intersection(visible, output.source_map.get(row["id"], ()))]
+            if len(witnesses) != 1:
+                missing.append((issue.issue_id, "首稿验收"))
+        return missing
     before = {row["id"]: row for row in request.draft.content["requirements"]}
     after = {row["id"]: row for row in output.content["requirements"]}
     replacements = {change.previous_id: change.replacement_ids for change in output.requirement_changes}

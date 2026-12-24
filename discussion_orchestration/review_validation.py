@@ -292,10 +292,17 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
     if not isinstance(changes, (list, tuple)):
         changes = ()
     implemented = implemented_blocker_targets(draft, issue) if issue else {}
+    criterion = requested_criterion(issue.response.verification) if issue and issue.response else None
     if issue and provisional_blocker_target(issue, target):
         refs = [ref for ref in issue.draft_refs if ref in implemented]
+        if criterion and not issue.draft_refs:
+            # One response can cover several independent issues. A shared
+            # source number is not an assignment to the first requirement.
+            refs = [key for key, row in current.items() if key in implemented
+                    and matched_criteria(row.get("acceptance_criteria", ()), criterion)]
+            if len(refs) > 1:
+                return ReviewBinding(target, (target,), frozenset())
         target = next(iter(refs or implemented), target)
-    criterion = requested_criterion(issue.response.verification) if issue and issue.response else None
     if criterion and target not in current and target != "requirements":
         updates = draft.content.get("module_updates", {})
         if target in updates or any(module["id"] == target for module in bound_design(session, draft).get("modules", ())):

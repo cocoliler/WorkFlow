@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v66"
+PROMPT_VERSION = "role-prompt/v67"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -551,6 +551,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "只保留 working_review.constraints 确认的交付标签和原值。对照用户依据，"
             "把补充细节另写为普通句子，不得改变主值、增加交付目标或遗漏限制。返回完整候选稿。"
         )
+    elif kind == "draft" and diagnostic.startswith("首稿缺少对应验收"):
+        feedback["format_instruction"] = (
+            "逐条核对 issues。对成立的阻断，在一项需求的 acceptance_criteria 逐字写入‘验收条文：’后的完整字符串，"
+            "在同一需求的 source_map 引用该回应。若与用户要求冲突，在 disagreements 写‘问题编号：具体理由’。"
+            "不新增独立需求，返回完整 JSON。"
+        )
     elif kind == "draft" and diagnostic.startswith("整改漏项 "):
         feedback["format_instruction"] = (
             "按 _task_constraints.repair_plan 先逐项复制再成稿。顶层验收用已分条的数组；"
@@ -564,6 +570,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "新增阻断同时写 target_item 和 current_quote。复审仍开放的阻断沿用原 issue_id，填写 current_quote。"
             "current_quote 复制 quote_refs 中该目标的完整 Q- 编号。"
             "没有可证实的阻断时按实际评审结论填写，不得为匹配结论编造问题。"
+        )
+    elif kind == "draft" and ("缺少可观察验收" in diagnostic or diagnostic.startswith("scribe/initial oneOf")):
+        feedback["format_instruction"] = (
+            "保留原来的需求与引用，仅修正指出的字段。验收写明具体对象、触发动作与可直接观察的结果。"
+            "逐条保留 module_ids 和 source_seqs，模块需求用非空 module_ids，只有全局需求使用 scope=global。"
+            "按首稿原有结构返回完整 JSON。"
         )
     elif kind == "draft" and "delivery-stack" in diagnostic:
         feedback["format_instruction"] = (

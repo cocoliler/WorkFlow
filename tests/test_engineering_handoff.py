@@ -681,3 +681,13 @@ def test_persistence_can_be_verified_by_a_second_observation():
     for line in ("服务重启后，记录依然存在并可被查询吗？", "重启后记录也许依然存在",
                  "重启后记录依然存在并", "刷新后记录仍存在或消失", "重启后如果记录仍存在"):
         assert not engineering_acceptance(line), line
+
+
+def test_a_preexisting_set_survives_a_restart_only_with_a_definite_result():
+    for criterion in ("服务重启后，SQLite 数据库中已有的预约记录完整保留。",
+                      "应用重新启动后原有文档内容仍完整保留。", "刷新后已保存的项目数据全部完整保留。"):
+        assert engineering_acceptance(criterion)
+    for criterion in ("重启后完整保留。", "服务重启后可能完整保留。", "重启后已有的预约记录能否完整保留",
+                      "重启后已有的预约记录不完整保留", "重启后已有的预约记录完整保留吗？",
+                      "重启后，已有的预约记录是否完整保留。", "重启后检查已有的预约记录完整保留"):
+        assert not engineering_acceptance(criterion), criterion

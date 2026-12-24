@@ -1289,7 +1289,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "首次成稿前已有人回应阻断。逐项核对 issues 的 verification 与用户原文。以‘验收条文：’开头且有依据时，"
             "将冒号后的完整条文逐字纳入对应需求的 acceptance_criteria，同时在该需求的 source_map 引用用户和"
             "本项 closure_source_seqs 中支持它的回应。只纳入有依据的验收行为，勿把回应中的实现建议变成约束。"
-            "若不成立，保留分歧，交独立评审。"
+            "每项只在一条需求中保留完整验收原句。若不成立，在 disagreements 写‘问题编号：具体理由’，交独立评审。"
         )
     elif request.kind == "draft" and any(issue.severity == "blocking" and issue.treatment for issue in request.issues):
         instructions.append("按 _task_constraints.repair_plan 的目标→问题→整改内容逐项落实，优先修订原 ID。"
@@ -2117,9 +2117,10 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             from discussion_orchestration.candidate_scope import implementation_conflict
             # Check affirmative recommendations at their source, including
             # concrete remedies. A critic can still cite a defective proposal.
-            proposals = [output.text]
+            proposals = [output.text, output.verification]
             if isinstance(output, ResponseOutput):
-                proposals.extend(item.treatment for item in output.responses)
+                for item in output.responses:
+                    proposals.extend((item.treatment, item.verification))
             problem = implementation_conflict(
                 {"technical_constraints": proposals},
                 {m.seq: m.text for m in request.messages if m.role == "user"},
@@ -2229,6 +2230,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         gaps = missing_repairs(request, output, visible)
         if gaps:
             sample = ", ".join(f"{key}→{rid}" for key, rid in gaps[:8])
+            if not request.draft:
+                raise RoleRuleError(f"首稿缺少对应验收或引用：{sample}。核对 issues 的 verification、closure_source_seqs。")
             raise RoleRuleError(f"整改漏项 {len(gaps)} 处：{sample}。按 repair_plan 补齐对应验收条文和回应来源，"
                                 "确有冲突请在 disagreements 逐项注明编号和理由，交独立复核。")
         working = request.working_review

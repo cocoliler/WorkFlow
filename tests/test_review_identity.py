@@ -362,3 +362,29 @@ def test_global_review_requires_all_parts_of_exact_repair_in_order():
     assert proofs([first, second]) == proofs([first + second]) == {2}
     for lines in ([first], [second, first], [first, "其他。", second], [first, "再点击两次显示 2。"]):
         assert not proofs(lines)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_provisional_targets_require_their_own_exact_condition_and_citation(reverse):
+    from discussion_orchestration.review_validation import review_binding
+    rows = [row("a", "界面", "初始内容为空。"), row("b", "校验", "不合规输入被拒绝。")]
+    session, _ = scenario([], rows[::-1] if reverse else rows, [])
+    session.reviews.clear()
+    issue = SimpleNamespace(raised_by=Role.ARCHITECT, issue_id="new", draft_refs=[], source_seqs=(1,),
+                            closure_condition="拒绝无效输入", response_seq=2,
+                            response=SimpleNamespace(source_seqs=(1,), treatment="拒绝无效输入",
+                                                     verification="验收条文：不合规输入被拒绝。"))
+
+    def resolve(target="background"):
+        return review_binding(session, session.current_draft, target, issue, issue.closure_condition)
+
+    assert resolve().target == "b" and resolve().proofs == {2}
+    assert not resolve("a").proofs
+    issue.draft_refs = ["a"]
+    assert resolve().target == "a" and not resolve().proofs
+    issue.draft_refs = []
+    rows[1]["source_seqs"] = [1]
+    assert not resolve().proofs
+    rows[1]["source_seqs"] = [1, 2]
+    rows[0]["acceptance_criteria"] = rows[1]["acceptance_criteria"]
+    assert not resolve().proofs

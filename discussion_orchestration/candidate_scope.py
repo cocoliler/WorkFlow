@@ -137,7 +137,8 @@ def _accepts_spaced_number(text):
         if re.search(r"无效|非法|不(?:应|得|能|再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
             continue
         if (re.search(r"""含(?:前导|尾部|前后|首尾)?空格|['"“‘](?: +-?[0-9]+ *|-?[0-9]+ +)['"”’]""", clause)
-                and re.search(r"(?:判定|视|认定|验证|算)(?:为|作)?(?:有效|合法)|校验通过|换算成功", clause)):
+                and re.search(r"(?:判定|视|认定|验证|算)(?:为|作)?(?:有效|合法)|校验通过|换算成功"
+                              r"|(?:解析|转换)为 *-?[0-9]+ *(?:并|后)(?:显示|输出|返回)", clause)):
             return True
     return False
 
@@ -213,6 +214,8 @@ def implementation_conflict(content, users):
         for line in re.split(r"[。；;\n]", text):
             if re.search(r"不支持|不兼容|禁止|错误示例|反例|不可用|不得|不应|不能|不可|不要|应避免|[?？]\s*$", line):
                 continue
+            if raw and _accepts_spaced_number(line):
+                return RAW_INPUT_HINT
             if raw and any(re.search(r"^\^\(?(?:\\s|\[ \]| )[*+?]|(?:\\s|\[ \]| )\)?[*+?]\$", pattern)
                            for pattern in re.findall(r"\^[^$\n]{1,90}\$", line)
                            if r"\d" in pattern or "[0-9]" in pattern):

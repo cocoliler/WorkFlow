@@ -903,3 +903,33 @@ def test_short_s1_turn_cannot_spend_whole_candidate_budget_on_a_single_opinion(k
     assert provider.output_budget(task) == 2048
     assert provider.output_budget(task.model_copy(update={"scribe_contract": 0})) == 8192
     assert DeepSeekProvider(api_key="test", model="deepseek-flash", max_tokens=768).output_budget(task) == 768
+
+
+def test_first_draft_requires_one_joint_witness_per_answered_blocker_or_an_explicit_dispute():
+    from backend.roles.contracts import PriorIssue
+    task, full, _ = _inline_candidate()
+    task.scribe_contract = 1
+    clause = "冲突时拒绝第二个请求。"
+    task.messages.append(SourceMessage(session_id="s", seq=2, input_version=1, role="architect", text=clause))
+    task.issues = [PriorIssue(issue_id="check", severity="blocking", target_item="background", description="时段冲突",
+        closure_condition="不可重复预约", owner_role="architect", treatment="第二人被拒绝",
+        verification="验收条文：" + clause, source_seqs=[1, 2], closure_source_seqs=[2])]
+    full["source_seqs"] = [1, 2]
+    first = full["content"]["requirements"][0]
+    first["acceptance_criteria"].append(clause)
+    with pytest.raises(ValueError, match="check→首稿验收"):
+        validate_output(task, json.dumps(full))
+    full["source_map"][first["id"]].append(2)
+    assert validate_output(task, json.dumps(full))
+    first["acceptance_criteria"].pop()
+    with pytest.raises(ValueError, match="check→首稿验收"):
+        validate_output(task, json.dumps(full))
+    full["disagreements"].append("check：现有规则冲突，需要确认。")
+    assert validate_output(task, json.dumps(full))
+
+
+@pytest.mark.parametrize("diagnostic", ["requirements 数组下标 2 缺少可观察验收。", "scribe/initial oneOf at requirements/0"])
+def test_initial_criterion_repair_retains_module_and_source_instructions(diagnostic):
+    from backend.roles.prompt_builder import retry_messages
+    feedback = json.loads(retry_messages([], diagnostic, kind="draft")[-1]["content"])
+    assert all(label in feedback["format_instruction"] for label in ("module_ids", "scope=global", "source_seqs"))
