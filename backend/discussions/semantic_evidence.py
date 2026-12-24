@@ -285,6 +285,21 @@ def _accepts(limits, raw):
                 and low <= int(raw) <= high)
 
 
+def settled_integer_choice(users, question):
+    """Only a single, completely specified literal-vs-leading-zero objection can be reconsidered."""
+    from discussion_orchestration.candidate_scope import explicit_input_format
+
+    choice = re.fullmatch(
+        r"""输入 *(['"‘“]?)(-?0[0-9]{1,63})(['"’”]?) *(?:时)?[，,]?(?:系统)?(?:应|应该)?(?:将其)?"""
+        r"(?:解析|转换|视)为整数 *(-?[0-9]{1,18})(?:并显示结果)?[，,]还是因(?:包含|存在|有)?前导零"
+        r"(?:而)?(?:判定为|视为|判为)无效(?:输入)?[?？]?", question.strip())
+    if not choice or {"‘": "’", "“": "”"}.get(choice[1], choice[1]) != choice[3]:
+        return False
+    source = explicit_input_format(users)
+    limits = _integer_limits(_INTEGER_RULE.fullmatch(source or ""))
+    return bool(limits and _accepts(limits, choice[2]) and int(choice[2]) == int(choice[4]))
+
+
 def input_checks(sources, objects):
     """Calculate observations from the original strings, independent of model output or prompt size."""
     if not input_principle(sources):

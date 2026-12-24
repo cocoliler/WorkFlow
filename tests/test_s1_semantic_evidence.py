@@ -783,3 +783,35 @@ def test_validation_examples_keep_literal_spaces_even_when_a_finding_says_calcul
         decide(data, EQUAL, item)
     _, usage = run_semantic(monkeypatch, [], data=data)
     assert usage["semantic_status"] == "failed"
+
+
+def test_critic_must_recheck_a_leading_zero_choice_only_with_a_complete_user_rule():
+    from backend.discussions.semantic_evidence import settled_integer_choice
+
+    question = "输入'007'时，系统应将其解析为整数7并显示结果，还是因包含前导零而判定为无效输入？"
+    assert settled_integer_choice({1: DOMAIN}, question)
+    assert settled_integer_choice({1: DOMAIN}, question.replace("007", "0007"))
+    assert not settled_integer_choice({1: DOMAIN}, question.replace("007'", "007"))
+    assert not settled_integer_choice({1: DOMAIN}, question.replace("007", "00007"))
+    assert not settled_integer_choice({1: DOMAIN}, question.replace("007", "0130"))
+    assert not settled_integer_choice({1: DOMAIN}, question.replace("解析为整数7", "解析为整数9"))
+    assert not settled_integer_choice({1: DOMAIN}, "允许前导零时，是否记录原始输入？")
+    assert not settled_integer_choice({1: DOMAIN, 2: "改为不使用前导零。"}, question)
+    assert not settled_integer_choice({1: DOMAIN.replace("允许前导零", "禁止前导零")}, question)
+    assert not settled_integer_choice({1: DOMAIN}, question + "有何权限要求？")
+
+
+def test_critic_leading_zero_diagnostic_does_not_answer_unsettled_questions():
+    from backend.roles.contracts import RoleRequest, RoleRuleError, validate_output
+    task = RoleRequest.model_validate(dict(
+        role="critic", kind="challenge", logical_task_id="challenge", session_id="s", input_version=1,
+        user_input=DOMAIN, allowed_roles=["product"], topic_id="test", scribe_contract=1,
+        messages=[dict(seq=1, role="user", text=DOMAIN, session_id="s", input_version=1)]))
+    issue = dict(description="前导零是否有效？", verification="检查输入结果", severity="major", owner_role="product",
+                 source_seqs=[1], divergence="value", user_decision_scope="mandatory_constraint",
+                 user_question="输入‘003’时，应解析为整数3，还是因前导零判定为无效输入？")
+    raw = json.dumps(dict(text="核对格式", source_seqs=[1], no_new_issues=False, objections=[issue]))
+    with pytest.raises(RoleRuleError, match="前导零是数字"):
+        validate_output(task, raw)
+    assert validate_output(task.model_copy(update={"scribe_contract": 0}), raw).objections
+    assert validate_output(task, raw.replace("003", "00003")).objections

@@ -1896,6 +1896,13 @@ def check_objections(request: RoleRequest, objections: list[ObjectionInput], vis
             raise RoleRuleError("objection owner_role outside the topic's allowed_roles")
         if item.divergence == "value" and not item.user_question:
             raise RoleRuleError("a value objection needs a user_question")
+        if (request.scribe_contract and request.kind == "challenge" and item.divergence == "value"
+                and item.user_question and "前导零" in item.user_question):
+            from backend.discussions.semantic_evidence import settled_integer_choice
+            from discussion_orchestration.candidate_scope import RAW_INPUT_HINT
+
+            if settled_integer_choice({m.seq: m.text for m in request.messages if m.role == "user"}, item.user_question):
+                raise RoleRuleError(RAW_INPUT_HINT)
         if request.adaptive_convergence and item.divergence == "value" and item.severity != "blocking":
             prior = answered.get(question_key(item.user_question))
             if prior and not any(seq > prior for seq in item.source_seqs):

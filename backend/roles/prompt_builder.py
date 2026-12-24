@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v82"
+PROMPT_VERSION = "role-prompt/v83"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -378,6 +378,9 @@ def input_rules(request, *, bind_format=False):
                 )
             else:
                 rules.append(RAW_INPUT_HINT)
+                if request.kind == "challenge":
+                    rules.append("用户明确允许前导零时，前导零占一位半角数字。若位数和数值范围都满足，"
+                                 "按十进制整数处理。不得以惯例推翻明文约定或要求用户再确认已给出的规则。")
                 if request.kind == "integration":
                     rules.append("只汇总新增决定。不要把前导零与空格并列为可接受字符。"
                                  "已明确的输入规则在共识中引用用户原句，不自行改写。")
@@ -581,6 +584,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
                 "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"
                 "不省略独立阻断或历史复核；没有新增缺陷直接写 checks=[]。"
             )
+    elif kind == "challenge" and diagnostic == RAW_INPUT_HINT:
+        feedback["format_instruction"] = (
+            "按用户明文规则核算原串的字符数和十进制值。前导零计入位数，不能仅因前导零就判无效。"
+            "重查异议和验证结果，勿重复询问已确定的规则。保留其他有依据的问题。返回完整单行 JSON。"
+        )
     elif kind in {"statement", "response", "integration"} and diagnostic in {
         RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UPSTREAM_HINT,
     }:
