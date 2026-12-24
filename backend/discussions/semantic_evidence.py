@@ -526,6 +526,33 @@ def bind_claim(item, projection, *, source_seq=None):
     return Claim(item, seq, line, aligned, example, support)
 
 
+EVENT_GUIDANCE = (
+    "按事件逐步对照编辑值、存储值和可见结果。原值未变比较同一存储值的前后状态，不能根据编辑值不同推断写入成功。"
+    "写入失败当下、恢复读取能力和用户刷新是三个时点。合读同一用例的各步及 candidate_rules 中的整体验收。"
+    "跨条款复用用户例子不等于新增规则。仍须核实每一步前提、提示和结果。"
+)
+
+
+def _related_scenario(claim, projection):
+    """Point to a verbatim global trace when its steps appear in separate criteria. Not an approval."""
+    scenarios = {p["source_scenario"] for p in projection.get("event_comparisons", ())
+                 if p["object_id"] == claim.item.object_id and p["source_seq"] == claim.source_seq
+                 and p.get("source_scenario") and p["source_clause"] in claim.item.quote}
+    if len(scenarios) != 1:
+        return None
+    scenario, = scenarios
+    body = re.split("[：:]", scenario, maxsplit=1)[1]
+
+    def step(line):
+        return re.sub(r"^(?:验收(?:场景|流程)?|示例|用例)[：:]", "", line).removesuffix("。")
+
+    part = step(claim.line)
+    if (part and (body.startswith(part + "，") or body.endswith("，" + part))
+            and any(step(s) == body for s in projection.get("candidate_rules", {}).get("acceptance_criteria", ()))):
+        return scenario
+    return None
+
+
 def verification_input(claims, projection):
     # Do not prime the second reader with the first one's conclusion, invented example or proposed fix.
     focus = []
@@ -534,6 +561,8 @@ def verification_input(claims, projection):
                  "quote": claim.item.quote, "draft_field": claim.item.draft_field, "candidate": claim.line}
         if claim.example:
             entry["example"] = claim.example
+        if related := _related_scenario(claim, projection):
+            entry["related_scenario"] = related
         if pair := _result_pair(claim):
             entry["results"] = pair
         focus.append(entry)
@@ -560,6 +589,8 @@ def verification_input(claims, projection):
             '{"decisions":[{"id":"C1","relation":"uncertain","reason":"简述前提和双方结果"}]}。'
         )
     prompt += input_principle(projection["sources"])
+    if projection.get("event_comparisons"):
+        prompt += EVENT_GUIDANCE
     messages = [{"role": "system", "content": prompt},
                 {"role": "user", "content": json.dumps({**data, "focus": focus}, ensure_ascii=False, separators=(",", ":"))}]
     size = len(json.dumps(messages, ensure_ascii=False).encode())

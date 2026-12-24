@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v83"
+PROMPT_VERSION = "role-prompt/v84"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -400,7 +400,8 @@ def input_rules(request, *, bind_format=False):
                              "观察刷新后的显示结果。不得把恢复读取设计为自动动作或要求用户再保存，不就此追问。")
                 if request.kind in {"initial_outline", "draft"}:
                     rules.append("涉及刷新时，目标和验收使用相同的主语和时点。保留当前编辑只描述写入失败当下，"
-                                 "刷新后只按原文说明显示哪个版本，勿承诺仍保留未保存的编辑。")
+                                 "刷新后只按原文说明显示哪个版本，勿承诺仍保留未保存的编辑。"
+                                 "一次失败操作与后续恢复步骤放在同一需求内，保留完整验收示例；不要把恢复步骤移到另一种异常下。")
             if request.kind in {"initial_outline", "integration", "draft"}:
                 rules.append("直接按用户给出的验收顺序推演。已保存值和后来编辑的内容可以不同。"
                              "写入被拒绝当下保留编辑，原存储值未变时重新读取仍得到之前保存的内容。"

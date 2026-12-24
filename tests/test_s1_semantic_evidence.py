@@ -815,3 +815,26 @@ def test_critic_leading_zero_diagnostic_does_not_answer_unsettled_questions():
         validate_output(task, raw)
     assert validate_output(task.model_copy(update={"scribe_contract": 0}), raw).objections
     assert validate_output(task, raw.replace("003", "00003")).objections
+
+
+def test_split_steps_keep_the_complete_global_example_visible_to_both_readers():
+    from backend.discussions.semantic_evidence import verification_input
+    now, refresh = EXAMPLE.rstrip("。").rsplit("，", 1)
+    data = projection(immediate=now.replace("验收：", "验收场景：") + "。", reload="输入未保存内容后刷新仍显示已保存的内容。")
+    data["objects"].append({"id": "B", "evidence": [1], "title": "刷新", "description": "",
+                            "acceptance_criteria": [refresh + "。"]})
+    data["candidate_rules"] = {"acceptance_criteria": [EXAMPLE.replace("验收：", "验收流程：")]}
+    data["event_comparisons"] = event_pairs(data["objects"], data["sources"])
+    issue = claim(quote=RULE, draft_field="acceptance_criteria/0")
+    bound = bind_claim(issue, data)
+    rows, size = verification_input({"C1": bound}, data)
+    body = json.loads(rows[1]["content"])
+    assert size <= 12500 and "原值未变" in rows[0]["content"]
+    assert body["objects"][1]["acceptance_criteria"] == [refresh + "。"]
+    assert body["candidate_rules"] == data["candidate_rules"]
+    assert body["focus"][0]["related_scenario"] == EXAMPLE.rstrip("。")
+    with pytest.raises(UnverifiedConflict):
+        decide(data, dict(EQUAL, relation="uncertain"), issue)
+    data["candidate_rules"]["acceptance_criteria"] = [EXAMPLE.replace("刷新显示甲", "刷新显示乙")]
+    rows, _ = verification_input({"C1": bind_claim(issue, data)}, data)
+    assert "related_scenario" not in json.loads(rows[1]["content"])["focus"][0]
