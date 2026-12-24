@@ -2104,6 +2104,19 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     elif isinstance(output, HostOutput):
         check_host(request, output, allow_missing_agenda_outline=allow_missing_agenda_outline)
     elif isinstance(output, OpinionOutput):
+        if request.scribe_contract and request.kind in {"statement", "response"} and not request.directed:
+            from discussion_orchestration.candidate_scope import implementation_conflict
+            # Check affirmative recommendations at their source, including
+            # concrete remedies. A critic can still cite a defective proposal.
+            proposals = [output.text]
+            if isinstance(output, ResponseOutput):
+                proposals.extend(item.treatment for item in output.responses)
+            problem = implementation_conflict(
+                {"technical_constraints": proposals},
+                {m.seq: m.text for m in request.messages if m.role == "user"},
+            )
+            if problem:
+                raise RoleRuleError(problem)
         if output.basis == "not_applicable" and request.role != "market":
             raise RoleRuleError("only market may mark its assessment not_applicable")
         if output.basis == "evidence" and not output.source_seqs:

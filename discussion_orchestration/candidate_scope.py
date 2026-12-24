@@ -168,6 +168,10 @@ def implementation_conflict(content, users):
         for line in re.split(r"[。；;\n]", text):
             if re.search(r"不支持|不兼容|禁止|错误示例|反例|不可用|不得|不应|不能|不可|不要|应避免|[?？]\s*$", line):
                 continue
+            if raw and any(re.search(r"^\^(?:\\s|\[ \])[*+?]|(?:\\s|\[ \])[*+?]\$$", pattern)
+                           for pattern in re.findall(r"\^[^$\n]{1,90}\$", line)
+                           if r"\d" in pattern or "[0-9]" in pattern):
+                return RAW_INPUT_HINT
             if sqlite and re.search(r"\bFOR\s+UPDATE\b", line, re.I):
                 return "指定的 SQLite 不支持 SELECT FOR UPDATE。保留并发结果要求，不要把未经验证的数据库语句写入规格"
             if raw and re.search(r"\^(?:-\?|\[-\]\?)?0[+*](?:\\d|\[0-9\])\{\d+,\d+\}\$", line):

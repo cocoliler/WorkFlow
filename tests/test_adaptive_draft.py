@@ -1409,3 +1409,29 @@ def test_outline_nested_assumption_requires_matching_identifier_and_full_validat
         normalize_outline_entries(data)
         with pytest.raises(ValueError):
             WorkingDraftContent.model_validate(data)
+
+
+@pytest.mark.parametrize("kind", ["statement", "response"])
+@pytest.mark.parametrize("contract", [0, 1])
+def test_specialists_receive_the_session_contract_and_grounded_input_rules(draft_setup, kind, contract):
+    idea = "用户输入整数。格式为半角数字，不去空格。"
+    service, job, *_ = draft_setup(idea=idea)
+    session, _ = service._load(job.request.session_id)
+    session.scribe_contract = contract
+    from backend.roles.contracts import PriorIssue
+    assigned = [PriorIssue(issue_id="i1", severity="blocking", target_item="background", description="需核对字符",
+                           closure_condition="明确输入范围", owner_role="architect", source_seqs=[1])]
+    work = AgentExecution._job(session, session.messages, idea, "architect", kind, "T1",
+                               issues=assigned if kind == "response" else [])
+    assert work.request.scribe_contract == contract
+    assert ("含空格无效" in build_messages(work.request)[0]["content"]) == bool(contract)
+    bad = r"输入校验使用正则 ^\s*-?0*\d{1,3}\s*$"
+    args = dict(basis="user_statement", text=bad, source_seqs=[1])
+    if kind == "response":
+        args.update(text="确认校验规则", responses=[
+            dict(issue_id="i1", treatment=bad, verification="输入空串后显示错误", source_seqs=[1])])
+    if contract:
+        with pytest.raises(ValueError, match="含空格无效"):
+            validate_output(work.request, json.dumps(args))
+    else:
+        assert validate_output(work.request, json.dumps(args))
