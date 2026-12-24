@@ -1,0 +1,189 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from backend.discussions import gap_service as gaps
+from backend.discussions.semantic_evidence import UnverifiedConflict, bind_claim, event_pairs, resolve_checks
+from backend.roles.provider import Completion, ProviderError
+
+
+RULE = "写入被完全拒绝时提示“保存失败”，保留当前编辑，若原值未变，刷新恢复原文。"
+EXAMPLE = "验收：保存甲后输入乙，模拟写入被拒绝，仍显示乙与错误，恢复读取后刷新显示甲。"
+READ = "读回异常时提示“读取失败”，不覆盖存储值。"
+IMMEDIATE = "错误发生时，文本框内保留用户输入的未保存内容（乙）。"
+RELOAD = "用户刷新页面后，系统重新读取存储，若上一步保存失败且原值未变，显示原值（甲）。"
+
+
+def projection(*, reload=RELOAD, immediate=IMMEDIATE, source=RULE + EXAMPLE + READ):
+    obj = {"id": "R", "title": "本地保存", "description": "", "evidence": [1],
+           "acceptance_criteria": [immediate, reload]}
+    sources = [{"seq": 1, "text": source}, {"seq": 2, "text": "不得删除用户文件。"}]
+    return {"objects": [obj], "sources": sources, "constraints": [], "event_comparisons": event_pairs([obj], sources)}
+
+
+def claim(**changes):
+    fields = dict(object_id="R", quote=EXAMPLE, draft_field="acceptance_criteria/1", basis="opposite")
+    return SimpleNamespace(**{**fields, **changes})
+
+
+def verdict(**changes):
+    row = dict(id="C1", relation="same_result", expected="恢复读取后刷新显示甲",
+               actual="显示原值（甲）", value="甲", reason="失败的是后一次写入，原值未变，刷新读取已保存的甲。")
+    return {**row, **changes}
+
+
+def decide(data, row, finding=None):
+    return resolve_checks({"C1": bind_claim(finding or claim(), data)}, {"decisions": [row]})["C1"]
+
+
+def test_corroborated_outcomes_do_not_depend_on_literal_names():
+    assert decide(projection(), verdict()).agrees
+    other = projection(source=(RULE + EXAMPLE).replace("甲", "blue").replace("乙", "red"),
+                       reload=RELOAD.replace("甲", "blue"), immediate=IMMEDIATE.replace("乙", "red"))
+    row = {k: v.replace("甲", "blue") for k, v in verdict().items()}
+    assert decide(other, row, claim(quote=EXAMPLE.replace("甲", "blue").replace("乙", "red"))).agrees
+
+
+def test_unrelated_conditions_or_ambiguous_trace_cannot_clear_a_finding():
+    for data in (projection(reload=RELOAD.replace("原值未变", "原值已改变")),
+                 projection(reload=RELOAD.replace("且原值未变", "且并非原值未变")),
+                 projection(source=RULE + EXAMPLE + EXAMPLE)):
+        with pytest.raises(UnverifiedConflict):
+            decide(data, verdict())
+    user = "订单已取消时，状态显示已关闭。"
+    row = verdict(expected="状态显示已关闭", actual="返回已关闭", value="已关闭", reason="已取消订单状态一致")
+    assert decide(projection(source=user, reload="订单已取消时，返回已关闭。"), row, claim(quote=user)).agrees
+    with pytest.raises(UnverifiedConflict):
+        decide(projection(source=user, reload="订单未取消时，返回已关闭。"), row, claim(quote=user))
+
+
+@pytest.mark.parametrize("change", [
+    {"quote": None}, {"quote": "刷新恢复原文。"}, {"quote": READ}, {"quote": "不得删除用户文件。"},
+    {"object_id": "absent"}, {"draft_field": "acceptance_criteria/55"}, {"draft_field": None},
+    {"basis": None}, {"basis": "calculation"}, {"basis": "invention"},
+])
+def test_unrelated_or_incomplete_evidence_is_not_a_conflict_or_a_pass(change):
+    with pytest.raises(UnverifiedConflict):
+        bind_claim(claim(**change), projection())
+
+
+def test_other_conflicts_still_need_two_bound_sides():
+    user = "其他员工不得取消他人预约。"
+    data = projection(source=user)
+    data["objects"][0]["title"] = "允许其他员工取消。"
+    finding = claim(quote=user, draft_field="title")
+    proof = decide(data, verdict(relation="conflict", expected=user, actual="允许其他员工取消。",
+                                  value=None, reason="员工权限相反"), finding)
+    assert not proof.agrees and user in proof.detail and "允许其他员工取消" in proof.detail
+    data["objects"][0]["title"] = user
+    with pytest.raises(UnverifiedConflict):
+        bind_claim(claim(basis="omission", quote=user, draft_field="title"), data)
+    with pytest.raises(UnverifiedConflict):
+        bind_claim(finding, data)
+
+
+@pytest.mark.parametrize("change", [
+    {"relation": "uncertain"}, {"id": "C2"}, {"expected": "显示甲"}, {"actual": "显示原值（乙）"},
+    {"value": "乙"}, {"value": None}, {"actual": "用户刷新页面后"}, {"relation": "conflict"},
+])
+def test_unsupported_agreement_is_not_a_pass(change):
+    with pytest.raises(UnverifiedConflict):
+        decide(projection(), verdict(**change))
+
+
+@pytest.mark.parametrize("original,changed,value", [
+    ("15", "-15", "15"), ("115", "15", "15"), ("甲", "甲", "甲"),
+])
+def test_matching_suffix_or_negation_is_not_agreement(original, changed, value):
+    text = f"保存时，应显示{original}。"
+    result = ("不" if original == "甲" else "") + f"显示{changed}。"
+    data = projection(source=text, reload="保存时，" + result)
+    with pytest.raises(UnverifiedConflict):
+        decide(data, verdict(expected=f"应显示{original}", actual=result, value=value),
+               claim(quote=text))
+
+
+def run_semantic(monkeypatch, findings, second=None, data=None):
+    from contextlib import nullcontext
+
+    obj = SimpleNamespace(object_id="R", source_seqs=(1,), model_dump=lambda **kw: {"id": "R"})
+    index = SimpleNamespace(objects={"R": obj}, links=[])
+    session = SimpleNamespace(session_id="s", scribe_contract=1)
+    service = SimpleNamespace(model_settings=SimpleNamespace(model="test"))
+    draft = SimpleNamespace(draft_id="d", input_version=1, content={"title": "便签"})
+    data = data or projection()
+    monkeypatch.setattr(gaps, "_risk_selection", lambda *_: ([obj], set()))
+    monkeypatch.setattr(gaps, "draft_revision", lambda _: 1)
+    monkeypatch.setattr(gaps, "_semantic_input", lambda *a, **kw: (
+        "product", data["sources"], [{"content": ""}, {"content": json.dumps(data)}], 1000, False))
+    monkeypatch.setattr(gaps, "analysis_context", lambda *a, **kw: nullcontext())
+    calls = []
+
+    async def model(service, sid, messages, size, **kw):
+        calls.append(messages)
+        assert len(calls) <= 2 and kw["output_tokens"] == 900 and size <= 12500
+        if len(calls) == 1:
+            return Completion(json.dumps({"findings": findings}), {"prompt_tokens": 33, "completion_tokens": 22})
+        assert second is not None and "前一次保存也失败" not in str(messages)
+        assert json.loads(messages[1]["content"])["focus"][0]["quote"] == EXAMPLE
+        if isinstance(second, Exception):
+            raise second
+        return Completion(json.dumps({"decisions": second}), {"prompt_tokens": 15, "completion_tokens": 10})
+
+    monkeypatch.setattr(gaps, "_model_call", model)
+    return asyncio.run(gaps._semantic(service, session, draft, "candidate", "handoff_ready",
+                                      None, "real", index, True, {}))
+
+
+def conflict(**changes):
+    return dict(kind="CONFLICT", description="模型声称前一次保存也失败。", action="修改要求", **vars(claim(**changes)))
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_semantic_conflict_is_resolved_by_evidence_and_charges_both_calls(monkeypatch, wrong):
+    data = projection(reload=RELOAD.replace("甲", "乙") if wrong else RELOAD)
+    row = verdict(relation="conflict", actual="显示原值（乙）", value=None, reason="刷新后读回内容不同") if wrong else verdict()
+    checks, usage = run_semantic(monkeypatch, [conflict()], [row], data)
+    assert usage["semantic_status"] == "complete" and usage["model_calls"] == 2
+    assert usage["completion_tokens"] == 32 and usage["prompt_tokens"] == 48
+    assert len(checks) == 2 and "前一次保存也失败" not in checks[1].details
+    if wrong:
+        assert checks[1].rule.rule_id == "semantic.conflict" and checks[1].outcome == "fail"
+        assert checks[1].rule.severity == "blocking"
+    else:
+        assert checks[1].rule.rule_id == "semantic.verified_match" and checks[1].outcome == "pass"
+
+
+def test_normal_pass_and_incomplete_anchors_never_make_an_extra_call(monkeypatch):
+    checks, usage = run_semantic(monkeypatch, [])
+    assert usage["semantic_status"] == "complete" and usage["model_calls"] == 1
+    checks, usage = run_semantic(monkeypatch, [conflict(basis=None)])
+    assert usage["model_calls"] == 1 and usage["semantic_error"] == "semantic_unverified_conflict"
+    assert usage["semantic_status"] == "failed" and checks[0].outcome == "pending"
+
+
+@pytest.mark.parametrize("response", [
+    [verdict(), verdict()], [], [verdict(id="C2")], [verdict(relation="uncertain")],
+    ProviderError("output_truncated"), TimeoutError(), ProviderError("discussion_budget_exhausted"),
+])
+def test_unverified_results_block_signoff_and_preserve_accounting(monkeypatch, response):
+    from backend.discussions.spec_gaps import incomplete_semantic_check
+    checks, usage = run_semantic(monkeypatch, [conflict()], response)
+    assert incomplete_semantic_check(SimpleNamespace(**usage))
+    assert checks[0].outcome == "pending" and len(checks) == 1
+    assert usage["completion_tokens"] >= 22
+    assert usage["model_calls"] == (1 if usage["semantic_status"] == "budget_exhausted" else 2)
+
+
+def test_two_findings_one_independent_pass_no_missing_or_merged_decisions(monkeypatch):
+    findings = [conflict(), conflict(draft_field="acceptance_criteria/0", quote=RULE)]
+    _, incomplete = run_semantic(monkeypatch, findings, [verdict()])
+    assert incomplete["semantic_status"] == "failed"
+    data = projection(immediate="写入失败时，清空当前编辑。")
+    other = verdict(id="C2", relation="conflict", expected="保留当前编辑", actual="清空当前编辑",
+                    reason="错误发生时的保留要求被清空操作违反。", value=None)
+    checks, usage = run_semantic(monkeypatch, findings, [other, verdict()], data)
+    assert usage["semantic_status"] == "complete" and usage["model_calls"] == 2
+    assert [check.outcome for check in checks] == ["pass", "pass", "fail"]

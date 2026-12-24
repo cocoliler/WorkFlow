@@ -74,6 +74,27 @@ def test_stale_duplicate_and_omitted_rechecks_are_never_accepted():
         validate_output(review_request(scribe_contract=0), json.dumps(data))
 
 
+def test_blocker_cannot_pair_a_write_failure_with_a_different_trigger():
+    user = "保存失败时保留编辑。"
+    req = task("reviewer", kind="review", draft=frozen(), scribe_contract=1,
+               messages=[message(7, role="user", text=user)]).model_copy(deep=True)
+    next(r for r in req.draft.content["requirements"] if r["id"] == "FR-02")["text"] = "刷新后显示原值。"
+    body = ballot(req)
+    body["checks"][0]["user_quote"] = user
+    with pytest.raises(RoleRuleError, match="触发时点不同"):
+        validate_output(req, json.dumps(body), live_review=True)
+
+
+def test_unrelated_visible_source_does_not_authorize_a_new_blocker():
+    req = task("reviewer", kind="review", draft=frozen(), scribe_contract=1,
+               messages=[message(7, role="user", text="同一时段最多一人成功。"),
+                         message(8, role="user", text="不得在标签中保存账号。")])
+    body = ballot(req)
+    body["checks"][0].update(source_seqs=[8], user_quote=req.messages[1].text)
+    with pytest.raises(RoleRuleError, match="本条关联"):
+        validate_output(req, json.dumps(body), live_review=True)
+
+
 def test_truncation_reissues_one_compact_decision_with_no_partial_evidence():
     req = review_request()
     body = json.dumps(ballot(req))

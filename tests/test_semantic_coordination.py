@@ -364,6 +364,53 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
     assert service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version).ok
 
 
+def test_s1_unverified_conflict_survives_refresh_and_requires_fresh_evidence(live, monkeypatch):
+    import json
+    from backend.discussions.engineering_handoff import engineering_view
+
+    _, service, _, path, state, _ = live
+    sid = state["id"]
+    service.agent_mode = "real"
+    original = service._load
+
+    def load(*args, **kwargs):
+        session, meta = original(*args, **kwargs)
+        session.scribe_contract = 1
+        return session, meta
+
+    monkeypatch.setattr(service, "_load", load)
+    calls = []
+
+    async def model(_, sid, messages, size, **kwargs):
+        calls.append(messages)
+        if len(calls) == 2:
+            return Completion('{"findings":[]}')
+        obj = json.loads(messages[1]["content"])["objects"][0]
+        row = dict(object_id=obj["id"], kind="CONFLICT", description="可能冲突", action="核实")
+        return Completion(json.dumps({"findings": [row]}))
+
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    body = GapAnalysisRequest(kind="candidate", depth="handoff_ready", semantic=True,
+                              expected_state_version=state["state_version"])
+    _, bad = asyncio.run(analyze_gaps(service, sid, body, (path, "s1-bad", "hash")))
+    assert bad["semantic_error"] == "semantic_unverified_conflict" and bad["semantic_status"] == "failed"
+    assert not any(gap["rule_id"] == "semantic.conflict" for gap in bad["gaps"])
+    refresh = body.model_copy(update={"semantic": False})
+    _, again = asyncio.run(analyze_gaps(service, sid, refresh, (path, "s1-refresh", "hash")))
+    assert again["semantic_status"] == "failed"
+    session, meta = load(sid)
+    draft = session.current_draft
+    assert not service._render(session, meta)["signoff_readiness"]["can_sign"]
+    assert engineering_view(service, sid, draft.draft_id)["report_id"] is None
+    fail = service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version)
+    assert not fail.ok and any("未能核实冲突" in f.message for f in fail.findings)
+    _, fixed = asyncio.run(analyze_gaps(service, sid, body, (path, "s1-retry", "hash")))
+    assert fixed["semantic_status"] == "complete"
+    assert service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version).ok
+    _, cached = asyncio.run(analyze_gaps(service, sid, body, (path, "s1-cache", "hash")))
+    assert cached["semantic_reused"] and len(calls) == 2
+
+
 def test_analysis_ignores_legacy_session_ceiling_and_settles_usage(workspace, monkeypatch):
     from backend.roles.model_observation import may_send_model_call
     service, client, _ = workspace

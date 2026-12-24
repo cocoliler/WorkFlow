@@ -6,11 +6,11 @@ from typing import Annotated, Literal
 from pydantic import Field, ValidationError
 
 from .contracts import (
-    Contract, Divergence, Reassessment, RoleRuleError, Seqs, Specialist, Text, review_target_ids,
+    Contract, Divergence, QuestionOptions, Reassessment, RoleRuleError, Seqs, Specialist, Text, review_target_ids,
 )
 from .prompt_builder import PROMPT_VERSION, encode_task, policy_version, stable_system
 from .repair_plan import quote_entries
-from .review_evidence import whole_clause
+from .review_evidence import different_events, whole_clause
 
 
 class Check(Contract):
@@ -32,6 +32,7 @@ class Ballot(Contract):
     checks: list[Check]
     reassessments: list[Reassessment]
     questions: list[Text] = Field(default_factory=list)
+    question_options: QuestionOptions = Field(default_factory=dict)
 
 
 def messages(request, sizes):
@@ -85,21 +86,26 @@ def expand(request, payload):
     targets = {}
     for target in review_target_ids(draft):
         if not target.startswith("@"):
-            for _, ref, _ in quote_entries(draft, target):
+            for _, ref, line in quote_entries(draft, target):
                 if ref in targets:
                     raise RoleRuleError("ambiguous frozen quotation")
-                targets[ref] = target
+                targets[ref] = target, line
     users = {m.seq: m.text for m in request.messages if m.role == "user"}
     added = []
     used = {issue.issue_id for issue in request.issues}
     for i, item in enumerate(ballot.checks):
-        target = targets.get(item.current_quote)
-        if not target:
+        if item.current_quote not in targets:
             raise RoleRuleError(f"checks/{i}/current_quote 必须复制本版 quote_refs 中的一个 Q- 编号")
+        target, line = targets[item.current_quote]
         if item.severity == "blocking" and (not item.user_quote or item.delivery_impact == "optimization"):
             raise RoleRuleError(f"checks/{i} 阻断必须有 user_quote 及具体交付影响")
-        if item.user_quote and not any(whole_clause(item.user_quote, users.get(seq, "")) for seq in item.source_seqs):
-            raise RoleRuleError(f"checks/{i}/user_quote 必须来自所引用户消息的完整句子")
+        if item.user_quote:
+            related = set(draft.source_map.get(target, ())) & users.keys()
+            if not any((not related or seq in related) and whole_clause(item.user_quote, users.get(seq, ""))
+                       for seq in item.source_seqs):
+                raise RoleRuleError(f"checks/{i}/user_quote 必须来自本条关联的用户消息的完整句子")
+        if item.severity == "blocking" and different_events(item.user_quote, line):
+            raise RoleRuleError(f"checks/{i} 用户依据与条文触发时点不同，请核对相同前提和动作的结果")
         data = item.model_dump(exclude={"user_quote"})
         identity = json.dumps([draft.id, draft.revision, draft.input_version, data], sort_keys=True)
         key = "RV-" + hashlib.sha256(identity.encode()).hexdigest()[:16]

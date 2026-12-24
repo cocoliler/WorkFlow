@@ -1132,6 +1132,9 @@ class DiscussionService:
         if not is_current(session, report):
             return ()
         if incomplete_semantic_check(report):
+            if report.semantic_error == "semantic_unverified_conflict":
+                return (Finding(Code.INVALID_VALUE, "/requirements",
+                                "本次复核未能核实冲突双方的原文、条件或结果，请重新运行 AI 风险复核后签收。"),)
             return (Finding(Code.INVALID_VALUE, "/requirements",
                             "本版语义检查尚未完成，请重新运行 AI 风险复核后签收。"),)
         return tuple(Finding(Code.INVALID_VALUE, "/requirements", gap.description)
