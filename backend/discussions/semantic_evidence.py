@@ -211,6 +211,14 @@ _SPACE_REJECTION = re.compile(
 
 def _literal_verdict(line):
     """Recognise only an entire list with a single explicit validity assertion."""
+    single = re.fullmatch(
+        r"""输入 *(?:(['"])([ a-zA-Z0-9.+-]{0,64})\1|(空字符串))(（含前后空格）)? *"""
+        r"(不?通过)校验(?:（不去空格）)?。?", line)
+    if single:
+        raw = single[2] or ""
+        if single[4] and not (raw.startswith(" ") and raw.endswith(" ")):
+            return None
+        return [raw], single[5] == "通过"
     match = re.fullmatch(r"输入 *(.{1,260}?)(?:时)?(?:视为|判定为|判为)(有效|无效)(并进入计算)?[。]?", line)
     if not match or (match[3] and match[2] != "有效"):
         return None
@@ -234,10 +242,10 @@ def _action_domain(sentence, title):
     if not source:
         return None
     control, button, event = source.groups()[:3]
-    prefix = event + button + "时，"
-    if not title.startswith(prefix):
+    action = re.match(re.escape(event + button) + r"时(?:，|校验输入[：:])", title)
+    if not action:
         return None
-    rule, separator, outcome = title[len(prefix):].partition("；")
+    rule, separator, outcome = title[action.end():].partition("；")
     if separator and not re.fullmatch(
             r"若输入(?:包含空格|非整数|超出范围|为空)(?:(?:、|或)(?:包含空格|非整数|超出范围|为空))*，则判定为无效。?", outcome):
         return None
@@ -308,14 +316,17 @@ def input_checks(sources, objects):
 
 
 def _matching_input_rule(item, line, projection, obj):
-    if item.basis not in ("opposite", "omission") or len(projection["sources"]) != 1:
-        return False
     criterion = item.draft_field.startswith("acceptance_criteria/")
+    # A calculation label can refer to the computed validity of a literal.
+    # Never use this proof for arbitrary arithmetic, a whole title or prose.
+    if (len(projection["sources"]) != 1 or (item.basis not in ("opposite", "omission")
+            and not (item.basis == "calculation" and criterion and _literal_verdict(line)))):
+        return False
     field = "title" if criterion else item.draft_field
     if field not in ("title", "description"):
         return False
     source = _same_integer_domain(item.quote, obj[field])
-    if not source and criterion and item.basis == "opposite":
+    if not source and criterion and item.basis in ("opposite", "calculation"):
         source = _action_domain(item.quote, obj[field])
     limits = _integer_limits(source)
     if not limits:

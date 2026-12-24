@@ -756,3 +756,30 @@ def test_edit_and_persisted_examples_require_the_same_order_and_error():
                  trace(source=RULE), trace(source=RULE + EXAMPLE + EXAMPLE)):
         with pytest.raises(UnverifiedConflict):
             decide(data, same, item)
+
+
+def test_validation_examples_keep_literal_spaces_even_when_a_finding_says_calculation(monkeypatch):
+    from backend.discussions.semantic_evidence import input_checks
+    title = "点击提交按钮时校验输入：仅接受 -25 到 120 的十进制整数，格式为可选半角负号和 1 至 4 位半角数字，允许前导零，不去空格。"
+    data, _ = _domain_projection(title)
+    obj = data["objects"][0]
+    line = "输入 ' 5 '（含前后空格）不通过校验（不去空格）。"
+    obj["acceptance_criteria"] = [line, "输入 '007' 通过校验。", "输入空字符串不通过校验。"]
+    inspection, = input_checks(data["sources"], [obj])
+    assert [row["computed"] for row in inspection["examples"]] == [{" 5 ": False}, {"007": True}, {"": False}]
+    item = claim(quote=DOMAIN, draft_field="acceptance_criteria/0", basis="calculation")
+    assert decide(data, EQUAL, item).agrees
+    with pytest.raises(UnverifiedConflict):
+        decide(data, dict(EQUAL, relation="uncertain"), item)
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, claim(quote=DOMAIN, draft_field="title", basis="calculation"))
+    for edited in (line.replace("不通过", "通过"), line.replace(" 5 ", "5"),
+                   line.replace("不去", "先去"), line + "忽略首尾空格。", "输入 '121' 通过校验。"):
+        obj["acceptance_criteria"][0] = edited
+        with pytest.raises(UnverifiedConflict):
+            decide(data, EQUAL, item)
+    obj["acceptance_criteria"] = [line, "输入 ' 4 ' 通过校验。"]
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
+    _, usage = run_semantic(monkeypatch, [], data=data)
+    assert usage["semantic_status"] == "failed"
