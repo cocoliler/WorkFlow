@@ -25,6 +25,8 @@ SCHEMA = Path(__file__).resolve().parents[1] / "tech/artifacts/schema/engineerin
 
 
 def test_engineering_criteria_require_an_observable_result():
+    assert engineering_acceptance("点击一次显示 1，随后快速再点击两次必须显示 3。")
+    assert not engineering_acceptance("点击后快速显示结果。")
     assert engineering_acceptance("快速连续点击后界面展示最后一次被接受的结果，不排队回放旧结果。")
     assert engineering_acceptance("注入固定序列时，输出为预期整数且覆盖 1–6。")
     assert not engineering_acceptance("展示符合预期。")
@@ -189,6 +191,32 @@ def test_engineering_gate_is_separate_and_can_remediate_signed_spec(delivery_roo
     assert not client.get(endpoint(path, updated)).json()["blockers"]
     old_id = state["active_draft"]["draft_id"]
     assert client.get(path + "/export", params={"draft_id": old_id}).content == signed
+
+
+def test_signed_spec_rechecks_outdated_engineering_rules_once(delivery_room, monkeypatch):
+    from backend.discussions import spec_gaps
+
+    client, _ = delivery_room
+    path, state = room(client, monkeypatch)
+    url = endpoint(path, state)
+    assert sign(client, path, state)["decision"]["ok"]
+    state = client.get(path).json()
+    frozen = client.get(path + "/export").content
+    assert not client.get(url).json()["handoff_ready"]
+    with monkeypatch.context() as legacy:
+        rules = spec_gaps.ENGINEERING_RULESET
+        legacy.setattr(spec_gaps, "ENGINEERING_RULESET", rules.model_copy(update={"version": rules.version - 1}))
+        old = check(client, path, state)
+    assert client.get(url).json()["report_id"] is None
+    body = {"kind": "candidate", "depth": "handoff_ready", "automatic": True,
+            "semantic": False, "expected_state_version": state["state_version"]}
+    fresh = client.post(path + "/spec-gaps", headers=key(), json=body).json()
+    assert fresh["report_id"] != old["report_id"] and fresh["evaluated"] > 0
+    assert fresh["model_calls"] == 0
+    assert client.get(url).json()["handoff_ready"]
+    again = client.post(path + "/spec-gaps", headers=key(), json=body).json()
+    assert again["report_id"] == fresh["report_id"]
+    assert client.get(path + "/export").content == frozen
 
 
 def historical_conflict(client, monkeypatch):
@@ -519,8 +547,15 @@ def test_shallow_check_cannot_clear_engineering_conflict(delivery_room, monkeypa
     assert client.get(path + "/export", params={"draft_id": original}).content == signed
 
 
-def test_repair_omission_is_corrected_before_review_and_optional_work_keeps_handoff(delivery_room, monkeypatch):
-    client, _ = delivery_room
+def test_repair_omission_is_corrected_before_review_and_optional_work_keeps_handoff(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "simulation")
+    monkeypatch.setenv("DISCUSSION_INITIAL_DRAFT_MODE", "draft_first")
+    monkeypatch.setenv("DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT", "0")
+    db = tmp_path / "repair.sqlite3"
     raw = SimulationProvider.complete
     criterion = "初始余额为零，输入有效金额 20 元并保存后，界面显示余额 20 元。"
     seen = []
@@ -553,22 +588,37 @@ def test_repair_omission_is_corrected_before_review_and_optional_work_keeps_hand
         elif request.kind == "draft" and request.draft:
             plan = json.loads(messages[1]["content"])["_task_constraints"]["repair_plan"]
             row = data["content"]["requirements"][0]
-            attempts.append(plan[row["id"]][key_id])
+            edit = plan[row["id"]][key_id]
+            assert edit["source_seqs"] and edit["acceptance_criterion"] == criterion
+            attempts.append(edit)
             # The first response omits the test. The retry supplies it but omits its citation.
-            row["acceptance_criteria"] = [criterion] if len(attempts) > 1 else ["按要求显示"]
+            row["acceptance_criteria"] = [edit["acceptance_criterion"]] if len(attempts) > 1 else ["按要求显示"]
             data["source_map"][row["id"]] = [1]
         else:
             return result
         return Completion(json.dumps(data, ensure_ascii=False), result.usage)
 
     monkeypatch.setattr(SimulationProvider, "complete", complete)
-    path, state = open_room(client, IDEA)
-    state = start_discussion(client, path, state)
-    assert len(attempts) == 2 and seen == [1, 2], (attempts, seen, state["status"])
-    assert state["signoff_readiness"]["can_sign"], state["signoff_readiness"]
-    report = check(client, path, state)
-    assert sign(client, path, state)["decision"]["ok"]
-    state = client.get(path).json()
-    url = endpoint(path, state)
-    assert client.get(url).json()["handoff_ready"]
-    assert act(client, url, state, report).status_code == 200
+    with TestClient(create_app(db)) as client:
+        pid = client.post("/api/v1/projects", json={"name": "离线记账"}, headers=key()).json()["id"]
+        path, state = open_room(client, IDEA, pid)
+        state = start_discussion(client, path, state)
+        assert len(attempts) == 2 and seen == [1, 2], (attempts, seen, state["status"])
+        assert state["signoff_readiness"]["can_sign"], state["signoff_readiness"]
+        report = check(client, path, state)
+        assert sign(client, path, state)["decision"]["ok"]
+        state = client.get(path).json()
+        url = endpoint(path, state)
+        assert client.get(url).json()["handoff_ready"]
+        receipt = act(client, url, state, report, "submit", expected_revision=0).json()["submission"]
+        assert receipt["status"] == "SUCCEEDED"
+        signed = client.get(path + "/export").json()
+
+    with TestClient(create_app(db)) as client:
+        session, _ = client.app.state.discussion.repo.load_state(state["id"])
+        assert session.issues[key_id].status.value == "closed"
+        revision = receipt["spec_revision_id"]
+        data = client.get(f"/api/v1/projects/{pid}/spec-revisions/{revision}/planning-input").json()
+        assert data["spec_content"] == signed
+        assert data["signoff"]["content_hash"] == receipt["content_hash"] == content_hash(signed)
+        assert criterion in data["spec_content"]["requirements"][0]["acceptance_criteria"]

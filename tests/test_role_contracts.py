@@ -536,6 +536,16 @@ class RoleContractTests(unittest.TestCase):
         self.assertNotIn("analysis", data["messages"][2])
         self.assertNotIn("analysis", data["draft"])
 
+    def test_scribe_gets_actionable_formula_feedback_before_review(self):
+        item = dict(SPEC["requirements"][0], text="按 Y=X*3+2 计算。",
+                    acceptance_criteria=["输入 -02 显示 8。"])
+        output = dict(text="准备送审", source_seqs=[7], agreements=[], alternatives=[], disagreements=[],
+                      assumptions=[], risks=[], content=dict(SPEC, requirements=[item]), source_map={item["id"]: [7]})
+        with self.assertRaisesRegex(RoleRuleError, r"/requirements/0/acceptance_criteria/0.*逐个重算"):
+            self.check(task("scribe", kind="draft"), output)
+        item["acceptance_criteria"] = ["输入 -02 显示 -4。"]
+        self.check(task("scribe", kind="draft"), output)
+
     def test_scribe_rejects_an_oversize_draft_before_send_to_review(self):
         template = SPEC["requirements"][0]
         items = [{**template, "id": f"FR-{index:03d}",

@@ -257,6 +257,36 @@ def test_conflicting_labels_are_not_silently_resolved():
     assert delivery_values("目标平台：Android。现在改为 Web 应用。") == {"platform": "Web"}
 
 
+def test_candidate_conflict_blocks_handoff(live, monkeypatch):
+    import json
+    from backend.discussions.engineering_handoff import _blocking
+    from backend.discussions.spec_gaps import GapReport
+
+    _, service, _, path, state, _ = live
+    service.agent_mode = "real"
+
+    async def model(_, sid, messages, size, **kwargs):
+        obj = json.loads(messages[1]["content"])["objects"][0]
+        row = {"object_id": obj["id"], "kind": "CONFLICT", "description": "验收值与公式冲突",
+               "action": "按公式重新计算", "quote": None}
+        return Completion(json.dumps({"findings": [row]}))
+
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    body = GapAnalysisRequest(kind="candidate", depth="handoff_ready", semantic=True,
+                              expected_state_version=state["state_version"])
+    _, report = asyncio.run(analyze_gaps(service, state["id"], body, (path, "conflict", "hash")))
+    assert report["semantic_status"] == "complete"
+    assert any(g.rule_id == "semantic.conflict" for g in _blocking(GapReport.model_validate(report)))
+    unchecked = body.model_copy(update={"semantic": False})
+    _, latest = asyncio.run(analyze_gaps(service, state["id"], unchecked, (path, "unchecked", "hash")))
+    assert any(g.rule_id == "semantic.conflict" for g in _blocking(GapReport.model_validate(latest)))
+    session, meta = service._load(state["id"])
+    assert not service._render(session, meta)["signoff_readiness"]["can_sign"]
+    result = service._sign_off(session, draft_id=session.current_draft.draft_id, input_version=session.input_version)
+    assert not result.ok and result.handoff is None
+    assert "验收值与公式冲突" in result.findings[0].message
+
+
 def test_model_cannot_invent_evidence(live, monkeypatch):
     import json
     _, service, _, path, state, _ = live
@@ -264,6 +294,8 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
 
     async def model(_, sid, messages, size, **kwargs):
         data = json.loads(messages[1]["content"])
+        assert "json" in messages[0]["content"].lower()
+        assert any(item.get("acceptance_criteria") for item in data["objects"])
         obj = data["objects"][0]
         assert data["sources"] and data["sources"][0]["seq"] in obj["evidence"]
         row = {"object_id": obj["id"], "kind": "CONFLICT", "description": "请核对", "action": "确认",

@@ -327,6 +327,22 @@ def review_hash_valid(draft, review):
     return expected is None or expected == candidate_hash(draft.content)
 
 
+def draft_delivery_problem(session, draft):
+    """Check the frozen candidate against its linked working version before sign-off."""
+    from .delivery_constraints import effective_constraints
+
+    if not draft.based_on_working_draft_id:
+        return None
+    working = session.working_base_of(draft)
+    if not working:
+        return "候选版本绑定的工作稿不可用"
+    try:
+        effective_constraints(session, draft, working.content["content"].get("constraints", ()))
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def signing_problems(session, draft_id, input_version):
     """Shared domain gate. Each problem identifies a reason, field and public explanation."""
     if session.status != SessionStatus.AWAITING_CONFIRMATION:
@@ -345,6 +361,8 @@ def signing_problems(session, draft_id, input_version):
         yield ReasonCode.STALE_INPUT_VERSION, "/input_version", "签收的输入版本不是当前版本"
         return
     replaced = replaced_answer_seqs(session)
+    if problem := draft_delivery_problem(session, draft):
+        yield ReasonCode.CONTRACT_MISMATCH, "/delivery_requirements", problem
     if candidate_uses_replaced_answer(draft.content, replaced, draft.source_seqs):
         yield ReasonCode.CROSS_SESSION_REFERENCE, "/draft", "当前冻结稿仍引用已替换的回答"
     review = session.review_of(draft_id)

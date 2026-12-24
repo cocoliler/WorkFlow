@@ -99,6 +99,27 @@ def test_module_identity_is_independent_of_local_id_and_preserves_other_failures
 
 
 
+def test_global_review_cannot_occupy_a_local_key_with_a_different_finding():
+    from backend.roles.design_stages import _module_key, combine_reviews
+
+    issue = dict(issue_id="1", description="缺少开始时刻的反例", severity="blocking", status="open",
+                 target_item="A", closure_condition="验证开始边界", source_seqs=[1], owner_role="product")
+    key = _module_key(issue, set())
+    local = dict(verdict="REVISE", findings=[issue], questions=[], source_seqs=[1])
+    other = dict(issue, issue_id=key, description="缺少开始前一秒的正例", severity="advisory", source_seqs=[2])
+    overall = dict(local, verdict="PASS", findings=[other])
+    result = combine_reviews(overall, [("clock", local)], [])
+    assert result["verdict"] == "REVISE"
+    assert result["module_reviews"]["clock"]["finding_ids"] == [key]
+    assert {item["issue_id"]: item["source_seqs"] for item in result["findings"]} == {
+        key: [1], _module_key(other, set()): [2]}
+    other["description"] = issue["description"]
+    merged = combine_reviews(overall, [("clock", local)], [])
+    assert len(merged["findings"]) == 1
+    assert merged["findings"][0]["source_seqs"] == [1, 2]
+    assert merged["findings"][0]["severity"] == "blocking"
+
+
 def test_split_requires_each_successor_and_retains_original_identity():
     after = [row("a", "保存", "失败重试"), row("b", "提交", "正常成功")]
     session, (issue,) = scenario([row("old", "保存提交")], after,
@@ -318,3 +339,26 @@ def test_module_fix_cannot_borrow_evidence_from_a_linked_requirement(monkeypatch
     assert jobs(session)[0].closure_source_seqs == []
     update["acceptance_criteria"].append("失败时保留输入")
     assert jobs(session)[0].closure_source_seqs == [2]
+
+
+def test_editorial_cross_check_stays_out_of_acceptance_without_dropping_product_steps():
+    from discussion_orchestration.review_validation import requested_criterion
+
+    clause = "打开 index.html，点击一次显示 1。再点击两次显示 3，刷新后显示 0。"
+    assert requested_criterion("验收条文：" + clause + "另逐处核对修订成稿的模块与需求。") == clause
+    assert requested_criterion("验收条文：" + clause + "另核对账户余额。") == clause + "另核对账户余额。"
+    assert requested_criterion(clause) is None
+
+
+def test_global_review_requires_all_parts_of_exact_repair_in_order():
+    from discussion_orchestration.review_validation import implemented_blocker_targets
+
+    first, second = "点击一次显示 1；", "再点击两次显示 3。"
+    reply = IssueResponse("id", "逐次计数", "验收条文：" + first + second, (1,))
+    issue = SimpleNamespace(response=reply, response_seq=2, source_seqs=(1,), closure_condition="逐次计数")
+    def proofs(lines):
+        draft = SimpleNamespace(content={"acceptance_criteria": lines})
+        return implemented_blocker_targets(draft, issue).get("acceptance_criteria")
+    assert proofs([first, second]) == proofs([first + second]) == {2}
+    for lines in ([first], [second, first], [first, "其他。", second], [first, "再点击两次显示 2。"]):
+        assert not proofs(lines)

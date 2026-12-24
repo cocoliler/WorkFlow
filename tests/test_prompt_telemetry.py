@@ -20,6 +20,14 @@ class PromptTelemetryTest(unittest.TestCase):
             **changes,
         })
 
+    def test_scope_retry_explains_module_invariants(self):
+        prompt = build_messages(self.make_request(role="scribe", kind="draft"))
+        for code in ("value_error", "extra_forbidden"):
+            reply = retry_messages(prompt, code + " at requirement_scopes", kind="draft")
+            hint = json.loads(reply[-1]["content"])["format_instruction"]
+            self.assertIn("scope=modules 须有非空 module_ids", hint)
+            self.assertIn("scope=global 须用空 module_ids", hint)
+
     def test_objection_retry_lists_only_schema_fields(self):
         prompt = build_messages(self.make_request())
         feedback = json.loads(retry_messages(prompt, "extra_forbidden at objections/0")[-1]["content"])
