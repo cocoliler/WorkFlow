@@ -692,3 +692,12 @@ def test_a_preexisting_set_survives_a_restart_only_with_a_definite_result():
                       "重启后已有的预约记录不完整保留", "重启后已有的预约记录完整保留吗？",
                       "重启后，已有的预约记录是否完整保留。", "重启后检查已有的预约记录完整保留"):
         assert not engineering_acceptance(criterion), criterion
+
+
+def test_specific_validation_results_are_observable_without_inventing_a_message():
+    for line in ("输入 '0' 通过校验", "输入 'abc' 判定为无效。", "输入 '-40'、'5'、'007' 通过校验。",
+                 "输入 '' 视为无效", "输入 0 点击显示 '32.0 °F'。", "输入 “ 5 ” 判定为无效。"):
+        assert engineering_acceptance(line), line
+    for line in ("输入内容通过校验", "输入后进行校验", "输入 'abc' 校验", "输入 '1' 是否通过校验",
+                 "输入 '55' 可能通过校验", "输入 1 通过校验或失败", "点击显示 '1' 按钮"):
+        assert not engineering_acceptance(line), line

@@ -358,3 +358,12 @@ def test_unchanged_original_is_not_equality_between_editor_and_storage():
     for text in ("若原值未变，加载已保存的内容。", "原值未变不代表编辑内容与存储一致。",
                  "即使编辑内容与存储不同，若原值未变仍恢复原文。", "是否要求编辑内容与存储一致？"):
         assert not implementation_conflict({"technical_constraints": [text]}, {1: rule})
+
+
+def test_no_trim_can_be_expressed_by_preserving_the_original_string():
+    from discussion_orchestration.candidate_scope import missing_input_format
+    prefix = "格式为可选半角负号和1至4位半角数字，允许前导零，"
+    user = {1: prefix + "不去空格。"}
+    for equivalent in ("保留空格不进行 trim 处理", "空格直接参与校验，不被自动去除"):
+        assert not missing_input_format([{"text": prefix + equivalent}], user)
+    assert missing_input_format([{"text": prefix + "保留空格后进行 trim 处理"}], user)

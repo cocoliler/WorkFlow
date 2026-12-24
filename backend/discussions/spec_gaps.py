@@ -24,7 +24,7 @@ GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVER
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
 RULESET = VersionRef(id="design-gaps", version=17)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=14)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=15)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -212,6 +212,13 @@ _CONCURRENT_WINNERS = re.compile(
     r"(?:同时|并发)[^。；？?]{1,36}?(?:(?:只有|仅有|仅|恰有|恰好)(?:一|1)(?:名用户|人|个请求|个客户端)"
     r"(?:[\u4e00-\u9fff]{1,6})?成功|(?:只|仅)(?:生成|产生|创建)(?:一|1)(?:条|个|份)[\w-]{2,16}"
     r"[，,](?:另一人|其他人|其余请求)(?:收到|得到)[^。；？?]{1,20}提示)$")
+# A validation test has a measurable binary outcome when the input is a
+# literal, not a placeholder such as "valid data". Keep spaces inside quotes.
+_LITERAL = r"""(?:'[^'\n]{0,70}'|"[^"\n]{0,70}"|“[^”\n]{0,70}”|‘[^’\n]{0,70}’|[-+]?[0-9]+(?:\.[0-9]+)?)"""
+_VALIDATION_OUTCOME = re.compile(
+    rf"输入 *{_LITERAL}(?: *、 *{_LITERAL})* *(?:时)?(?:均|应)?"
+    r"(?:通过校验|校验(?:通过|失败)|(?:判定|判|视)为(?:有效|无效|合法|非法))$")
+
 _RESULT = re.compile(
     r"(?:增加|减少|递增|递减|加上|减去)\s*[-+]?\d|"
     r"(?:标记|标注|设置|更新)为(?:已|未)[\u4e00-\u9fff]{1,8}|"
@@ -238,13 +245,13 @@ def engineering_acceptance(line):
     if (_UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line)
             or (not re.search("是否|可能|不确定|希望|不一定|建议", line)
                 and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line) or _PERSISTED.fullmatch(line)
-                     or _RETAINED_SET.fullmatch(line)
+                     or _RETAINED_SET.fullmatch(line) or _VALIDATION_OUTCOME.fullmatch(line)
                      or _measured_state(line) or _OFFLINE_START.fullmatch(line)))):
         return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
         # "点击显示按钮" is an action; "输入 0 点击显示 32" contains
         # an explicit post-action result even when the connective is absent.
-        return bool(re.search(r"(?:点击|按下|选择|单击|双击)(?:显示|返回|输出)\s*[-+]?\d", line)
+        return bool(re.search(r"""(?:点击|按下|选择|单击|双击)(?:显示|返回|输出)\s*['"‘“]?[-+]?\d""", line)
                     and not line.endswith(("按钮", "按键", "控件", "选项")))
     for match in _RESULT.finditer(line):
         after = line[match.end():].strip()

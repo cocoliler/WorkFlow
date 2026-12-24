@@ -146,8 +146,9 @@ def missing_input_format(rows, users):
                 and re.search(r"(?<![0-9])" + limits[1] + r" *(?:至|到|[-~–—]) *" + limits[2]
                               + r" *位(?:的)?半角数字", requirements)
                 and re.search(r"前导(?:零|0)", requirements)
-                and re.search(r"不(?:自动)?(?:去|去除|清除|移除|忽略|剔除| *trim)(?:首尾|前后)?空格",
-                              requirements, re.I))
+                and re.search(r"不(?:自动)?(?:去|去除|清除|移除|忽略|剔除| *trim)(?:首尾|前后)?空格"
+                              r"|保留(?:原始)?空格[，,]?不(?:执行|进行|做)? *trim\b"
+                              r"|空格(?:直接参与校验[，,])?不被(?:自动)?去除", requirements, re.I))
 
 
 def removes_spaces(text):
