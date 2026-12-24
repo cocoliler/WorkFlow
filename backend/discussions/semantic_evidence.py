@@ -206,30 +206,96 @@ _SPACE_REJECTION = re.compile(
 )
 
 
+def _literal_verdict(line):
+    """Recognise only an entire list with a single explicit validity assertion."""
+    match = re.fullmatch(r"输入 *(.{1,260}?)(?:时)?(?:视为|判定为|判为)(有效|无效)(并进入计算)?[。]?", line)
+    if not match or (match[3] and match[2] != "有效"):
+        return None
+    samples = []
+    for raw in re.split(r"[、或]", match[1]):
+        token = raw.strip(" ")
+        if token == "空字符串":
+            samples.append("")
+            continue
+        padded = re.fullmatch(r"(?:包含|含)空格[（(]如 *(.+)[）)]", token)
+        literal = re.fullmatch(r"""(['"])([ a-zA-Z0-9.+-]{0,64})\1""", padded[1] if padded else token)
+        if not literal or (padded and " " not in literal[2]):
+            return None
+        samples.append(literal[2])
+    return samples, match[2] == "有效"
+
+
+def _integer_limits(rule):
+    if not rule or any(len(n) > 18 for n in rule.groups()[3:]):
+        return None
+    low, high, shortest, longest = map(int, rule.groups()[3:])
+    if low <= high and 1 <= shortest <= longest <= 64:
+        return low, high, shortest, longest
+    return None
+
+
+def _accepts(limits, raw):
+    low, high, shortest, longest = limits
+    return bool(re.fullmatch(r"-?[0-9]+", raw) and shortest <= len(raw.removeprefix("-")) <= longest
+                and low <= int(raw) <= high)
+
+
+def input_checks(sources, objects):
+    """Calculate observations from the original strings, independent of model output or prompt size."""
+    if not input_principle(sources):
+        return []
+    checks = []
+    source, = numbered_sources(sources)
+    for key, sentence in source["sentences"].items():
+        limits = _integer_limits(_INTEGER_RULE.fullmatch(sentence))
+        if not limits:
+            continue
+        for obj in objects:
+            if source["seq"] not in obj["evidence"] or not _same_integer_domain(sentence, obj["title"]):
+                continue
+            check = {"quote": key, "object_id": obj["id"], "draft_field": "title",
+                     "range": limits[:2], "digits": limits[2:], "grammar": "-?[0-9]+",
+                     "trim": False, "leading_zero_counts": True, "examples": []}
+            for field, line in draft_fields(obj).items():
+                if field.startswith("acceptance_criteria/") and (example := _literal_verdict(line)):
+                    samples, declared = example
+                    check["examples"].append({"field": field, "declared": declared,
+                                              "computed": {raw: _accepts(limits, raw) for raw in samples}})
+            checks.append(check)
+    return checks
+
+
 def _matching_input_rule(item, line, projection, obj):
-    if item.basis not in ("opposite", "omission"):
+    if item.basis not in ("opposite", "omission") or len(projection["sources"]) != 1:
         return False
-    field = item.draft_field
-    if field.startswith("acceptance_criteria/"):
-        # A concrete rejection can corroborate a closed character set. Require
-        # an actual padded literal, the same complete rule on THIS object, and
-        # the verbatim error message from a user-specified rejection.
+    criterion = item.draft_field.startswith("acceptance_criteria/")
+    field = "title" if criterion else item.draft_field
+    if field not in ("title", "description"):
+        return False
+    source = _same_integer_domain(item.quote, obj[field])
+    limits = _integer_limits(source)
+    if not limits:
+        return False
+    checked = {field}
+    for name, text in draft_fields(obj).items():
+        if name.startswith("acceptance_criteria/") and (example := _literal_verdict(text)):
+            samples, declared = example
+            if any(_accepts(limits, raw) != declared for raw in samples):
+                return False
+            checked.add(name)
+    if criterion and item.draft_field not in checked:
+        # An example with a visible error must also match the user-specified message.
         denial = _SPACE_REJECTION.fullmatch(line)
         if not denial or not re.search(r"""['‘“](?: +-?[0-9]+ *|-?[0-9]+ +)['’”]|[0-9] +[0-9]""", line):
             return False
-        field = "title"
-        if not any("清空结果并显示" + denial[1] in s["text"] for s in projection["sources"]):
+        if "清空结果并显示" + denial[1] not in projection["sources"][0]["text"]:
             return False
-    elif field not in ("title", "description"):
-        return False
-    source = _same_integer_domain(item.quote, obj[field])
-    if not source or len(projection["sources"]) != 1:
-        return False
+        checked.add(item.draft_field)
     # The compact comparison is local. Do not use it to settle a competing
     # instruction, a second domain or an exception elsewhere in the draft.
     others = [projection["sources"][0]["text"].replace(item.quote, "", 1)]
     others.extend(v for obj in projection["objects"] for k, v in draft_fields(obj).items()
-                  if obj["id"] != item.object_id or k not in (item.draft_field, field))
+                  if obj["id"] != item.object_id or k not in checked)
     others.extend(v for lines in projection.get("candidate_rules", {}).values() for v in lines)
     others.extend(c["text"] for c in projection.get("constraints", ()))
     for text in others:
@@ -338,7 +404,7 @@ def verification_input(claims, projection):
         if pair := _result_pair(claim):
             entry["results"] = pair
         focus.append(entry)
-    data = {k: projection[k] for k in ("objects", "constraints", "sources", "candidate_rules", "input_comparisons")
+    data = {k: projection[k] for k in ("objects", "constraints", "sources", "candidate_rules", "input_comparisons", "input_checks")
             if k in projection}
     if all(c.item.basis == "opposite" for c in claims.values()):
         # For a direct contradiction keep the entire objects, user sources and hard constraints.

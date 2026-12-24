@@ -548,22 +548,42 @@ def test_omission_rebuttal_needs_complete_consecutive_acceptance_and_matching_lo
             decide(data, EQUAL, item)
 
 
-def test_audit_of_closed_character_sets_must_be_consistent_on_both_sides():
-    from pydantic import ValidationError
-    from backend.discussions.semantic_evidence import Comparison
-    rules = [True, True, False]
-    def audit(user, candidate):
-        return gaps.InputAudit.model_validate({"user": user, "candidate": candidate, "findings": []})
-    audit(rules, rules).check_consistency({})
-    for other in ([False, True, False], [True, False, False], [True, True, True]):
+def test_classified_literals_are_recomputed_even_when_model_reports_no_defect(monkeypatch):
+    from backend.discussions.semantic_evidence import input_checks
+
+    data, _ = _domain_projection()
+    obj = data["objects"][0]
+    positive = "输入 '0'、'-25'、'120'、'0005' 视为有效并进入计算。"
+    negative = """输入 'abc'、'1.5'、'121'、'-26'、'00005'、'+5'、空字符串或含空格（如' 10'）视为无效。"""
+    obj["acceptance_criteria"] = [positive, negative]
+    item = claim(quote=DOMAIN, draft_field="acceptance_criteria/1", basis="omission")
+    checks, = input_checks(data["sources"], [obj])
+    valid, invalid = checks["examples"]
+    assert valid["computed"] == dict.fromkeys(["0", "-25", "120", "0005"], True)
+    assert invalid["computed"] == dict.fromkeys(["abc", "1.5", "121", "-26", "00005", "+5", "", " 10"], False)
+    assert decide(data, EQUAL, item).agrees
+    with pytest.raises(UnverifiedConflict):
+        decide(data, dict(EQUAL, relation="uncertain"), item)
+    _, usage = run_semantic(monkeypatch, [], data=data)
+    assert usage["semantic_status"] == "complete" and usage["model_calls"] == 1
+    # Neither stale projected examples nor an empty ballot can override the raw evidence.
+    data["input_checks"] = [checks]
+    for wrong in (negative.replace("121", "120"), negative.replace("无效", "有效"), negative.replace("00005", "0005")):
+        obj["acceptance_criteria"] = [positive, wrong]
+        _, usage = run_semantic(monkeypatch, [], data=data)
+        assert usage["semantic_status"] == "failed"
         with pytest.raises(UnverifiedConflict):
-            audit(other, other).check_consistency({})
+            decide(data, EQUAL, item)
+    for unknown in (negative.replace("abc", "甲"), negative.replace(" 10", "10"), negative + "但允许空格。",
+                    negative.replace("空字符串", "其他"), negative.replace("无效", "无效并进入计算")):
+        obj["acceptance_criteria"] = [positive, unknown]
         with pytest.raises(UnverifiedConflict):
-            audit(rules, other).check_consistency({"C1": Comparison(True, "相同")})
-        audit(rules, other).check_consistency({"C1": Comparison(False, "有独立证据的冲突")})
-    for invalid in ([True], [1, 1, 0], ["true", "true", "false"], None):
-        with pytest.raises(ValidationError):
-            audit(rules, invalid)
+            decide(data, EQUAL, item)
+    obj["acceptance_criteria"] = [positive.replace("-25", "-26"), negative]
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
+    assert not input_checks(data["sources"], [dict(obj, evidence=[2])])
+    assert not input_checks(data["sources"], [dict(obj, title=VALIDATION.replace("-25", "-26"))])
 
 
 def test_closed_input_tasks_compare_before_reporting_and_keep_both_sources():
@@ -579,10 +599,12 @@ def test_closed_input_tasks_compare_before_reporting_and_keep_both_sources():
         assert ("input_checks" in body) is strict
         assert not missing and size <= 12500
         if strict:
-            assert len(body["input_checks"]) == 3
+            check, = body["input_checks"]
+            assert check["range"] == [-25, 120] and check["digits"] == [1, 4]
+            assert check["trim"] is False and check["leading_zero_counts"] is True
             assert body["clause_index"][0]["draft_field"] == "title"
             assert body["sources"][0]["sentences"]["U1-1"] == DOMAIN
-            assert "candidate" in rows[0]["content"] and "user" in rows[0]["content"]
+            assert "computed" in rows[0]["content"] and "findings" in rows[0]["content"]
     msg.text = "自由输入文本，保留空格。"
     _, _, rows, *_ = gaps._semantic_input(session, index, [obj], set(), strict=True)
     assert "input_checks" not in json.loads(rows[1]["content"])
