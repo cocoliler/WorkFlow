@@ -24,7 +24,7 @@ GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVER
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
 RULESET = VersionRef(id="design-gaps", version=17)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=15)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=16)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -167,7 +167,7 @@ _FILE_OUTCOME = re.compile(
 _ZERO_OUTCOME = re.compile(
     r"(?:初始(?:状态|时)?)?(?:多行|单行)?(?:文本框|输入框|列表|结果区|结果|表格|记录集)"
     r"(?:中|内)?(?:的)?(?:内容|值|数据)?(?:应|仍|必须)?"
-    r"(?:(?:为|是|保持为?)空(?:白|字符串|列表)?|(?:无|没有|不含)(?:任何)?(?:字符|内容|条目|记录)"
+    r"(?:(?:为|是|保持为?)空(?:白|字符串|列表)?|(?:无|没有|不含)(?:任何)?(?:字符|(?:预设)?内容|条目|记录)"
     r"(?:（(?:含|包括)[^（）？?。]{1,24}）)?)$|"
     r"(?:(?:浏览器|开发者工具)(?:的)?)?(?:网络面板|网络日志|请求日志|Network\s*面板)(?:中|内|上)?"
     r"(?:应|必须)?(?:无|没有|未出现|未记录|不存在|未发起|未产生|显示\s*0\s*(?:条|个|次)?)"
@@ -175,12 +175,21 @@ _ZERO_OUTCOME = re.compile(
 _STORED_OUTCOME = re.compile(
     r"(?:内容|记录|数据|文本|文件)(?:已|已经|成功)(?:存入|保存至|保存到|写至)(?:本地存储|数据库|文件|磁盘|缓存)$")
 
+# A failed mutation has a testable outcome when the affected record is
+# named and the criterion asserts that its prior state survives.
+_REJECTED_CHANGE = re.compile(
+    r"[\w-]{0,12}(?:取消|删除|修改|更新|撤销)(?:[\w-]{0,24}请求)?失败(?:且|并且?|[，,])"
+    r"(?:不改变|不修改|不更新)(?:原有|已有|原|该)?(?:预约|订单|申请|条目|记录)(?:记录|状态)?$")
+
 
 def _measured_state(line):
     # Vary the setup and actor independently of the result. Require a full
     # assertion on a named target. Do not pick a state out of a conditional.
     if re.search(r"检查|询问|如果|假设|若|确认是否|有无|能否|期待|期望|查看是否|不确定|[?？]", line):
         return False
+    if _REJECTED_CHANGE.fullmatch(line) and not re.search(
+            r"不|未必|也许|或许|可能|能否|或|并非|尝试|确认|假如|只要", line.partition("失败")[0]):
+        return True
     outcome = re.split(r"[，,；;]|(?:时|后)(?=(?:多行|单行)?(?:输入框|文本框|列表|结果区|表格|网络面板))", line)[-1]
     return bool(_ZERO_OUTCOME.fullmatch(outcome) or _STORED_OUTCOME.fullmatch(outcome.rsplit("且", 1)[-1]))
 

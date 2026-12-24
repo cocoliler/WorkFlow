@@ -707,3 +707,14 @@ def test_specific_validation_results_are_observable_without_inventing_a_message(
     for line in ("输入内容通过校验", "输入后进行校验", "输入 'abc' 校验", "输入 '1' 是否通过校验",
                  "输入 '55' 可能通过校验", "输入 1 通过校验或失败", "点击显示 '1' 按钮"):
         assert not engineering_acceptance(line), line
+
+
+def test_failed_mutation_requires_an_explicit_unchanged_object():
+    for line in ("其他员工取消失败且不改变预约。", "其他员工取消本人以外的预约请求失败且不改变预约记录。",
+                 "访客删除失败，不修改该记录。", "页面加载后，多行文本框内无预设内容。"):
+        assert engineering_acceptance(line), line
+    for line in ("其他员工取消失败", "取消失败且不改变", "其他员工取消失败且不改变体验",
+                 "检查其他员工取消失败且不改变预约", "如果取消失败且不改变预约",
+                 "也许取消失败且不改变预约", "其他员工取消失败且不改变预约吗？",
+                 "是否取消失败且不改变预约", "页面加载后，无预设内容。"):
+        assert not engineering_acceptance(line), line
