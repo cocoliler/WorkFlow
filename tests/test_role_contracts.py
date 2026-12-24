@@ -56,6 +56,28 @@ class RoleContractTests(unittest.TestCase):
             legacy = request.model_copy(update={"scribe_contract": 0})
             self.assertEqual(self.check(legacy, output).agreements, [wrong])
 
+    def test_integration_rechecks_every_commitment_when_repairing_a_reload(self):
+        from backend.roles.prompt_builder import input_rules, retry_messages
+        from discussion_orchestration.candidate_scope import RELOAD_HINT
+
+        source = "保存成功后刷新原样恢复最后一次内容。"
+        wrong = "成功写入后触发页面刷新。"
+        good = "保存后，用户刷新页面时恢复已保存的内容。"
+        request = task("host", kind="integration", scribe_contract=1, messages=[message(role="user", text=source)])
+        output = dict(text=good, source_seqs=[7], agreements=[good], alternatives=[],
+                      disagreements=[wrong], assumptions=[], risks=[])
+        self.assertIn("用户随后刷新", "".join(input_rules(request)))
+        hint = retry_messages(build_messages(request), RELOAD_HINT, kind="integration")
+        feedback = json.loads(hint[-1]["content"])["format_instruction"]
+        for field in ("text", "agreements", "plain_summary"):
+            self.assertIn(field, feedback)
+            mixed = [wrong, good] if field == "agreements" else wrong
+            with self.assertRaisesRegex(RoleRuleError, "另一个触发步骤"):
+                self.check(request, {**output, field: mixed})
+        self.assertEqual(self.check(request, output).agreements, [good])
+        request.messages[0].text += "允许自动刷新页面。"
+        self.assertNotIn("用户随后刷新", "".join(input_rules(request)))
+
     def test_review_prompt_allows_reassessment_only_for_existing_issues(self):
         for issues in ([], [issue()], []):
             req = task("reviewer", kind="review", draft=frozen(), issues=issues)

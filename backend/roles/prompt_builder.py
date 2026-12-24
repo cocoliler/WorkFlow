@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v84"
+PROMPT_VERSION = "role-prompt/v85"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -393,6 +393,9 @@ def input_rules(request, *, bind_format=False):
                     )
         if separate_reload(users):
             rules.append(RELOAD_HINT)
+            if request.kind in {"initial_outline", "integration", "draft"}:
+                rules.append("分开写成功时的结果和用户随后刷新时的结果。初稿或讨论如把刷新写成成功触发的动作，"
+                             "以用户原话为准，不能纳入共识和验收。")
         if unchanged_storage(users):
             rules.append(STORED_VALUE_HINT)
             if specified_reload(users):
@@ -597,6 +600,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "按用户原话重新核对。只返回一个简短的 JSON 对象，text 直接给纠正后的纯文字方案和可验证结果。"
             "保留引用和必要回应，不重复错误做法，不写代码，不补空白。"
         )
+        if diagnostic == RELOAD_HINT and kind == "integration":
+            feedback["format_instruction"] += (
+                "逐项核对 text、agreements、plain_summary。在原处改正触发关系，保留用户随后刷新时看到的结果。"
+                "不能保留错误的共识条目再补一句相反的说明。"
+            )
         if diagnostic == SQLITE_HINT:
             feedback["format_instruction"] += (
                 "优先用一句话描述用户可见结果与验证步骤。省略具体锁和隔离级别。单行 JSON，闭合即停止。"

@@ -1037,7 +1037,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "流程步骤的 actor_id 和 module_id 只能引用已列出的 actors 和 modules。系统反馈写在步骤 outcome。"
                 "模块依赖写 depends_on。boundary_ids、risk_ids、scenario_ids 只能引用对应数组已定义的 ID，没有则省略。"
                 "没有内置 system 角色。每一步从用户动作出发，actor_id 指向发起人；自动处理及异常属于该步结果。"
-                "每个步骤都独立填 source_seqs，不能继承流程的依据。推断的步骤用 proposed。"
+                "business_flows 中的每条流程和每个步骤都独立填 source_seqs，流程与步骤不能相互继承依据。推断的条目用 proposed。"
                 "生成初稿时 questions 返回 []，无需确认时 open_questions 也返回 []。"
                 "同一对象的一组操作共享模块，在流程步骤和验收条件中区分动作和异常。"
                 "先列 actors、modules 再写 steps。至少一条 scope_in 划定范围。问题标识字段用 question_id。"
