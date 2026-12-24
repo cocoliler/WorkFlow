@@ -1335,3 +1335,42 @@ def test_recovery_localizes_invalid_open_question_and_keeps_sibling_units(draft_
     assert "open_questions/0/source_seqs" in caught.value.diagnostic
     assert model.count["verification"] == 2 and model.count["foundation"] == 1
     assert "verification" not in progress(service, request)["completed"]
+
+
+def test_whole_retry_points_to_declared_actor_instead_of_inventing_a_role(draft_setup):
+    service, job, owner, _, _ = draft_setup()
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    expected = []
+
+    def fault(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole" and attempt == 1:
+            expected.extend(item["id"] for item in seed["content"]["actors"])
+            seed["content"]["business_flows"][0]["steps"][0]["actor_id"] = "untrusted-actor"
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            if self.count["whole"]:
+                feedback = json.loads(messages[-1]["content"])["previous_validation_error"]
+                assert all(actor in feedback for actor in expected)
+                assert "actor_id" in feedback and "untrusted-actor" not in feedback
+            return await super().complete_draft(messages, budget, **options)
+
+    model = Capture(request, fault)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": 2}
+    assert output.content.business_flows[0].steps[0].actor_id in expected
+
+
+def test_outline_question_alias_does_not_replace_an_explicit_id_or_relax_validation():
+    from backend.initial_drafts.contracts import WorkingDraftContent
+    from backend.roles.contracts import normalize_outline_questions
+
+    question = {"id": "q1", "category": "important", "reason": "影响独立查询", "question": "是否提供查询？"}
+    data = {"open_questions": [question]}
+    normalize_outline_questions(data)
+    assert WorkingDraftContent.model_validate(data).open_questions[0].question_id == "q1"
+    question["id"] = "q2"
+    normalize_outline_questions(data)
+    assert question["question_id"] == "q1"
+    with pytest.raises(ValueError):
+        WorkingDraftContent.model_validate(data)

@@ -543,3 +543,18 @@ def test_confirmed_local_action_connected_by_interaction_keeps_evidence_in_one_t
         plan = plan_working_topics(case, OPENING_TOPIC, enabled=True)
         assert (len(plan) == 1) is together
         assert "mark" in set().union(*(set(topic["draft_refs"]) for topic in plan))
+
+
+def test_confirmed_low_risk_scope_shares_first_module_meeting_without_losing_dependencies():
+    draft = confirmed_local_flow_case()
+    mods = tuple(mod.model_copy(update={"interacts_with": ()}) for mod in draft.modules)
+    content = draft.model_copy(update={"modules": mods, "risks": (), "open_questions": ()})
+    plan = plan_working_topics(content, OPENING_TOPIC, enabled=True)
+    assert len(plan) == 2
+    assert {"entry", "storage", "goal"} <= set(plan[0]["draft_refs"])
+    assert {"listing", "recovery"} <= set(plan[1]["draft_refs"])
+    assert plan[1]["depends_on"] == [plan[0]["topic_id"]]
+    assert plan[0]["required_roles"] == OPENING_TOPIC["required_roles"]
+    for change in (dict(risks=draft.risks), dict(open_questions=draft.open_questions),
+                   dict(modules=(mods[0].model_copy(update={"status": "proposed"}), *mods[1:]))):
+        assert len(plan_working_topics(content.model_copy(update=change), OPENING_TOPIC, enabled=True)) == 3

@@ -115,6 +115,15 @@ def missing_explicit_rule(rows, users, *, supplement=""):
     original = "。".join("".join(text.split()) for text in users.values())
     clauses = [s for s in re.split(r"[。；;\n]", original)
                if not re.search(r"是否|改为|取消|撤销|不要|禁止|不再|不得|不应|不能|[?？]", s)]
+    # A subsequent user action is not authorization to reload the page.
+    # Restrict this check to explicit success/refresh sequences, not data refresh.
+    if ("自动刷新" not in original and any(re.search(
+            r"(?:保存|提交)成功后(?:再|用户|手动|主动|重新)?刷新", s) for s in clauses)):
+        for line in statements:
+            for part in re.split(r"[。；;，,\n]", line):
+                if (re.search(r"自动刷新(?:当前|整个)?(?:页面|浏览器)(?!中的|内的|上的|数据|状态|列表)", part)
+                        and not re.search(r"不|禁止|无需|避免|取消|禁用|[？?]", part)):
+                    return "用户描述的是操作成功后再刷新，未要求系统自动刷新页面。请保留触发动作及其后果，不要增加自动动作"
     # A numeric grammar and a separate no-trim rule jointly exclude whitespace.
     # Free text, ambiguous grammars and changes to that policy need semantic review.
     spaces = re.compile(r"(?:允许|接受|支持)(?:前导零(?:和|与|及|、))?(?:首尾|前后|前导|尾部)?空格")

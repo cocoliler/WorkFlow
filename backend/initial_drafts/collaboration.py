@@ -390,6 +390,21 @@ def plan_working_topics(content, opening, *, enabled, allowed_roles=None):
             **({"role_scope": scope} if allowed_roles is not None or declared_scope is not None else {}),
         })
         previous.update((item.id, topic_id) for item in group)
+    # A low-risk single-user brief can settle scope and the first module group
+    # together. Keep later groups, their dependencies and all independent reviews.
+    if (len(topics) >= 3 and not priority and not content.risks and not content.open_questions
+            and not content.external_dependencies and len(content.actors) == 1
+            and all(item.status == "confirmed" and item.source_seqs for item in (*content.actors, *ordered))
+            and any(item.status == "confirmed" and item.source_seqs for item in content.scope_in)
+            and all(flows.values()) and set(topics[1]["required_roles"]) == set(roles)):
+        first = topics.pop(1)
+        topics[0].update(
+            question=f"明确首版目标、验收方向及适用的全局硬约束。同时核对{first['title']}的业务场景、依赖和异常验收。",
+            draft_refs=list(dict.fromkeys((*topics[0]["draft_refs"], *first["draft_refs"]))),
+        )
+        # Each group already depends on the opening.
+        for topic in topics[1:]:
+            topic["depends_on"] = [key for key in topic["depends_on"] if key != first["topic_id"]]
     return topics
 
 

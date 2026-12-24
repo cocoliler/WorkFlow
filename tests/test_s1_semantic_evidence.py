@@ -276,3 +276,21 @@ def test_semantic_json_mode_has_an_explicit_json_instruction(strict):
     index = SimpleNamespace(objects={}, adjacency={})
     _, _, prompt, _, _ = gaps._semantic_input(session, index, [], set(), strict=strict)
     assert "json" in prompt[0]["content"].lower()
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_constraint_context_preserves_text_but_only_sources_provide_user_ids(strict):
+    obj = SimpleNamespace(object_id="@development_constraints:constraint:0", protected=True,
+                          title="必须离线运行", source_seqs=[1])
+    session = SimpleNamespace(messages=[SimpleNamespace(seq=1, replaces_answer_seq=None, substantive=True,
+                                                        kind=SimpleNamespace(value="user_input"), text="必须离线运行。")])
+    index = SimpleNamespace(objects={obj.object_id: obj}, adjacency={})
+    _, _, prompt, _, missing = gaps._semantic_input(session, index, [], set(), strict=strict)
+    info = json.loads(prompt[-1]["content"])
+    context, = info["constraints"]
+    assert not missing and context["text"] == obj.title and context["evidence"] == [1]
+    if strict:
+        assert "id" not in context and "sources[].sentences" in prompt[0]["content"]
+        assert info["sources"][0]["sentences"] == {"U1-1": "必须离线运行。"}
+    else:
+        assert context["id"] == obj.object_id and info["sources"][0]["text"] == "必须离线运行。"

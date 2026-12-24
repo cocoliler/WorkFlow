@@ -19,7 +19,10 @@ from backend.initial_drafts.template import (
     DEFAULT_SOFTWARE_TEMPLATE, EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE,
 )
 from backend.initial_drafts.validation import flow_reference_checks, module_reference_checks
-from .contracts import DRAFT_WRITING, InitialRoutingError, _recover_role_json, validate_initial_routing, validate_output
+from .contracts import (
+    DRAFT_WRITING, InitialRoutingError, _recover_role_json, normalize_outline_questions,
+    validate_initial_routing, validate_output,
+)
 from .prompt_builder import (
     CONTEXT_MARGIN, PROMPT_VERSION, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
 )
@@ -456,9 +459,11 @@ class AdaptiveDraftEngine:
                 diagnostic = state["repairs"].get("whole")
                 prompt = retry_messages(messages, diagnostic) if attempt and diagnostic else messages
                 limit = min(cap, task.policy.retry_output_token_budget or budget) if attempt else budget
+                payload = None
                 try:
                     raw = await call("whole", prompt, limit)
-                    output = _validated(request, _recover_role_json(raw, allow_identical=False), reconsider=not attempt)
+                    payload = _recover_role_json(raw, allow_identical=False)
+                    output = _validated(request, payload, reconsider=not attempt)
                 except ProviderError as exc:
                     if exc.code in CONTEXT_ERRORS:
                         if "plan" not in state["compact"]:
@@ -471,7 +476,24 @@ class AdaptiveDraftEngine:
                     else:
                         pause(exc.code, exc.diagnostic)
                 except ValueError as exc:
-                    state["repairs"]["whole"] = _unit_diagnostic(exc)
+                    feedback = _unit_diagnostic(exc)
+                    if (request.scribe_contract and feedback.startswith("initial_outline quality gate:")
+                            and "reference.unknown_id" in feedback
+                            and isinstance(payload, dict) and isinstance(payload.get("content"), dict)):
+                        # Only show schema-valid IDs. Never repeat arbitrary generated text or
+                        # silently turn an unregistered system action into a user decision.
+                        for field, key in (("actor_id", "actors"), ("module_id", "modules")):
+                            if "/" + field not in feedback:
+                                continue
+                            ids = [item["id"] for item in payload["content"].get(key, ())
+                                   if isinstance(item, dict) and isinstance(item.get("id"), str)]
+                            if ids and len(ids) <= 12 and all(
+                                    re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,63}", v) and not v.lower().startswith("sk-")
+                                    for v in ids):
+                                feedback += f"。保留 {key} 的 ID，所有 {field} 仅选 {_json(ids)}。"
+                        if "/actor_id" in feedback:
+                            feedback += "系统自动处理写入发起步骤的 outcome，不能凭空引用 system 或增加用户角色。"
+                    state["repairs"]["whole"] = feedback
                 else:
                     state["units"]["whole"] = True
                     return finish(output)
@@ -803,6 +825,8 @@ class AdaptiveDraftEngine:
                 if unexpected:
                     feedback.append("unexpected keys: return only the assigned chapter fields")
                 raise SectionShapeError(". ".join(feedback))
+            if request.scribe_contract:
+                normalize_outline_questions(payload)
             restore_trusted_constraints(payload, task)
             content = WorkingDraftContent.model_validate(payload)
             if "modules" in fields:

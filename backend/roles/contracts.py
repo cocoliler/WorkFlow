@@ -1037,7 +1037,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "每个步骤都独立填 source_seqs，不能继承流程的依据。推断的步骤用 proposed。"
                 "生成初稿时 questions 返回 []，无需确认时 open_questions 也返回 []。"
                 "同一对象的一组操作共享模块，在流程步骤和验收条件中区分动作和异常。"
-                "只列必要的初稿内容，不为每个目标或场景重复建立 scope_in。"
+                "先列 actors、modules 再写 steps。至少一条 scope_in 划定范围。问题标识字段用 question_id。"
+                "按业务对象划分模块，同一对象的录入、校验、状态、展示和存储属于该对象的流程，不拆成技术模块。"
+                "用一个主流程串起用户动作，异常结果写在对应步骤；避免在不同视图中重复，不因实现尚未选型而追问。"
             )
         if request.initial_task.strategy == "staged":
             instructions.append(
@@ -1724,6 +1726,16 @@ def _json_object(pairs, *, allow_identical=False):
     return result
 
 
+def normalize_outline_questions(content):
+    # The model sometimes uses the common draft-entry key for questions.
+    # Only accept an unambiguous rename; validate all fields and IDs as usual.
+    questions = content.get("open_questions")
+    if isinstance(questions, list):
+        for question in questions:
+            if isinstance(question, dict) and "id" in question and "question_id" not in question:
+                question["question_id"] = question.pop("id")
+
+
 def _recover_role_json(raw: str, *, allow_identical: bool) -> Any:
     """恢复有限的 JSON 标点和转义，保留实质字段及冲突键校验。"""
     decoder = json.JSONDecoder(object_pairs_hook=lambda pairs: _json_object(pairs, allow_identical=allow_identical))
@@ -1965,6 +1977,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         return output
     if isinstance(payload, dict):
         if request.initial_task and isinstance(initial_content := payload.get("content"), dict):
+            if request.scribe_contract and payload.get("action") == "CREATE_OUTLINE":
+                normalize_outline_questions(initial_content)
             restore_trusted_constraints(initial_content, request.initial_task)
         if request.kind == "agenda" and (payload.get("action") == "ASK_USER" or request.agenda_only):
             payload.pop("initial_outline", None)

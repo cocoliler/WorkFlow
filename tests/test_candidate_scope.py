@@ -203,3 +203,18 @@ def test_relaxed_requirement_is_not_a_ban_or_an_obligation(claim):
     assert not candidate_scope_problem({"requirements": [req]}, users={1: rule + claim + "。"})
     req["text"] = "本人取消后释放时段，不要求保留取消历史。"
     assert not candidate_scope_problem({"requirements": [req]}, users={1: rule})
+
+
+@pytest.mark.parametrize("statement,conflict", [
+    ("写入成功则自动刷新页面并恢复内容", True),
+    ("保存成功，系统自动刷新当前页面", True),
+    ("用户刷新页面后恢复内容", False),
+    ("成功后不要自动刷新页面", False),
+    ("成功后自动刷新列表", False),
+    ("成功后自动刷新页面上的数据", False),
+])
+def test_later_refresh_does_not_authorize_automatic_page_reload(statement, conflict):
+    from discussion_orchestration.candidate_scope import missing_explicit_rule
+    rows = [{"text": "保存草稿", "acceptance_criteria": [statement]}]
+    assert bool(missing_explicit_rule(rows, {1: "保存成功后刷新恢复原文。"})) is conflict
+    assert not missing_explicit_rule(rows, {1: "保存成功后刷新恢复原文。允许自动刷新页面。"})
