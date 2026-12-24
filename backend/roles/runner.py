@@ -50,6 +50,13 @@ def _validation_diagnostic(request: RoleRequest, error: ValidationError) -> str:
     return first["type"]
 
 
+def _truncation_hint(kind, diagnostic):
+    # Only pass known server codes. Draft and review have their own retry contracts.
+    if kind in {"statement", "challenge", "response", "integration"} and diagnostic == "excessive_json_whitespace":
+        return diagnostic
+    return "output_truncated"
+
+
 class Attempt(BaseModel):
     attempt_no: int
     status: Literal["succeeded", "failed", "cancelled"]
@@ -148,7 +155,7 @@ class RoleRunner:
             if previous.attempts and previous.attempts[-1].error == "invalid_output":
                 validation_diagnostic = previous.attempts[-1].diagnostic
             elif previous.attempts and previous.attempts[-1].error == "output_truncated" and retry_truncation:
-                validation_diagnostic = "output_truncated"
+                validation_diagnostic = _truncation_hint(request.kind, previous.attempts[-1].diagnostic)
             elif previous.attempts and previous.attempts[-1].error == "timeout" and compact_timeout:
                 validation_diagnostic = "timeout"
 
@@ -255,7 +262,7 @@ class RoleRunner:
                 elif error == "timeout" and compact_timeout:
                     validation_diagnostic = "timeout"
                 elif error == "output_truncated" and retry_truncation:
-                    validation_diagnostic = error
+                    validation_diagnostic = _truncation_hint(request.kind, diagnostic)
                     retryable = self.calls_used < self.call_limit
                 elif error in CONTEXT_ERRORS and allow_compaction:
                     compact = compact_integration_messages(request, messages)

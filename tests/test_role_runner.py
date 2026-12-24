@@ -145,6 +145,29 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(prompts[-1][-1]["content"])["previous_validation_error"], "output_truncated")
         self.assertEqual([attempt.error for attempt in result.attempts], ["output_truncated", None])
 
+    async def test_padded_statement_truncation_keeps_usage_and_one_clean_retry(self):
+        parser = DeepSeekProvider(model="deepseek-flash", api_key="local-test-key")
+        envelope = {"usage": {"total_tokens": 6123}, "choices": [
+            {"message": {"content": '{"text":"do-not-replay"' + " " * 2032}, "finish_reason": "length"}]}
+        with self.assertRaises(ProviderError) as caught:
+            parser._parse_response(bytearray(json.dumps(envelope).encode()))
+        error = caught.exception
+        self.assertEqual(error.code, "output_truncated")
+        self.assertEqual(error.diagnostic, "excessive_json_whitespace")
+        self.assertFalse(error.partial)
+        for retry in (Completion(json.dumps({"text": "已核实", "source_seqs": [], "basis": "assumption"})), error):
+            provider = Fake(error, retry)
+            result = await RoleRunner("s", provider, mode="real").run(request(kind="statement"))
+            self.assertEqual(result.attempts[0].usage["total_tokens"], 6123)
+            self.assertEqual(len(result.attempts), 2)
+            self.assertEqual(provider.calls, 2)
+            self.assertEqual(result.error, error.code if retry is error else None)
+            feedback = json.loads(provider.prompts[1][-1]["content"])
+            self.assertEqual(feedback["previous_validation_error"], error.diagnostic)
+            self.assertIn("source_seqs", feedback["format_instruction"])
+            self.assertNotIn("do-not-replay", str(provider.prompts[1]))
+            self.assertEqual(provider.prompts[0], provider.prompts[1][:-1])
+
     async def test_final_prompt_missing_user_evidence_stops_before_provider(self):
         source = dict(seq=1, role="user", text="只允许离线交付", session_id="s", input_version=1)
         task = request(kind="statement", messages=[source])

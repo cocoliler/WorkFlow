@@ -343,7 +343,10 @@ class DeepSeekProvider:
         if finish in ("length", "stop") and padding >= 8000:
             raise ProviderError("invalid_output", usage=usage, diagnostic="excessive_json_whitespace")
         if finish == "length":
-            raise ProviderError("output_truncated", usage=usage)
+            # Short roles can use up the entire window before the legacy
+            # invalid-output threshold above. Preserve both code and reason.
+            reason = "excessive_json_whitespace" if padding >= 512 else None
+            raise ProviderError("output_truncated", usage=usage, diagnostic=reason)
         if finish == "content_filter":
             raise ProviderError("content_filter", usage=usage)
         if finish != "stop" or not isinstance(content, str) or _echoes_key(content, self._api_key):

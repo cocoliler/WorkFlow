@@ -592,6 +592,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "每个 confirmed 条目均需单独引用用户消息序号；推断用 proposed 或 assumed。"
             "用户未决的实质阻断走 ASK_USER，其余问题放 content.open_questions。"
         )
+    elif diagnostic == "excessive_json_whitespace" and kind in {"statement", "challenge", "response", "integration"}:
+        feedback["format_instruction"] = (
+            "上次输出被空白耗尽。按原任务重新生成单行 JSON。先写 text 和 source_seqs，随后补齐原契约要求的字段。"
+            "每个结论和验证各用一个短句，保留必要异议、回应和依据。字段之间用逗号紧接下一个键，不填充空白。"
+            "省略可选摘要。闭合最外层花括号即停止。"
+        )
     elif diagnostic == "excessive_json_whitespace":
         feedback["format_instruction"] = "只生成紧凑的 JSON 对象，闭合最外层花括号后立即停止，不要填充空白。"
     elif diagnostic == "review must account for all previous issues":
