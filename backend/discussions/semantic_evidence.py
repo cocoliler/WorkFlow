@@ -171,11 +171,40 @@ _INTEGER_RULE = re.compile(
 )
 
 
+def _same_integer_domain(sentence, line):
+    source, target = _INTEGER_RULE.fullmatch(sentence), _INTEGER_RULE.fullmatch(line)
+    return source if source and target and source.groups() == target.groups() else None
+
+
+def clause_index(sources, objects):
+    """Point reviewers to shared rules even when the disputed example is in another module.
+
+    This is a location index, not a check result. Another field can still contradict a match.
+    """
+    anchors = []
+    for source in sources:
+        for key, sentence in source.get("sentences", {}).items():
+            if len(sentence) < 8:
+                continue
+            for obj in objects:
+                if source["seq"] not in obj["evidence"]:
+                    continue
+                for field, line in draft_fields(obj).items():
+                    if not line:
+                        continue
+                    domain = _same_integer_domain(sentence, line)
+                    if domain or sentence.rstrip("。；;") == line.rstrip("。；;"):
+                        anchors.append({"quote": key, "object_id": obj["id"], "draft_field": field,
+                                        "matched": "输入控件、触发、范围、符号、位数、前导零和原串校验"
+                                        if domain else "原句"})
+    return anchors
+
+
 def _matching_input_rule(item, line, projection):
     if item.basis not in ("opposite", "omission") or item.draft_field not in ("title", "description"):
         return False
-    source, target = _INTEGER_RULE.fullmatch(item.quote), _INTEGER_RULE.fullmatch(line)
-    if not source or not target or source.groups() != target.groups() or len(projection["sources"]) != 1:
+    source = _same_integer_domain(item.quote, line)
+    if not source or len(projection["sources"]) != 1:
         return False
     # The compact comparison is local. Do not use it to settle a competing
     # instruction, a second domain or an exception elsewhere in the draft.

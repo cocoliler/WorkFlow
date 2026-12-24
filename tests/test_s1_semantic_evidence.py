@@ -136,6 +136,10 @@ def run_semantic(monkeypatch, findings, second=None, data=None):
             return Completion(json.dumps({"findings": second}), {"prompt_tokens": 15, "completion_tokens": 10})
         if len(calls) == 1:
             return Completion(json.dumps({"findings": findings}), {"prompt_tokens": 33, "completion_tokens": 22})
+        if "错放在 kind" in messages[0]["content"]:
+            assert messages[1:] == calls[0][1:] and "前一次保存也失败" not in str(messages)
+            assert second is not None
+            return Completion(json.dumps({"findings": second}), {"prompt_tokens": 15, "completion_tokens": 10})
         assert second is not None and "前一次保存也失败" not in str(messages)
         assert json.loads(messages[1]["content"])["focus"][0]["quote"] == EXAMPLE
         if isinstance(second, Exception):
@@ -470,3 +474,28 @@ def test_input_character_semantics_are_shared_but_never_supply_a_verdict():
     opposite, item = _domain_projection(VALIDATION.replace("不去空格", "允许前导空格"))
     with pytest.raises(UnverifiedConflict):
         decide(opposite, EQUAL, item)
+
+
+def test_indexed_omission_can_request_a_fresh_review_but_never_erase_a_conflict(monkeypatch):
+    from backend.discussions.semantic_evidence import clause_index, numbered_sources
+    data, _ = _domain_projection()
+    data["sources"] = numbered_sources(data["sources"])
+    index = clause_index(data["sources"], data["objects"])
+    assert len(index) == 1 and index[0]["quote"] == "U1-1" and index[0]["draft_field"] == "title"
+    wrong, _ = _domain_projection(VALIDATION.replace("-25", "-20"))
+    assert not clause_index(data["sources"], wrong["objects"])
+    misplaced = dict(conflict(quote="U1-1", basis="omission", draft_field="acceptance_criteria/0"), kind="OMISSION")
+    del misplaced["action"]
+    _, usage = run_semantic(monkeypatch, [misplaced], data=data)
+    assert usage["semantic_status"] == "failed" and usage["model_calls"] == 1
+    data["clause_index"] = index
+    _, usage = run_semantic(monkeypatch, [misplaced], [], data)
+    assert usage["semantic_status"] == "complete" and usage["model_calls"] == 2
+    assert usage["prompt_tokens"] == 48 and usage["completion_tokens"] == 32
+    valid = conflict(quote="U1-1", basis="omission", draft_field="title")
+    for second in ([misplaced], [valid]):
+        _, usage = run_semantic(monkeypatch, [misplaced], second, data)
+        assert usage["semantic_status"] == "failed" and usage["model_calls"] == 2
+    for first in ([misplaced, valid], [dict(misplaced, quote="U3-4")], [dict(misplaced, draft_field="missing")]):
+        _, usage = run_semantic(monkeypatch, first, data=data)
+        assert usage["semantic_status"] == "failed" and usage["model_calls"] == 1
