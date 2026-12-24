@@ -827,3 +827,15 @@ def test_s1_no_sibling_clause_loss_even_within_one_edited_array():
     with pytest.raises(ValueError, match="不得删除"):
         validate_output(task, json.dumps(patch))
     assert task.draft.content == before
+
+
+def test_s1_unobservable_must_criterion_is_caught_before_freeze():
+    from backend.roles.contracts import validate_output
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    row = wire["requirements"][0]
+    row.update(priority="must", acceptance_criteria=["用户点击按钮。"])
+    with pytest.raises(ValueError, match="缺少可观察验收"):
+        validate_output(task, json.dumps(wire))
+    row["acceptance_criteria"] = ["服务重启后已成功的预约仍在。"]
+    validate_output(task, json.dumps(wire))

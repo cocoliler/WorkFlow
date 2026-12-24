@@ -632,3 +632,17 @@ def test_observable_listing_and_exact_concurrency_outcome_require_a_specific_res
                  "两人同时抢同一时段", "两人同时抢同一时段成功", "只有一人成功",
                  "两人同时抢同一时段只有一人成功？", "多人同时提交订单，仅一人操作是否成功"):
         assert not engineering_acceptance(text), text
+
+
+def test_restart_acceptance_requires_a_durable_object_and_an_outcome():
+    for line in ("服务重启后已成功的预约仍在。", "重新打开后，原有记录仍然存在。", "系统重启后已提交的数据仍可查询"):
+        assert engineering_acceptance(line)
+    for line in ("重启服务", "服务重启后数据", "服务重启后仍在", "服务重启后记录是否仍在", "服务重启后记录可能仍在"):
+        assert not engineering_acceptance(line)
+
+
+def test_number_after_result_verb_is_not_just_a_button_label():
+    assert engineering_acceptance("输入 100 点击显示 212.0 °F。")
+    assert engineering_acceptance("输入 -40 点击返回 -40.0 °F。")
+    assert not engineering_acceptance("点击显示按钮")
+    assert not engineering_acceptance("点击显示 10 个选项按钮")

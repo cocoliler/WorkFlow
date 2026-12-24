@@ -301,7 +301,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     # in this identity. Never promote an old report to the current report head.
     # The independent verification prompt is built only after a claim is proposed.
     # Version it here too, so an older complete report cannot bypass a new evidence check.
-    fingerprint = content_hash(["gap-semantic/v17" if strict else "gap-semantic/v11",
+    fingerprint = content_hash(["gap-semantic/v18" if strict else "gap-semantic/v11",
                                 sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
@@ -363,7 +363,21 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
                 usage[name] = usage.get(name, 0) + counts[name]
 
     try:
-        payload = await ask(messages, size)
+        try:
+            payload = await ask(messages, size)
+        except ProviderError as truncated:
+            if not strict or truncated.code != "output_truncated":
+                raise
+            # Reuse the second call slot only. The original evidence stays
+            # intact; partial output is neither accepted nor sent back.
+            short = {**messages[0], "content": messages[0]["content"] +
+                     " 上次输出被截断。重新核对全部证据，仅输出紧凑 JSON，每项描述及修正各限40字，不重复条文。"}
+            retry = [short, *messages[1:]]
+            length = len(json.dumps(retry, ensure_ascii=False).encode())
+            if length > 12500:
+                raise
+            record_tokens(truncated.usage)
+            payload = await ask(retry, length)
         findings = (CandidateResult if strict else SemanticResult).model_validate(payload).findings
         allowed = {obj.object_id: obj for obj in relevant}
         if any(item.object_id not in allowed for item in findings):
@@ -403,6 +417,9 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
                 ref = f"C{len(claims) + 1}"
                 claims[ref] = bind_claim(item, projection, source_seq=seq)
             pending[key] = (item, obj, ref, location)
+        if claims and usage["model_calls"] >= 2:
+            # No verification slot left; a suspected conflict cannot sign.
+            raise UnverifiedConflict()
         decisions = resolve_checks(claims, await ask(*verification_input(claims, projection))) if claims else {}
         for key, (item, obj, ref, location) in pending.items():
             proof = decisions.get(ref)

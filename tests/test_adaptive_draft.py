@@ -1363,14 +1363,14 @@ def test_whole_retry_points_to_declared_actor_instead_of_inventing_a_role(draft_
 
 def test_outline_question_alias_does_not_replace_an_explicit_id_or_relax_validation():
     from backend.initial_drafts.contracts import WorkingDraftContent
-    from backend.roles.contracts import normalize_outline_questions
+    from backend.roles.contracts import normalize_outline_entries
 
     question = {"id": "q1", "category": "important", "reason": "影响独立查询", "question": "是否提供查询？"}
     data = {"open_questions": [question]}
-    normalize_outline_questions(data)
+    normalize_outline_entries(data)
     assert WorkingDraftContent.model_validate(data).open_questions[0].question_id == "q1"
     question["id"] = "q2"
-    normalize_outline_questions(data)
+    normalize_outline_entries(data)
     assert question["question_id"] == "q1"
     with pytest.raises(ValueError):
         WorkingDraftContent.model_validate(data)
@@ -1380,8 +1380,9 @@ def test_raw_numeric_brief_blocks_a_conflicting_assumption_before_specialists(dr
     idea = "离线换算。格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
     service, job, owner, _, _ = draft_setup(idea=idea)
     request = job.request.model_copy(update={"scribe_contract": 1})
-    task = json.loads(build_messages(request)[1]["content"])
-    assert "含空格无效" in task["_task_constraints"]["input_validation"]
+    prompt = build_messages(request)
+    assert "含空格无效" in prompt[0]["content"] and idea not in prompt[0]["content"]
+    assert "只有一个角色时所有步骤同一个 actor_id" in prompt[0]["content"]
 
     def fault(unit, attempt, prefix, thinking, seed, data):
         if unit == "whole" and attempt == 1:
@@ -1393,3 +1394,18 @@ def test_raw_numeric_brief_blocks_a_conflicting_assumption_before_specialists(dr
     output = validate_output(request, run(model, service, request, owner).content)
     assert model.count == {"whole": 2}
     assert all(x.id != "guess" for x in output.content.assumptions)
+
+
+def test_outline_nested_assumption_requires_matching_identifier_and_full_validation():
+    from backend.initial_drafts.contracts import WorkingDraftContent
+    from backend.roles.contracts import normalize_outline_entries
+
+    item = {"id": "a", "status": "assumed", "text": "实现方案待确认"}
+    data = {"assumptions": [{"a": item}]}
+    normalize_outline_entries(data)
+    assert WorkingDraftContent.model_validate(data).assumptions[0].text == item["text"]
+    for wrapper in ({"b": item}, {"a": item, "extra": 3}, {"a": {"id": "a"}}):
+        data = {"assumptions": [wrapper]}
+        normalize_outline_entries(data)
+        with pytest.raises(ValueError):
+            WorkingDraftContent.model_validate(data)

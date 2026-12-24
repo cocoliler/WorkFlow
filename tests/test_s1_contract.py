@@ -272,3 +272,18 @@ def test_no_trim_applies_to_declared_assumptions_as_well_as_business_text():
     assert "assumptions" in candidate_scope_problem({"requirements": [row], "confirmed_assumptions": [claim]}, users=users)
     assert not removes_spaces("禁止先 trim 再校验。")
     assert not candidate_scope_problem({"requirements": [row], "confirmed_assumptions": [claim]}, users={1:"自定义文本处理器"})
+
+
+@pytest.mark.parametrize("example,wrong", [
+    ("输入 '007' 或 ' -5' 等含前导零或前导空格的字符串，解析后在范围内视为有效。", True),
+    ("输入 '23 ' 校验通过。", True),
+    ("输入 '23 ' 应视为无效。", False),
+    ("输入 '23 ' 不能视为有效。", False),
+    ("输入 '007' 视为有效。", False),
+    ("测试边界 ' -5'。", False),
+])
+def test_padded_number_verdict_cannot_override_raw_input(example, wrong):
+    from discussion_orchestration.candidate_scope import missing_explicit_rule
+    rows = [{"id": "R", "text": "校验输入和范围", "acceptance_criteria": [example]}]
+    assert bool(missing_explicit_rule(rows, {1: "只接受半角数字，不去空格。"})) is wrong
+    assert not missing_explicit_rule(rows, {1: "原样保存用户输入。"})

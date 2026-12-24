@@ -23,8 +23,8 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=16)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=8)
+RULESET = VersionRef(id="design-gaps", version=17)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=9)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -167,10 +167,15 @@ _FILE_OUTCOME = re.compile(
 _LISTED_SET = re.compile(
     r"(?:页面|界面|列表|表格)(?:中|上)?(?:正确|完整)?列出[^，。；？?]{0,28}?(?:所有|全部|每个|每条)"
     r"(?!内容|信息|数据|结果|功能|需求|项目|详情|字段|项$)[\w-]{2,30}$")
+_PERSISTED = re.compile(
+    r"(?:服务|系统|应用|服务器|设备)?(?:重启|重新启动|重新打开|刷新)后[，,]?"
+    r"(?:已(?:成功|保存|提交|创建|完成)(?:提交|保存|创建)?的?[\w-]{1,20}|[\w-]{0,20}(?:数据|记录|内容|条目|文件))"
+    r"仍(?:然)?(?:在|存在|可见|可用|可查|可查询)$")
 _CONCURRENT_WINNERS = re.compile(
     r"(?:两人|多人|双方|(?:[两二三四五六七八九十百]+|[2-9]|[1-9]\d+)(?:个)?(?:人|用户|请求|客户端))"
-    r"(?:同时|并发)[^。；？?]{1,36}?(?:只有|仅有|仅|恰有|恰好)(?:一|1)(?:名用户|人|个请求|个客户端)"
-    r"(?:[\u4e00-\u9fff]{1,6})?成功$")
+    r"(?:同时|并发)[^。；？?]{1,36}?(?:(?:只有|仅有|仅|恰有|恰好)(?:一|1)(?:名用户|人|个请求|个客户端)"
+    r"(?:[\u4e00-\u9fff]{1,6})?成功|(?:只|仅)(?:生成|产生|创建)(?:一|1)(?:条|个|份)[\w-]{2,16}"
+    r"[，,](?:另一人|其他人|其余请求)(?:收到|得到)[^。；？?]{1,20}提示)$")
 _RESULT = re.compile(
     r"(?:增加|减少|递增|递减|加上|减去)\s*[-+]?\d|"
     r"(?:标记|标注|设置|更新)为(?:已|未)[\u4e00-\u9fff]{1,8}|"
@@ -196,10 +201,13 @@ def engineering_acceptance(line):
         return False
     if (_UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line)
             or (not re.search("是否|可能|不确定|希望|不一定|建议", line)
-                and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line)))):
+                and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line) or _PERSISTED.fullmatch(line)))):
         return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
-        return False
+        # "点击显示按钮" is an action; "输入 0 点击显示 32" contains
+        # an explicit post-action result even when the connective is absent.
+        return bool(re.search(r"(?:点击|按下|选择|单击|双击)(?:显示|返回|输出)\s*[-+]?\d", line)
+                    and not line.endswith(("按钮", "按键", "控件", "选项")))
     for match in _RESULT.finditer(line):
         after = line[match.end():].strip()
         if match[0] in {"返回", "显示", "展示", "提示", "进入", "写入", "变为", "阻止", "保留", "保持"} and not after:

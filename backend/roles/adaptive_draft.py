@@ -20,7 +20,7 @@ from backend.initial_drafts.template import (
 )
 from backend.initial_drafts.validation import flow_reference_checks, module_reference_checks
 from .contracts import (
-    DRAFT_WRITING, InitialRoutingError, _recover_role_json, normalize_outline_questions,
+    DRAFT_WRITING, InitialRoutingError, _recover_role_json, normalize_outline_entries,
     validate_initial_routing, validate_output,
 )
 from .prompt_builder import (
@@ -627,6 +627,8 @@ class AdaptiveDraftEngine:
                         "后台校验、失败提示和存储结果写在用户操作的 outcome。不要杜撰 system 或服务作为参与者。"
                         "无法确认执行人时保留疑问，不得随意指定。"
                     )
+                    if request.scribe_contract and len(references["actors"]) == 1:
+                        directive += " 本章只有一个发起人。所有步骤使用同一 actor_id，自动处理合入该步 outcome。"
                 if "modules" in fields:
                     directive += (
                         " depends_on、interacts_with 和 parent_id 只引用本稿内部模块的 ID，"
@@ -682,6 +684,9 @@ class AdaptiveDraftEngine:
                 "独立完成本次分配范围，保留用户明确给出的异常路径、边界和依据。"
                 "其他细节先留空，等待后续完善。\n" + directive
             )
+            if request.scribe_contract:
+                from .prompt_builder import input_rules
+                system += "".join(input_rules(request))
             if unit != "plan" and not unit.endswith("@index"):
                 system += "\n" + DRAFT_WRITING
             if not unit.endswith("@index"):
@@ -826,7 +831,7 @@ class AdaptiveDraftEngine:
                     feedback.append("unexpected keys: return only the assigned chapter fields")
                 raise SectionShapeError(". ".join(feedback))
             if request.scribe_contract:
-                normalize_outline_questions(payload)
+                normalize_outline_entries(payload)
             restore_trusted_constraints(payload, task)
             content = WorkingDraftContent.model_validate(payload)
             if "modules" in fields:

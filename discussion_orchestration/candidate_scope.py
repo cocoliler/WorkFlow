@@ -105,7 +105,11 @@ def _detached_condition(rows):
     return None
 
 
-RAW_INPUT_HINT = "半角数字格式与不去空格同时生效。直接对原文校验，含空格无效。不能先 trim 再校验。"
+RAW_INPUT_HINT = (
+    "半角数字格式与不去空格同时生效。直接对原文校验，含空格无效。"
+    "先完整匹配字符和位数，再解析并判断范围。前导零是数字，空格不是数字；不得先 trim、隐式转换或忽略空格。"
+    "议题中的测试输入不等于合法样本，任何角色提出的相反建议均不能采纳。"
+)
 _SPACES = re.compile(r"(?:允许|接受|支持)(?:前导零(?:和|与|及|、))?(?:首尾|前后|前导|尾部)?空格")
 
 
@@ -122,6 +126,18 @@ def removes_spaces(text):
         if re.search(r"不|禁|无需|未|无效|拒绝|避免|错误|[?？]", part):
             continue
         if re.search(r"(?:去除|忽略|清除|移除|剔除)(?:这些|所有|前后|首尾|两端)?(?:的)?空格|(?:先|自动|使用|进行|调用|\.)\s*trim\b", part, re.I):
+            return True
+    return False
+
+
+def _accepts_spaced_number(text):
+    # Only a positive verdict on a literal padded number or an explicit
+    # whitespace case. Mentioning it as a boundary example is not approval.
+    for clause in re.split(r"[。；;\n]", text):
+        if re.search(r"无效|非法|不(?:应|得|能|再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
+            continue
+        if (re.search(r"""含(?:前导|尾部|前后|首尾)?空格|['"“‘](?: +-?[0-9]+ *|-?[0-9]+ +)['"”’]""", clause)
+                and re.search(r"(?:判定|视|认定|验证|算)(?:为|作)?(?:有效|合法)|校验通过|换算成功", clause)):
             return True
     return False
 
@@ -157,7 +173,7 @@ def missing_explicit_rule(rows, users, *, supplement="", confirmed=()):
     # A numeric grammar and a separate no-trim rule jointly exclude whitespace.
     # Free text, ambiguous grammars and changes to that policy need semantic review.
     if raw_numeric_grammar(users):
-        if any(removes_spaces(text) for text in confirmed if isinstance(text, str)):
+        if any(removes_spaces(text) or _accepts_spaced_number(text) for text in confirmed if isinstance(text, str)):
             return "confirmed_assumptions 不能把自动去除空格当成已确认要求。" + RAW_INPUT_HINT
         # Inspect only literal regex notation. Never run a model-supplied expression.
         for part in re.split(r"[。；;\n]", supplement if isinstance(supplement, str) else ""):
@@ -168,6 +184,8 @@ def missing_explicit_rule(rows, users, *, supplement="", confirmed=()):
                         r"^\^(?:\\s|\[ \])[*+?]|(?:\\s|\[ \])[*+?]\$$", pattern):
                     return "supplemental_text 中的数字校验表达式允许空格，与用户的半角数字格式冲突"
         for row in rows:
+            if any(_accepts_spaced_number(text) for text in (row["text"], *row.get("acceptance_criteria", ()))):
+                return f"{row['id']} 含空格示例和数字格式相冲突。" + RAW_INPUT_HINT
             if not re.search(r"整数|半角数字|数字输入", row["text"]):
                 continue
             for line in (row["text"], *row.get("acceptance_criteria", ())):

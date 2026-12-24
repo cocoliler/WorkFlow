@@ -76,8 +76,9 @@ def messages(request, sizes):
         "仅用于真正需用户取舍的事项。每个反例字段用一句短语，同一根因只报一次。"
         "不输出分析过程、逐项清单或空白填充。闭合 JSON 后立即停止。",
     )
+    from .prompt_builder import input_rules
     system, parts = stable_system(PROMPT_VERSION, "review/decision-v1", policy_version(request),
-                                  request.role, request.kind, rules, instructions)
+                                  request.role, request.kind, (*rules, *input_rules(request)), instructions)
     if sizes is not None:
         sizes.update(parts)
     targets = sorted(key for key in review_target_ids(request.draft) if not key.startswith("@"))

@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v57"
+PROMPT_VERSION = "role-prompt/v58"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -353,6 +353,15 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
     }
 
 
+def input_rules(request):
+    """Only fixed, server-owned instructions may be added to the system prefix."""
+    if request.scribe_contract:
+        from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, raw_numeric_grammar
+        if raw_numeric_grammar({m.seq: m.text for m in request.messages if m.role == "user"}):
+            return (RAW_INPUT_HINT,)
+    return ()
+
+
 def encode_task(request, *, review_targets=None):
     data = request.model_dump(mode="json", exclude_none=True)
     for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence", "focused_collaboration"):
@@ -362,10 +371,6 @@ def encode_task(request, *, review_targets=None):
         _wire_draft(data["draft"])
     data["allowed_roles"] = sorted(data["allowed_roles"])
     constraints = {}
-    if request.scribe_contract:
-        from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, raw_numeric_grammar
-        if raw_numeric_grammar({m.seq: m.text for m in request.messages if m.role == "user"}):
-            constraints["input_validation"] = RAW_INPUT_HINT
     if show_citations(request):
         constraints["citable_seqs"] = [message.seq for message in request.messages]
         if request.kind == "integration" and request.working_review:

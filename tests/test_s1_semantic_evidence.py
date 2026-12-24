@@ -126,6 +126,14 @@ def run_semantic(monkeypatch, findings, second=None, data=None):
     async def model(service, sid, messages, size, **kw):
         calls.append(messages)
         assert len(calls) <= 2 and kw["output_tokens"] == 900 and size <= 12500
+        if isinstance(findings, Exception):
+            if len(calls) == 1:
+                raise findings
+            assert "紧凑 JSON" in messages[0]["content"] and messages[1:] == calls[0][1:]
+            assert "BAD_PARTIAL" not in str(messages)
+            if isinstance(second, Exception):
+                raise second
+            return Completion(json.dumps({"findings": second}), {"prompt_tokens": 15, "completion_tokens": 10})
         if len(calls) == 1:
             return Completion(json.dumps({"findings": findings}), {"prompt_tokens": 33, "completion_tokens": 22})
         assert second is not None and "前一次保存也失败" not in str(messages)
@@ -313,3 +321,15 @@ def test_semantic_context_shares_global_rules_without_promoting_an_example_to_a_
     index.draft.content = {"goals": ["只允许保留全句。" * 1000]}
     _, _, rows, size, _ = gaps._semantic_input(session, index, [], set(), strict=True)
     assert size <= 12500 and "candidate_rules" not in json.loads(rows[1]["content"])
+
+
+@pytest.mark.parametrize("second,status", [([], "complete"), ([conflict()], "failed"),
+                                            (ProviderError("output_truncated"), "failed")])
+def test_truncated_first_pass_retains_all_evidence_two_call_limit_and_usage(monkeypatch, second, status):
+    first = ProviderError("output_truncated", usage={"prompt_tokens": 21, "completion_tokens": 900},
+                          partial="BAD_PARTIAL")
+    checks, usage = run_semantic(monkeypatch, first, second)
+    assert usage["model_calls"] == 2 and usage["semantic_status"] == status
+    assert usage["completion_tokens"] == (900 if isinstance(second, Exception) else 910)
+    assert usage["prompt_tokens"] == (21 if isinstance(second, Exception) else 36)
+    assert checks[0].outcome == ("pass" if status == "complete" else "pending")

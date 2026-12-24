@@ -1361,8 +1361,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         "重试末尾的 previous_validation_error 是服务端校验反馈，仅用于重新生成符合原契约的完整 JSON。",
         schema,
     ))
+    from .prompt_builder import input_rules
     system, sizes = stable_system(PROMPT_VERSION, SCHEMA_VERSION, policy_version(request), role, request.kind,
-                                  tuple(global_rules), tuple(instructions))
+                                  (*global_rules, *input_rules(request)), tuple(instructions))
     if system_sizes is not None:
         system_sizes.update(sizes)
     targets = None
@@ -1390,6 +1391,9 @@ def _serialized_schema(model, version, compact=False, *, focused=False, create_r
         for key in ("changes", "base_draft_id"):
             del props[key]
         schema["$defs"].pop("InitialDraftChange", None)
+        step = schema["$defs"]["FlowStep"]["properties"]
+        step["actor_id"]["description"] = "逐字复制 actors 中发起人的 id。只有一个角色时所有步骤同一个 actor_id。"
+        step["outcome"]["description"] = "该动作的系统反馈、自动处理和异常分支，不拆为额外的用户步骤。"
         props["action"]["enum"] = ["CREATE_OUTLINE", "ASK_USER"]
         props["target_roles"].update(items={"enum": list(create_roles)}, uniqueItems=True)
         schema["if"] = {"properties": {"action": {"const": "CREATE_OUTLINE"}}}
@@ -1726,7 +1730,16 @@ def _json_object(pairs, *, allow_identical=False):
     return result
 
 
-def normalize_outline_questions(content):
+def normalize_outline_entries(content):
+    # A one-entry map is just redundant nesting when both IDs are identical.
+    # Mismatches, extra fields and duplicates still go through normal validation.
+    assumptions = content.get("assumptions")
+    if isinstance(assumptions, list):
+        for pos, entry in enumerate(assumptions):
+            if isinstance(entry, dict) and len(entry) == 1:
+                key, value = next(iter(entry.items()))
+                if isinstance(value, dict) and value.get("id") == key:
+                    assumptions[pos] = value
     # The model sometimes uses the common draft-entry key for questions.
     # Only accept an unambiguous rename; validate all fields and IDs as usual.
     questions = content.get("open_questions")
@@ -1978,7 +1991,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     if isinstance(payload, dict):
         if request.initial_task and isinstance(initial_content := payload.get("content"), dict):
             if request.scribe_contract and payload.get("action") == "CREATE_OUTLINE":
-                normalize_outline_questions(initial_content)
+                normalize_outline_entries(initial_content)
             restore_trusted_constraints(initial_content, request.initial_task)
         if request.kind == "agenda" and (payload.get("action") == "ASK_USER" or request.agenda_only):
             payload.pop("initial_outline", None)
@@ -2234,6 +2247,17 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             users={m.seq: m.text for m in request.messages if m.role == "user"}, roots=request.user_roots,
         ):
             raise RoleRuleError(problem)
+        if wire_mode == "initial":
+            # Give the writer the same test oracle before freezing. The later
+            # engineering check still re-evaluates the actual signed document.
+            missing = [str(i) for i, row in enumerate(candidate["requirements"])
+                       if row.get("priority") == "must" and not any(map(
+                           engineering_acceptance, row.get("acceptance_criteria", ())))]
+            if missing:
+                raise RoleRuleError(
+                    f"requirements 数组下标 {','.join(missing[:8])} 缺少可观察验收。"
+                    "依据原文保留触发条件，用具体结果说明显示、返回、拒绝或保留什么。不要只写操作或泛称符合预期。"
+                )
     elif isinstance(output, IntegrationOutput):
         if not output.source_seqs:
             raise RoleRuleError("integration source_seqs must cite at least one snapshot message")
