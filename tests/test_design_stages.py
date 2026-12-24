@@ -710,3 +710,75 @@ def test_scribe_prompt_schema_matches_accepted_content_and_resolves_refs(focused
     output["content"]["source_map"] = {}
     assert not validator.is_valid(output)
     assert "text" in SPEC_SCHEMA["$defs"]["Requirement"]["required"]
+
+
+def _inline_candidate():
+    task, old = _candidate(2)
+    content = deepcopy(old["content"])
+    content.pop("schema_version")
+    old["content"]["product_name"] = task.working_review.product_name
+    content.pop("product_name")
+    old["requirement_scopes"] = {}
+    for row in content["requirements"]:
+        key = row.pop("id")
+        row.update(module_ids=["M0", "M1"], source_seqs=[1])
+        old["requirement_scopes"][key] = dict(module_ids=row["module_ids"], scope="modules")
+    return task, old, dict(text=old["text"], **content)
+
+
+def test_s1_inline_projects_identically_and_contract_is_pinned():
+    from backend.roles.contracts import validate_output, build_draft_content
+    task, old, inline = _inline_candidate()
+    legacy = validate_output(task, json.dumps(old))
+    assert "source_map" in build_messages(task)[0]["content"]
+    task.scribe_contract = 1
+    schema = json.loads(build_messages(task)[0]["content"].splitlines()[-1])
+    assert not {"source_map", "requirement_scopes", "content", "product_name"} & schema["properties"].keys()
+    provider = WholeProvider(json.dumps(inline))
+    runner = RoleRunner("s", provider, mode="real")
+    result = asyncio.run(runner.run(task))
+    assert not result.error, result.attempts
+    assert result.output["source_map"] == legacy.source_map
+    assert asyncio.run(runner.run(task.model_copy(update={"scribe_contract": 0}))).error == "task_snapshot_conflict"
+    output = validate_output(task, json.dumps(inline))
+    assert build_draft_content(output.model_dump()) == build_draft_content(legacy.model_dump())
+    assert output.source_map == legacy.source_map
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(old))
+    duplicate = '{"text":"changed",' + json.dumps(inline)[1:]
+    with pytest.raises(ValueError):
+        validate_output(task, duplicate)
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "FR-01"}, {"module_ids": ["M0", "M0"]}, {"scope": "global"},
+    {"module_ids": ["unknown"]}, {"module_ids": []}, {"source_seqs": [True]},
+    {"source_seqs": [2]}, {"source_seqs": [1, 1]}, {"status": "accepted"},
+])
+def test_s1_invalid_claim_never_falls_back(change):
+    from backend.roles.contracts import validate_output
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    wire["requirements"][0].update(change)
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(wire))
+
+
+def test_s1_local_delta_inherits_provenance_and_notes():
+    from backend.roles.contracts import validate_output
+    task, old = _candidate(count=2, focused=True)
+    task.scribe_contract = 1
+    task.draft.analysis = {"risks": ["未决风险"], "disagreements": ["保留异议"]}
+    row = old["content"]["requirements"][0]
+    patch = dict(text="补充验收", requirements=[dict(id=row["id"], source_seqs=[1],
+                 acceptance_criteria=row["acceptance_criteria"] + ["预约成功后显示确认记录。"])])
+    actual = validate_output(task, json.dumps(patch))
+    assert actual.content["requirements"][1] == old["content"]["requirements"][1]
+    assert actual.risks == ["未决风险"] and actual.disagreements == ["保留异议"]
+    assert actual.source_map == old["source_map"]
+    for key in ("module_updates", "design_decisions", "source_map"):
+        with pytest.raises(ValueError):
+            validate_output(task, json.dumps({**patch, key: {}}))
+    patch["requirements"][0]["id"] = "FR-1"
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(patch))

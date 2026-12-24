@@ -1029,6 +1029,7 @@ class AgentExecution:
             previous_requirement_ids=list(previous_ids),
             user_roots={k: sorted(v) for k, v in user_roots(messages).items()} if kind == "draft" else {},
             revision_focus=revision_focus,
+            scribe_contract=session.scribe_contract if kind == "draft" else 0,
             candidate_options=[CandidateOption(option_id=option.option_id, title=option.title) for option in candidates],
             consensus=list(dict.fromkeys(agreement for message in messages for agreement in message.agreements
                                          if len(agreement) <= 600))[-12:],

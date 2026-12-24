@@ -268,6 +268,7 @@ class RoleRequest(Contract):
     previous_requirement_ids: list[Text] = Field(default_factory=list)
     user_roots: dict[int, list[int]] = Field(default_factory=dict, exclude=True)
     revision_focus: list[Text] = Field(default_factory=list)
+    scribe_contract: Literal[0, 1] = Field(default=0, exclude=True)
     issues: list[PriorIssue] = Field(default_factory=list)
     allowed_roles: list[Specialist] = Field(default_factory=lambda: ["product", "architect", "designer"])
     draft: DraftSnapshot | None = None
@@ -876,6 +877,9 @@ DRAFT_WRITING = (
 
 def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None = None) -> list[dict[str, str]]:
     """服务端设定角色；用户和 Agent 原文只出现在 JSON 数据消息中。"""
+    from .scribe_wire import narrow_mode, wire_messages
+    if mode := narrow_mode(request):
+        return wire_messages(request, mode, system_sizes)
     role = request.role
     if request.kind == "host_decision":
         schema, _ = _serialized_schema(HostDecisionOutput, SCHEMA_VERSION)
@@ -1868,6 +1872,10 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         payload = _recover_role_json(raw, allow_identical=request.kind in {"challenge", "draft"})
     else:
         payload = json.loads(raw, object_pairs_hook=_json_object)
+    from .scribe_wire import assemble, narrow_mode
+    wire_mode = narrow_mode(request)
+    if wire_mode:
+        payload = assemble(request, payload, wire_mode)
     visible = {message.seq for message in request.messages}
     model = InitialDraftOutput if assembled_initial_draft and request.initial_task else output_model(request)
     if request.directed:
@@ -1888,7 +1896,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             for field in ("content", "source_map", "requirement_changes"):
                 payload.pop(field, None)
         if request.kind == "draft":
-            _normalize_candidate(payload, request)
+            if not wire_mode:
+                _normalize_candidate(payload, request)
             _expand_focused_revision(payload, request)
             normalize_scribe(payload)
         if request.kind == "scoring":

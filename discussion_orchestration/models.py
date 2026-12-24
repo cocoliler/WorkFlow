@@ -486,6 +486,7 @@ class DiscussionSession:
     max_revision_rounds: int | None = None
     focused_collaboration: bool = False
     adaptive_convergence: bool = False
+    scribe_contract: int = 0  # Snapshots without this field retain the original wire protocol.
     call_budget: int | None = None
     token_budget: int | None = None
     budget_pause: str | None = None

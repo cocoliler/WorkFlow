@@ -123,6 +123,8 @@ class DiscussionService:
         session.max_revision_rounds = _configured_limit(
             "DISCUSSION_MAX_REVISION_ROUNDS", getattr(session, "max_revision_rounds", None)
         )
+        if self.agent_mode == "real" and os.getenv("DISCUSSION_S1_CONTRACT", "1") == "1":
+            session.scribe_contract = 1
         session.focused_collaboration = os.getenv("DISCUSSION_FOCUSED_COLLABORATION") == "1"
         session.adaptive_convergence = os.getenv("DISCUSSION_ADAPTIVE_CONVERGENCE") == "1"
         body = self._render(session, {"state_version": 1})

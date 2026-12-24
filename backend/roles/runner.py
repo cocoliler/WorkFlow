@@ -111,7 +111,12 @@ class RoleRunner:
             raise ValueError("request belongs to a different discussion")
         request = request.model_copy(deep=True)
         snapshot = json.dumps(request.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
-        digest = hashlib.sha256(snapshot.encode()).hexdigest()
+        system_sizes = {}
+        messages = build_messages(request, system_sizes=system_sizes)
+        digest = hashlib.sha256(json.dumps(
+            [snapshot, request.scribe_contract, request.user_roots, messages, validation_diagnostic],
+            sort_keys=True, ensure_ascii=False,
+        ).encode()).hexdigest()
         task_id = request.logical_task_id
         simple_outline = request.kind == "initial_outline"
         if request.kind == "draft":
@@ -139,8 +144,6 @@ class RoleRunner:
             elif previous.attempts and previous.attempts[-1].error == "output_truncated" and retry_truncation:
                 validation_diagnostic = "output_truncated"
 
-        system_sizes = {}
-        messages = build_messages(request, system_sizes=system_sizes)
         allow_compaction = not adaptive_draft
         if allow_compaction and validation_diagnostic in CONTEXT_ERRORS:
             messages = compact_integration_messages(request, messages) or messages
