@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v81"
+PROMPT_VERSION = "role-prompt/v82"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -358,7 +358,7 @@ def input_rules(request, *, bind_format=False):
     if request.scribe_contract:
         from discussion_orchestration.candidate_scope import (
             RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, raw_numeric_grammar,
-            separate_reload, specified_reload, sqlite_only, unchanged_storage,
+            separate_reload, specified_reload, sqlite_only, unchanged_storage, upstream_inputs, UPSTREAM_HINT,
         )
         users = {m.seq: m.text for m in request.messages if m.role == "user"}
         rules = []
@@ -408,6 +408,8 @@ def input_rules(request, *, bind_format=False):
                 re.search(r"重启后|重新启动后", text) for text in users.values()):
             rules.append("用户已写明重启后可观察结果时，在对应验收中沿用原句，保留记录对象、状态与时间范围。"
                          "有效数据仍在不表示保留所有历史记录。仅在用户要求时才约定历史、轮询或自动推送。")
+        if upstream_inputs(users):
+            rules.append(UPSTREAM_HINT)
         if sqlite_only(users):
             if request.kind in {"statement", "response"} and request.role == "architect":
                 rules.append(SQLITE_HINT)
@@ -547,7 +549,7 @@ def compact_integration_messages(request, messages):
 
 
 def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
-    from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT
+    from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UPSTREAM_HINT
 
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
@@ -580,7 +582,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
                 "不省略独立阻断或历史复核；没有新增缺陷直接写 checks=[]。"
             )
     elif kind in {"statement", "response", "integration"} and diagnostic in {
-        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT,
+        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UPSTREAM_HINT,
     }:
         feedback["format_instruction"] = (
             "按用户原话重新核对。只返回一个简短的 JSON 对象，text 直接给纠正后的纯文字方案和可验证结果。"

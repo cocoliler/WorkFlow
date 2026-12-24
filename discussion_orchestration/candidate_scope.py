@@ -212,6 +212,32 @@ def outline_input_conflict(output):
     return None
 
 
+UPSTREAM_HINT = (
+    "上游已提供的数据作为输入。传输方式未定时保留为待定实现，不单独立项，也不把它作为讨论重点。"
+    "刷新时显示最新状态只描述观察结果。不得把角色提出的同步周期、自动停服或失败次数写成要求或共识。"
+    "只沿用用户明确指定的机制。"
+)
+
+
+def upstream_inputs(users):
+    text = "。".join(users.values())
+    return bool(re.search(r"由(?:已有|现有|上游|外部|既有)系统(?:已)?提供", text)
+                and not re.search(r"改由|撤销|尚未|不再提供|不提供|[?？]", text))
+
+
+def _adds_upstream_policy(line, source):
+    for part in re.split(r"[，,]", line):
+        if re.search(r"不(?:采用|做|用|需要|引入|要求|设|启用)|未确认|未定|待定|待确认|无需|不代表|备选|建议", part):
+            continue
+        if (not re.search(r"同步|轮询|拉取|推送", source)
+                and re.search(r"(?:定时|周期(?:性)?|每.{1,16})(?:轮询|同步|拉取)", part)):
+            return True
+        if (not re.search(r"停服|暂停服务|停止接受|拒绝新", source)
+                and re.search(r"(?:源端|上游|同步|拉取).{0,12}失败.{0,10}(?:暂停服务|停服|停止接受|拒绝新)", part)):
+            return True
+    return False
+
+
 def sqlite_only(users):
     text = " ".join(users.values())
     return bool(re.search("SQLite", text, re.I) and not re.search(
@@ -283,7 +309,8 @@ def implementation_conflict(content, users):
     sqlite = sqlite_only(users)
     reload = separate_reload(users)
     stored = unchanged_storage(users)
-    if not (raw or sqlite or reload or stored):
+    upstream = "。".join(users.values()) if upstream_inputs(users) else ""
+    if not (raw or sqlite or reload or stored or upstream):
         return None
     texts = [content.get("supplemental_text"), content.get("background")]
     for section in ("goals", "acceptance_criteria", "confirmed_assumptions", "development_constraints",
@@ -297,6 +324,8 @@ def implementation_conflict(content, users):
         for line in re.split(r"[。；;\n]", text):
             if re.search(r"不支持|不兼容|禁止|错误示例|反例|不可用|不得|不应|不能|不可|不要|应避免|[?？]\s*$", line):
                 continue
+            if upstream and _adds_upstream_policy(line, upstream):
+                return UPSTREAM_HINT
             if raw and _accepts_spaced_number(line):
                 return RAW_INPUT_HINT
             if raw and any(re.search(r"^\^\(?(?:\\s|\[ \]| )[*+?]|(?:\\s|\[ \]| )\)?[*+?]\$", pattern)

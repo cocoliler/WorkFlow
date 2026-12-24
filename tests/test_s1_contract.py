@@ -457,3 +457,25 @@ def test_sqlite_discussion_does_not_ask_product_to_choose_a_lock():
     source.text += "服务重启后已生效的记录仍在。"
     assert "沿用原句" in "".join(input_rules(req))
     assert "所有历史记录" in "".join(input_rules(req))
+
+
+def test_existing_data_does_not_authorize_polling_intervals_or_shutdown():
+    from types import SimpleNamespace
+    from backend.roles.prompt_builder import input_rules
+    from discussion_orchestration.candidate_scope import implementation_conflict
+
+    source = "基础数据由现有系统提供。刷新时显示最新状态。"
+    def check(line, extra=""):
+        return implementation_conflict({"technical_constraints": [line]}, {1: source + extra})
+
+    for claim in ("采用启动时全量拉取与定时轮询。", "每 15 分钟执行一次轮询。",
+                  "确认数据同步采用全量拉取 +5 分钟定时轮询，源端连续失败 3 次即暂停服务。",
+                  "上游连续失败两次后停止接受新请求。"):
+        assert "上游" in check(claim)
+    for allowed in ("轮询方式待确认。", "暂不采用定时轮询。", "定时轮询是否必要？", "刷新时显示最新状态。"):
+        assert not check(allowed)
+    assert not check("每 15 分钟执行一次轮询。", "要求每 15 分钟轮询一次。")
+    msg = SimpleNamespace(role="user", seq=1, text=source)
+    for kind in ("initial_outline", "statement", "integration", "draft"):
+        request = SimpleNamespace(scribe_contract=1, role="host", kind=kind, messages=[msg])
+        assert "上游" in "".join(input_rules(request))
