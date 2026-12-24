@@ -236,6 +236,37 @@ def test_compound_delivery_labels_retain_each_constraint_and_reject_conflicts():
             effective_constraints(session, draft, rows)
 
 
+def test_supplied_runtime_list_is_not_a_second_approved_stack():
+    from backend.initial_drafts.delivery import candidate_delivery_fields
+    from discussion_orchestration.delivery_constraints import validate_candidate_delivery
+
+    base = "公司内网单机 Linux 服务器"
+    terms = "Python 3.11 和 SQLite，桌面 Chrome 浏览器"
+    entry = SimpleNamespace(target_id="delivery-environment", content={"text": base, "source_seqs": [1]})
+    rows = [{"id": entry.target_id, "text": base}]
+    source = SimpleNamespace(role="user", seq=1, text=f"运行环境：{base}，{terms}。仅实现上述功能。")
+    content = {"technical_constraints": ["技术栈：Python 3.11 和 SQLite", "禁止外网。"]}
+    original = candidate_delivery_fields(content, [entry], [source])
+    with pytest.raises(ValueError, match="delivery-stack"):
+        validate_candidate_delivery(original, rows)
+    result = candidate_delivery_fields(content, [entry], [source], initial_contract=True)
+    validate_candidate_delivery(result, rows)
+    assert result["technical_constraints"] == [f"运行环境：{base}", "禁止外网。", f"运行环境补充：{terms}"]
+    assert content["technical_constraints"][0].startswith("技术栈：")
+    empty = candidate_delivery_fields({}, [entry], [source], initial_contract=True)
+    assert empty["technical_constraints"][-1] == f"运行环境补充：{terms}"
+    for line in ("技术栈：Python 3.12 和 SQLite", "技术栈：Python 3.11", "技术栈：Python 3.11 和 SQLite；技术栈：Redis"):
+        with pytest.raises(ValueError, match="delivery-stack"):
+            validate_candidate_delivery(candidate_delivery_fields(
+                {"technical_constraints": [line]}, [entry], [source], initial_contract=True), rows)
+    for message in (SimpleNamespace(role="user", seq=2, text=source.text),
+                    SimpleNamespace(role="architect", seq=1, text=source.text),
+                    SimpleNamespace(role="user", seq=1, text=f"运行环境：{base}，如果可行，{terms}。"),
+                    SimpleNamespace(role="user", seq=1, text=f"运行环境：{base}，{terms}。改用其他方案。")):
+        with pytest.raises(ValueError, match="delivery-stack"):
+            validate_candidate_delivery(candidate_delivery_fields(content, [entry], [message], initial_contract=True), rows)
+
+
 def test_duplicate_environment_preserves_only_sourced_detail():
     from backend.initial_drafts.delivery import candidate_delivery_fields
 

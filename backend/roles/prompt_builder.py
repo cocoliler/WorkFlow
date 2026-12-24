@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v49"
+PROMPT_VERSION = "role-prompt/v50"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -488,6 +488,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "按 _task_constraints.repair_plan 先逐项复制再成稿。顶层验收用已分条的数组；"
             "需求或模块每个问题各用一个完整原文字符串，连同标点、反引号与数值。"
             "相似但不同的条文不可合并。保留无关条文，删除被替换的错误表述，核对来源后返回完整 JSON。"
+        )
+    elif kind == "draft" and "delivery-stack" in diagnostic:
+        feedback["format_instruction"] = (
+            "重新返回完整 JSON。技术栈标签只能来自已确认的 delivery-stack 约束。"
+            "运行环境中列出的技术与版本按原文写在普通说明中，不要使用技术栈标签或推断新选型。"
         )
     elif kind == "draft" and diagnostic.startswith("仅有一个独立操作 "):
         feedback["format_instruction"] = (

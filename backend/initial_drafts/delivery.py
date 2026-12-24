@@ -353,7 +353,29 @@ def _cited_delivery_detail(label, detail, source):
     return False
 
 
-def candidate_delivery_fields(content: dict, constraints, messages=()) -> dict:
+def _runtime_details(constraints, sources):
+    """Recover a literal environment list without assigning a new delivery constraint."""
+    entries = [item for item in constraints if item.target_id == "delivery-environment"]
+    if (len(entries) != 1 or len(sources) != 1 or any(c.target_id == "delivery-stack" for c in constraints)):
+        return ()
+    entry = entries[0].content
+    seq, text = next(iter(sources.items()))
+    if set(entry.get("source_seqs", ())) != {seq} or re.search(r"改用|改为|撤销|作废|不再", text):
+        return ()
+    matches = []
+    for sentence, alternative in scoped_sentences(text):
+        if alternative or not explicit_constraint(sentence):
+            continue
+        m = re.fullmatch(rf"运行环境\s*[:：]\s*{re.escape(entry['text'])}\s*[，,](.+)", sentence)
+        if m:
+            terms = [term.strip() for term in re.split("[，,]", m[1])]
+            if all(re.fullmatch(r"[\w .+#()/-]{1,80}", term) and re.search("[A-Za-z]", term)
+                   and not re.search("允许|可选|可用|可使用|可采用|或|不|禁止|无需", term) for term in terms):
+                matches.append(tuple(terms))
+    return matches[0] if len(matches) == 1 else ()
+
+
+def candidate_delivery_fields(content: dict, constraints, messages=(), *, initial_contract=False) -> dict:
     """Project the scoped working-draft values into the unmodified v1.0 schema."""
     additions = {}
     sources = {m.seq: m.text for m in messages if m.role == "user"}
@@ -378,6 +400,16 @@ def candidate_delivery_fields(content: dict, constraints, messages=()) -> dict:
                 result[other][index] = label + "为" + match[1] + "。"
     for field, values in additions.items():
         result[field] = replace_delivery_lines(result.get(field, ()), values)
+    if initial_contract and (terms := _runtime_details(constraints, sources)):
+        # Only exact, whole terms can be returned to the original environment list.
+        # An unapproved technology, partial version or compound assertion still fails validation.
+        detail = "运行环境补充：" + "，".join(terms)
+        for field in ("delivery_requirements", "technical_constraints"):
+            if field in result:
+                result[field] = [line for line in result[field] if not (
+                    (m := re.fullmatch(r"技术栈\s*[:：]\s*(.+?)。?", line.strip())) and m[1] in terms)]
+        if detail not in result["technical_constraints"]:
+            result["technical_constraints"].append(detail)
     return result
 
 

@@ -2114,7 +2114,9 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     elif isinstance(output, ScribeOutput):
         if request.working_review:
             constraints = request.working_review.constraints
-            output.content = candidate_delivery_fields(output.content, constraints, request.messages)
+            output.content = candidate_delivery_fields(
+                output.content, constraints, request.messages, initial_contract=wire_mode == "initial",
+            )
             output.source_seqs = list(dict.fromkeys([
                 *output.source_seqs,
                 *(seq for entry in constraints if delivery_kind(entry.target_id)
