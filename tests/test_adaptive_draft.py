@@ -1516,11 +1516,14 @@ def test_s1_scope_is_not_reopened_as_a_coding_question(draft_setup):
 
 
 @pytest.mark.parametrize("extra,tries", [("", 2), ("必须实时同步。", 1), ("必须明确授权边界。", 1)])
-def test_source_interface_options_can_be_reconsidered_once_but_never_auto_answered(draft_setup, extra, tries):
+@pytest.mark.parametrize("prompt", [
+    "现有系统如何提供会议室和固定时段数据？通过 API、文件还是数据库视图？",
+    "现有系统如何向本系统提供‘会议室和固定时段’数据？是直接暴露 API 供本系统调用，还是本系统需直接连接其数据库？",
+], ids=["transport", "transport-with-recipient"])
+def test_source_interface_options_can_be_reconsidered_once_but_never_auto_answered(draft_setup, extra, tries, prompt):
     service, job, owner, *_ = draft_setup(idea=IDEA + SUPPLIED + extra)
     request = job.request.model_copy(update={"scribe_contract": 1})
-    question = {**SYNC, "question": "现有系统如何提供会议室和固定时段数据？通过 API、文件还是数据库视图？",
-                "reason": "需要决定缓存机制。"}
+    question = {**SYNC, "question": prompt, "reason": "决定数据同步架构与模块依赖关系。"}
 
     def repeat(unit, count, prefix, thinking, seed, data):
         seed["content"]["open_questions"] = [question]
