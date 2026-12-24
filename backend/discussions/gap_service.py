@@ -317,9 +317,11 @@ def _semantic_input(session, index, relevant, critical, *, strict=False):
         payload["audit_objects"] = [obj["id"] for obj in objects]
         hints = ""
         if principle:
-            hints += ("输入文法只匹配原始字符串，格式外的字符使匹配失败。input_checks 的 declared 是样例声明，"
+            hints += ("区分预处理和格式校验。“不去空格”和“保留空格”都指不裁剪原始输入。"
+                      "只有原串完全匹配格式且数值在范围内才有效。前导零是数字，空格不属于合法字符。"
+                      "显式裁剪空格或让含空格的输入通过均违反约定。input_checks 的 declared 是样例声明，"
                       "computed 是程序计算值。")
-        if checklist:
+        if checklist and not principle:
             hints += ("按 sources[].sentences 中的验收步骤分别检查每个动作、主体、前提和时点。"
                       "区分共享状态生效与客户界面更新。仅在刷新后观察状态不隐含主动推送。"
                       "只有原文要求自动更新才检查自动更新。不得推断额外的数据保留规则。")
@@ -385,7 +387,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     # in this identity. Never promote an old report to the current report head.
     # The independent verification prompt is built only after a claim is proposed.
     # Version it here too, so an older complete report cannot bypass a new evidence check.
-    fingerprint = content_hash(["gap-semantic/v31" if strict else "gap-semantic/v11",
+    fingerprint = content_hash(["gap-semantic/v32" if strict else "gap-semantic/v11",
                                 sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],

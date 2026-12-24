@@ -711,3 +711,22 @@ def test_explicit_acceptance_separates_shared_state_from_view_refresh(strict):
         assert body["audit_objects"] == ["R"] and "主动推送" in rows[0]["content"]
         assert body["sources"][0]["sentences"]["U1-2"] == "验收：取消后释放时段，刷新显示当时最新状态。"
         assert "主动推送" not in str(body)
+
+
+def test_second_reader_sees_other_requirements_defining_the_module_behavior():
+    data, _ = _domain_projection()
+    module = {"id": "M", "title": "输入模块", "description": "保留空格，校验原始输入。", "evidence": [1]}
+    data["objects"].append(module)
+    item = claim(object_id="M", draft_field="description", quote=DOMAIN)
+    rows, size = gaps.verification_input({"C1": bind_claim(item, data)}, data)
+    assert size <= 12500
+    payload = json.loads(rows[1]["content"])
+    assert payload["objects"] == data["objects"]
+    assert "保留空格" in rows[0]["content"] and "不去空格" in rows[0]["content"]
+    assert payload["focus"][0]["candidate"] == module["description"]
+    # A related rule is context, not sufficient proof of any particular module claim.
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
+    module["description"] = "主动去除首尾空格再判断格式。"
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
