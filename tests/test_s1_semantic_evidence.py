@@ -116,8 +116,10 @@ def run_semantic(monkeypatch, findings, second=None, data=None):
     data = data or projection()
     monkeypatch.setattr(gaps, "_risk_selection", lambda *_: ([obj], set()))
     monkeypatch.setattr(gaps, "draft_revision", lambda _: 1)
+    sources = [{"seq": row["seq"], "text": "".join(row["sentences"].values())}
+               if "sentences" in row else row for row in data["sources"]]
     monkeypatch.setattr(gaps, "_semantic_input", lambda *a, **kw: (
-        "product", data["sources"], [{"content": ""}, {"content": json.dumps(data)}], 1000, False))
+        "product", sources, [{"content": ""}, {"content": json.dumps(data)}], 1000, False))
     monkeypatch.setattr(gaps, "analysis_context", lambda *a, **kw: nullcontext())
     calls = []
 
@@ -187,3 +189,27 @@ def test_two_findings_one_independent_pass_no_missing_or_merged_decisions(monkey
     checks, usage = run_semantic(monkeypatch, findings, [other, verdict()], data)
     assert usage["semantic_status"] == "complete" and usage["model_calls"] == 2
     assert [check.outcome for check in checks] == ["pass", "pass", "fail"]
+
+
+def test_sentence_references_preserve_full_source_and_secondary_nonblocking_location(monkeypatch):
+    from backend.discussions.semantic_evidence import numbered_sources
+    data = projection()
+    sources = numbered_sources(data["sources"])
+    assert "".join(sources[0]["sentences"].values()) == RULE + EXAMPLE + READ
+    assert sources[0]["sentences"]["U1-2"] == EXAMPLE
+    data["sources"] = sources
+    suggestion = dict(kind="UNDERSPECIFIED", description="读取提示可补充", action="说明提示位置",
+                      object_id="R", quote="U1-3", basis="omission", draft_field="acceptance_criteria/0")
+    checks, usage = run_semantic(monkeypatch, [conflict(quote="U1-2"), suggestion], [verdict()], data)
+    assert usage["semantic_status"] == "complete" and len(checks) == 3
+    assert checks[1].outcome == "pass" and checks[2].rule.severity != "blocking"
+    assert READ in checks[2].details and "acceptance_criteria/0" in checks[2].details
+    for bad in (conflict(quote="U2-1"), conflict(quote="U1-9"), dict(suggestion, draft_field="unknown")):
+        _, usage = run_semantic(monkeypatch, [bad], data=data)
+        assert usage["semantic_status"] == "failed" and usage["model_calls"] == 1
+
+
+def test_declared_rule_may_be_checked_against_its_unique_linked_example():
+    assert decide(projection(), verdict(), claim(quote=RULE)).agrees
+    with pytest.raises(UnverifiedConflict):
+        decide(projection(source=RULE + EXAMPLE + EXAMPLE), verdict(), claim(quote=RULE))
