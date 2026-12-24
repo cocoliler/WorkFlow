@@ -398,6 +398,26 @@ class Claim:
     corroboration: str | None = None
 
 
+def _stored_reload(pair, line, events):
+    """Bind the last saved, unsaved and reloaded literals to one explicit rejection trace."""
+    if pair["when"] != "reload" or pair["source_clause"] != "若原值未变，刷新恢复原文":
+        return False
+    saved = re.fullmatch(r"保存([\w.+-]{1,64})后输入([\w.+-]{1,64})", pair.get("before_failure", ""))
+    reload = re.fullmatch(
+        r"用户刷新(?:页面)?，因原(?:存储)?值未变（仍为([\w.+-]{1,64})），(?:输入框|文本框)恢复显示\1。?", line)
+    if not saved or not reload or saved[1] == saved[2] or saved[1] != reload[1]:
+        return False
+    if (not re.fullmatch(r"模拟写入被(?:完全)?拒绝", pair.get("failed_step", ""))
+            or pair.get("after_failure") != f"仍显示{saved[2]}与错误，恢复读取后刷新显示{saved[1]}"):
+        return False
+    # A visible error alone is not evidence of either stored or edited content.
+    edits = [part for event in events if event["when"] == "failure"
+             for part in re.split(r"[，,。；;]", event["criterion"]) if ("显示" in part or "保留" in part) and "失败" not in part]
+    return len(edits) == 1 and bool(re.fullmatch(
+        r"(?:输入框|文本框)(?:内)?(?:仍)?(?:显示|保留)(?:用户输入的)?(?:未保存内容)?(?:（" + re.escape(saved[2])
+        + r"）|" + re.escape(saved[2]) + r")", edits[0]))
+
+
 def bind_claim(item, projection, *, source_seq=None):
     """Resolve both sides against the exact request, never a newer draft or other messages."""
     obj = next((row for row in projection["objects"] if row["id"] == item.object_id), None)
@@ -433,12 +453,16 @@ def bind_claim(item, projection, *, source_seq=None):
         pair = pairs[0]
         condition = pair.get("shared_precondition")
         scenario = pair.get("source_scenario")
+        stored = item.basis == "opposite" and _stored_reload(pair, line, events)
         aligned = bool(len(pairs) == 1 and sum(p["when"] == pair["when"] for p in events) == 1
-                       and condition and pair.get("failed_step")
+                       and pair.get("failed_step")
                        and (scenario == item.quote.rstrip("。；;！？") or pair["source_clause"] in item.quote)
-                       and re.search(r"(?:若|如果|且|仅当)" + re.escape(condition) + r"(?:的场景下|时)?[，,]", line))
+                       and (stored or (condition and re.search(
+                           r"(?:若|如果|且|仅当)" + re.escape(condition) + r"(?:的场景下|时)?[，,]", line))))
         if aligned and scenario and scenario not in item.quote and whole_clause(scenario, sources[0]["text"]):
             example = scenario
+            if stored:
+                support = line
     return Claim(item, seq, line, aligned, example, support)
 
 

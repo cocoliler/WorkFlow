@@ -668,3 +668,27 @@ def test_object_audit_requires_full_coverage_and_verifiable_findings(monkeypatch
     advisory = dict(object_id="R", kind="AMBIGUOUS", description="需区分编辑与提交", action="补充约定")
     checks, usage = run_semantic(monkeypatch, dict(checks={"R": "issue"}, findings=[advisory]), data=data)
     assert usage["semantic_status"] == "complete" and checks[1].rule.rule_id == "semantic.ambiguous"
+
+
+def test_reload_explicit_storage_and_editor_must_match_the_linked_scenario():
+    reload = "用户刷新页面，因原存储值未变（仍为甲），输入框恢复显示甲。"
+    finding = claim(quote=RULE)
+    equal = dict(EQUAL, reason="失败后编辑框先显示乙，原值为甲，刷新恢复甲。")
+    data = projection(reload=reload)
+    assert decide(data, equal, finding).agrees
+    renamed = projection(reload=reload.replace("甲", "blue"), immediate=IMMEDIATE.replace("乙", "red"),
+                         source=(RULE + EXAMPLE).replace("甲", "blue").replace("乙", "red"))
+    assert decide(renamed, dict(equal, reason="刷新时读到已保存的 blue。"), finding).agrees
+    with pytest.raises(UnverifiedConflict):
+        decide(projection(reload=reload, immediate=IMMEDIATE.replace("乙", "甲")), equal, finding)
+    for changed in (reload.replace("原存储值", "原编辑值"), reload.replace("未变", "已变"),
+                    reload.replace("仍为甲", "仍为乙"), reload.replace("显示甲", "显示乙"),
+                    reload.replace("恢复显示", "不恢复显示"), reload.replace("刷新", "未刷新")):
+        with pytest.raises(UnverifiedConflict):
+            decide(projection(reload=changed), equal, finding)
+    for source in (RULE, RULE + EXAMPLE + EXAMPLE, RULE + EXAMPLE.replace("保存甲", "保存丙"),
+                   RULE + EXAMPLE.replace("刷新显示甲", "刷新显示乙")):
+        with pytest.raises(UnverifiedConflict):
+            decide(projection(reload=reload, source=source), equal, finding)
+    with pytest.raises(UnverifiedConflict):
+        decide(data, dict(equal, relation="uncertain"), finding)
