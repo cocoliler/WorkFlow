@@ -58,8 +58,9 @@ def expand_review_delta(request, raw):
 
 
 class DesignStages:
-    def __init__(self, provider, repository, owner):
+    def __init__(self, provider, repository, owner, *, real=True):
         self.provider = provider
+        self.real = real
         self.repo = repository
         self.owner = owner
 
@@ -107,7 +108,7 @@ class DesignStages:
                         async with asyncio.timeout(50):
                             response = await call(retry_diagnostic)
                         charge(response)
-                        result = validate(response.content)
+                        result = validate(response.content, live=self.real)
                     except TimeoutError:
                         code, retry_diagnostic = "timeout", "上一请求超时，简明完成本段"
                     except ProviderError as exc:
@@ -127,7 +128,8 @@ class DesignStages:
                         units[name] = result
                         save()
                         return result
-                    expensive = name == "review:global" and len(request.issues) >= 12
+                    expensive = (name == "review:global" and len(request.issues) >= 12
+                                 and not (request.scribe_contract and code == "output_truncated"))
                     if expensive and code == "invalid_output":
                         state.setdefault("validation_feedback", {})[name] = retry_diagnostic[:500]
                     if retry or code not in RECOVERABLE or expensive:
@@ -221,8 +223,8 @@ class DesignStages:
                 "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
                 "protected_source_seqs": sorted(seqs),
                 "messages": [m for m in request.messages if m.seq in seqs or m.role == "user"]})
-            def validate(raw):
-                output = validate_output(sub, raw)
+            def validate(raw, *, live=False):
+                output = validate_output(sub, raw, live_review=live)
                 report = output.model_dump(mode="json")
                 for item in report["findings"]:
                     if item["target_item"] not in allowed:
@@ -230,13 +232,13 @@ class DesignStages:
                 return report
             prompt = build_messages(sub)
             return mid, await run_unit(f"review:{mid}", lambda feedback: send_role(
-                sub, retry_messages(prompt, feedback) if feedback else prompt), validate)
+                sub, retry_messages(prompt, feedback, kind="review") if feedback else prompt), validate)
 
         local = await parallel(module_review(module) for module in modules)
-        def global_review(raw):
-            if len(request.issues) >= 12:
+        def global_review(raw, *, live=False):
+            if len(request.issues) >= 12 and not request.scribe_contract:
                 raw = expand_review_delta(request, raw)
-            return validate_output(request, raw).model_dump(mode="json")
+            return validate_output(request, raw, live_review=live).model_dump(mode="json")
         prior = {issue.issue_id for issue in request.issues}
 
         overview = [{"module_id": mid, "verdict": review["verdict"], "source_seqs": review["source_seqs"],
@@ -245,7 +247,7 @@ class DesignStages:
                     for mid, review in local]
         async def send_global(feedback):
             summary = {"独立模块评审摘要": overview}
-            if len(request.issues) >= 12:
+            if len(request.issues) >= 12 and not request.scribe_contract:
                 summary["复核简写"] = (
                     "历史问题可使用下方短编号，逐项复核后，未改变且仍待整改的编号可统一放在顶层 "
                     "unchanged_open 数组，不要在 reassessments 重复。关闭或有新证据的仍逐条填写 "
@@ -254,7 +256,7 @@ class DesignStages:
                 summary["历史编号"] = review_aliases(request)
             prompt = [*messages, {"role": "user", "content": _json(summary)}]
             if feedback:
-                prompt = retry_messages(prompt, feedback)
+                prompt = retry_messages(prompt, feedback, kind="review")
             read_prompt_data(prompt, expected=summary, index=len(messages))
             return await send_role(request, prompt)
 

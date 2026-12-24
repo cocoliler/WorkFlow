@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v51"
+PROMPT_VERSION = "role-prompt/v52"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -471,7 +471,17 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
     scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
     scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
-    if diagnostic == "excessive_json_whitespace":
+    if messages and "Schema review/decision-v1 " in messages[0]["content"]:
+        feedback["format_instruction"] = (
+            "仅重交完整决定 JSON，省略重复说明。checks 只列新缺陷，current_quote 用本目标的 Q- 编号，"
+            "阻断的 user_quote 必须逐字复制整句。旧问题逐条写 reassessments，保留证据，不续写、不补空白。"
+        )
+        if diagnostic == "output_truncated":
+            feedback["format_instruction"] += (
+                "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"
+                "不省略独立阻断或历史复核；没有新增缺陷直接写 checks=[]。"
+            )
+    elif diagnostic == "excessive_json_whitespace":
         feedback["format_instruction"] = "只生成紧凑的 JSON 对象，闭合最外层花括号后立即停止，不要填充空白。"
     elif diagnostic == "review must account for all previous issues":
         feedback["format_instruction"] = (

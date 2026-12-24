@@ -28,7 +28,7 @@ def review_inputs(request, provider):
     local = {mid: [] for mid in modules}
     common = {key: value for key, value in draft.content.items() if key not in ("product_name", "requirements")}
     underlying = getattr(provider, "provider", provider)
-    shared = [common, design["flow_index"], PROMPT_VERSION, SCHEMA_VERSION, policy_version(request),
+    shared = [common, design["flow_index"], PROMPT_VERSION, SCHEMA_VERSION, request.scribe_contract, policy_version(request),
               type(provider).__module__, type(provider).__qualname__, getattr(provider, "model", None),
               getattr(underlying, "max_tokens", None), request.allowed_roles]
     links = {}

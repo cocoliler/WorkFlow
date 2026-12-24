@@ -241,7 +241,7 @@ class AgentExecution:
                     if self.mode == "real" and hasattr(provider, "complete_draft") else None)
         if adaptive:
             provider = DiscussionBudgetProvider(provider, service.repo, owner)
-        design_stages = DesignStages(provider, service.repo, owner)
+        design_stages = DesignStages(provider, service.repo, owner, real=self.mode == "real")
         runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
         while jobs:
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)

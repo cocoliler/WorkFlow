@@ -887,6 +887,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
     if mode := narrow_mode(request):
         return wire_messages(request, mode, system_sizes)
     role = request.role
+    if request.scribe_contract and request.kind == "review" and role == "reviewer":
+        from .review_wire import messages
+        return messages(request, system_sizes)
     if request.kind == "host_decision":
         schema, _ = _serialized_schema(HostDecisionOutput, SCHEMA_VERSION)
         system, sizes = stable_system(PROMPT_VERSION, SCHEMA_VERSION, policy_version(request), role, request.kind, (
@@ -1932,7 +1935,7 @@ def validate_initial_routing(request: RoleRequest, output: InitialDraftOutput, v
 
 
 def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outline: bool = False,
-                    assembled_initial_draft: bool = False) -> RoleOutput:
+                    assembled_initial_draft: bool = False, live_review: bool = False) -> RoleOutput:
     """按固定角色解码，再核对可见消息、调度建议、草稿或冻结评审的引用。"""
     context = None
     if request.role == "reviewer":
@@ -1946,6 +1949,10 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     wire_mode = narrow_mode(request)
     if wire_mode:
         payload = assemble(request, payload, wire_mode)
+    if (request.scribe_contract and request.role == "reviewer" and request.kind == "review"
+            and (live_review or isinstance(payload, dict) and "checks" in payload)):
+        from .review_wire import expand
+        payload = expand(request, payload)
     visible = {message.seq for message in request.messages}
     model = InitialDraftOutput if assembled_initial_draft and request.initial_task else output_model(request)
     if request.directed:

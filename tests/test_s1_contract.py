@@ -110,8 +110,8 @@ def test_truncated_review_stays_on_the_same_snapshot_and_has_one_retry(contract,
                       input_version=2, user_input=CASE["idea"], messages=[message(role="user", text=CASE["idea"])],
                       scribe_contract=contract, draft=frozen())
     fail = ProviderError("output_truncated", partial='{"leaked_partial":')
-    complete = Completion(json.dumps(dict(text="核对完成", draft_id="d2", source_seqs=[7], verdict="PASS",
-                                         questions=[], new_findings=[], reassessments=[])))
+    complete = Completion(json.dumps(dict(draft_id="d2", source_seqs=[7], verdict="PASS",
+                                         questions=[], checks=[], reassessments=[])))
     provider = Fake(fail, complete)
     runner = RoleRunner("s", provider, mode="real", call_limit=budget)
     result = asyncio.run(runner.run(req))

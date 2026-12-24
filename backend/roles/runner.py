@@ -205,6 +205,7 @@ class RoleRunner:
                             raise RoleRuleError("empty_json_output")
                         output = validate_output(
                             visible_request, response.content,
+                            live_review=self.mode == "real" and not adaptive_draft,
                             allow_missing_agenda_outline=request.kind == "agenda" and number == self.MAX_ATTEMPTS,
                             assembled_initial_draft=bool(adaptive_draft and request.initial_task),
                         )
