@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v52"
+PROMPT_VERSION = "role-prompt/v53"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -214,6 +214,9 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
             raise ContextProblem("context_evidence_missing", "请求缺少冻结稿评审目标")
         if request.scribe_contract:
             from .repair_plan import quote_catalog
+            from .review_evidence import user_catalog
+            if constraints.get("user_refs") != user_catalog(request.messages):
+                raise ContextProblem("context_evidence_missing", "评审用户原文编号与任务快照不一致")
             if constraints.get("quote_refs") != quote_catalog(request.draft, constraints["review_target_ids"]):
                 raise ContextProblem("context_evidence_missing", "评审引用与本版条文不一致")
     if request.working_review and constraints.get("draft_target_ids") != sorted(request.working_review.target_ids):
@@ -376,7 +379,9 @@ def encode_task(request, *, review_targets=None):
         constraints["review_target_ids"] = review_targets
         if request.scribe_contract:
             from .repair_plan import quote_catalog
+            from .review_evidence import user_catalog
             constraints["quote_refs"] = quote_catalog(request.draft, review_targets)
+            constraints["user_refs"] = user_catalog(request.messages)
         if request.issues:
             constraints["reassessment_ids"] = [issue.issue_id for issue in request.issues]
         unproven = [issue.issue_id for issue in request.issues if issue.closure_source_seqs == []]
@@ -474,13 +479,19 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     if messages and "Schema review/decision-v1 " in messages[0]["content"]:
         feedback["format_instruction"] = (
             "仅重交完整决定 JSON，省略重复说明。checks 只列新缺陷，current_quote 用本目标的 Q- 编号，"
-            "阻断的 user_quote 必须逐字复制整句。旧问题逐条写 reassessments，保留证据，不续写、不补空白。"
+            "阻断用 user_quote 的 U 编号、description 对象（scenario、expected、actual）和 closure_condition。旧问题逐条写 reassessments，保留证据，不续写、不补空白。"
         )
-        if diagnostic == "output_truncated":
+        if diagnostic in {"output_truncated", "timeout", "excessive_json_whitespace"}:
             feedback["format_instruction"] += (
                 "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"
                 "不省略独立阻断或历史复核；没有新增缺陷直接写 checks=[]。"
             )
+    elif diagnostic.startswith("initial_outline quality gate:"):
+        feedback["format_instruction"] = (
+            "按诊断修正完整初稿，保留用户原有范围。核对每一步的 actor_id、module_id 是否已在对应数组声明，"
+            "每个 confirmed 条目均需单独引用用户消息序号；推断用 proposed 或 assumed。"
+            "用户未决的实质阻断走 ASK_USER，其余问题放 content.open_questions。"
+        )
     elif diagnostic == "excessive_json_whitespace":
         feedback["format_instruction"] = "只生成紧凑的 JSON 对象，闭合最外层花括号后立即停止，不要填充空白。"
     elif diagnostic == "review must account for all previous issues":

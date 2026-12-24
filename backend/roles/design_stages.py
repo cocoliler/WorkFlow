@@ -7,7 +7,7 @@ from hashlib import sha256
 from pydantic import ValidationError
 
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
-from .contracts import _recover_role_json, ReviewOutput, RoleRuleError, build_messages, finding_identity, validate_output
+from .contracts import _recover_role_json, ReviewOutput, RoleRuleError, build_messages, finding_identity, review_target_ids, validate_output
 from .prompt_builder import ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .review_reuse import digest, seed_reviews
@@ -111,7 +111,7 @@ class DesignStages:
                         charge(response)
                         result = validate(response.content, live=self.real)
                     except TimeoutError:
-                        code, retry_diagnostic = "timeout", "上一请求超时，简明完成本段"
+                        code, retry_diagnostic = "timeout", "timeout" if request.scribe_contract else "上一请求超时，简明完成本段"
                     except ProviderError as exc:
                         for field, amount in (exc.usage or {}).items():
                             if isinstance(amount, int):
@@ -129,8 +129,10 @@ class DesignStages:
                         units[name] = result
                         save()
                         return result
+                    if request.scribe_contract and code in {"timeout", "output_truncated"}:
+                        retry_diagnostic = code
                     expensive = (name == "review:global" and len(request.issues) >= 12
-                                 and not (request.scribe_contract and code == "output_truncated"))
+                                 and not (request.scribe_contract and code in {"timeout", "output_truncated"}))
                     if expensive and code == "invalid_output":
                         state.setdefault("validation_feedback", {})[name] = retry_diagnostic[:500]
                     if retry or code not in RECOVERABLE or expensive:
@@ -213,7 +215,11 @@ class DesignStages:
             seqs = {seq for group in source_map.values() for seq in group}
             seqs.update(seq for field in ("module_details", "design_decisions", "flow_index")
                         for item in context[field] for seq in draft_entry_source_seqs(item))
+            # Keep project-wide clauses as context. Only expose selectable evidence that
+            # both the frozen review and this unit can actually validate.
             allowed = {mid, *source_map, *(item["id"] for item in context["design_decisions"])}
+            allowed.intersection_update(review_target_ids(request.draft))
+            context["review_target_ids"] = sorted(allowed)
             local_targets = allowed - (source_map.keys() - local_ids)
             issues = [issue for issue in request.issues if issue.target_item in local_targets
                       or local_ids.intersection(issue.successor_ids or ())]

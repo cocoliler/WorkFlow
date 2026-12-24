@@ -1033,6 +1033,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 f"本轮没有旧稿。CREATE_OUTLINE 先填写非空 target_roles（从 {request.allowed_roles} 逐字选取）"
                 "和 discussion_focus，再写 content。不要返回更新操作。所有条目 ID 跨字段唯一，可按字段名加序号。"
                 "流程步骤的 actor_id 和 module_id 只能引用已列出的 actors 和 modules。系统反馈写在步骤 outcome。"
+                "每个步骤都独立填 source_seqs，不能继承流程的依据。推断的步骤用 proposed。"
+                "生成初稿时 questions 返回 []，无需确认时 open_questions 也返回 []。"
+                "同一对象的一组操作共享模块，在流程步骤和验收条件中区分动作和异常。"
                 "只列必要的初稿内容，不为每个目标或场景重复建立 scope_in。"
             )
         if request.initial_task.strategy == "staged":
@@ -2018,7 +2021,18 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                 key for key in dict.fromkeys(output.discussion_targets) if key in targets
             )})
             if not report.can_publish:
-                blocking = [f"{finding.rule_id} at {finding.path}" for finding in report.findings if finding.blocks_publication]
+                blockers = [item for item in report.findings if item.blocks_publication]
+                # A chapter may surface a real user choice after the initial route was set.
+                # Preserve it verbatim and run the normal clarification gate, never publish.
+                if (request.scribe_contract and output.action == "CREATE_OUTLINE" and blockers
+                        and all(item.rule_id == "clarification.unresolved_blocker" for item in blockers)):
+                    questions = tuple(q for q in output.content.open_questions if q.category == "blocking")
+                    if questions and len(questions) == len(blockers):
+                        return validate_initial_routing(request, InitialDraftOutput(
+                            action="ASK_USER", text="需要确认以下阻断问题。", questions=questions,
+                            source_seqs=output.source_seqs, resolved_questions=output.resolved_questions,
+                        ), visible)
+                blocking = [f"{finding.rule_id} at {finding.path}" for finding in blockers]
                 raise RoleRuleError("initial_outline quality gate: " + "; ".join(blocking[:5]))
         return output
     check_sources(output.source_seqs, visible)

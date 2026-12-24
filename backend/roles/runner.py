@@ -146,6 +146,8 @@ class RoleRunner:
                 validation_diagnostic = previous.attempts[-1].diagnostic
             elif previous.attempts and previous.attempts[-1].error == "output_truncated" and retry_truncation:
                 validation_diagnostic = "output_truncated"
+            elif previous.attempts and previous.attempts[-1].error == "timeout" and s1_review:
+                validation_diagnostic = "timeout"
 
         allow_compaction = not adaptive_draft
         if allow_compaction and validation_diagnostic in CONTEXT_ERRORS:
@@ -247,6 +249,8 @@ class RoleRunner:
                 if error == "invalid_output":
                     validation_diagnostic = diagnostic
                     retryable = self.calls_used < self.call_limit
+                elif error == "timeout" and s1_review:
+                    validation_diagnostic = "timeout"
                 elif error == "output_truncated" and retry_truncation:
                     validation_diagnostic = error
                     retryable = self.calls_used < self.call_limit

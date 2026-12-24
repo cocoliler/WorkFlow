@@ -151,6 +151,11 @@ class DeepSeekProvider:
         budget = self.max_tokens
         if getattr(request, "kind", None) == "draft" and self.candidate_max_tokens > budget:
             budget = min(self.candidate_max_tokens, max(budget, candidate_output_estimate(request)))
+        if getattr(request, "kind", None) == "review" and getattr(request, "scribe_contract", False):
+            # Budget a short ballot, with room for each independent issue and large drafts.
+            # Bound runaway JSON output below the whole-spec allowance for small reviews.
+            requirements = len(request.draft.source_map)
+            budget = min(budget, 2048 + 192 * len(request.issues) + 128 * max(0, requirements - 6))
         if initial_task:
             budget = min(budget, initial_task.policy.output_token_budget)
         if getattr(request, "kind", None) == "host_decision":

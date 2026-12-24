@@ -114,6 +114,23 @@ def _diagnostic(error):
     return "".join(match.groups()) if match and match[1] in WorkingDraftContent.model_fields else ""
 
 
+def _final_diagnostic(error, field, path):
+    """Keep the owning section and the failing rule, never a model value or arbitrary key."""
+    location = f"final/{field or 'routing'}" + (f"/{path}" if path else "")
+    if isinstance(error, ValidationError):
+        return f"{location}: {_unit_diagnostic(error)}"
+    rule = re.match(r"initial_outline quality gate: ([a-z_.]+) at /content/", str(error))
+    if rule:
+        hint = {
+            "clarification.unresolved_blocker": "核对原文，真实阻断必须交由用户决定，不能代答。",
+            "evidence.confirmation_required": "已确认条目必须有明确用户来源；推断标为 proposed 或 assumed。",
+            "reference.unknown_id": "只引用本稿已声明的 ID，检查对应章节的 prior_ids。",
+            "evidence.invalid_reference": "只引用快照中存在的消息序号。",
+        }.get(rule[1], "")
+        return f"{location}: {rule[1]} {hint}".strip()
+    return location
+
+
 def _unit_diagnostic(error):
     if isinstance(error.__cause__, InitialChangeSourceError):
         error = error.__cause__
@@ -151,7 +168,12 @@ def _unit_diagnostic(error):
             }.get(constraint_error)
             if detail:
                 return f"{location}: {detail}"
-        return f"{entry['type']} at {location}"
+        hint = ""
+        if location == "questions" and entry["type"] == "tuple_type":
+            hint = ": questions 必须是数组，生成初稿时填 []，ASK_USER 时用阻断问题对象数组"
+        elif location.endswith("/category"):
+            hint = ": use blocking, important or deferred"
+        return f"{entry['type']} at {location}{hint}"
     return {
         "changes outside assigned section": "changes/section: use only the assigned sections",
         "invalid changes section": "changes: return only an array under the changes key",
@@ -604,6 +626,12 @@ class AdaptiveDraftEngine:
                         " 服务端会保留 evidence.required_constraints，无需重写。新增硬约束只录用户原话，"
                         "origin 用 user，source_seqs 引用可见用户消息，省略 rule_ref；推断的限制写入 assumptions。"
                     )
+                if "open_questions" in fields:
+                    directive += (
+                        " 首版业务规则与范围已清楚时，不要将实现选择、测试手段或未要求的功能列为阻断。"
+                        "没有待确认问题时 open_questions 返回 []。非阻断未知项用 important 或 deferred。"
+                        "affected_modules 只用已有模块 ID。确需用户作决定的阻断保留原问题和依据。"
+                    )
                 if "custom_sections" in fields:
                     directive += (
                         f" custom_sections 只允许模板声明的键 {list(task.template.extension_fields)}，没有则返回空对象。"
@@ -919,7 +947,7 @@ class AdaptiveDraftEngine:
                     elif isinstance(exc, InitialRoutingError):
                         state["repairs"][affected] = _unit_diagnostic(exc)
                     else:
-                        state["repairs"][affected] = f"final/{field or 'routing'}" + (f"/{path}" if path else "")
+                        state["repairs"][affected] = _final_diagnostic(exc, field, path)
                     units.pop(affected, None)
                     state["active_unit"] = affected
                     if affected in repaired_units:

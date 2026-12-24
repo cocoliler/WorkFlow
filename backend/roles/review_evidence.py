@@ -26,3 +26,23 @@ def whole_clause(quote, source):
         return False
     return bool(re.search(r"(?:^|[。；;！？\n])\s*" + re.escape(quote.rstrip("。；;！？")) +
                           r"(?=\s*(?:[。；;！？\n]|$))", source))
+
+
+def numbered_sources(sources):
+    """Every character stays visible once. A citation binds a sentence to its message."""
+    rows = []
+    for row in sources:
+        parts = re.split(r"(?<=[。；;！？\n])(?=[^。；;！？\n])", row["text"])
+        rows.append({"seq": row["seq"], "sentences": {
+            f"U{row['seq']}-{i}": text for i, text in enumerate(parts, 1)}})
+    return rows
+
+
+def user_quotes(messages):
+    sources = ({"seq": m.seq, "text": m.text} for m in messages if m.role == "user")
+    return {key: (row["seq"], text.strip()) for row in numbered_sources(sources)
+            for key, text in row["sentences"].items() if text.strip()}
+
+
+def user_catalog(messages):
+    return {key: text for key, (_, text) in user_quotes(messages).items()}

@@ -1285,3 +1285,53 @@ def test_new_outline_schema_only_advertises_possible_actions_and_eligible_roles(
     assert "changes" in json.loads(build_messages(legacy)[0]["content"].splitlines()[-1])["properties"]
     assert "/content/scope_in/0/id" in adaptive._unit_diagnostic(
         ValueError("ambiguous working draft target: g at /content/scope_in/0/id also at /content/goals/0/id"))
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_real_business_blocker_in_draft_routes_to_clarification_not_a_retry(draft_setup, staged):
+    service, job, owner, _, _ = draft_setup(long=staged)
+    req = job.request.model_copy(update={"scribe_contract": 1})
+    actual = dict(SYNC, question_id="approval", question="申请由谁批准？", reason="审批权未定", source_seqs=[1],
+                  suggested_options=["行政人员", "部门负责人"])
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        if unit in {"whole", "verification"}:
+            seed["content"]["open_questions"] = [actual]
+
+    model = DraftModel(req, ask)
+    result = validate_output(req, run(model, service, req, owner).content)
+    assert result.action == "ASK_USER" and not result.content
+    assert [q.question for q in result.questions] == [actual["question"]]
+    assert model.count["verification" if staged else "whole"] == 1
+    assert service._load(req.session_id)[0].current_draft is None
+
+
+def test_final_draft_feedback_keeps_rule_and_field_without_untrusted_values():
+    from backend.roles.contracts import RoleRuleError
+
+    error = RoleRuleError("initial_outline quality gate: reference.unknown_id at /content/open_questions/0/affected_modules/0")
+    diagnostic = adaptive._final_diagnostic(error, "open_questions", "0/affected_modules/0")
+    assert "reference.unknown_id" in diagnostic and "open_questions/0/affected_modules/0" in diagnostic
+    with pytest.raises(ValidationError) as caught:
+        adaptive.InitialDraftOutput.model_validate({"action": "CREATE_OUTLINE", "text": "test", "source_seqs": [1],
+            "content": {"open_questions": [{**SYNC, "category": "untrusted-label"}]}})
+    diagnostic = adaptive._final_diagnostic(caught.value, "open_questions", "0")
+    assert "category" in diagnostic and "literal_error" in diagnostic
+    assert "untrusted-label" not in diagnostic
+
+
+def test_recovery_localizes_invalid_open_question_and_keeps_sibling_units(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+
+    def broken(unit, count, prefix, thinking, seed, data):
+        if unit == "verification":
+            seed["content"]["open_questions"] = [{**SYNC, "category": "important", "source_seqs": [999]}]
+
+    model = DraftModel(request, broken)
+    with pytest.raises(ProviderError, match="draft_consistency") as caught:
+        run(model, service, request, owner)
+    assert "evidence.invalid_reference" in caught.value.diagnostic
+    assert "open_questions/0/source_seqs" in caught.value.diagnostic
+    assert model.count["verification"] == 2 and model.count["foundation"] == 1
+    assert "verification" not in progress(service, request)["completed"]

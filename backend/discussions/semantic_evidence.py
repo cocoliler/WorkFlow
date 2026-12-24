@@ -9,7 +9,7 @@ from pydantic import Field, StringConstraints
 from backend.initial_drafts.contracts import DraftModel
 
 from backend.roles.review_evidence import (
-    FAILURE_EVENT, PRIOR_FAILURE, RELOAD_EVENT, different_events, whole_clause,
+    FAILURE_EVENT, PRIOR_FAILURE, RELOAD_EVENT, different_events, numbered_sources, whole_clause,
 )
 
 if TYPE_CHECKING:
@@ -24,16 +24,6 @@ class UnverifiedConflict(ValueError):
 class Comparison:
     agrees: bool
     detail: str
-
-
-def numbered_sources(sources):
-    """Every character stays visible once. A citation binds a sentence to its message."""
-    rows = []
-    for row in sources:
-        parts = re.split(r"(?<=[。；;！？\n])(?=[^。；;！？\n])", row["text"])
-        rows.append({"seq": row["seq"], "sentences": {
-            f"U{row['seq']}-{i}": text for i, text in enumerate(parts, 1)}})
-    return rows
 
 
 def draft_line(obj, field):

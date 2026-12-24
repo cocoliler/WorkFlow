@@ -177,3 +177,96 @@ def test_simulation_cannot_seed_real_review_even_with_the_same_model_name():
     assert first["shared"] != review_inputs(req, provider, real=False)["shared"]
     req.messages.append(req.messages[0].model_copy(update={"text": "改为个人预约。", "seq": 8}))
     assert first["shared"] != review_inputs(req, provider, real=True)["shared"]
+
+
+def test_module_review_advertises_only_locally_valid_evidence():
+    from backend.roles.design_stages import DesignStages
+    from test_design_stages import Checkpoints
+
+    req = review_request().model_copy(deep=True)
+    modules = [dict(id=f"M{i}", name=f"模块{i}") for i in range(4)]
+    req.draft.design_context = dict(module_index=modules, requirement_scopes={"FR-02": {"module_ids": ["M0"]}})
+    req.draft.content["acceptance_criteria"] = ["全局验收"]
+    passed = Completion(json.dumps(dict(draft_id="d2", source_seqs=[7], verdict="PASS",
+                                        checks=[], reassessments=[])))
+    provider = Fake(*[passed] * 5)
+
+    class Repo(Checkpoints):
+        def write_adaptive_draft(self, *args, **kwargs):
+            pass
+
+    asyncio.run(DesignStages(provider, Repo(), "lease").complete(req, build_messages(req)))
+    seen = set()
+    for prompt in provider.prompts:
+        data = json.loads(prompt[1]["content"])
+        refs = data["_task_constraints"]
+        assert data["draft"]["content"]["acceptance_criteria"] == ["全局验收"]
+        if ":module:" in data["logical_task_id"]:
+            mid = data["logical_task_id"].split(":")[-1]
+            expected = {mid, "FR-02"} if mid == "M0" else {mid}
+            assert set(refs["review_target_ids"]) == set(refs["quote_refs"]) == expected
+            seen.add(mid)
+        else:
+            assert "acceptance_criteria" in refs["quote_refs"]
+            seen.add("global")
+    assert seen == {"M0", "M1", "M2", "M3", "global"}
+
+
+def test_numbered_user_sentence_preserves_exact_source_and_compares_like_events():
+    from backend.roles.prompt_builder import ContextProblem, fit_role_prompt
+
+    req = review_request()
+    prompt = build_messages(req)
+    body = json.loads(prompt[1]["content"])
+    anchors = body["_task_constraints"]["user_refs"]
+    assert anchors == {"U7-1": "同一时段最多一人成功。", "U7-2": "不能取消别人的预约。"}
+    response = ballot(req)
+    check = response["checks"][0]
+    check.update(user_quote="U7-1", description=dict(scenario="两人抢一个时段", expected="一人成功", actual="两人都成功"))
+    out = validate_output(req, json.dumps(response), live_review=True)
+    assert "同一时段最多一人成功。" in out.findings[0].description
+    assert "两人抢一个时段" in out.findings[0].description
+    for invalid in (dict(user_quote="U7-42"), dict(source_seqs=[8]), dict(description="也许存在问题"),
+                    dict(description=dict(scenario="同一输入", expected="无效。", actual="无效")),
+                    dict(description=dict(scenario="重读", expected="保存失败提示", actual="刷新时恢复"))):
+        with pytest.raises(ValueError):
+            validate_output(req, json.dumps(dict(response, checks=[dict(check, **invalid)])), live_review=True)
+    anchors["U7-1"] = "篡改"
+    prompt[1]["content"] = json.dumps(body)
+    with pytest.raises(ContextProblem, match="原文编号"):
+        fit_role_prompt(req, prompt)
+
+
+def test_source_anchor_cannot_borrow_another_messages_identical_clause():
+    req = task("reviewer", kind="review", draft=frozen(), scribe_contract=1, messages=[
+        message(i, role="user", text="同一时段最多一人成功。") for i in (7, 8)])
+    reply = ballot(req)
+    reply["checks"][0].update(user_quote="U8-1", source_seqs=[7, 8],
+                              description=dict(scenario="竞争", expected="一个", actual="两个"))
+    with pytest.raises(RoleRuleError, match="本条关联"):
+        validate_output(req, json.dumps(reply), live_review=True)
+
+
+def test_review_budget_and_timeout_have_one_compact_retry_without_changing_legacy():
+    from backend.roles.provider import DeepSeekProvider
+
+    req = review_request()
+    provider = DeepSeekProvider(api_key="test-only", model="deepseek-chat", max_tokens=8192)
+    assert provider.output_budget(req) == 2048
+    assert provider.output_budget(review_request(scribe_contract=0)) == 8192
+    assert provider.output_budget(req.model_copy(update={"issues": [issue()] * 20})) > 2048
+    assert DeepSeekProvider(api_key="test", model="deepseek-chat", max_tokens=512).output_budget(req) == 512
+    fake = Fake(ProviderError("timeout", True), Completion(json.dumps(ballot(req))))
+    result = asyncio.run(RoleRunner("s", fake, mode="real").run(req))
+    assert result.output["verdict"] == "REVISE"
+    assert fake.prompts[0] == fake.prompts[1][:2]
+    assert "不写可选建议" in fake.prompts[1][-1]["content"]
+    assert [a.error for a in result.attempts] == ["timeout", None]
+
+
+def test_truncated_prefix_never_passes_on_exhausted_retry():
+    prefix = '{"draft_id":"d2","verdict":"PASS","source_seqs":[7],"checks":[],"reassessments":[]}'
+    fake = Fake(*[ProviderError("output_truncated", usage={"total_tokens": 73}, partial=prefix) for _ in range(2)])
+    result = asyncio.run(RoleRunner("s", fake, mode="real").run(review_request()))
+    assert result.error == "output_truncated" and result.output is None
+    assert len(result.attempts) == 2 and sum(a.usage["total_tokens"] for a in result.attempts) == 146
