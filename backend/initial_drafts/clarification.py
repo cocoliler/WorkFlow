@@ -13,7 +13,8 @@ ClarificationMode = Literal["blocking_before_draft", "manual"]
 SOURCE_GUIDANCE = (
     "用户已明确由现有系统提供的数据，沿用该边界。仅获取或同步方式未定时，"
     "将问题保留在 content.open_questions，category=deferred，不擅自指定实现。"
-    "区分数据由谁提供和用什么接口传输。能描述操作及结果时，接口形式、缓存实现不作为开题问题。"
+    "区分数据由谁提供和用什么接口传输。若只缺接口形式或缓存实现，先写明输入与可见结果，"
+    "接口选型可记为 deferred。此规则也适用于 CREATE_OUTLINE 内嵌的问题。"
     "手动刷新时读到最新状态不等于要求定时同步，不主动索要轮询周期。"
     "若用户已明确失败提示和数据保护行为，界面布局、占位内容等可逆细节可留待讨论，不能擅自添加数据操作。"
     "来源不明、授权、时效或业务取舍确实影响主流程时仍须澄清。"
@@ -52,9 +53,17 @@ def implementation_question(request, output, question: ClarificationQuestion, *,
                 and not re.search(r"授权|权限|审批|时效|必须|延迟|范围|有效期|隐私|合规|安全|可用性|冲突|未确认|不确定",
                                   prompt + question.reason)
                 and not re.search(r"权限|授权|实时|时效|同步|延迟|刷新频率|轮询|撤销|改由|不再|尚未|是否|[?？]", text)):
-            for supplied in re.finditer(r"(?:^|[。；;，,\n])([\w、]{2,64})由(?:现有|已有|上游|外部|既有)系统提供(?=[。；;，,\n]|$)", text):
+            providers = list(re.finditer(
+                r"(?:^|[。；;，,\n])([\w、]{2,64})由((?:现有|已有|上游|外部|既有)系统)(?:已)?提供(?=[。；;，,\n]|$)", text))
+            for supplied in providers:
                 names = re.split("[、与和及]", supplied[1])
                 if all(len(name) >= 2 and name in prompt for name in names):
+                    return True
+                # A transport-only question may identify the provider instead of
+                # listing its objects. Do not guess among multiple data sources.
+                if (len(providers) == 1 and not re.search(r"可能|如果|待确认|未定|其他来源|来源不明", text)
+                        and re.fullmatch(supplied[2] + r"提供数据的(?:具体)?接口形式是什么[?？]"
+                                         r"(?:[（(](?:例如|比如)[^?？()（）]{1,90}[)）])?", prompt)):
                     return True
     # Proposed mechanisms (e.g. real-time pull) are not a user-specified freshness guarantee.
     if not match or re.search(r"权限|授权|审批|范围|时效|实时|延迟|隐私|合规|安全|可用性|冲突|未确认|不确定",

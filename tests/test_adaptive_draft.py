@@ -1496,6 +1496,11 @@ def test_s1_scope_is_not_reopened_as_a_coding_question(draft_setup):
         validate_output(work.request, json.dumps(answer))
     retry = retry_messages(original, str(error.value), kind="statement")
     assert retry[:-1] == original and "纯文字" in retry[-1]["content"]
+    answer["text"] = "原值未变判断逻辑定义为：比较编辑框当前值与存储值，若相等则视为未变。"
+    with pytest.raises(ValueError, match="同一存储值"):
+        validate_output(work.request, json.dumps(answer))
+    answer["text"] = "无须比较编辑框当前值与存储值，若原值未变则恢复原文。"
+    assert validate_output(work.request, json.dumps(answer))
     answer["text"] = "即使编辑内容与存储不同，只要原值未变，刷新仍恢复原文。"
     assert validate_output(work.request, json.dumps(answer))
 
@@ -1535,3 +1540,24 @@ def test_read_failure_presentation_recheck_never_answers_or_discards_a_question(
     assert model.count == {"whole": tries}
     assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
     assert result.questions[0].category == "blocking"
+
+
+@pytest.mark.parametrize("supply,reason,tries", [
+    (SUPPLIED, "决定后端数据获取层的实现方式及是否需要中间件。", 2),
+    (SUPPLIED, "需要确认授权边界。", 1),
+    (SUPPLIED + "历史数据由外部系统提供。", "选择方式。", 1),
+    ("历史数据来源不明。", "选择方式。", 1),
+])
+def test_anonymous_objects_need_one_named_provider_before_reconsideration(draft_setup, supply, reason, tries):
+    service, job, owner, *_ = draft_setup(idea=IDEA + supply)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompt = "现有系统提供数据的具体接口形式是什么？（例如：REST API、GraphQL、共享数据库视图、文件导出等）"
+
+    def repeat(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [{**SYNC, "question": prompt, "reason": reason}]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, repeat)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == prompt
