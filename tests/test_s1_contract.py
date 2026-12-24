@@ -277,6 +277,10 @@ def test_no_trim_applies_to_declared_assumptions_as_well_as_business_text():
 @pytest.mark.parametrize("example,wrong", [
     ("输入 '007' 或 ' -5' 等含前导零或前导空格的字符串，解析后在范围内视为有效。", True),
     ("输入 '23 ' 校验通过。", True),
+    ("输入包含前导零（如 '05'）或空格（如 ' 10'）时按原值处理且不报错（若符合格式）。", True),
+    ("输入 '4 3' 不会报错。", True),
+    ("输入 ' 3 ' 不能不报错。", False),
+    ("输入 '3' 时不报错。", False),
     ("输入 '23 ' 应视为无效。", False),
     ("输入 '23 ' 不能视为有效。", False),
     ("输入 '007' 视为有效。", False),

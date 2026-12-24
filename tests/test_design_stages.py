@@ -942,11 +942,12 @@ def test_initial_format_rule_is_cited_as_data_and_examples_cannot_replace_it():
     source = "只接受 -60 至 40 的整数，格式为可选半角负号和1至2位半角数字，允许前导零，不去空格"
     task, _, wire = _inline_candidate()
     task.scribe_contract = 1
-    text = task.user_input + source + "。"
+    text = task.user_input + source + "。验收：输入 03 显示 3。验收：断网可用。"
     task.messages = [SourceMessage(session_id="s", seq=1, input_version=1, role="user", text=text)]
     msg = build_messages(task)
     assert source not in msg[0]["content"]
     assert json.loads(msg[1]["content"])["_task_constraints"]["input_format_source"] == source
+    assert json.loads(msg[1]["content"])["_task_constraints"]["input_acceptance_sources"] == ["输入 03 显示 3", "断网可用"]
     row = wire["requirements"][0]
     row.update(text="校验数字范围和格式。", acceptance_criteria=["输入 03 显示 3。"])
     wire["background"] = text

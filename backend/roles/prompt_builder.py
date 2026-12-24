@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v68"
+PROMPT_VERSION = "role-prompt/v69"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -367,7 +367,9 @@ def input_rules(request):
                 rules.append(
                     "如有 _task_constraints.input_format_source，将该用户原句直接写在输入操作的需求 text，"
                     "保留范围、符号、位数、前导零和空格处理。不要单独拆一条需求。"
-                    "验收直接采用用户给定的具体样例，不另造输入值。已回应的阻断仍须按条文复核。"
+                    "前导零是数字，计入位数；空格保留在原串中就无法匹配数字格式，二者绝不能并列为合法。"
+                    "以 input_acceptance_sources 的原文为验收依据，禁止添加讨论中假设的额外输入值。"
+                    "不写正则和控件实现建议。已回应的阻断仍须按条文复核。"
                 )
             else:
                 rules.append(RAW_INPUT_HINT)
@@ -429,6 +431,10 @@ def encode_task(request, *, review_targets=None):
             source = explicit_input_format({m.seq: m.text for m in request.messages if m.role == "user"})
             if source:
                 constraints["input_format_source"] = source
+                examples = [line.strip() for msg in request.messages if msg.role == "user"
+                            for line in re.findall(r"(?:^|[。；;\n])验收[：:]([^。；;\n]{1,180})(?=[。；;\n]|$)", msg.text)]
+                if examples:
+                    constraints["input_acceptance_sources"] = examples[:4]
         if plan := repair_plan(request):
             constraints["repair_plan"] = plan
     if request.kind == "draft" and request.working_review:
@@ -580,6 +586,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "新增阻断同时写 target_item 和 current_quote。复审仍开放的阻断沿用原 issue_id，填写 current_quote。"
             "current_quote 复制 quote_refs 中该目标的完整 Q- 编号。"
             "没有可证实的阻断时按实际评审结论填写，不得为匹配结论编造问题。"
+        )
+    elif kind == "draft" and RAW_INPUT_HINT in diagnostic:
+        feedback["format_instruction"] = (
+            "删除讨论中引入的无依据样例。前导零占一位数字，空格与数字不同，保留后格式校验失败。"
+            "直接使用 input_format_source 及用户验收原文，不要补写正则、实现或自创测试值。"
+            "保留 module_ids、source_seqs 和其余规则，按原结构返回完整 JSON。"
         )
     elif kind == "draft" and diagnostic.startswith("输入格式限定丢失"):
         feedback["format_instruction"] = (
