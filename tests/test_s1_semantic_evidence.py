@@ -135,7 +135,8 @@ def run_semantic(monkeypatch, findings, second=None, data=None):
                 raise second
             return Completion(json.dumps({"findings": second}), {"prompt_tokens": 15, "completion_tokens": 10})
         if len(calls) == 1:
-            return Completion(json.dumps({"findings": findings}), {"prompt_tokens": 33, "completion_tokens": 22})
+            first = findings if isinstance(findings, dict) else {"findings": findings}
+            return Completion(json.dumps(first), {"prompt_tokens": 33, "completion_tokens": 22})
         if "错放在 kind" in messages[0]["content"]:
             assert messages[1:] == calls[0][1:] and "前一次保存也失败" not in str(messages)
             assert second is not None
@@ -599,6 +600,7 @@ def test_closed_input_tasks_compare_before_reporting_and_keep_both_sources():
         assert ("input_checks" in body) is strict
         assert not missing and size <= 12500
         if strict:
+            assert body["audit_objects"] == ["R"]
             check, = body["input_checks"]
             assert check["range"] == [-25, 120] and check["digits"] == [1, 4]
             assert check["trim"] is False and check["leading_zero_counts"] is True
@@ -648,3 +650,21 @@ def test_click_and_error_examples_require_the_same_action_rule_and_explicit_erro
     data["constraints"] = [{"text": "允许前导空格。"}]
     with pytest.raises(UnverifiedConflict):
         decide(data, EQUAL, item)
+
+
+def test_object_audit_requires_full_coverage_and_verifiable_findings(monkeypatch):
+    data, _ = _domain_projection()
+    data["audit_objects"] = ["R"]
+    ballot = {"checks": {"R": "match"}, "findings": []}
+    checks, usage = run_semantic(monkeypatch, ballot, data=data)
+    assert usage["semantic_status"] == "complete" and usage["model_calls"] == 1
+    assert checks[0].outcome == "pass"
+    wrong = conflict(quote=DOMAIN, draft_field="goals")
+    for invalid in (dict(findings=[]), dict(ballot, checks={}), dict(ballot, checks={"R": "uncertain"}),
+                    dict(ballot, checks={"R": "issue"}), dict(ballot, checks={"R": "match", "bad": "match"}),
+                    dict(ballot, findings=[wrong]), dict(checks={"R": "issue"}, findings=[wrong])):
+        checks, usage = run_semantic(monkeypatch, invalid, data=data)
+        assert usage["semantic_status"] == "failed" and checks[0].outcome == "pending"
+    advisory = dict(object_id="R", kind="AMBIGUOUS", description="需区分编辑与提交", action="补充约定")
+    checks, usage = run_semantic(monkeypatch, dict(checks={"R": "issue"}, findings=[advisory]), data=data)
+    assert usage["semantic_status"] == "complete" and checks[1].rule.rule_id == "semantic.ambiguous"
