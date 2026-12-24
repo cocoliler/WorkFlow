@@ -84,6 +84,12 @@ def test_user_rules_are_not_replaced_by_examples_or_an_unrelated_exception():
     from copy import deepcopy
     from discussion_orchestration.candidate_scope import missing_explicit_rule
     sources = {1: CASE["idea"]}
+    for prompt in ("不要忽略其他字段。", "是否忽略额外字段？", "禁止忽略其他字段。"):
+        assert not missing_explicit_rule([], {1: prompt})
+    for ver in ("1", "2", "3"):
+        assert not missing_explicit_rule(VERSIONS[ver]["requirements"], sources)
+    assert len(list(numeric_findings(DraftSpec.parse(VERSIONS["1"])))) == 2
+    assert not list(numeric_findings(DraftSpec.parse(VERSIONS["2"])))
     for ver in ("4", "5"):
         assert missing_explicit_rule(VERSIONS[ver]["requirements"], sources)
     assert not missing_explicit_rule(VERSIONS["6"]["requirements"], sources)

@@ -43,6 +43,28 @@ def _json_example(line):
     return {}, {}
 
 
+def incomplete_json_example(line):
+    """Only standalone JSON-in/JSON-out examples. Skip prose and placeholder expressions."""
+    if line.count("返回") != 1:
+        return False
+    source, raw = (part.strip() for part in line.split("返回"))
+    raw = raw.removesuffix("。")
+    if not raw.startswith('{"') or not re.search(r'(?:\d|true|false|null|"|\})\s*\}*$', raw):
+        return False
+    try:
+        if not isinstance(json.loads(source.removeprefix("输入").strip()), dict):
+            return False
+    except (ValueError, RecursionError):
+        return False
+    try:
+        json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return exc.pos == len(raw) and "delimiter" in exc.msg
+    except (ValueError, RecursionError):
+        pass
+    return False
+
+
 def _offset_checks(req, groups):
     matches = _OFFSET_FORMULA.findall(req.text)
     if len(matches) != 1:
@@ -61,6 +83,13 @@ def _offset_checks(req, groups):
 
 
 def numeric_findings(draft):
+    sections = [("/acceptance_criteria", draft.acceptance_criteria, None)]
+    sections.extend((f"/requirements/{n}/acceptance_criteria", req.acceptance_criteria, req.requirement_id)
+                    for n, req in enumerate(draft.requirements))
+    for path, entries, rid in sections:
+        for n, line in enumerate(entries):
+            if isinstance(line, str) and incomplete_json_example(line):
+                yield Finding(Code.INVALID_VALUE, f"{path}/{n}", "JSON 返回示例未闭合，请核对括号", requirement_id=rid)
     formulas = [_FORMULA.findall(req.text) for req in draft.requirements]
     for index, matches in enumerate(formulas):
         req = draft.requirements[index]

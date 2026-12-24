@@ -110,15 +110,20 @@ def missing_explicit_rule(rows, users):
     if not users:
         return None
     statements = [text for row in rows for text in (row["text"], *row.get("acceptance_criteria", ()))]
-    original = "".join("".join(text.split()) for text in users.values())
+    # Questions, withdrawals and alternative rules need semantic review. A quoted or
+    # superseded instruction must not silently become a new mandatory condition.
+    original = "。".join("".join(text.split()) for text in users.values())
+    clauses = [s for s in re.split(r"[。；;\n]", original)
+               if not re.search(r"是否|改为|取消|撤销|不要|禁止|不再|不得|不应|不能|[?？]", s)]
     # Match an explicit extra-field policy in either word order. A different field or
     # an unrelated "ignore" in another sentence is not evidence.
     extras = r"(?:其他|其它|多余|额外|未定义|未知)(?:的)?字段"
-    ignore = re.compile(rf"(?<!不)(?<!禁止)忽略{extras}|{extras}(?:均|一律|将|会)?(?:被)?忽略")
-    if ignore.search(original) and not any(ignore.search("".join(line.split())) for line in statements):
+    ignore = re.compile(rf"(?<!不)(?<!禁止)忽略{extras}|{extras}(?:(?:均|一律|将|会)?(?:被)?忽略|时[，,]忽略这些字段)")
+    if (any(ignore.search(s) for s in clauses) and not any(ignore.search("".join(line.split()))
+            and not re.search(r"不(?:要|得|再|能|应)?忽略|禁止忽略", line) for line in statements)):
         return "requirements 缺少用户明确的额外字段处理规则，请保留输入策略和验收"
     rate = re.compile(r"首([\u4e00-\u9fff]{1,5})(\d+(?:\.\d+)?)元[,，]每(?:多|增加)?(\d+)\1(?:加|增加|另加)(\d+(?:\.\d+)?)元")
-    rates = set(rate.findall(original))
+    rates = {r for clause in clauses for r in rate.findall(clause)}
     if len(rates) == 1:
         values = {"".join(line.split()) for line in statements}
         if not any(rates.intersection(rate.findall(line)) for line in values):

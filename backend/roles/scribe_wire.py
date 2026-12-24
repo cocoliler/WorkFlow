@@ -20,6 +20,12 @@ def narrow_mode(request):
         return None  # Cross-object edits retain explicit IDs and lineage.
     if request.previous_requirement_ids or any(i.treatment for i in request.issues):
         return None
+    from spec_handoff.numeric_examples import incomplete_json_example
+    for item in request.working_review.entries:
+        if item.section == "modules" and "acceptance_criteria" in item.content:
+            criteria = item.content["acceptance_criteria"]
+            if not criteria or any(incomplete_json_example(line) for line in criteria):
+                return None  # This task also has to repair the working module.
     return "initial"
 
 

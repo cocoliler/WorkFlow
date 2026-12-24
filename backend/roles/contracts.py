@@ -2112,7 +2112,9 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         if not report.ok:
             first = report.errors[0]
             hint = " (limit 1 MiB)" if first.code.value == "EXPORT_TOO_LARGE" else ""
-            if first.code.value == "INVALID_VALUE" and "/acceptance_criteria/" in first.path:
+            if first.message.startswith("JSON 返回示例"):
+                hint = " 返回的 JSON 示例未闭合，核对括号，保留输入、规则和期望值。"
+            elif first.code.value == "INVALID_VALUE" and "/acceptance_criteria/" in first.path:
                 hint = " 请按公式逐个重算带符号的十进制输入，同步更正验收明细和摘要。"
             raise RoleRuleError(f"delivery preflight: {first.code.value} at {first.path}{hint}")
         if not request.revision_focus:
