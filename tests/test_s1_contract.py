@@ -128,6 +128,28 @@ def test_truncated_review_stays_on_the_same_snapshot_and_has_one_retry(contract,
     assert twice.calls == 2 and not rejected.output and rejected.error == "output_truncated"
 
 
+def test_s1_review_schema_advertises_the_runtime_rejection_rules():
+    from jsonschema import Draft202012Validator
+    from backend.roles.contracts import InitialReviewReport, _serialized_schema
+    from backend.roles.prompt_builder import SCHEMA_VERSION, retry_messages
+
+    schema = json.loads(_serialized_schema(InitialReviewReport, SCHEMA_VERSION, s1_review=True)[0])
+    check = Draft202012Validator(schema)
+    review = dict(text="核对完成", draft_id="d2", source_seqs=[7], verdict="REVISE", questions=[],
+                  new_findings=[], reassessments=[])
+    assert not check.is_valid(review)
+    assert check.is_valid({**review, "verdict": "PASS"})
+    finding = dict(issue_id="R", description="核对约束", target_item="M", severity="blocking",
+                   owner_role="product", source_seqs=[7], closure_condition="核对条文")
+    review["new_findings"].append(finding)
+    assert not check.is_valid(review)
+    assert check.is_valid({**review, "new_findings": [{**finding, "current_quote": "原句"}]})
+    assert check.is_valid({**review, "verdict": "PASS", "new_findings": [{**finding, "severity": "advisory"}]})
+    assert "if" not in json.loads(_serialized_schema(InitialReviewReport, SCHEMA_VERSION)[0])
+    retry = retry_messages([], "REVISE requires an open finding", kind="review")
+    assert "current_quote" in json.loads(retry[-1]["content"])["format_instruction"]
+
+
 def test_review_can_cite_the_actual_module_and_delivery_fields_only():
     from backend.roles.contracts import RoleRequest, RoleRuleError, build_messages, validate_output
     from backend.roles.prompt_builder import ContextProblem, fit_role_prompt

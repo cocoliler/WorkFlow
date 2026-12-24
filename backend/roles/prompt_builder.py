@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v50"
+PROMPT_VERSION = "role-prompt/v51"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -488,6 +488,14 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "按 _task_constraints.repair_plan 先逐项复制再成稿。顶层验收用已分条的数组；"
             "需求或模块每个问题各用一个完整原文字符串，连同标点、反引号与数值。"
             "相似但不同的条文不可合并。保留无关条文，删除被替换的错误表述，核对来源后返回完整 JSON。"
+        )
+    elif kind == "review" and diagnostic in {"REVISE requires an open finding",
+                                             "NEEDS_INPUT requires an open blocking finding"}:
+        feedback["format_instruction"] = (
+            "重新核对整份评审。退修不能只有摘要。具体缺陷写进 new_findings，历史项写入 reassessments。"
+            "新增阻断同时写 target_item 和 current_quote。复审仍开放的阻断沿用原 issue_id，填写 current_quote。"
+            "current_quote 复制 quote_refs 中该目标的完整 Q- 编号。"
+            "没有可证实的阻断时按实际评审结论填写，不得为匹配结论编造问题。"
         )
     elif kind == "draft" and "delivery-stack" in diagnostic:
         feedback["format_instruction"] = (

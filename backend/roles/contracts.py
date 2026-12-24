@@ -1287,6 +1287,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         if request.scribe_contract:
             instructions.append(
                 "只返回紧凑 JSON，不复述原稿或引用表。无需报告逐项通过记录，复审项必须逐个返回。"
+                "首评如需退修，必须在 new_findings 写出问题，不能只在 text 或 module_reviews 描述。"
                 "每个 blocking 新发现及未关闭的阻断复审项必须填 current_quote。"
                 "从 _task_constraints.quote_refs[target_item] 选择确有问题的具体字段，复制其 Q- 开头的完整编号，"
                 "优先用编号，服务端会还原原文。验收下标从 0 开始。也可逐字复制本版目标的一整条原文。"
@@ -1337,6 +1338,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
     create = request.scribe_contract and request.initial_task and not request.initial_task.base_draft
     schema, output_fields = _serialized_schema(schema_model, SCHEMA_VERSION, request.adaptive_convergence,
                                                 focused=bool(request.revision_focus),
+                                                s1_review=bool(request.scribe_contract and role == "reviewer"),
                                                 create_roles=tuple(request.allowed_roles) if create else None)
     if schema_model is CriticOutput:
         # The shared schema still documents legacy decoder compatibility.
@@ -1362,8 +1364,18 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
 
 
 @lru_cache(maxsize=32)
-def _serialized_schema(model, version, compact=False, *, focused=False, create_roles=None):
+def _serialized_schema(model, version, compact=False, *, focused=False, create_roles=None, s1_review=False):
     schema = model.model_json_schema()
+    if s1_review and model in (InitialReviewReport, ReviewReport):
+        # Match check_review. Advisory notes and closed historical issues need no new citation.
+        finding = schema["$defs"]["NewFinding"]
+        finding["if"] = {"properties": {"severity": {"const": "blocking"}}}
+        finding["then"] = {"required": ["current_quote"], "properties": {
+            "current_quote": {"type": "string", "minLength": 1, "description": "quote_refs[target_item] 中该字段的 Q- 编号或本版完整原句"},
+        }}
+        if model is InitialReviewReport:
+            schema["if"] = {"properties": {"verdict": {"enum": ["REVISE", "NEEDS_INPUT"]}}}
+            schema["then"] = {"properties": {"new_findings": {"minItems": 1}}}
     if model is InitialDraftModelOutput and create_roles is not None:
         props = schema["properties"]
         for key in ("changes", "base_draft_id"):

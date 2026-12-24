@@ -274,7 +274,10 @@ def _semantic_input(session, index, relevant, critical):
             "按原文核对每个动作的前提、触发与结果。source_scenario 是用户给出的完整例子，先核对它的初始状态。"
             "shared_precondition 只标记双方共有的原文字词，需核对上下文是否否定或改变前提。"
             "仅在同一前提下有互斥结果、或原规则被遗漏时报告冲突。已明确的条件无需另行证明其成立，"
-            "不要将条件不成立时未约定的行为推断为冲突。用中文说明双方具体条文。")
+            "不要将条件不成立时未约定的行为推断为冲突。"
+            "按用户完整验收步骤代入，分别跟踪已持久化的值和未提交的编辑值。先排除与用户明确示例相矛盾的假设。"
+            "若有多种解释均符合所有原文及示例，且影响实现，标为 AMBIGUOUS。"
+            "CONFLICT 须说明哪一步在相同输入下，用户要求什么结果，候选稿却要求什么相反结果。用中文说明双方具体条文。")
         payload = {"objects": data, "constraints": constraints, "sources": sources, "event_comparisons": pairs}
         enriched = [{"role": "system", "content": prompt},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
@@ -300,7 +303,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     model = (service.model_settings or ModelSettings.from_environment()).model
     # Depth controls deterministic checks. Only the actual semantic task belongs
     # in this identity. Never promote an old report to the current report head.
-    fingerprint = content_hash(["gap-semantic/v9", sid, draft.draft_id, draft_revision(draft), draft.input_version,
+    fingerprint = content_hash(["gap-semantic/v10", sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
                                 sorted(content_hash(edge.model_dump(mode="json")) for edge in index.links)])
