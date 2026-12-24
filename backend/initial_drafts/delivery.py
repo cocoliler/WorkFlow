@@ -403,11 +403,19 @@ def candidate_delivery_fields(content: dict, constraints, messages=(), *, initia
     if initial_contract and (terms := _runtime_details(constraints, sources)):
         # Only exact, whole terms can be returned to the original environment list.
         # An unapproved technology, partial version or compound assertion still fails validation.
-        detail = "运行环境补充：" + "，".join(terms)
+        base = additions["technical_constraints"]["运行环境"]
+        suffix = "，".join(terms)
+        detail = "运行环境补充：" + suffix
+        redundant = {base, *terms, suffix, "运行环境为" + base + "，" + suffix}
+
+        def duplicate(line):
+            literal = line.strip().removesuffix("。")
+            stack = re.fullmatch(r"技术栈\s*[:：]\s*(.+)", literal)
+            return literal in redundant or (stack and stack[1] in terms)
+
         for field in ("delivery_requirements", "technical_constraints"):
             if field in result:
-                result[field] = [line for line in result[field] if not (
-                    (m := re.fullmatch(r"技术栈\s*[:：]\s*(.+?)。?", line.strip())) and m[1] in terms)]
+                result[field] = [line for line in result[field] if not duplicate(line)]
         if detail not in result["technical_constraints"]:
             result["technical_constraints"].append(detail)
     return result

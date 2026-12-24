@@ -255,6 +255,15 @@ def test_supplied_runtime_list_is_not_a_second_approved_stack():
     assert content["technical_constraints"][0].startswith("技术栈：")
     empty = candidate_delivery_fields({}, [entry], [source], initial_contract=True)
     assert empty["technical_constraints"][-1] == f"运行环境补充：{terms}"
+    repeated = {"delivery_requirements": [f"运行环境：{base}，{terms}。", "仅内部员工使用。"],
+                "technical_constraints": [base + "。", "Python 3.11 和 SQLite。", "桌面 Chrome 浏览器。",
+                                          "桌面 Chrome 浏览器不得访问外网。"]}
+    projected = candidate_delivery_fields(repeated, [entry], [source], initial_contract=True)
+    assert projected["technical_constraints"] == [
+        f"运行环境：{base}", "桌面 Chrome 浏览器不得访问外网。", f"运行环境补充：{terms}",
+    ]
+    assert projected["delivery_requirements"] == ["仅内部员工使用。"]
+    assert candidate_delivery_fields(projected, [entry], [source], initial_contract=True) == projected
     for line in ("技术栈：Python 3.12 和 SQLite", "技术栈：Python 3.11", "技术栈：Python 3.11 和 SQLite；技术栈：Redis"):
         with pytest.raises(ValueError, match="delivery-stack"):
             validate_candidate_delivery(candidate_delivery_fields(

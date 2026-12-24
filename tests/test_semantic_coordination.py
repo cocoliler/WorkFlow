@@ -277,6 +277,12 @@ def test_failure_and_reload_use_distinct_observations_with_cited_evidence():
     full = _event_comparisons([obj], [{"seq": 1, "text": source + scenario + "。"}])
     assert full[1]["source_scenario"] == scenario
     assert full[1]["shared_precondition"] == "原值未变"
+    assert full[1]["before_failure"] == "先保存旧内容，再输入新内容"
+    assert full[1]["failed_step"] == "模拟写入被拒绝"
+    assert full[1]["after_failure"] == "保留编辑，恢复读取后刷新显示旧内容"
+    ambiguous = scenario.replace("保留编辑", "再次保存失败")
+    two_failures = _event_comparisons([obj], [{"seq": 1, "text": source + ambiguous + "。"}])
+    assert "failed_step" not in two_failures[1]
     mismatch = {**obj, "acceptance_criteria": [obj["acceptance_criteria"][0], "刷新后无论原值是否改变均显示上次内容。"]}
     incompatible = _event_comparisons([mismatch], rows)
     assert "shared_precondition" not in incompatible[1]

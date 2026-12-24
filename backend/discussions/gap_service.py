@@ -183,6 +183,20 @@ def _event_comparisons(objects, sources):
             scenarios = [line for line in re.split(r"[。；;\n]", source["text"])
                          if re.match(r"\s*(?:验收|例子|示例|用例)[：:]", line)
                          and _FAILURE_EVENT.search(line) and _RELOAD_EVENT.search(line)]
+            timeline = {}
+            if len(scenarios) == 1:
+                timeline["source_scenario"] = scenarios[0]
+                example = re.split("[：:]", scenarios[0], maxsplit=1)[1]
+                failures = list(_FAILURE_EVENT.finditer(example))
+                if len(failures) == 1:
+                    # Separate the failed operation from preceding setup. Never infer an outcome.
+                    at = failures[0].start()
+                    start = max(example.rfind(mark, 0, at) for mark in "，,") + 1
+                    end = re.search("[，,]", example[failures[0].end():])
+                    if start and end:
+                        stop = failures[0].end() + end.start()
+                        timeline.update(before_failure=example[:start-1], failed_step=example[start:stop],
+                                        after_failure=example[stop+1:])
             group = []
             for event, trigger, other, clause in (("failure", _FAILURE_EVENT, _RELOAD_EVENT, transitions[0][0]),
                                                    ("reload", _RELOAD_EVENT, _FAILURE_EVENT, transitions[0][1])):
@@ -200,8 +214,7 @@ def _event_comparisons(objects, sources):
                         condition = re.match(r"(?:如果|若|仅当)([^，,。]{2,30})[，,]", clause)
                         if condition and condition[1] in line:
                             pair["shared_precondition"] = condition[1]
-                        if len(scenarios) == 1:
-                            pair["source_scenario"] = scenarios[0]
+                        pair.update(timeline)
                     group.append(pair)
             else:
                 pairs.extend(group)
@@ -275,7 +288,8 @@ def _semantic_input(session, index, relevant, critical):
             "shared_precondition 只标记双方共有的原文字词，需核对上下文是否否定或改变前提。"
             "仅在同一前提下有互斥结果、或原规则被遗漏时报告冲突。已明确的条件无需另行证明其成立，"
             "不要将条件不成立时未约定的行为推断为冲突。"
-            "按用户完整验收步骤代入，分别跟踪已持久化的值和未提交的编辑值。先排除与用户明确示例相矛盾的假设。"
+            "按 before_failure → failed_step → after_failure 代入用户验收步骤，分别跟踪已保存的值和未提交的编辑值。"
+            "仅把失败归于原文点明的当次操作。后一次写入被拒绝不代表此前的保存失败。先排除与明确示例相矛盾的假设。"
             "若有多种解释均符合所有原文及示例，且影响实现，标为 AMBIGUOUS。"
             "CONFLICT 须说明哪一步在相同输入下，用户要求什么结果，候选稿却要求什么相反结果。用中文说明双方具体条文。")
         payload = {"objects": data, "constraints": constraints, "sources": sources, "event_comparisons": pairs}
@@ -303,7 +317,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     model = (service.model_settings or ModelSettings.from_environment()).model
     # Depth controls deterministic checks. Only the actual semantic task belongs
     # in this identity. Never promote an old report to the current report head.
-    fingerprint = content_hash(["gap-semantic/v10", sid, draft.draft_id, draft_revision(draft), draft.input_version,
+    fingerprint = content_hash(["gap-semantic/v11", sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
                                 sorted(content_hash(edge.model_dump(mode="json")) for edge in index.links)])
