@@ -107,13 +107,13 @@ def expand(request, payload):
         if item.severity == "blocking" and different_events(item.user_quote, line):
             raise RoleRuleError(f"checks/{i} 用户依据与条文触发时点不同，请核对相同前提和动作的结果")
         data = item.model_dump(exclude={"user_quote"})
+        if item.user_quote:
+            data["description"] += f" 用户依据「{item.user_quote}」"
         identity = json.dumps([draft.id, draft.revision, draft.input_version, data], sort_keys=True)
         key = "RV-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
         if key in used:
             raise RoleRuleError("checks contains a duplicate finding")
         used.add(key)
-        if item.user_quote:
-            data["description"] += f" 用户依据「{item.user_quote}」"
         added.append(dict(data, target_item=target, issue_id=key))
     prior = {issue.issue_id: issue for issue in request.issues}
     blocked = any(x.severity == "blocking" for x in ballot.checks) or any(

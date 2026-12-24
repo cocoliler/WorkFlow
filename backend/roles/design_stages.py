@@ -68,7 +68,8 @@ class DesignStages:
         if request.kind != "review":
             raise ValueError("DesignStages only supports review")
         modules = (request.draft.design_context or {}).get("module_index", ())
-        key = sha256(_json(["design/v1", getattr(self.provider, "model", None), messages, modules]).encode()).hexdigest()
+        key = sha256(_json(["design/v2", self.real, getattr(self.provider, "model", None),
+                            messages, modules]).encode()).hexdigest()
         sid, task = request.session_id, request.logical_task_id
         state = self.repo.read_adaptive_draft(sid, task, key) or {
             "design_stage": "module_review", "units": {}, "attempts": {}, "status": "running",
@@ -162,7 +163,7 @@ class DesignStages:
             return Completion(_json(value), usage or None)
 
         try:
-            seed_reviews(request, self.provider, self.repo, state)
+            seed_reviews(request, self.provider, self.repo, state, real=self.real)
             result = await self._review(request, messages, modules, run_unit, parallel, send_role)
             state["review_hashes"] = {m["id"]: digest(units["review:" + m["id"]]) for m in modules}
             return complete_result(result)

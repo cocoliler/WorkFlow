@@ -95,6 +95,14 @@ def test_unrelated_visible_source_does_not_authorize_a_new_blocker():
         validate_output(req, json.dumps(body), live_review=True)
 
 
+def test_distinct_user_counterexamples_keep_independent_ids():
+    req = review_request()
+    body = ballot(req)
+    body["checks"].append(dict(body["checks"][0], user_quote="不能取消别人的预约。"))
+    result = validate_output(req, json.dumps(body), live_review=True)
+    assert len({item.issue_id for item in result.findings}) == 2
+
+
 def test_truncation_reissues_one_compact_decision_with_no_partial_evidence():
     req = review_request()
     body = json.dumps(ballot(req))
@@ -140,3 +148,32 @@ def test_segmented_review_validates_live_decisions_and_reuses_only_normalized_re
         assert validate_output(req, response.content).verdict == "PASS"
     assert provider.calls == 6
     assert sum("不写可选建议" in prompt[-1]["content"] for prompt in provider.prompts) == 1
+
+
+def test_simulation_cannot_seed_real_review_even_with_the_same_model_name():
+    from backend.roles.design_stages import DesignStages
+    from backend.roles.review_reuse import review_inputs
+    from test_design_stages import Checkpoints
+
+    req = review_request()
+    modules = [dict(id=f"M{i}", name=f"模块{i}", source_seqs=[7]) for i in range(4)]
+    scopes = {k: {"module_ids": ["M0"]} for k in req.draft.source_map}
+    req.draft.design_context = dict(module_index=modules, module_details=modules, requirement_scopes=scopes,
+                                    flow_index=[], design_decisions=[], ambiguous_ids=[])
+    response = Completion(json.dumps(dict(draft_id="d2", source_seqs=[7], verdict="PASS",
+                                          checks=[], reassessments=[])))
+    provider = Fake(*[response] * 10)
+
+    class Repo(Checkpoints):
+        def write_adaptive_draft(self, session, task, revision, key, owner, state, *, status):
+            self.records[session, task, key] = json.loads(json.dumps(state))
+
+    repo = Repo()
+    for real in (False, True, True):
+        engine = DesignStages(provider, repo, "lease", real=real)
+        asyncio.run(engine.complete(req, build_messages(req)))
+    assert provider.calls == 10
+    first = review_inputs(req, provider, real=True)
+    assert first["shared"] != review_inputs(req, provider, real=False)["shared"]
+    req.messages.append(req.messages[0].model_copy(update={"text": "改为个人预约。", "seq": 8}))
+    assert first["shared"] != review_inputs(req, provider, real=True)["shared"]
