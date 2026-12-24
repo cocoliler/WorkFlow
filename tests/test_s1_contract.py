@@ -113,3 +113,16 @@ def test_example_driver_polls_without_retry_or_clarification_answers(monkeypatch
         monkeypatch.setattr(run, "get", lambda *_: next(events))
         monkeypatch.setattr(run, "sleep", lambda _: None)
         assert run.wait_for_first_pass(None, "/room") == outcome
+
+
+def test_raw_numeric_input_does_not_authorize_whitespace_or_forbid_free_text():
+    from discussion_orchestration.candidate_scope import missing_explicit_rule
+    source = {1: "格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"}
+    row = {"id": "R", "text": "输入十进制整数（允许前导零和空格）"}
+    assert missing_explicit_rule([row], source)
+    row["text"] = "输入十进制整数，允许前导零，不允许空格"
+    assert not missing_explicit_rule([row], source)
+    row["acceptance_criteria"] = ["允许首尾空格"]
+    assert missing_explicit_rule([row], source)
+    assert not missing_explicit_rule([row], {**source, 2: "改为允许首尾空格。"})
+    assert not missing_explicit_rule([{"text": "便签允许空格与换行"}], source)

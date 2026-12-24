@@ -351,7 +351,20 @@ def test_consistency_failure_recomputes_only_offending_chapter(draft_setup):
             seed["content"]["business_flows"][0]["steps"][0]["actor_id"] = "nonexistent"
             return Completion(json.dumps({field: seed["content"][field] for field in adaptive.GROUPS[unit]}))
 
-    model = DraftModel(request, faults)
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            context = json.loads(messages[1]["content"])
+            if context.get("unit") == "flows":
+                refs = context["reference_catalog"]
+                defs = json.loads(messages[0]["content"].split("JSON Schema: ")[-1])["$defs"]
+                step = defs["FlowStep"]["properties"]
+                assert step["actor_id"]["enum"] == [r["id"] for r in refs["actors"]]
+                assert step["module_id"]["enum"] == [r["id"] for r in refs["modules"]]
+                assert "nonexistent" not in step["actor_id"]["enum"]
+                assert defs["Scenario"]["properties"]["actor_ids"]["items"]["enum"] == step["actor_id"]["enum"]
+            return await super().complete_draft(messages, budget, **options)
+
+    model = Capture(request, faults)
     validate_output(request, run(model, service, request, owner).content)
     assert model.count["flows"] == 2
     assert model.count["foundation"] == 1
@@ -1165,6 +1178,7 @@ def test_duplicate_scope_id_repairs_scope_only_and_identifies_both_paths(draft_s
             if json.loads(messages[1]["content"]).get("unit") == "scope" and self.count["scope"]:
                 prompt = messages[0]["content"]
                 assert "/content/scope_in/0/id" in prompt and "/content/goals/0/id" in prompt
+                assert "仅给本章冲突的新条目重新编号" in prompt and "scope_in-1" in prompt
             return await super().complete_draft(messages, budget, **options)
 
     model = Capture(request, faults)

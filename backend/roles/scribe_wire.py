@@ -66,8 +66,10 @@ def _contract(mode, inherited):
         props.update(module_ids={"type": "array", "items": {"type": "string"}, "uniqueItems": True},
                      constraint_ids={"type": "array", "items": {"type": "string"}, "uniqueItems": True},
                      scope={"enum": ["modules", "global"]})
-        item["anyOf"] = [{"required": ["module_ids"], "properties": {"module_ids": {"minItems": 1}}},
-                         {"required": ["scope"], "properties": {"scope": {"const": "global"}}}]
+        item["oneOf"] = [
+            {"required": ["module_ids"], "properties": {"module_ids": {"minItems": 1}, "scope": {"const": "modules"}}},
+            {"required": ["scope"], "properties": {"scope": {"const": "global"}, "module_ids": {"maxItems": 0}}},
+        ]
         fields.update({k: v for k, v in spec["properties"].items() if k not in ("schema_version", *inherited)})
         fields.update({k: role[k] for k in NOTES})
         required.extend(k for k, v in fields.items() if v.get("minItems") and k != "requirements")
@@ -92,7 +94,7 @@ def wire_messages(request, mode, sizes):
     if mode == "initial":
         detail = (
             "按独立业务动作成稿，每条必须引用支持它的用户原话。补充情况、异常和跨模块实现归到同一条的验收。"
-            "关联所有对应的 module_ids，引用约束用 constraint_ids，确属全局才写 scope=global。"
+            "模块需求只写非空 module_ids，省略 scope。全局需求只写 scope=global，省略 module_ids。引用约束用 constraint_ids。"
             "编号、引用映射以及已绑定字段由程序填入，不输出外层 content 或 id。"
             "保留未决分歧、备选、风险和假设。全局验收是摘要，每条最多120字，不新增承诺。"
             "交付形式、运行环境与目标平台以原话为准。"
@@ -115,7 +117,9 @@ def assemble(request, payload, mode):
     if error := next(validator.iter_errors(payload), None):
         path = "/".join(map(str, error.absolute_path)) or "<root>"
         hint = ""
-        if error.validator == "required":
+        if error.validator == "oneOf":
+            hint = " scope=global 不得绑定模块，模块需求必须有非空 module_ids"
+        elif error.validator == "required":
             hint = " 缺少 " + ",".join(k for k in error.validator_value if k not in error.instance)
         elif error.validator == "additionalProperties":
             hint = " 允许 " + ",".join(error.schema["properties"])

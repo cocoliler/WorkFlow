@@ -764,6 +764,16 @@ def test_s1_invalid_claim_never_falls_back(change):
         validate_output(task, json.dumps(wire))
 
 
+def test_ambiguous_module_scope_fails_the_advertised_schema():
+    from backend.roles.scribe_wire import contract
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    schema = contract(task, "initial")
+    assert schema.is_valid(wire)
+    wire["requirements"][0]["scope"] = "global"
+    assert not schema.is_valid(wire)
+
+
 def test_s1_local_delta_inherits_provenance_and_notes():
     from backend.roles.contracts import validate_output
     task, old = _candidate(count=2, focused=True)

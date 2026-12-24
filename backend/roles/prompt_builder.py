@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v41"
+PROMPT_VERSION = "role-prompt/v42"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -41,7 +41,8 @@ CANDIDATE_EVIDENCE_RULES = (
     "角色提案、主持人的暂定默认及待验证事项在 supplemental_text 标注状态和验证条件，"
     "不要写成已经确认的事实或强制验收口径。用户不要求某行为时，不能自行改成禁止该行为。"
     "同一操作在不同前置状态下有不同结果时，分别写明触发条件和可观察结果，"
-    "避免在全局与模块间定义互斥的行为。"
+    "避免在全局与模块间定义互斥的行为。输入语法、是否预处理、触发时机与错误时的状态分别保留。"
+    "不去除空白表示对原文执行格式校验，不能据此放宽允许字符。保留公式、异常与例外条件。"
 )
 
 class ContextProblem(ValueError):

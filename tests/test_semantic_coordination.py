@@ -306,6 +306,7 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
     body = GapAnalysisRequest(kind="candidate", semantic=True, expected_state_version=state["state_version"])
     _, report = asyncio.run(analyze_gaps(service, state["id"], body, (path, "bad-source", "hash")))
     assert report["semantic_status"] == "failed"
+    assert report["semantic_error"] == "semantic_unverified_quote"
     session, meta = service._load(state["id"])
     draft = session.current_draft
     assert not service._render(session, meta)["signoff_readiness"]["can_sign"]
@@ -422,3 +423,25 @@ def test_partial_coverage_never_closes_unsampled_issue(live, monkeypatch):
     targets = next(item["targets"] for item in revised["observations"] if item["scope"] == "@semantic")
     assert len(targets) == 10 and calls[0] not in targets
     assert next(g for g in revised["gaps"] if g["gap_id"] == gap["gap_id"])["status"] != "closed"
+
+
+@pytest.mark.parametrize(("raw", "code"), [
+    ('{"findings":[],"findings":[]}', "semantic_duplicate_key"),
+    ('{"findings":[', "semantic_invalid_json"),
+    ('{"findings":[],"private field":"not allowed"}', "semantic_invalid_structure"),
+    ('{"findings":[{"object_id":"x","kind":"typo","description":"a","action":"b"}]}', "semantic_invalid_kind"),
+])
+def test_semantic_output_fails_closed_with_safe_field_codes(live, monkeypatch, raw, code):
+    _, service, _, path, state, _ = live
+    service.agent_mode = "real"
+
+    async def model(*args, **kwargs):
+        return Completion(raw)
+
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    request = GapAnalysisRequest(kind="candidate", semantic=True, expected_state_version=state["state_version"])
+    _, report = asyncio.run(analyze_gaps(service, state["id"], request, (path, "bad-json", "hash")))
+    assert report["semantic_status"] == "failed"
+    assert report["semantic_error"] == code
+    session, meta = service._load(state["id"])
+    assert not service._render(session, meta)["signoff_readiness"]["can_sign"]

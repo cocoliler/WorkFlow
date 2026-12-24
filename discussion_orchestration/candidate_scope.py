@@ -115,6 +115,18 @@ def missing_explicit_rule(rows, users):
     original = "。".join("".join(text.split()) for text in users.values())
     clauses = [s for s in re.split(r"[。；;\n]", original)
                if not re.search(r"是否|改为|取消|撤销|不要|禁止|不再|不得|不应|不能|[?？]", s)]
+    # A numeric grammar and a separate no-trim rule jointly exclude whitespace.
+    # Free text, ambiguous grammars and changes to that policy need semantic review.
+    spaces = re.compile(r"(?:允许|接受|支持)(?:前导零(?:和|与|及|、))?(?:首尾|前后|前导|尾部)?空格")
+    if (any(re.search(r"(?:格式为|仅允许|只接受)[^，。；]{0,48}半角数字[^。；]{0,25}[，,]不(?:去|去除|清除)(?:首尾|前后)?空格", text)
+            for text in clauses) and not spaces.search(original)):
+        for row in rows:
+            if not re.search(r"整数|半角数字|数字输入", row["text"]):
+                continue
+            for line in (row["text"], *row.get("acceptance_criteria", ())):
+                if any(spaces.search(part) and not re.search(r"不|禁|无效|拒绝|[?？]", part)
+                       for part in re.split(r"[，,。；;]", line)):
+                    return f"{row['id']} 输入格式与原文冲突。按原始半角数字格式校验，不去空格不等于接受带空格的输入"
     # Match an explicit extra-field policy in either word order. A different field or
     # an unrelated "ignore" in another sentence is not evidence.
     extras = r"(?:其他|其它|多余|额外|未定义|未知)(?:的)?字段"

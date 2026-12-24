@@ -14,6 +14,7 @@ from backend.initial_drafts.delivery import DELIVERY_LABELS, contextual_quote, d
 from backend.initial_drafts.policy import DEFAULT_DRAFT_POLICY
 from backend.roles.provider import ProviderError
 from backend.platform.config import ModelSettings
+from backend.roles.contracts import DuplicateJSONKey, _json_object
 from discussion_orchestration.models import ClarificationAnswer
 from spec_handoff.draft import DraftSpec
 
@@ -199,7 +200,10 @@ def _semantic_input(session, index, relevant, critical):
         'object_id (copy objects[].id only, never a constraint or source ID), '
         'kind (AMBIGUOUS|CONFLICT|UNDERSPECIFIED|SCOPE_DRIFT|FEASIBILITY_RISK), '
         'description and action (nonempty strings), quote (null unless copied verbatim from a single '
-        'sources[].text whose seq appears in that object reference list of evidence; never quote the draft as user input).'
+        'sources[].text whose seq appears in that object reference list of evidence; never quote the draft as user input). '
+        'Do not abbreviate or concatenate quotations. If the quote cannot be copied exactly use null. '
+        'Only the five fields above are allowed per finding. Choose object_id from '
+        + json.dumps([row["id"] for row in data], ensure_ascii=False) + '.'
     )}, {"role": "user", "content": json.dumps(
         {"objects": data, "constraints": constraints, "sources": sources}, ensure_ascii=False, separators=(",", ":"))}]
     return role, sources, messages, len(json.dumps(messages, ensure_ascii=False).encode()), missing
@@ -221,7 +225,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     model = (service.model_settings or ModelSettings.from_environment()).model
     # Depth controls deterministic checks. Only the actual semantic task belongs
     # in this identity. Never promote an old report to the current report head.
-    fingerprint = content_hash(["gap-semantic/v5", sid, draft.draft_id, draft_revision(draft), draft.input_version,
+    fingerprint = content_hash(["gap-semantic/v6", sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
                                 sorted(content_hash(edge.model_dump(mode="json")) for edge in index.links)])
@@ -273,7 +277,8 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
             completion = await asyncio.wait_for(_model_call(service, sid, messages, size, output_tokens=900), timeout=35)
         counts = completion.usage or {}
         usage.update(prompt_tokens=counts.get("prompt_tokens"), completion_tokens=counts.get("completion_tokens"))
-        findings = SemanticResult.model_validate_json(completion.content).findings
+        payload = json.loads(completion.content, object_pairs_hook=_json_object)
+        findings = SemanticResult.model_validate(payload).findings
         allowed = {obj.object_id: obj for obj in relevant}
         if any(item.object_id not in allowed for item in findings):
             raise ValueError("semantic reference outside projection")
@@ -299,7 +304,23 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
         usage.update(semantic_status="complete")
     except (ProviderError, TimeoutError, ValidationError, ValueError) as exc:
         code = getattr(exc, "code", None)
-        usage["semantic_error"] = code or ("timeout" if isinstance(exc, TimeoutError) else "invalid_semantic_output")
+        # Record which boundary failed, never the model output or an untrusted field name.
+        if isinstance(exc, DuplicateJSONKey):
+            error = "semantic_duplicate_key"
+        elif isinstance(exc, json.JSONDecodeError):
+            error = "semantic_invalid_json"
+        elif isinstance(exc, ValidationError):
+            fault = exc.errors(include_input=False, include_context=False)[0]
+            field = fault["loc"][-1] if fault["loc"] else None
+            error = "semantic_invalid_" + (field if field in SemanticFinding.model_fields else "structure")
+        elif isinstance(exc, TimeoutError):
+            error = "timeout"
+        else:
+            error = {"semantic reference outside projection": "semantic_unknown_object",
+                     "semantic quote outside cited user text": "semantic_unverified_quote",
+                     "too many distinct semantic findings": "semantic_too_many_findings"}.get(
+                         str(exc), "invalid_semantic_output")
+        usage["semantic_error"] = code or error
         counts = getattr(exc, "usage", None) or {}
         usage.update(prompt_tokens=counts.get("prompt_tokens", usage.get("prompt_tokens")),
                      completion_tokens=counts.get("completion_tokens", usage.get("completion_tokens")),

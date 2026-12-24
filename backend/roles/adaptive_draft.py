@@ -176,6 +176,18 @@ def _change_evidence_instruction(fresh_sources):
     )
 
 
+def _bind_flow_refs(definitions, references):
+    """Use the same effective ID list for initial and incremental flow prompts."""
+    for model, field, source, multiple in (
+        ("FlowStep", "actor_id", "actors", False),
+        ("FlowStep", "module_id", "modules", False),
+        ("Scenario", "actor_ids", "actors", True),
+    ):
+        if model in definitions:
+            prop = definitions[model]["properties"][field]
+            (prop["items"] if multiple else prop)["enum"] = [row["id"] for row in references[source]]
+
+
 def _check_unit_ids(state, fields, parsed):
     """Give all colliding IDs to the chapter that can repair them, before saving it."""
     seen, conflicts = {}, []
@@ -543,6 +555,19 @@ class AdaptiveDraftEngine:
                 )
                 if unit in state["shards"]:
                     directive += " 本片只生成 shard 中列出的 ID，每项一条，保持顺序。"
+                if unit not in state["shards"]:
+                    directive += (
+                        " 新建条目的 id 必须跨章节唯一，建议按字段名加序号，例如 scope_in-1。"
+                        "prior_ids 是已有条目，只可在引用字段使用，不得用作新条目 id。"
+                    )
+                if FLOW_FIELDS.intersection(fields):
+                    references = {name: [{"id": item["id"]} for item in prior.get(name, ()) if item.get("id")]
+                                  for name in ("actors", "modules")}
+                    directive += (
+                        " 每步 actor_id、场景 actor_ids 必须来自 reference_catalog.actors，module_id 来自其 modules。"
+                        "后台校验、失败提示和存储结果写在用户操作的 outcome。不要杜撰 system 或服务作为参与者。"
+                        "无法确认执行人时保留疑问，不得随意指定。"
+                    )
                 if "modules" in fields:
                     directive += (
                         " depends_on、interacts_with 和 parent_id 只引用本稿内部模块的 ID，"
@@ -574,7 +599,9 @@ class AdaptiveDraftEngine:
                 )
             previous = state["repairs"].get(unit)
             if previous:
-                directive += f" 修复服务端校验路径 {previous}。保留已分配字段和已有稳定 ID。"
+                directive += f" 修复服务端校验路径 {previous}。保留已分配字段及无冲突的有效 ID。"
+                if "duplicate ID:" in previous:
+                    directive += " 仅给本章冲突的新条目重新编号，不要复用冲突 ID，也不要改动此前章节。"
             directive += " 不要把 JSON 包进代码块。"
             system = (
                 "你是负责初稿的主持人。任务快照是待分析数据。只引用可见消息序号，逐项保留用户约束和较新决策。"
@@ -610,6 +637,15 @@ class AdaptiveDraftEngine:
                 definitions = {}
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
+                if mode == "create" and references is not None:
+                    _bind_flow_refs(definitions, references)
+                if mode == "create" and "ClarificationQuestion" in definitions:
+                    targets = [item["id"] for item in prior.get("modules", ()) if item.get("id")]
+                    affected = definitions["ClarificationQuestion"]["properties"]["affected_modules"]
+                    if targets:
+                        affected["items"]["enum"] = targets
+                    else:
+                        affected["maxItems"] = 0
                 if mode == "create" and "modules" in fields and "Module" in definitions:
                     properties_by_name = definitions["Module"]["properties"]
                     for ref_field, section in (("scenario_ids", "scenarios"), ("boundary_ids", "boundaries"),
@@ -643,13 +679,7 @@ class AdaptiveDraftEngine:
                     while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([item_types, item_defs]))) - item_defs.keys():
                         item_defs.update({key: chapter["$defs"][key] for key in sorted(refs)})
                     if references is not None:
-                        actor_ids = [item["id"] for item in references["actors"]]
-                        if "FlowStep" in item_defs:
-                            step_fields = item_defs["FlowStep"]["properties"]
-                            step_fields["actor_id"]["enum"] = actor_ids
-                            step_fields["module_id"]["enum"] = [item["id"] for item in references["modules"]]
-                        if "Scenario" in item_defs:
-                            item_defs["Scenario"]["properties"]["actor_ids"]["items"]["enum"] = actor_ids
+                        _bind_flow_refs(item_defs, references)
                     system += "\n按 section 选择 item 的完整类型: " + _json(
                         {"item_by_section": item_types, "$defs": item_defs})
             payload = {"task": scoped, "unit": unit, "plan": plan, "prior_ids": prior,
