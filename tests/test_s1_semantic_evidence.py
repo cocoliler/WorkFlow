@@ -455,3 +455,18 @@ def test_compact_answer_cannot_overrule_competing_constraints(conflict):
     data["constraints"] = [{"text": conflict}]
     with pytest.raises(UnverifiedConflict):
         decide(data, EQUAL, item)
+
+
+def test_input_character_semantics_are_shared_but_never_supply_a_verdict():
+    from backend.discussions.semantic_evidence import input_principle, verification_input
+
+    data, item = _domain_projection()
+    note = input_principle(data["sources"])
+    assert "U+0020" in note and "U+0030" in note and DOMAIN not in note
+    msgs, _ = verification_input({"C1": bind_claim(item, data)}, data)
+    assert note in msgs[0]["content"]
+    assert not input_principle([*data["sources"], {"seq": 2, "text": "允许前导空格。"}])
+    assert not input_principle([{"seq": 1, "text": "请输入文本，不去空格。"}])
+    opposite, item = _domain_projection(VALIDATION.replace("不去空格", "允许前导空格"))
+    with pytest.raises(UnverifiedConflict):
+        decide(opposite, EQUAL, item)

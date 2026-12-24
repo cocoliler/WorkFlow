@@ -121,6 +121,35 @@ def raw_numeric_grammar(users):
         if not re.search(r"是否|改为|取消|撤销|不要|禁止|不再|不得|不应|不能|[?？]", text))
 
 
+def explicit_input_format(users):
+    """A single unambiguous format statement, preserved as data in the first draft request."""
+    if len(users) != 1 or not raw_numeric_grammar(users):
+        return None
+    text = next(iter(users.values()))
+    if re.search(r"改为|不再|撤销|如果|是否|可否|[?？]", text):
+        return None
+    clauses = [s.strip() for s in re.split(r"[。；;\n]", text) if re.search(
+        r"(?:^|[，,])格式为可选半角负号和 *[0-9]+ *(?:至|到) *[0-9]+ *位半角数字[，,]允许前导零[，,]不去空格$", s)]
+    return clauses[0] if len(clauses) == 1 and len(clauses[0]) <= 160 else None
+
+
+def missing_input_format(rows, users):
+    # Check for lost qualifiers only. An apparent match is not approval:
+    # contradictions and changed behavior still go to both reviewers.
+    source = explicit_input_format(users)
+    if not source:
+        return False
+    lines = [s for row in rows for s in (row["text"], *row.get("acceptance_criteria", ()))]
+    requirements = "。".join(lines)
+    limits = re.search(r"([0-9]+) *(?:至|到) *([0-9]+) *位半角数字", source)
+    return not (re.search(r"半角(?:负号|减号)|ASCII *负号", requirements, re.I)
+                and re.search(r"(?<![0-9])" + limits[1] + r" *(?:至|到|[-~–—]) *" + limits[2]
+                              + r" *位(?:的)?半角数字", requirements)
+                and re.search(r"前导(?:零|0)", requirements)
+                and re.search(r"不(?:自动)?(?:去|去除|清除|移除|忽略|剔除| *trim)(?:首尾|前后)?空格",
+                              requirements, re.I))
+
+
 def removes_spaces(text):
     for part in re.split(r"[，,。；;\n]", text):
         if re.search(r"不|禁|无需|未|无效|拒绝|避免|错误|[?？]", part):

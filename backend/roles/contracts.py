@@ -2282,6 +2282,10 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             raise RoleRuleError(problem)
         if (request.scribe_contract and not request.directed and request.working_review
                 and not request.draft and not request.previous_requirement_ids):
+            from discussion_orchestration.candidate_scope import missing_input_format
+            if missing_input_format(candidate["requirements"],
+                                    {m.seq: m.text for m in request.messages if m.role == "user"}):
+                raise RoleRuleError("输入格式限定丢失。请在对应需求保留 input_format_source 的完整格式，样例不能代替规则。")
             # Give the writer the same test oracle before freezing. The later
             # engineering check still re-evaluates the actual signed document.
             missing = [str(i) for i, row in enumerate(candidate["requirements"])

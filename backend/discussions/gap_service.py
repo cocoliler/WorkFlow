@@ -25,7 +25,7 @@ from .impact_service import BUDGET_ERRORS, _model_call, analysis_context
 from .repository import IdempotencyRecorded, utcnow
 from .semantic_evidence import (
     UnverifiedConflict, bind_claim, draft_fields, draft_line, event_pairs as _event_comparisons, numbered_sources,
-    input_comparisons, resolve_checks, verification_input,
+    input_comparisons, input_principle, resolve_checks, verification_input,
 )
 from .spec_gaps import RULESET, Depth, GapReport, Kind, Observation, assess, current_engineering_check, engineering_acceptance, rule
 from .spec_patch import content_hash
@@ -269,6 +269,7 @@ def _semantic_input(session, index, relevant, critical, *, strict=False):
             "未指定的实现细节、可选建议不构成冲突。其他 kind 可用 AMBIGUOUS、UNDERSPECIFIED、SCOPE_DRIFT、FEASIBILITY_RISK，不填这三个字段。"
             '场景结果一致、无缺漏时直接返回 {"findings":[]}。有问题才将上述对象放入 findings 数组。'
         )
+        prompt += input_principle(sources)
     # Make every citable path visible. A bare array is never a valid citation.
     objects = [{"id": obj["id"], "evidence": obj["evidence"], **draft_fields(obj)}
                for obj in data] if strict else data
@@ -316,7 +317,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     # in this identity. Never promote an old report to the current report head.
     # The independent verification prompt is built only after a claim is proposed.
     # Version it here too, so an older complete report cannot bypass a new evidence check.
-    fingerprint = content_hash(["gap-semantic/v22" if strict else "gap-semantic/v11",
+    fingerprint = content_hash(["gap-semantic/v23" if strict else "gap-semantic/v11",
                                 sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],

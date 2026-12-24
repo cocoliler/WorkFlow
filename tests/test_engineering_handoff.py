@@ -651,11 +651,12 @@ def test_number_after_result_verb_is_not_just_a_button_label():
 def test_empty_state_and_zero_network_requests_are_measurable_outcomes():
     for text in ("首次打开页面，多行文本框内容为空。", "初始结果为空", "列表保持为空",
                  "网络面板无外部请求记录", "浏览器网络面板中没有任何网络请求。",
+                 "浏览器网络面板无任何外部资源请求记录。",
                  "请求日志显示 0 条外网请求", "断网直接双击该文件可正常显示操作界面。",
                  "离线双击 index.html 能进入主界面"):
         assert engineering_acceptance(text), text
     for text in ("为空", "点击空白按钮", "文本框可能为空", "文本框内容为空？", "列表是否为空",
-                 "网络面板", "网络面板没有异常", "查看网络面板有无外部请求记录", "网络面板无外部请求记录？",
+                 "网络面板", "网络面板可能无任何外部资源请求记录。", "网络面板没有异常", "查看网络面板有无外部请求记录", "网络面板无外部请求记录？",
                  "断网直接双击该文件", "双击显示界面按钮", "断网双击该文件可正常显示按钮"):
         assert not engineering_acceptance(text), text
 

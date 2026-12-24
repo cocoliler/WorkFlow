@@ -43,6 +43,20 @@ def draft_line(obj, field):
     return fields[field]
 
 
+def input_principle(sources):
+    """Explain a closed character set only for a single explicit, unmodified rule."""
+    from discussion_orchestration.candidate_scope import explicit_input_format
+
+    if not explicit_input_format({s["seq"]: s["text"] for s in sources}):
+        return ""
+    return (
+        "本次整数格式为封闭字符集。逐字符核对原文和候选，不用宽松的数值解析。"
+        "前导零指字符 0 (U+0030)。半角数字仅 U+0030 至 U+0039，负号为 U+002D。"
+        "“不去空格”指不做 trim，U+0020 留在原串中，所以该串不匹配整数格式。"
+        "请独立检查候选是否擅自放宽、删改这些条件或改变失败结果。"
+    )
+
+
 def input_comparisons(sources, objects):
     """Expose character evidence for raw digit grammars, never a review verdict."""
     from discussion_orchestration.candidate_scope import raw_numeric_grammar
@@ -267,6 +281,7 @@ def verification_input(claims, projection):
             "仅同条件同结果取 same_result，其余取 uncertain。逐项只返回 JSON "
             '{"decisions":[{"id":"C1","relation":"uncertain","reason":"简述前提和双方结果"}]}。'
         )
+    prompt += input_principle(projection["sources"])
     messages = [{"role": "system", "content": prompt},
                 {"role": "user", "content": json.dumps({**data, "focus": focus}, ensure_ascii=False, separators=(",", ":"))}]
     size = len(json.dumps(messages, ensure_ascii=False).encode())

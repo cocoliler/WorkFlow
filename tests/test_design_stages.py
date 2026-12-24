@@ -933,3 +933,33 @@ def test_initial_criterion_repair_retains_module_and_source_instructions(diagnos
     from backend.roles.prompt_builder import retry_messages
     feedback = json.loads(retry_messages([], diagnostic, kind="draft")[-1]["content"])
     assert all(label in feedback["format_instruction"] for label in ("module_ids", "scope=global", "source_seqs"))
+
+
+def test_initial_format_rule_is_cited_as_data_and_examples_cannot_replace_it():
+    from backend.roles.prompt_builder import retry_messages
+    from discussion_orchestration.candidate_scope import explicit_input_format
+
+    source = "只接受 -60 至 40 的整数，格式为可选半角负号和1至2位半角数字，允许前导零，不去空格"
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    text = task.user_input + source + "。"
+    task.messages = [SourceMessage(session_id="s", seq=1, input_version=1, role="user", text=text)]
+    msg = build_messages(task)
+    assert source not in msg[0]["content"]
+    assert json.loads(msg[1]["content"])["_task_constraints"]["input_format_source"] == source
+    row = wire["requirements"][0]
+    row.update(text="校验数字范围和格式。", acceptance_criteria=["输入 03 显示 3。"])
+    wire["background"] = text
+    with pytest.raises(ValueError, match="输入格式限定丢失") as error:
+        validate_output(task, json.dumps(wire))
+    retry = retry_messages(msg, str(error.value), kind="draft")
+    assert "input_format_source" in retry[-1]["content"] and retry[:-1] == msg
+    for changed in ("12至2位", "1至20位", "1至3位"):
+        row["text"] = source.replace("1至2位", changed)
+        with pytest.raises(ValueError, match="输入格式限定丢失"):
+            validate_output(task, json.dumps(wire))
+    row["text"] = source.replace("1至2位", "1 至 2 位")
+    assert validate_output(task, json.dumps(wire))
+    assert not explicit_input_format({1: text, 2: "改为任意字符串。"})
+    assert not explicit_input_format({1: text + "改为允许前导空格。"})
+    assert not explicit_input_format({1: "保留输入中的全部空格。"})

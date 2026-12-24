@@ -24,7 +24,7 @@ GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVER
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
 RULESET = VersionRef(id="design-gaps", version=17)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=13)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=14)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -171,7 +171,7 @@ _ZERO_OUTCOME = re.compile(
     r"(?:（(?:含|包括)[^（）？?。]{1,24}）)?)$|"
     r"(?:(?:浏览器|开发者工具)(?:的)?)?(?:网络面板|网络日志|请求日志|Network\s*面板)(?:中|内|上)?"
     r"(?:应|必须)?(?:无|没有|未出现|未记录|不存在|未发起|未产生|显示\s*0\s*(?:条|个|次)?)"
-    r"(?:任何)?(?:外部|外网|网络|跨域|远程|HTTP[S]?)?请求(?:记录)?$", re.I)
+    r"(?:任何)?(?:外部|外网|网络|跨域|远程|HTTP[S]?)?(?:资源)?请求(?:记录)?$", re.I)
 _STORED_OUTCOME = re.compile(
     r"(?:内容|记录|数据|文本|文件)(?:已|已经|成功)(?:存入|保存至|保存到|写至)(?:本地存储|数据库|文件|磁盘|缓存)$")
 
