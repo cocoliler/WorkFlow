@@ -1,4 +1,5 @@
 """Conservative check for explicit integer examples of a single affine formula."""
+import json
 import re
 from decimal import Decimal
 from fractions import Fraction
@@ -15,17 +16,63 @@ _EXAMPLE = re.compile(
     r"(-?[0-9]{1,12}(?:\.[0-9]{1,8})?)\s*(?:°?[A-Za-z])?(?=[。，；]|$)")
 
 
+# One named integer input and one named result, with an explicit reference value.
+# Do not guess a rate from examples or execute expressions supplied by a model.
+_OFFSET_FORMULA = re.compile(
+    r"(?<![\w.])([A-Za-z_]\w{0,31})\s*=\s*(-?\d{1,9})\s*([+-])\s*(\d{1,9})\s*[*×]"
+    r"\s*\(\s*([A-Za-z_]\w{0,31})\s*-\s*(\d{1,9})\s*\)(?=\s*(?:[。；，,;]|$))")
+
+
+def _unique_object(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate example key")
+    return dict(pairs)
+
+
+def _json_example(line):
+    # Parse complete examples only. Nested results are allowed; explanations and
+    # partial, duplicate-key or mixed examples require independent review.
+    try:
+        raw, response = line.strip().removeprefix("输入").split("返回")
+        source = json.loads(raw, object_pairs_hook=_unique_object)
+        result = json.loads(response.rstrip("。；"), object_pairs_hook=_unique_object)
+        if isinstance(source, dict) and isinstance(result, dict):
+            return source, result.get("result", result)
+    except (ValueError, RecursionError):
+        pass
+    return {}, {}
+
+
+def _offset_checks(req, groups):
+    matches = _OFFSET_FORMULA.findall(req.text)
+    if len(matches) != 1:
+        return
+    key, initial, sign, rate, arg, offset = matches[0]
+    for path, criteria in groups:
+        for position, line in enumerate(criteria):
+            source, result = _json_example(line)
+            if not isinstance(result, dict) or type(source.get(arg)) is not int or type(result.get(key)) is not int:
+                continue
+            expected = int(initial) + int(sign + rate) * (source[arg] - int(offset))
+            if result[key] != expected:
+                yield Finding(Code.INVALID_VALUE, f"{path}/{position}",
+                              f"按正文公式，{arg}={source[arg]} 时 {key} 应为 {expected}，请核对验收样例",
+                              requirement_id=req.requirement_id)
+
+
 def numeric_findings(draft):
     formulas = [_FORMULA.findall(req.text) for req in draft.requirements]
     for index, matches in enumerate(formulas):
-        if len(matches) != 1:
-            continue
-        factor, divisor, sign, offset = matches[0]
-        scale = Fraction(int(factor), int(divisor or 1))
         req = draft.requirements[index]
         groups = [(f"/requirements/{index}/acceptance_criteria", req.acceptance_criteria)]
         if len(draft.requirements) == 1:
             groups.append(("/acceptance_criteria", draft.acceptance_criteria))
+        if not matches:
+            yield from _offset_checks(req, groups)
+        if len(matches) != 1 or _OFFSET_FORMULA.search(req.text):
+            continue
+        factor, divisor, sign, offset = matches[0]
+        scale = Fraction(int(factor), int(divisor or 1))
         for path, criteria in groups:
             for position, line in enumerate(criteria):
                 for inputs, result in _EXAMPLE.findall(line):

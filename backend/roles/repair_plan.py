@@ -9,6 +9,52 @@ if TYPE_CHECKING:
     from .contracts import PriorIssue, RoleRequest, ScribeOutput
 
 
+def check_untouched_clauses(request, row):
+    """An omitted clause must itself be the evidenced target, never a sibling."""
+    from .contracts import RoleRuleError
+
+    rid = row["id"]
+    before = next((r for r in request.draft.content["requirements"] if r["id"] == rid), None)
+    if not before:
+        raise RoleRuleError("requirements/id 不在基准稿中")
+    removed = set(before["acceptance_criteria"]) - set(row["acceptance_criteria"])
+    evidence = [i.description for i in request.issues if i.severity == "blocking"
+                and rid in (i.successor_ids if i.successor_ids is not None else [i.target_item])]
+    for old in removed:
+        if not any(text.endswith(f"当前稿原文「{old}」") for text in evidence):
+            raise RoleRuleError(f"{rid}/acceptance_criteria 不得删除未被当前阻断明确指出的原验收条文")
+    if row.get("text", before["text"]) != before["text"] and not any(
+            text.endswith(f"当前稿原文「{before['text']}」") for text in evidence):
+        raise RoleRuleError(f"{rid}/text 仅允许修改被当前阻断指出的正文")
+
+
+def has_current_quote(draft, finding):
+    """Match the frozen target, never historical messages or a different requirement."""
+    quote, key = finding.current_quote, finding.target_item
+    if not quote:
+        return False
+    content, design = draft.content, draft.design_context or {}
+    def texts(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (list, tuple)):
+            for entry in value:
+                yield from texts(entry)
+        elif isinstance(value, dict):
+            for name in ("name", "text", "acceptance_criteria", "conclusion", "topic", "description"):
+                yield from texts(value.get(name))
+
+    nodes = [content.get("product_name" if key == "@product_name" else key)]
+    for rows in (content.get("requirements", []), design.get("module_details", []),
+                 design.get("module_index", []), design.get("design_decisions", [])):
+        nodes.extend(item for item in rows if isinstance(item, dict) and item.get("id") == key)
+    if key.startswith("@"):
+        from discussion_orchestration.candidate_references import candidate_objects
+        nodes.extend(title for oid, _, title, _, _ in candidate_objects(content) if oid == key)
+    # Full lines avoid accepting a truncated JSON example as a prefix of its correction.
+    return any(quote == text.strip() for text in texts(nodes))
+
+
 def assigned_repairs(request: "RoleRequest") -> Iterator[tuple["PriorIssue", list[str]]]:
     if request.kind != "draft" or not request.draft or request.draft.input_version != request.input_version:
         return
@@ -75,20 +121,21 @@ def missing_repairs(request: "RoleRequest", output: "ScribeOutput", visible: set
             if target not in before:
                 if target in modules:
                     update = output.module_updates.get(target)
-                    if (not update or clause not in update.acceptance_criteria
+                    if (not update or not contains_criterion(update.acceptance_criteria, clause)
                             or not set(update.source_seqs).intersection(issue.closure_source_seqs)):
                         missing.append((issue.issue_id, target))
                 continue
-            if (target in after and clause in before[target].get("acceptance_criteria", ())
-                    and clause in after[target].get("acceptance_criteria", ())):
+            if (target in after and contains_criterion(before[target].get("acceptance_criteria", ()), clause)
+                    and contains_criterion(after[target].get("acceptance_criteria", ()), clause)):
                 continue  # Possible false alarm. Reviewer must quote and refute it.
             for rid in replacements.get(target, [target]):
                 row = after.get(rid)
-                if not row or clause not in row.get("acceptance_criteria", ()):
+                if not row or not contains_criterion(row.get("acceptance_criteria", ()), clause):
                     missing.append((issue.issue_id, rid))
                     continue
                 refs = [seq for seq in issue.closure_source_seqs if seq in visible]
-                if not refs:
+                if not refs or (clause not in row["acceptance_criteria"]
+                                and not set(refs).intersection(output.source_map[rid])):
                     missing.append((issue.issue_id, rid))
                     continue
                 output.source_map[rid] = list(dict.fromkeys([*output.source_map[rid], *refs]))

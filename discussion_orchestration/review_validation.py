@@ -31,8 +31,37 @@ def answered_blockers(session):
     }
 
 
+def matched_criteria(entries, clause):
+    """Require full clauses within one target. Ignore only sentence-boundary punctuation."""
+    if clause in entries:
+        return (clause,)
+    if not clause or any(not isinstance(entry, str) for entry in entries):
+        return ()
+    # Do not split quoted values or decimal punctuation inside a test.
+    pieces, quoted, escaped, start = [], False, False, 0
+    for i, ch in enumerate(clause):
+        if ch == '"' and not escaped:
+            quoted = not quoted
+        if not quoted and ch in "。；！？":
+            pieces.append(clause[start:i])
+            start = i + 1
+        escaped = not escaped and ch == "\\"
+    pieces.append(clause[start:])
+    parts = [p.strip() for p in pieces if p.strip()]
+    if len(parts) > 1:
+        # A later step can depend on its predecessor. Never sort steps, skip intervening
+        # conditions, erase negation or use loose substring matches to prove a repair.
+        normalized = [entry.strip().removesuffix("。").removesuffix("；") for entry in entries]
+        for start in range(len(entries) - len(parts) + 1):
+            if normalized[start:start + len(parts)] == parts:
+                return tuple(entries[start:start + len(parts)])
+    return ()
+
+
 def contains_criterion(entries, clause):
-    """A split global criterion must match complete consecutive entries, including punctuation."""
+    """Preserve the original contiguous split and allow fully witnessed separate clauses."""
+    if matched_criteria(entries, clause):
+        return True
     for start, first in enumerate(entries):
         if not isinstance(first, str) or not first or not clause.startswith(first):
             continue
@@ -273,7 +302,7 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
             # A requirement citing the same batched response cannot prove a module change.
             update = updates.get(target, {})
             evidence = implemented.get(target, set()).intersection(update.get("source_seqs", ()))
-            if criterion not in update.get("acceptance_criteria", ()):
+            if not contains_criterion(update.get("acceptance_criteria", ()), criterion):
                 evidence.clear()
             if evidence and parent:
                 prior = next((m for m in bound_design(session, parent).get("modules", ()) if m["id"] == target), {})
@@ -332,7 +361,8 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
         if criterion:
             # A batch of issues can share one response seq. Only this issue's
             # observable result is evidence for this item.
-            matching = {normalize_issue_text(criterion)} if criterion in row.get("acceptance_criteria", ()) else set()
+            matching = {normalize_issue_text(text) for text in matched_criteria(
+                row.get("acceptance_criteria", ()), criterion)}
         else:
             matching = {text for text in assertions if _matches_check(text, checks)}
         if not row.get("acceptance_criteria") or not matching:

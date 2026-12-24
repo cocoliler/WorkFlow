@@ -25,7 +25,13 @@ def test_shipping_reference_and_counterexamples():
     assert contains_criterion([clause], clause)
     assert not contains_criterion(VERSIONS["3"]["acceptance_criteria"], clause)
     # Baseline a062d18 also rejects v4 even though all six clauses are present.
-    assert not contains_criterion(VERSIONS["4"]["acceptance_criteria"], clause)
+    split = VERSIONS["4"]["acceptance_criteria"]
+    assert contains_criterion(split, clause)
+    assert not contains_criterion([*split[1:], split[0]], clause)
+    for i in range(len(split)):
+        assert not contains_criterion(split[:i] + split[i+1:], clause)
+    assert not contains_criterion([s.replace("66", "65") for s in split], clause)
+    assert not contains_criterion([s.replace("仅含", "不含") for s in split], clause)
 
 
 @pytest.mark.parametrize("left,right", [
@@ -38,3 +44,50 @@ def test_unsafe_combinations_cannot_be_accepted_by_vote(left, right):
                                    requires_user_confirmation=False, severity="advisory") for t in (left, right)]
     assert business_conflicts(suggestions) == {"m"}
     assert not joint_writes(suggestions, {})
+
+
+def test_shipping_formula_and_missing_independent_conditions():
+    from copy import deepcopy
+    for section in ("top", "detail"):
+        doc = deepcopy(VERSIONS["6"])
+        entries = doc if section == "top" else doc["requirements"][0]
+        entries["acceptance_criteria"] = [s.replace("66", "65") for s in entries["acceptance_criteria"]]
+        findings = list(numeric_findings(DraftSpec.parse(doc)))
+        assert len(findings) == 1
+        assert "66" in findings[0].message
+    for bad in ("A。B", "A；C。"):
+        assert not contains_criterion(["A", "B。"], bad + "其它规则")
+
+
+def test_open_blocker_requires_this_target_in_this_revision():
+    from backend.roles.contracts import RoleRequest, RoleRuleError, validate_output
+    from test_role_contracts import frozen, message
+    base = frozen()
+    base["content"] = {**base["content"], **VERSIONS["2"]}
+    base["source_map"] = {"REQ_01": [7]}
+    req = RoleRequest(session_id="s", logical_task_id="review", role="reviewer", topic_id="t", kind="review",
+                      input_version=2, user_input=CASE["idea"], messages=[message(role="user", text=CASE["idea"])],
+                      scribe_contract=1, draft=base)
+    finding = dict(issue_id="R", description="需核对结构", target_item="acceptance_criteria", severity="blocking",
+                   owner_role="product", source_seqs=[7], closure_condition="核对示例")
+    review = dict(text="独立检查", draft_id="d2", source_seqs=[7], verdict="REVISE", questions=[],
+                  new_findings=[finding], reassessments=[])
+    for stale in (None, VERSIONS["1"]["acceptance_criteria"][1], VERSIONS["2"]["acceptance_criteria"][1][:-1]):
+        finding["current_quote"] = stale
+        with pytest.raises(RoleRuleError, match="current_quote"):
+            validate_output(req, json.dumps(review))
+    finding["current_quote"] = VERSIONS["2"]["acceptance_criteria"][1]
+    assert validate_output(req, json.dumps(review)).findings[0].issue_id == "R"
+
+
+def test_user_rules_are_not_replaced_by_examples_or_an_unrelated_exception():
+    from copy import deepcopy
+    from discussion_orchestration.candidate_scope import missing_explicit_rule
+    sources = {1: CASE["idea"]}
+    for ver in ("4", "5"):
+        assert missing_explicit_rule(VERSIONS[ver]["requirements"], sources)
+    assert not missing_explicit_rule(VERSIONS["6"]["requirements"], sources)
+    for original, bad in [("忽略其他字段", "忽略空白"), ("首千克 8 元，每多 1 千克加 2 元", "见示例")]:
+        rows = deepcopy(VERSIONS["6"]["requirements"])
+        rows[0]["text"] = rows[0]["text"].replace(original, bad)
+        assert missing_explicit_rule(rows, sources)

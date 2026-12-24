@@ -756,6 +756,7 @@ HISTORICAL_FINDING_FIELDS = {"target_item", "severity", "closure_condition", "ow
 
 
 class NewFinding(Issue):
+    current_quote: Text | None = None
     source_seqs: Annotated[Seqs, Field(min_length=1)]
 
 
@@ -794,6 +795,7 @@ class ReviewOutput(ReviewSummary):
 
 
 class Reassessment(Contract):
+    current_quote: Text | None = None
     issue_id: Text
     status: Literal["open", "closed"]
     description: Text
@@ -1270,10 +1272,17 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                             "保留每项原关闭条件和证据，逐条复核，不因分组推定已解决。不得换编号重提同一缺陷。"
                             "整理补丁回执中的需求条数只是该版本统计，不是用户规定的最终数量，不能作为新增需求或阻断依据。")
     if role == "reviewer":
+        if request.scribe_contract:
+            instructions.append(
+                "每个 open 且 blocking 的新发现和复审项必须填 current_quote，逐字复制本版目标的一条完整条文或完整错误示例，"
+                "禁止沿用旧版引文。缺失字段请引用本版对应父条目并说明触发条件与具体反例。"
+                "同一验收分散在多条时逐项核实，严格区分正文、摘要和示例。已修正的旧错误不得仅凭旧记录再次退回。"
+            )
         instructions.append(
             "在 plain_summary 用连贯段落告诉用户草稿能否继续推进、最需要改什么、这些改动为什么重要。"
             "可以把相关发现合在一个段落里。若需要用户决定，最后直接问他需要确认的具体事项。"
             "draft_id 原样复制 draft.id。每条记录的 source_seqs 至少填一个当前 messages 中的整数 seq。"
+            "先将用户原始规则逐项对照当前正文、验收和有效变更。只有正确示例而丢失通用规则、例外或输入策略必须退修。"
             "对公式、数值范围、单位或取整规则，逐一独立复算验收示例，包括新增的边界输入和前导零。"
             "不要沿用成稿给出的结果。若不符，按原公式列出输入、计算过程、正确值和稿中值，登记 blocking 并退修。"
             "先逐项复核历史问题。与旧问题或模块摘要同一根因的现象只能补充原问题证据，禁止换 ID 新增。"
@@ -1523,6 +1532,10 @@ def check_review(request, output, visible):
         raise RoleRuleError("review must account for all previous issues")
     for index, finding in enumerate(output.findings):
         check_sources(finding.source_seqs, visible, f"findings/{index}/source_seqs")
+        if request.scribe_contract and finding.status == "open" and finding.severity == "blocking":
+            from .repair_plan import has_current_quote
+            if not has_current_quote(draft, finding):
+                raise RoleRuleError(f"findings/{index}/current_quote 必须逐字引用当前目标完整条文或错误样例，不得沿用历史稿")
         historical_closure = finding.issue_id in previous and finding.status == "closed"
         unresolved = finding.issue_id in previous and previous[finding.issue_id].successor_ids == []
         if finding.target_item not in targets and not historical_closure and not unresolved:

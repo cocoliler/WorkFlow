@@ -126,6 +126,8 @@ class DeepSeekTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_failure_preserves_usage_and_discards_model_text(self):
         for finish, content, code, retryable in (
             ("length", "partial", "output_truncated", False),
+            ("length", "{" + " " * 8058, "invalid_output", False),
+            ("stop", "{" + "\n" * 8120, "invalid_output", False),
             ("insufficient_system_resource", "", "server", True),
             ("content_filter", "", "content_filter", False),
             ("stop", None, "invalid_response", False),

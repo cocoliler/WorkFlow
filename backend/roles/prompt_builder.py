@@ -462,7 +462,9 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
     scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
     scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
-    if diagnostic == "review must account for all previous issues":
+    if diagnostic == "excessive_json_whitespace":
+        feedback["format_instruction"] = "只生成紧凑的 JSON 对象，闭合最外层花括号后立即停止，不要填充空白。"
+    elif diagnostic == "review must account for all previous issues":
         feedback["format_instruction"] = (
             "核对 _task_constraints.reassessment_ids，包括建议项。每个编号都要在 reassessments 逐项复核，"
             "不可遗漏或移入 new_findings。缺乏实证保留 open；开放阻断不得 PASS。"

@@ -176,6 +176,35 @@ def _change_evidence_instruction(fresh_sources):
     )
 
 
+def _check_unit_ids(state, fields, parsed):
+    """Give all colliding IDs to the chapter that can repair them, before saving it."""
+    seen, conflicts = {}, []
+    def include(section, values, current):
+        if section == "positioning":
+            values = [values] if values else []
+        if not isinstance(values, list):
+            return
+        name = "question_id" if section == "open_questions" else "id"
+        for n, item in enumerate(values):
+            key = item.get(name) if isinstance(item, dict) else None
+            if not key or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", key):
+                continue
+            path = f"/content/{section}/{n}/{name}"
+            if current and key in seen:
+                conflicts.append(f"{key} at {path} also at {seen[key]}")
+            seen.setdefault(key, path)
+
+    for unit, content in state["units"].items():
+        if unit == "plan" or unit.endswith("@index"):
+            continue
+        for section in state["plan"][unit]:
+            include(section, content.get(section), False)
+    for section in fields:
+        include(section, parsed[section], True)
+    if conflicts:
+        raise SectionShapeError("duplicate ID: " + ", ".join(conflicts[:12]) + ". Use fresh IDs here.")
+
+
 def _affected_unit(state, field, path):
     first = path.split("/", 1)[0]
     index = int(first) if first.isdecimal() else 0
@@ -702,6 +731,7 @@ class AdaptiveDraftEngine:
                             "Keep external systems in external_dependencies and leave internal references empty if absent."
                         )
             parsed = reconcile_confirmations(content, task.evidence).model_dump(mode="json")
+            _check_unit_ids(state, fields, parsed)
             if parsed["custom_sections"].keys() - task.template.extension_fields.keys():
                 raise ValueError("unknown template section")
             if shard := state["shards"].get(unit):
@@ -729,6 +759,8 @@ class AdaptiveDraftEngine:
                         raise
                     error = exc.code
                     diagnostic = exc.diagnostic
+                    if diagnostic == "excessive_json_whitespace":
+                        state["repairs"][unit] = "Return compact JSON without padding. Stop at the closing brace."
                     if exc.code in TERMINAL:
                         break
                     if error in CONTEXT_ERRORS and already_compact:
@@ -816,7 +848,9 @@ class AdaptiveDraftEngine:
                 except ValueError as exc:
                     field, _, path = _diagnostic(exc).partition("/")
                     affected = _affected_unit(state, field, path)
-                    if isinstance(exc, InitialRoutingError):
+                    if str(exc).startswith("ambiguous working draft target:") and field:
+                        state["repairs"][affected] = f"{exc}. Use a fresh unique item ID, not an existing reference."
+                    elif isinstance(exc, InitialRoutingError):
                         state["repairs"][affected] = _unit_diagnostic(exc)
                     else:
                         state["repairs"][affected] = f"final/{field or 'routing'}" + (f"/{path}" if path else "")

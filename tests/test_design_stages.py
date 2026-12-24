@@ -782,3 +782,14 @@ def test_s1_local_delta_inherits_provenance_and_notes():
     patch["requirements"][0]["id"] = "FR-1"
     with pytest.raises(ValueError):
         validate_output(task, json.dumps(patch))
+
+
+def test_s1_no_sibling_clause_loss_even_within_one_edited_array():
+    from backend.roles.contracts import validate_output
+    task, _ = _candidate(count=2, focused=True)
+    task.scribe_contract = 1
+    before = deepcopy(task.draft.content)
+    patch = dict(text="新增验收", requirements=[dict(id="FR-0", source_seqs=[1], acceptance_criteria=["额外验收"])])
+    with pytest.raises(ValueError, match="不得删除"):
+        validate_output(task, json.dumps(patch))
+    assert task.draft.content == before

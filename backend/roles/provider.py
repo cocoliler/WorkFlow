@@ -315,6 +315,9 @@ class DeepSeekProvider:
         if (adaptive and finish in {"length", "stop"} and isinstance(message, dict)
                 and message.get("reasoning_content") and not (isinstance(content, str) and content.strip())):
             raise ProviderError("reasoning_exhausted", usage=usage)
+        if (isinstance(content, str) and finish in ("length", "stop")
+                and len(content) - len(content.rstrip()) >= 8000):
+            raise ProviderError("invalid_output", usage=usage, diagnostic="excessive_json_whitespace")
         if finish == "length":
             raise ProviderError("output_truncated", usage=usage)
         if finish == "content_filter":

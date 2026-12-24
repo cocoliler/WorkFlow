@@ -127,6 +127,8 @@ def assemble(request, payload, mode):
     refs = []
     for i, row in enumerate(rows):
         if base:
+            from .repair_plan import check_untouched_clauses
+            check_untouched_clauses(request, row)
             old = base.source_map.get(row["id"], [])
             row["source_seqs"] = list(dict.fromkeys([*old, *row["source_seqs"]]))
         else:

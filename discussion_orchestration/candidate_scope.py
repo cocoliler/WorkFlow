@@ -105,6 +105,27 @@ def _detached_condition(rows):
     return None
 
 
+def missing_explicit_rule(rows, users):
+    """Catch loss of explicit input policies and unit rates. Leave ambiguity to independent review."""
+    if not users:
+        return None
+    statements = [text for row in rows for text in (row["text"], *row.get("acceptance_criteria", ()))]
+    original = "".join("".join(text.split()) for text in users.values())
+    # Match an explicit extra-field policy in either word order. A different field or
+    # an unrelated "ignore" in another sentence is not evidence.
+    extras = r"(?:其他|其它|多余|额外|未定义|未知)(?:的)?字段"
+    ignore = re.compile(rf"(?<!不)(?<!禁止)忽略{extras}|{extras}(?:均|一律|将|会)?(?:被)?忽略")
+    if ignore.search(original) and not any(ignore.search("".join(line.split())) for line in statements):
+        return "requirements 缺少用户明确的额外字段处理规则，请保留输入策略和验收"
+    rate = re.compile(r"首([\u4e00-\u9fff]{1,5})(\d+(?:\.\d+)?)元[,，]每(?:多|增加)?(\d+)\1(?:加|增加|另加)(\d+(?:\.\d+)?)元")
+    rates = set(rate.findall(original))
+    if len(rates) == 1:
+        values = {"".join(line.split()) for line in statements}
+        if not any(rates.intersection(rate.findall(line)) for line in values):
+            return "requirements 缺少原始计价规则。按用户原文保留起价、每次增量和单价，示例不能替代规则"
+    return None
+
+
 def candidate_scope_problem(content, parent=None, *, same_input=False, users=None, roots=None, withdrawals=(), authorized_changes=None):
     """A non-empty message is not itself authorization to enlarge the scope."""
     prior = {r["id"]: r for r in (parent or {}).get("requirements", ())}
@@ -121,6 +142,8 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
     if len(rows) != len(current):
         return "需求 ID 重复"
     if not prior and (problem := _detached_condition(rows)):
+        return problem
+    if not withdrawals and not authorized_changes and (problem := missing_explicit_rule(rows, users)):
         return problem
     changes = content.get("requirement_changes") or ()
     if not isinstance(changes, (list, tuple)) or any(not isinstance(r, Mapping) for r in changes):

@@ -83,6 +83,8 @@ def _revision_focus(findings, source_map, issues=()):
         return []
     for item in blockers:
         text = f"{item.summary}\n{item.close_condition}"
+        if re.search(r"全局验收|交付约束|模块依赖|范围映射|摘要|全局约束|顶层|跨模块", text):
+            return []
         scope = scopes.get(item.issue_id or item.finding_id, (item.target_item,))
         for rid in source_map:
             if rid not in scope and rid in text and re.search(
@@ -1029,7 +1031,7 @@ class AgentExecution:
             previous_requirement_ids=list(previous_ids),
             user_roots={k: sorted(v) for k, v in user_roots(messages).items()} if kind == "draft" else {},
             revision_focus=revision_focus,
-            scribe_contract=session.scribe_contract if kind in {"draft", "challenge", "integration"} else 0,
+            scribe_contract=session.scribe_contract if kind in {"draft", "review", "challenge", "integration"} else 0,
             candidate_options=[CandidateOption(option_id=option.option_id, title=option.title) for option in candidates],
             consensus=list(dict.fromkeys(agreement for message in messages for agreement in message.agreements
                                          if len(agreement) <= 600))[-12:],
@@ -1197,7 +1199,9 @@ class AgentExecution:
                     "finding_id": finding["issue_id"], "issue_id": finding["issue_id"],
                     "source_seqs": finding["source_seqs"],
                     "severity": "blocking" if finding["severity"] == "blocking" else "major",
-                    "target_item": finding["target_item"], "summary": finding["description"],
+                    "target_item": finding["target_item"],
+                    "summary": finding["description"] + (
+                        f" 当前稿原文「{finding['current_quote']}」" if finding.get("current_quote") else ""),
                     "close_condition": finding["closure_condition"],
                     "responsible_role": ENGINE_ROLES.get(role, role),
                 })

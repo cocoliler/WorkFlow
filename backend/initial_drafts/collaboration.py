@@ -106,21 +106,24 @@ class WorkingDraftReview(DraftModel):
 
 def target_index(content, *, strict=True):
     index = {}
+    paths = {}
     ambiguous = set()
     for section in ("positioning", "goals", "actors", "scenarios", *ANCHOR_SECTIONS,
                     "scope_in", "scope_out", "external_dependencies", "suggestions"):
         values = getattr(content, section)
         if section == "positioning":
             values = (values,) if values else ()
-        for item in values:
+        for position, item in enumerate(values):
             key = item.question_id if section == "open_questions" else item.id
+            path = f"/content/{section}/{position}/" + ("question_id" if section == "open_questions" else "id")
             if key in index:
                 if strict:
-                    raise ValueError(f"ambiguous working draft target: {key}")
+                    raise ValueError(f"ambiguous working draft target: {key} at {path} also at {paths[key]}")
                 ambiguous.add(key)
                 del index[key]
             elif key not in ambiguous:
                 index[key] = (section, item)
+                paths[key] = path
     return index
 
 

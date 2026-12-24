@@ -1148,3 +1148,25 @@ def test_plan_rejects_conflicting_fields_and_resumes(draft_setup, extra, expecte
     output = validate_output(request, run(model, service, request, owner).content)
     assert output.action == "CREATE_OUTLINE"
     assert model.count["plan"] == adaptive.UNIT_TRIES + 1
+
+
+def test_duplicate_scope_id_repairs_scope_only_and_identifies_both_paths(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+    request = job.request
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit != "scope":
+            return
+        content = seed["content"]
+        if attempt == 1:
+            content["scope_in"] = [{**content["goals"][0]}]
+            return Completion(json.dumps({field: content.get(field, []) for field in adaptive.GROUPS[unit]}))
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            if json.loads(messages[1]["content"]).get("unit") == "scope" and self.count["scope"]:
+                prompt = messages[0]["content"]
+                assert "/content/scope_in/0/id" in prompt and "/content/goals/0/id" in prompt
+            return await super().complete_draft(messages, budget, **options)
+
+    model = Capture(request, faults)
+    validate_output(request, run(model, service, request, owner).content)
+    assert model.count["scope"] == 2 and model.count["plan"] == model.count["foundation"] == 1
