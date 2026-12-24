@@ -276,3 +276,16 @@ def test_page_as_subject_does_not_turn_a_reload_into_a_save_side_effect():
         assert not implementation_conflict({"goals": [line]}, {1: "保存成功后自动刷新页面。"})
     for line in ("保存成功后页面自动刷新列表。", "写入成功后，用户主动刷新页面。", "页面不自动刷新。"):
         assert not implementation_conflict({"goals": [line]}, {1: "保存成功后刷新恢复原文。"})
+
+
+def test_passing_a_range_check_does_not_make_a_padded_literal_valid():
+    from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, implementation_conflict
+
+    users = {1: "只接受半角数字，允许前导零，不去空格。"}
+    wrong = "输入含空格（如' 0'）或前导零（如'007'）时，若数值在[-100, 100]且为整数则有效，否则无效。"
+    assert implementation_conflict({"goals": [wrong]}, users) == RAW_INPUT_HINT
+    for line in ("输入不含空格时，若数值在范围内则有效，否则无效。", "输入含空格时无效，否则有效。", "输入含空格时不匹配。输入前导零时，若数值在范围内则有效，否则无效。",
+                 "输入含空格时无效，输入仅有前导零时则有效，否则无效。",
+                 "输入含空格或前导零时，若原串完全匹配格式则有效，否则无效。"):
+        assert not implementation_conflict({"goals": [line]}, users), line
+    assert not implementation_conflict({"goals": [wrong]}, {1: "可自动去空格。"})

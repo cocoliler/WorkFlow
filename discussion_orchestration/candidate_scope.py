@@ -171,6 +171,11 @@ def _accepts_spaced_number(text):
                 continue
             if _SPACES.fullmatch(part.strip()) or re.search(r"(?:允许|接受|支持)前导零(?:、[\w -]{1,14}){0,4}(?:和|与|及|、)空格", part):
                 return True
+        # An "otherwise invalid" branch does not negate accepting the first
+        # branch on numeric range alone. A separate format check can still reject it.
+        if not re.search(r"不含|不包含|无空格|避免|勿|错误|格式|匹配", clause):
+            clause = re.sub(r"时[，,]若数值在(?:范围内|[\[（(]-?\d+ *[,，] *-?\d+[\]）)])"
+                            r"(?:且为整数)?则有效[，,]否则无效$", "时判为有效", clause)
         # Strip the negated predicate alone. In particular, "无法通过校验"
         # cannot count as a positive instance of "通过校验".
         clause = re.sub(r"(?:无法|未能?|没有|不(?:会|能|可|得|应当?|再)?) *(?:通过校验|校验通过|换算成功)", "", clause)
