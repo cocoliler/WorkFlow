@@ -658,3 +658,16 @@ def test_empty_state_and_zero_network_requests_are_measurable_outcomes():
                  "网络面板", "网络面板没有异常", "查看网络面板有无外部请求记录", "网络面板无外部请求记录？",
                  "断网直接双击该文件", "双击显示界面按钮", "断网双击该文件可正常显示按钮"):
         assert not engineering_acceptance(text), text
+
+
+def test_measured_postcondition_may_follow_a_separate_scenario_or_actor():
+    for text in ("服务重启后，已成功的预约记录依然存在。", "用户首次打开页面，文本框内容为空字符串。",
+                 "用户首次打开应用时，多行文本框内无任何字符（包括空格和换行）。",
+                 "新访客进入页面后文本框为空", "启动无历史记录的新项目，列表中没有任何条目",
+                 "用户输入内容后点击保存，系统无报错且内容已存入本地存储。",
+                 "完成导入，记录已保存至数据库", "使用离线模式进入页面，网络面板中无外部请求"):
+        assert engineering_acceptance(text), text
+    for text in ("用户首次打开页面，检查文本框是否为空", "如果输入失败，文本框为空？",
+                 "若文本框为空", "点击输入框", "希望文本框为空", "用户检查，文本框为空",
+                 "用户点击保存，系统无报错", "点击保存，内容已存入", "提交，数据或许已写至缓存"):
+        assert not engineering_acceptance(text), text

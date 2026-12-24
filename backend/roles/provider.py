@@ -151,7 +151,22 @@ class DeepSeekProvider:
         budget = self.max_tokens
         if getattr(request, "kind", None) == "draft" and self.candidate_max_tokens > budget:
             budget = min(self.candidate_max_tokens, max(budget, candidate_output_estimate(request)))
-        if getattr(request, "kind", None) == "review" and getattr(request, "scribe_contract", False):
+        kind = getattr(request, "kind", None)
+        if not directed and getattr(request, "scribe_contract", False):
+            # Small turns should finish within the call deadline, even with
+            # providers that generate padding until they reach max_tokens.
+            if kind in {"statement", "challenge", "response"}:
+                budget = min(budget, 2048 + 384 * len(request.issues))
+            elif (kind == "draft" and not request.draft and request.working_review
+                  and not request.previous_requirement_ids and not request.revision_focus):
+                # The short first-write contract has no ID maps or patches.
+                # Keep the full envelope for repairs, large briefs and rewrites.
+                from .scribe_wire import narrow_mode
+                if narrow_mode(request) == "initial":
+                    user_bytes = sum(len(m.text.encode()) for m in request.messages if m.role == "user")
+                    budget = min(budget, max(4096, candidate_output_estimate(request),
+                                             2 * user_bytes, 192 * len(request.working_review.entries)))
+        if kind == "review" and getattr(request, "scribe_contract", False):
             # Budget a short ballot, with room for each independent issue and large drafts.
             # Bound runaway JSON output below the whole-spec allowance for small reviews.
             requirements = len(request.draft.source_map)

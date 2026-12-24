@@ -852,3 +852,54 @@ def test_initial_discussion_blocker_prompt_does_not_refer_to_unassigned_revision
     prompt = build_messages(task)
     assert "首次成稿前" in prompt[0]["content"] and "_task_constraints.repair_plan" not in prompt[0]["content"]
     assert json.loads(prompt[1]["content"])["issues"][0]["closure_source_seqs"] == [1]
+
+
+def test_answered_advice_keeps_initial_wire_and_evidence_without_becoming_a_mandatory_patch():
+    from backend.roles.contracts import PriorIssue, validate_output
+    from backend.roles.scribe_wire import narrow_mode
+
+    task, full, inline = _inline_candidate()
+    task.scribe_contract = 1
+    advice = PriorIssue(issue_id="I-1", severity="advisory", target_item="background", description="操作提示",
+                        closure_condition="明确反馈", owner_role="designer", treatment="给出反馈",
+                        source_seqs=[1], closure_source_seqs=[1])
+    task.issues = [advice]
+    assert narrow_mode(task) == "initial"
+    prompt = json.loads(build_messages(task)[1]["content"])
+    assert prompt["issues"][0]["treatment"] == advice.treatment
+    assert validate_output(task, json.dumps(inline)).source_map
+    task.issues = [advice.model_copy(update={"severity": "blocking"})]
+    assert narrow_mode(task) is None
+    full["content"]["requirements"][0].update(priority="must", acceptance_criteria=["点击按钮。"])
+    with pytest.raises(ValueError, match="缺少可观察验收"):
+        validate_output(task, json.dumps(full))
+
+
+def test_short_s1_budget_scales_with_real_work_and_retries_timeout_with_original_evidence():
+    from backend.roles.contracts import PriorIssue
+
+    task, _, inline = _inline_candidate()
+    provider = DeepSeekProvider(api_key="fixture", model="deepseek-flash", max_tokens=8192)
+    assert provider.output_budget(task) == 8192
+    task.scribe_contract = 1
+    assert provider.output_budget(task) == 4096
+    large = _candidate(7)[0].model_copy(update={"scribe_contract": 1})
+    assert provider.output_budget(large) == 8192
+    blocked = task.model_copy(update={"issues": [PriorIssue(
+        issue_id="i", target_item="background", owner_role="architect", severity="blocking",
+        description="冲突", closure_condition="仅一人成功", treatment="互斥写入", source_seqs=[1])]})
+    assert provider.output_budget(blocked) == 8192
+    fake = WholeProvider(ProviderError("timeout", True), json.dumps(inline))
+    result = asyncio.run(RoleRunner("s", fake, mode="real").run(task))
+    assert result.output and [item.error for item in result.attempts] == ["timeout", None]
+    assert fake.prompts[1][:-1] == fake.prompts[0]
+    assert "超时" in json.loads(fake.prompts[1][-1]["content"])["format_instruction"]
+
+
+@pytest.mark.parametrize("kind", ["statement", "challenge", "response"])
+def test_short_s1_turn_cannot_spend_whole_candidate_budget_on_a_single_opinion(kind):
+    task = _candidate()[0].model_copy(update={"scribe_contract": 1, "kind": kind})
+    provider = DeepSeekProvider(api_key="fixture", model="deepseek-flash", max_tokens=8192)
+    assert provider.output_budget(task) == 2048
+    assert provider.output_budget(task.model_copy(update={"scribe_contract": 0})) == 8192
+    assert DeepSeekProvider(api_key="test", model="deepseek-flash", max_tokens=768).output_budget(task) == 768

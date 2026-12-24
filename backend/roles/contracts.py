@@ -1033,6 +1033,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 f"本轮没有旧稿。CREATE_OUTLINE 先填写非空 target_roles（从 {request.allowed_roles} 逐字选取）"
                 "和 discussion_focus，再写 content。不要返回更新操作。所有条目 ID 跨字段唯一，可按字段名加序号。"
                 "流程步骤的 actor_id 和 module_id 只能引用已列出的 actors 和 modules。系统反馈写在步骤 outcome。"
+                "模块依赖写 depends_on。boundary_ids、risk_ids、scenario_ids 只能引用对应数组已定义的 ID，没有则省略。"
                 "没有内置 system 角色。每一步从用户动作出发，actor_id 指向发起人；自动处理及异常属于该步结果。"
                 "每个步骤都独立填 source_seqs，不能继承流程的依据。推断的步骤用 proposed。"
                 "生成初稿时 questions 返回 []，无需确认时 open_questions 也返回 []。"
@@ -2268,7 +2269,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             users={m.seq: m.text for m in request.messages if m.role == "user"}, roots=request.user_roots,
         ):
             raise RoleRuleError(problem)
-        if wire_mode == "initial":
+        if (request.scribe_contract and not request.directed and request.working_review
+                and not request.draft and not request.previous_requirement_ids):
             # Give the writer the same test oracle before freezing. The later
             # engineering check still re-evaluates the actual signed document.
             missing = [str(i) for i, row in enumerate(candidate["requirements"])

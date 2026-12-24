@@ -125,6 +125,9 @@ class RoleRunner:
             adaptive_draft = None
             max_attempts = min(max_attempts, 1 if validation_diagnostic else self.MAX_ATTEMPTS)
         s1_review = request.kind == "review" and request.scribe_contract
+        compact_timeout = request.scribe_contract and request.kind in {
+            "statement", "challenge", "response", "integration", "draft", "review",
+        }
         if s1_review:
             max_attempts = min(max_attempts, 1 if validation_diagnostic else self.MAX_ATTEMPTS)
         retry_truncation = request.kind != "review" or s1_review
@@ -146,7 +149,7 @@ class RoleRunner:
                 validation_diagnostic = previous.attempts[-1].diagnostic
             elif previous.attempts and previous.attempts[-1].error == "output_truncated" and retry_truncation:
                 validation_diagnostic = "output_truncated"
-            elif previous.attempts and previous.attempts[-1].error == "timeout" and s1_review:
+            elif previous.attempts and previous.attempts[-1].error == "timeout" and compact_timeout:
                 validation_diagnostic = "timeout"
 
         allow_compaction = not adaptive_draft
@@ -249,7 +252,7 @@ class RoleRunner:
                 if error == "invalid_output":
                     validation_diagnostic = diagnostic
                     retryable = self.calls_used < self.call_limit
-                elif error == "timeout" and s1_review:
+                elif error == "timeout" and compact_timeout:
                     validation_diagnostic = "timeout"
                 elif error == "output_truncated" and retry_truncation:
                     validation_diagnostic = error

@@ -18,7 +18,9 @@ def narrow_mode(request):
         if request.revision_focus and request.draft.input_version == request.input_version:
             return "patch"
         return None  # Cross-object edits retain explicit IDs and lineage.
-    if request.previous_requirement_ids or any(i.treatment for i in request.issues):
+    # An answered suggestion has no mandatory patch target. Keep it in
+    # the snapshot without making the model rebuild IDs and source maps.
+    if request.previous_requirement_ids or any(i.treatment and i.severity != "advisory" for i in request.issues):
         return None
     from spec_handoff.numeric_examples import incomplete_json_example
     for item in request.working_review.entries:
@@ -105,7 +107,9 @@ def wire_messages(request, mode, sizes):
     )
     if mode == "initial":
         detail = (
-            "按独立业务动作成稿，每条必须引用支持它的用户原话。补充情况、异常和跨模块实现归到同一条的验收。"
+            "text 只写一句摘要，正文只写一次。按独立业务动作成稿，每条引用支持它的用户原话。"
+            "同一操作的不同前提、结果和异常放在同一条的多项验收，跨模块也只写一条。"
+            "用户已指定操作时点时不要提前执行。建议即使得到回应也不代表用户批准。"
             "有模块归属时用非空 module_ids，省略 scope 或填 modules。只有无归属的全局需求才写 scope=global 并省略 module_ids。引用约束用 constraint_ids。"
             "编号、引用映射以及已绑定字段由程序填入，不输出外层 content 或 id。"
             "保留未决分歧、备选、风险和假设。全局验收是摘要，每条最多120字，不新增承诺。"

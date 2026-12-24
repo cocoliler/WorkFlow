@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v61"
+PROMPT_VERSION = "role-prompt/v62"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -575,11 +575,18 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "逐一复核既有问题，保留每项依据及必要的新发现。阻断项 current_quote 优先填写对应目标的 Q- 编号。"
             "同一原因只报告一次，闭合对象后立即停止。"
         )
-    elif diagnostic == "output_truncated" and kind == "draft":
+    elif diagnostic in {"output_truncated", "timeout"} and kind == "draft":
+        reason = "超时" if diagnostic == "timeout" else "截断"
         feedback["format_instruction"] = (
-            "上次输出截断。按原任务重新返回单个完整 JSON 对象，不续写或分页。"
+            f"上次输出{reason}。按原任务重新返回单个完整 JSON 对象，不续写或分页。"
+            "text 只写一句摘要。不使用 Markdown，最后一个花括号闭合后停止，不填充空白。"
             "只压缩重复说明，不得遗漏需求 ID、否定约束、决定、来源、优先级与验收。"
             "有 revision_focus 时仅返回指定条目的修订。"
+        )
+    elif diagnostic == "timeout" and kind in {"statement", "response", "challenge", "integration"}:
+        feedback["format_instruction"] = (
+            "上次超时。按原任务仅返回一个完整 JSON 对象，不填充空白。用短句说明结论、证据和可验证的处理，"
+            "保留逐项回应、必要字段和来源，不重复输入。"
         )
     elif diagnostic in {"output_truncated", "timeout"} and simple_outline:
         reason = "超时" if diagnostic == "timeout" else "超过输出上限"

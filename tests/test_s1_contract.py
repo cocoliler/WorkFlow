@@ -325,3 +325,12 @@ def test_specialist_remedies_respect_the_storage_engine_and_trigger():
     assert not check("禁止触发页面刷新。", user)
     assert not check("自动刷新页面上的数据。", user)
     assert not check("保存成功后自动刷新页面。", user + "允许自动刷新页面。")
+
+
+def test_optional_spaces_in_wrapped_digit_patterns_still_conflict_with_raw_validation():
+    from discussion_orchestration.candidate_scope import implementation_conflict
+
+    user = {1: "只接受半角数字，不去空格。"}
+    for pattern in ("^( ?-?[0-9]{1,3}( )?$)", r"^\s*\d{1,3}$", "^-?[0-9]{1,3}( )?$"):
+        assert implementation_conflict({"technical_constraints": [pattern]}, user)
+    assert not implementation_conflict({"technical_constraints": ["^(-?[0-9]{1,3})$"]}, user)
