@@ -365,13 +365,19 @@ def test_unchanged_original_is_not_equality_between_editor_and_storage():
     rule = "写入被完全拒绝时保留编辑，若原值未变，刷新恢复原文。"
     cases = ("若原值未变（即编辑内容与存储一致）且写入失败，刷新后恢复原文。",
              "模拟写入拒绝后刷新，若编辑内容与存储一致则恢复原文，否则保持原存储值。",
-             "写入失败后，若当前编辑内容与已存储内容相同，刷新页面后输入框显示该存储内容。")
+             "写入失败后，若当前编辑内容与已存储内容相同，刷新页面后输入框显示该存储内容。",
+             "确认“原值未变”指编辑区当前值与存储旧值字符串完全匹配（含空格换行）。",
+             "写入被拒绝且编辑值等于存储值时，刷新强制恢复原文。",
+             "在写入被拒绝场景下，若编辑区当前值（乙）与存储中的原值（甲）不一致，刷新页面后仍显示乙。",
+             "若编辑区当前值与存储旧值完全一致（含空格换行），刷新后恢复原文。")
     for text in cases:
         obj = {"requirements": [{"text": "写入失败", "acceptance_criteria": [text]}]}
         assert "同一存储值" in implementation_conflict(obj, {1: rule})
         assert not implementation_conflict(obj, {1: rule, 2: "原值未变指编辑内容与存储一致。"})
         assert not implementation_conflict(obj, {1: "校对编辑状态"})
     for text in ("若原值未变，加载已保存的内容。", "原值未变不代表编辑内容与存储一致。",
+                 "原值未变并非要求编辑区当前值与存储旧值字符串完全匹配。",
+                 "即使编辑区当前值（乙）与存储中的原值（甲）不同，若存储未变刷新仍恢复甲。",
                  "即使编辑内容与存储不同，若原值未变仍恢复原文。", "是否要求编辑内容与存储一致？"):
         assert not implementation_conflict({"technical_constraints": [text]}, {1: rule})
 

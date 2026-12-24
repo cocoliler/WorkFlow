@@ -230,10 +230,15 @@ STORED_VALUE_HINT = (
     "原值未变指同一存储值在写入前后未变。编辑区是另一个对象，即使编辑值不同，该条件也可能成立。"
     "沿用原文的条件与验收顺序，区分失败当下的编辑值和后来重新加载的存储值，不添比较分支。"
 )
+# Compare the subjects, not just the words “unchanged” and “equal”.
+# Scenario labels inside parentheses name the two values, not a new rule.
+_VALUE_LABEL = r"(?:[（(][\w.+-]{1,32}[）)])?"
+_EDITOR = r"(?:当前)?(?:编辑|输入)(?:框|区)?(?:中的?|的)?(?:当前)?(?:内容|值|文本)?" + _VALUE_LABEL
+_STORED = (r"(?:上次|原|旧|本地)?(?:已)?(?:存储|保存)(?:中的?|的)?(?:原|旧)?(?:内容|值|文本)?"
+           + _VALUE_LABEL)
 _EDIT_COMPARISON = re.compile(
-    r"(?:当前)?(?:编辑|输入)(?:框|区)?(?:中的?|的)?(?:当前)?(?:内容|值|文本)?(?:与|和|等于|等同于|为)"
-    r"(?:上次|原|旧|本地)?(?:已)?(?:存储|保存)(?:的)?(?:内容|值|文本)?"
-    r"(?:[，,](?:若|如果|当)(?:二者|两者)?)?(?:不?一致|不?相同|相等|不同)")
+    _EDITOR + r"(?:(?:等于|等同于)" + _STORED + r"|(?:与|和|为)" + _STORED
+    + r"(?:[，,](?:若|如果|当)(?:二者|两者)?)?(?:字符串)?(?:完全)?(?:不?一致|不?相同|相等|不同|不?匹配))")
 
 
 def unchanged_storage(users):
@@ -293,7 +298,7 @@ def implementation_conflict(content, users):
                     r"不(?:再|提供|用|具备|依赖|允许|需要|采用|使用|具有)|无需|避免|没有|未使用|放弃|移除|取消|而非|不可行|无行级锁", line):
                 return SQLITE_HINT
             if (stored and _EDIT_COMPARISON.search(line)
-                    and re.search(r"(?:若|如果|当|仅当|原值未变|条件|否则|则|判定)", line)
+                    and re.search(r"(?:若|如果|当|仅当|原值未变|条件|否则|则|判定|时[，,]刷新)", line)
                     and not re.search(r"即使|无须|无需|不(?:要求|代表|等于|意味|依赖|以|需要)|无关|无论|即便|并非|而非|不是", line)):
                 return STORED_VALUE_HINT
             if reload and any(_adds_reload(part) for part in re.split(r"[，,]", line)):
