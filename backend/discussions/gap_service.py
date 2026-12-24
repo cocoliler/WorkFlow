@@ -26,7 +26,8 @@ from .repository import IdempotencyRecorded, utcnow
 from .spec_gaps import RULESET, Depth, GapReport, Kind, Observation, assess, current_engineering_check, engineering_acceptance, rule
 from .spec_patch import content_hash
 
-Text = Annotated[str, StringConstraints(min_length=1, max_length=650)]
+GAP_TEXT_LIMIT = 650
+Text = Annotated[str, StringConstraints(min_length=1, max_length=GAP_TEXT_LIMIT)]
 
 
 class GapAnalysisRequest(DraftModel):
@@ -198,12 +199,16 @@ def _semantic_input(session, index, relevant, critical):
         "Independently recompute every numeric acceptance example from the stated formula, including "
         "signed inputs, leading zeros, units and rounding. Report mismatches as CONFLICT with the exact "
         "input, calculation, expected and stated result. Do not infer conflicts from missing optional details. "
-        'Return only a JSON object {"findings":[]} with up to two supported issues in input language. Each item: '
+        'Return only JSON {"findings":[]} if no issue is supported. Otherwise list at most two findings. '
+        'Use the language of sources[].text. For Chinese sources write concise Chinese. Each item: '
         'object_id (copy objects[].id only, never a constraint or source ID), '
         'kind (AMBIGUOUS|CONFLICT|UNDERSPECIFIED|SCOPE_DRIFT|FEASIBILITY_RISK), '
-        'description and action (nonempty strings), quote (null unless copied verbatim from a single '
+        'description (one short sentence with the evidence and impact, aim for 100 characters), '
+        'action (one concrete correction, aim for 60 characters), '
+        'quote (null unless copied verbatim from a single '
         'sources[].text whose seq appears in that object reference list of evidence; never quote the draft as user input). '
-        'Do not abbreviate or concatenate quotations. If the quote cannot be copied exactly use null. '
+        f'Each string description, action or non-null quote must be 1–{GAP_TEXT_LIMIT} characters. '
+        'Do not abbreviate or concatenate quotations. If an exact quotation cannot fit use null. '
         'Only the five fields above are allowed per finding. Choose object_id from '
         + json.dumps([row["id"] for row in data], ensure_ascii=False) + '.'
     )}, {"role": "user", "content": json.dumps(
@@ -315,6 +320,8 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
             fault = exc.errors(include_input=False, include_context=False)[0]
             field = fault["loc"][-1] if fault["loc"] else None
             error = "semantic_invalid_" + (field if field in SemanticFinding.model_fields else "structure")
+            if fault["type"] == "string_too_long" and field in {"description", "action", "quote"}:
+                error += "_too_long"
         elif isinstance(exc, TimeoutError):
             error = "timeout"
         else:

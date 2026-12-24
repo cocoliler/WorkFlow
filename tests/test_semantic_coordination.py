@@ -295,6 +295,8 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
     async def model(_, sid, messages, size, **kwargs):
         data = json.loads(messages[1]["content"])
         assert "json" in messages[0]["content"].lower()
+        assert "1–650 characters" in messages[0]["content"]
+        assert "Chinese sources" in messages[0]["content"]
         assert any(item.get("acceptance_criteria") for item in data["objects"])
         obj = data["objects"][0]
         assert data["sources"] and data["sources"][0]["seq"] in obj["evidence"]
@@ -430,6 +432,12 @@ def test_partial_coverage_never_closes_unsampled_issue(live, monkeypatch):
     ('{"findings":[', "semantic_invalid_json"),
     ('{"findings":[],"private field":"not allowed"}', "semantic_invalid_structure"),
     ('{"findings":[{"object_id":"x","kind":"typo","description":"a","action":"b"}]}', "semantic_invalid_kind"),
+    ('{"findings":[{"object_id":"x","kind":"CONFLICT","description":"' + '证' * 651 + '","action":"a"}]}',
+     "semantic_invalid_description_too_long"),
+    ('{"findings":[{"object_id":"x","kind":"CONFLICT","description":"证据","action":"' + 'a' * 686 + '"}]}',
+     "semantic_invalid_action_too_long"),
+    ('{"findings":[{"object_id":"x","kind":"CONFLICT","description":"证据","action":"a","quote":"' + '证' * 880 + '"}]}',
+     "semantic_invalid_quote_too_long"),
 ])
 def test_semantic_output_fails_closed_with_safe_field_codes(live, monkeypatch, raw, code):
     _, service, _, path, state, _ = live
