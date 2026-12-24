@@ -581,9 +581,17 @@ class AdaptiveDraftEngine:
                         " depends_on、interacts_with 和 parent_id 只引用本稿内部模块的 ID，"
                         "不得引用宿主、外部系统或本模块自身的 interacts_with。"
                         "没有内部关系时填空数组或省略 parent_id。"
-                        "scenario_ids、boundary_ids、risk_ids、external_dependency_ids 只可引用 prior_ids 中"
-                        "对应章节已生成的 ID。尚不存在时填 []，在后续章节记录场景、边界、风险与依赖的正文。"
                     )
+                    if request.scribe_contract:
+                        directive += (
+                            "只输出本章 Module 属性表中的字段。跨章节引用只能选枚举中已登记的 ID。"
+                            "尚未生成的场景、边界、风险与依赖在后续章节描述，不预先分配或填写它们的编号。"
+                        )
+                    else:
+                        directive += (
+                            "scenario_ids、boundary_ids、risk_ids、external_dependency_ids 只可引用 prior_ids 中"
+                            "对应章节已生成的 ID。尚不存在时填 []，在后续章节记录场景、边界、风险与依赖的正文。"
+                        )
                 if "constraints" in fields:
                     directive += (
                         " 服务端会保留 evidence.required_constraints，无需重写。新增硬约束只录用户原话，"
@@ -660,6 +668,10 @@ class AdaptiveDraftEngine:
                         allowed = [item["id"] for item in prior.get(section, ()) if "id" in item]
                         if allowed:
                             properties_by_name[ref_field]["items"]["enum"] = allowed
+                        elif request.scribe_contract:
+                            # Optional references to future chapters have no legal value yet.
+                            # Never strip a nonempty link from the returned document.
+                            del properties_by_name[ref_field]
                         else:
                             properties_by_name[ref_field]["maxItems"] = 0
                 if mode == "changes" and unit != "plan":
@@ -767,7 +779,7 @@ class AdaptiveDraftEngine:
                             if set(getattr(module, link)) - known:
                                 raise SectionShapeError(
                                     f"modules/{position}/{link}: 仅引用 prior_ids.{section} 中已生成的 ID，"
-                                    "尚无对应条目时用 []，保留模块职责与业务说明。"
+                                    "尚无对应条目时省略该引用字段，保留模块职责与业务说明。"
                                 )
                 module_ids = {module.id for module in content.modules}
                 module_ids.update(item["id"] for item in state["units"].get("modules@index", {}).get("items", ()))

@@ -1088,6 +1088,8 @@ def test_foundation_repair_constrains_module_references_to_completed_chapters(dr
                 allowed = [item["id"] for item in data["prior_ids"].get(section, [])]
                 if allowed:
                     assert fields[key]["items"]["enum"] == allowed
+                elif version:
+                    assert key not in fields
                 else:
                     assert fields[key]["maxItems"] == 0
             return response
