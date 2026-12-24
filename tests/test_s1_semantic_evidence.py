@@ -294,3 +294,22 @@ def test_constraint_context_preserves_text_but_only_sources_provide_user_ids(str
         assert info["sources"][0]["sentences"] == {"U1-1": "必须离线运行。"}
     else:
         assert context["id"] == obj.object_id and info["sources"][0]["text"] == "必须离线运行。"
+
+
+def test_semantic_context_shares_global_rules_without_promoting_an_example_to_a_user_quote():
+    rules = {"goals": ["只接受三位以内数字，原样校验。"], "acceptance_criteria": ["输入空格需报错。"]}
+    index = SimpleNamespace(objects={}, adjacency={}, draft=SimpleNamespace(content=rules))
+    session = SimpleNamespace(messages=[])
+    _, _, rows, size, missing = gaps._semantic_input(session, index, [], set(), strict=True)
+    payload = json.loads(rows[1]["content"])
+    assert not missing and size <= 12500 and payload["candidate_rules"] == rules
+    assert not payload["sources"] and not payload["objects"]
+    data = dict(projection(), candidate_rules=rules)
+    test_claim = bind_claim(claim(), data)
+    verify, _ = gaps.verification_input({"C1": test_claim}, data)
+    assert json.loads(verify[1]["content"])["candidate_rules"] == rules
+    with pytest.raises(UnverifiedConflict):
+        bind_claim(claim(quote=rules["acceptance_criteria"][0]), data)
+    index.draft.content = {"goals": ["只允许保留全句。" * 1000]}
+    _, _, rows, size, _ = gaps._semantic_input(session, index, [], set(), strict=True)
+    assert size <= 12500 and "candidate_rules" not in json.loads(rows[1]["content"])
