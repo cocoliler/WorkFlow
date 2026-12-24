@@ -229,3 +229,21 @@ def test_triggering_a_reload_is_distinct_from_observing_a_later_reload():
     for text in ("若写入成功，用户刷新页面后显示新内容。", "保存成功后刷新页面时显示上次结果。",
                  "保存成功后刷新页面显示新内容。"):
         assert not implementation_conflict({"technical_constraints": [text]}, user)
+
+
+def test_negative_addition_neither_requests_nor_authorizes_a_feature():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+
+    source = "查看指定会议室的固定时段，会议室和固定时段由现有系统提供。"
+
+    def check(criterion, extra=""):
+        row = dict(id="A", text="查看固定时段", source_seqs=[1], acceptance_criteria=[criterion])
+        return candidate_scope_problem({"requirements": [row]}, users={1: source + extra})
+
+    assert not check("数据来源为现有系统提供的固定时段信息，无新增修改。")
+    assert not check("无新增记录。")
+    assert check("无新增修改但允许购买积分。")
+    assert check("无新增修改，允许购买积分。")
+    assert check("新增修改入口。")
+    assert check("新增积分兑换。", "无新增积分兑换。")
+    assert not check("新增积分兑换。", "新增积分兑换。")

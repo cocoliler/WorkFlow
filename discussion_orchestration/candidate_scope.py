@@ -38,7 +38,7 @@ def _capabilities(line):
             continue
         if re.search(r"不(?:可|允许|支持|提供|需要)|禁止|拒绝|无需|不得|失败|异常", clause):
             continue
-        marker = re.search(r"可(?:以)?(?=使用|进行|发起|查看|创建|导出|购买)|支持|提供|(?<!不)(?:增加|新增|开通)|允许|必须实现|应实现|要求实现", clause)
+        marker = re.search(r"可(?:以)?(?=使用|进行|发起|查看|创建|导出|购买)|支持|提供|(?<![不无])(?:增加|新增|开通)|允许|必须实现|应实现|要求实现", clause)
         if marker:
             yield clause[marker.end():]
         elif re.match(r"^(?:用户|管理员|员工|访客|成员)在.+", clause):
@@ -445,7 +445,7 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
         if not user_ids:
             return f"{rid} 缺少用户目标依据，请引用原始需求消息或并回已有需求"
         clauses = [s for k in user_ids for s in re.split(r"[，。；;、\n]", users[k])
-                   if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除|沿用讨论中|先采用最小", s)]
+                   if not re.search(r"不(?:需要|支持|允许|提供|做|要)|[不无](?:增加|新增|开通)|无需|禁止|暂不|排除|沿用讨论中|先采用最小", s)]
         if approved := (authorized_changes or {}).get(rid):
             clauses.extend(s for s in re.split(r"[，。；;、\n]", approved)
                            if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除", s))
