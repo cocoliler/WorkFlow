@@ -165,11 +165,16 @@ def _accepts_spaced_number(text):
     # whitespace case. Mentioning it as a boundary example is not approval.
     for clause in re.split(r"[。；;\n]|[，,](?=(?:用户)?输入\s*['“‘])", text):
         for part in re.split("[，,]", clause):
+            # A later qualification must not hide an explicit allowance.
+            part = re.split(r"但(?:不|仍|仅)", part, maxsplit=1)[0]
             if re.search(r"不|禁止|错误|反例|避免|勿|无效|拒绝|[?？]", part):
                 continue
             if _SPACES.fullmatch(part.strip()) or re.search(r"(?:允许|接受|支持)前导零(?:、[\w -]{1,14}){0,4}(?:和|与|及|、)空格", part):
                 return True
-        if re.search(r"无效|非法|不应|不可|不能|禁止|反例|错误示例|未通过|不(?:再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
+        # Strip the negated predicate alone. In particular, "无法通过校验"
+        # cannot count as a positive instance of "通过校验".
+        clause = re.sub(r"(?:无法|未能?|没有|不(?:会|能|可|得|应当?|再)?) *(?:通过校验|校验通过|换算成功)", "", clause)
+        if re.search(r"无效|非法|不应|不可|不能|禁止|反例|错误示例|不(?:再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
             continue
         if re.search(r"不(?:能|应|得)(?:认为|判为|判定为|声称|说|写成)?[^，,。]{0,12}不报错|不是不报错|不能不提示", clause):
             continue
