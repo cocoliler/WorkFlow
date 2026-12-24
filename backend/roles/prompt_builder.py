@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v42"
+PROMPT_VERSION = "role-prompt/v43"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -43,6 +43,7 @@ CANDIDATE_EVIDENCE_RULES = (
     "同一操作在不同前置状态下有不同结果时，分别写明触发条件和可观察结果，"
     "避免在全局与模块间定义互斥的行为。输入语法、是否预处理、触发时机与错误时的状态分别保留。"
     "不去除空白表示对原文执行格式校验，不能据此放宽允许字符。保留公式、异常与例外条件。"
+    "区分操作当下与后续主动刷新或重新打开。不得暗加自动刷新。实现选型不能升级为用户硬约束。"
 )
 
 class ContextProblem(ValueError):

@@ -20,7 +20,7 @@ from backend.initial_drafts.template import (
 from backend.initial_drafts.validation import flow_reference_checks, module_reference_checks
 from .contracts import DRAFT_WRITING, InitialRoutingError, _recover_role_json, validate_initial_routing, validate_output
 from .prompt_builder import (
-    CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
+    CONTEXT_MARGIN, PROMPT_VERSION, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
 )
 from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
@@ -118,6 +118,10 @@ def _unit_diagnostic(error):
         return f"changes/{error.index}/source_seqs: " + ". ".join(repairs)
     if isinstance(error, InitialRoutingError):
         return f"{error.field}: {error}"
+    if str(error).startswith("ambiguous working draft target:"):
+        return f"{error}. New items need distinct IDs, including scope entries."
+    if str(error).startswith("initial_outline quality gate:"):
+        return str(error)[:480]
     if isinstance(error, (FlowReferenceError, SectionShapeError)):
         return str(error)
     if isinstance(error, json.JSONDecodeError):
@@ -301,6 +305,8 @@ class AdaptiveDraftEngine:
                 if not identity[field]:
                     del identity[field]
             identity["allowed_roles"] = sorted(task_request.allowed_roles)
+            if task_request.scribe_contract:
+                identity["outline_contract"] = [task_request.scribe_contract, PROMPT_VERSION]
             return hashlib.sha256(_json([ENGINE_VERSION, self.provider.model, identity]).encode()).hexdigest()
 
         key = snapshot_key(request)

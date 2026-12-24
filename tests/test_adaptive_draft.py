@@ -1184,3 +1184,23 @@ def test_duplicate_scope_id_repairs_scope_only_and_identifies_both_paths(draft_s
     model = Capture(request, faults)
     validate_output(request, run(model, service, request, owner).content)
     assert model.count["scope"] == 2 and model.count["plan"] == model.count["foundation"] == 1
+
+
+def test_new_outline_schema_only_advertises_possible_actions_and_eligible_roles(draft_setup):
+    from jsonschema import Draft202012Validator
+    _, job, *_ = draft_setup()
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    schema = json.loads(build_messages(request)[0]["content"].splitlines()[-1])
+    validator = Draft202012Validator(schema)
+    payload = json.loads(asyncio.run(SimulationProvider().complete(request, build_messages(request))).content)
+    payload.pop("changes", None)
+    payload.pop("base_draft_id", None)
+    assert validator.is_valid(payload)
+    assert "changes" not in schema["properties"] and "UPDATE_OUTLINE" not in schema["properties"]["action"]["enum"]
+    assert schema["properties"]["target_roles"]["items"]["enum"] == list(request.allowed_roles)
+    assert not validator.is_valid({**payload, "target_roles": []})
+    assert not validator.is_valid({**payload, "target_roles": ["invented"]})
+    legacy = request.model_copy(update={"scribe_contract": 0})
+    assert "changes" in json.loads(build_messages(legacy)[0]["content"].splitlines()[-1])["properties"]
+    assert "/content/scope_in/0/id" in adaptive._unit_diagnostic(
+        ValueError("ambiguous working draft target: g at /content/scope_in/0/id also at /content/goals/0/id"))

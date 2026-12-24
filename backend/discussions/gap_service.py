@@ -192,7 +192,9 @@ def _semantic_input(session, index, relevant, critical):
         "Compare each user-authorized input policy, formula, exception and boundary against the actual requirement. "
         "Examples alone do not express a general calculation or an input policy. Loss of an explicit rule is a "
         "CONFLICT; cite the exact missing user rule and the affected object. Do not mistake paraphrases for loss. "
-        "Never invent facts or metrics. "
+        "Compare behaviors only at the same point in time and under the same preconditions. A later manual "
+        "refresh is separate from the immediate error state. Confirm both claims against the projected text "
+        "before reporting a conflict. Never invent facts or metrics. "
         "Independently recompute every numeric acceptance example from the stated formula, including "
         "signed inputs, leading zeros, units and rounding. Report mismatches as CONFLICT with the exact "
         "input, calculation, expected and stated result. Do not infer conflicts from missing optional details. "
@@ -225,7 +227,7 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
     model = (service.model_settings or ModelSettings.from_environment()).model
     # Depth controls deterministic checks. Only the actual semantic task belongs
     # in this identity. Never promote an old report to the current report head.
-    fingerprint = content_hash(["gap-semantic/v6", sid, draft.draft_id, draft_revision(draft), draft.input_version,
+    fingerprint = content_hash(["gap-semantic/v7", sid, draft.draft_id, draft_revision(draft), draft.input_version,
                                 kind, model, role, RULESET.version, messages, content_hash(draft.content),
                                 [index.objects[key].model_dump(mode="json") for key in sorted(index.objects)],
                                 sorted(content_hash(edge.model_dump(mode="json")) for edge in index.links)])

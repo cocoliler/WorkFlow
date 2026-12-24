@@ -1023,6 +1023,13 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "交付方向未定且可以继续时，用非阻断问题或留待讨论。",
             "同时遵循 _task_constraints.initial_requirements。",
         ]
+        if request.scribe_contract and not request.initial_task.base_draft:
+            instructions.append(
+                f"本轮没有旧稿。CREATE_OUTLINE 先填写非空 target_roles（从 {request.allowed_roles} 逐字选取）"
+                "和 discussion_focus，再写 content。不要返回更新操作。所有条目 ID 跨字段唯一，可按字段名加序号。"
+                "流程步骤的 actor_id 和 module_id 只能引用已列出的 actors 和 modules。系统反馈写在步骤 outcome。"
+                "只列必要的初稿内容，不为每个目标或场景重复建立 scope_in。"
+            )
         if request.initial_task.strategy == "staged":
             instructions.append(
                 "这是复杂项目的骨架阶段。必填视图只保留主路径所需条目，提供明确的角色、模块和流程引用。"
@@ -1321,8 +1328,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "把推荐答案放在首位。勿把未经用户选择的建议写成已确认事实，也勿加入自由填写选项。没有问题时用空对象。"
         )
     schema_model = output_model(request)
+    create = request.scribe_contract and request.initial_task and not request.initial_task.base_draft
     schema, output_fields = _serialized_schema(schema_model, SCHEMA_VERSION, request.adaptive_convergence,
-                                                focused=bool(request.revision_focus))
+                                                focused=bool(request.revision_focus),
+                                                create_roles=tuple(request.allowed_roles) if create else None)
     if schema_model is CriticOutput:
         # The shared schema still documents legacy decoder compatibility.
         output_fields = tuple(field for field in output_fields
@@ -1347,8 +1356,21 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
 
 
 @lru_cache(maxsize=32)
-def _serialized_schema(model, version, compact=False, *, focused=False):
+def _serialized_schema(model, version, compact=False, *, focused=False, create_roles=None):
     schema = model.model_json_schema()
+    if model is InitialDraftModelOutput and create_roles is not None:
+        props = schema["properties"]
+        for key in ("changes", "base_draft_id"):
+            del props[key]
+        schema["$defs"].pop("InitialDraftChange", None)
+        props["action"]["enum"] = ["CREATE_OUTLINE", "ASK_USER"]
+        props["target_roles"].update(items={"enum": list(create_roles)}, uniqueItems=True)
+        schema["if"] = {"properties": {"action": {"const": "CREATE_OUTLINE"}}}
+        schema["then"] = {
+            "required": ["target_roles", "discussion_focus", "content"],
+            "properties": {"target_roles": {"minItems": 1}, "discussion_focus": {"type": "string"},
+                           "content": {"type": "object"}, "questions": {"maxItems": 0}},
+        }
     if model is ScribeOutput:
         # One wire contract. Merge local definitions so the spec's root $refs still resolve.
         content = deepcopy(SPEC_SCHEMA)
