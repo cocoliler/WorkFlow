@@ -671,3 +671,13 @@ def test_measured_postcondition_may_follow_a_separate_scenario_or_actor():
                  "若文本框为空", "点击输入框", "希望文本框为空", "用户检查，文本框为空",
                  "用户点击保存，系统无报错", "点击保存，内容已存入", "提交，数据或许已写至缓存"):
         assert not engineering_acceptance(text), text
+
+
+def test_persistence_can_be_verified_by_a_second_observation():
+    for line in ("服务重启后，数据库中已成功的预约记录依然存在且可被查询。",
+                 "服务重启后，已成功的预约记录依然存在并可被查询。",
+                 "系统重启后记录仍存在并且可读取。", "刷新后原有数据仍可查询。"):
+        assert engineering_acceptance(line), line
+    for line in ("服务重启后，记录依然存在并可被查询吗？", "重启后记录也许依然存在",
+                 "重启后记录依然存在并", "刷新后记录仍存在或消失", "重启后如果记录仍存在"):
+        assert not engineering_acceptance(line), line

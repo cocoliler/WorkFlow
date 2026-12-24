@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v62"
+PROMPT_VERSION = "role-prompt/v63"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -357,7 +357,8 @@ def input_rules(request):
     """Only fixed, server-owned instructions may be added to the system prefix."""
     if request.scribe_contract:
         from discussion_orchestration.candidate_scope import (
-            RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, raw_numeric_grammar, separate_reload, sqlite_only,
+            RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, raw_numeric_grammar,
+            separate_reload, sqlite_only, unchanged_storage,
         )
         users = {m.seq: m.text for m in request.messages if m.role == "user"}
         rules = []
@@ -365,8 +366,13 @@ def input_rules(request):
             rules.append(RAW_INPUT_HINT)
         if separate_reload(users):
             rules.append(RELOAD_HINT)
+        if unchanged_storage(users):
+            rules.append(STORED_VALUE_HINT)
         if sqlite_only(users):
-            rules.append(SQLITE_HINT)
+            if request.kind in {"statement", "response"} and request.role == "architect":
+                rules.append(SQLITE_HINT)
+            else:
+                rules.append("遵循用户的 SQLite 环境。保留验收中的并发结果，勿自行引入锁语法、数据库隔离级别或刷新机制。")
         return tuple(rules)
     return ()
 
@@ -484,6 +490,8 @@ def compact_integration_messages(request, messages):
 
 
 def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
+    from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT
+
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
     duplicate_key = diagnostic == "output contains a duplicate JSON key"
@@ -514,6 +522,13 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
                 "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"
                 "不省略独立阻断或历史复核；没有新增缺陷直接写 checks=[]。"
             )
+    elif kind in {"statement", "response"} and diagnostic in {
+        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT,
+    }:
+        feedback["format_instruction"] = (
+            "按用户原话重新核对。只返回一个简短的 JSON 对象，text 直接给纠正后的纯文字方案和可验证结果。"
+            "保留引用和必要回应，不重复错误做法，不写代码，不补空白。"
+        )
     elif diagnostic.startswith("initial_outline quality gate:"):
         feedback["format_instruction"] = (
             "按诊断修正完整初稿，保留用户原有范围。核对每一步的 actor_id、module_id 是否已在对应数组声明，"

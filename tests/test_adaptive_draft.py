@@ -1478,3 +1478,23 @@ def test_s1_timeout_on_section_keeps_evidence_and_requests_shorter_output(draft_
     assert validate_output(request, run(Capture(request), service, request, owner).content).action == "CREATE_OUTLINE"
     assert len(prompts) == 2 and prompts[1][1:] == prompts[0][1:]
     assert "上次生成超时" in prompts[1][0]["content"]
+
+
+def test_s1_scope_is_not_reopened_as_a_coding_question(draft_setup):
+    from backend.roles.prompt_builder import retry_messages
+
+    idea = "用户点击提交。写入被拒绝时保留编辑，若原值未变，刷新恢复原文。"
+    service, job, *_ = draft_setup(idea=idea)
+    session, _ = service._load(job.request.session_id)
+    session.scribe_contract = 1
+    assert "不要重议已定条件" in build_messages(job.request.model_copy(update={"scribe_contract": 1}))[0]["content"]
+    work = AgentExecution._job(session, session.messages, idea, "architect", "statement", "T1")
+    original = build_messages(work.request)
+    assert "同一存储值" in original[0]["content"]
+    answer = dict(basis="user_statement", source_seqs=[1], text="若编辑内容与存储一致则恢复原文。")
+    with pytest.raises(ValueError, match="同一存储值") as error:
+        validate_output(work.request, json.dumps(answer))
+    retry = retry_messages(original, str(error.value), kind="statement")
+    assert retry[:-1] == original and "纯文字" in retry[-1]["content"]
+    answer["text"] = "即使编辑内容与存储不同，只要原值未变，刷新仍恢复原文。"
+    assert validate_output(work.request, json.dumps(answer))

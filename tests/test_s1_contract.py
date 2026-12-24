@@ -334,3 +334,20 @@ def test_optional_spaces_in_wrapped_digit_patterns_still_conflict_with_raw_valid
     for pattern in ("^( ?-?[0-9]{1,3}( )?$)", r"^\s*\d{1,3}$", "^-?[0-9]{1,3}( )?$"):
         assert implementation_conflict({"technical_constraints": [pattern]}, user)
     assert not implementation_conflict({"technical_constraints": ["^(-?[0-9]{1,3})$"]}, user)
+
+
+def test_unchanged_original_is_not_equality_between_editor_and_storage():
+    from discussion_orchestration.candidate_scope import implementation_conflict
+
+    rule = "写入被完全拒绝时保留编辑，若原值未变，刷新恢复原文。"
+    cases = ("若原值未变（即编辑内容与存储一致）且写入失败，刷新后恢复原文。",
+             "模拟写入拒绝后刷新，若编辑内容与存储一致则恢复原文，否则保持原存储值。",
+             "写入失败后，若当前编辑内容与已存储内容相同，刷新页面后输入框显示该存储内容。")
+    for text in cases:
+        obj = {"requirements": [{"text": "写入失败", "acceptance_criteria": [text]}]}
+        assert "同一存储值" in implementation_conflict(obj, {1: rule})
+        assert not implementation_conflict(obj, {1: rule, 2: "原值未变指编辑内容与存储一致。"})
+        assert not implementation_conflict(obj, {1: "校对编辑状态"})
+    for text in ("若原值未变，加载已保存的内容。", "原值未变不代表编辑内容与存储一致。",
+                 "即使编辑内容与存储不同，若原值未变仍恢复原文。", "是否要求编辑内容与存储一致？"):
+        assert not implementation_conflict({"technical_constraints": [text]}, {1: rule})

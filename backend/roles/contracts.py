@@ -1019,7 +1019,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "覆盖模板必填内容。text 只需一句发布或澄清说明，省略 plain_summary。"
             "默认只写一个主流程及理解目标所需的最少条目，开题内容以约 700–1500 token 为目标。"
             "可选视图没有明确依据时留空，用户明确给出的约束和业务规则仍须完整记录。"
-            "discussion_focus 写成能引出不同方案的具体问题，并按议题选择专业角色。"
+            "discussion_focus 对未决取舍提出具体问题，按议题选择专业角色。"
+            "用户已明确范围、规则和验收时，聚焦如何用操作与预期结果核对边界。"
+            "不要重议已定条件，不为制造备选方案而询问代码写法、正则表达式或用户未要求的功能。"
             "议题简单时可只邀请一位专业角色；只有能提供不同决策依据的角色才加入首轮。"
             "复杂项目优先讨论会影响用户价值、系统边界或多个模块的取舍。"
             "用户明确给出的业务规则、设计细节和验收条件以有来源的条目记录，没有给出的详细设计留空。",
@@ -1362,6 +1364,12 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         # The shared schema still documents legacy decoder compatibility.
         output_fields = tuple(field for field in output_fields
                               if field not in {"target_roles", "verification", "divergence", "user_question"})
+    if request.scribe_contract and request.kind in {"statement", "response", "challenge"} and not request.directed:
+        instructions.append(
+            "本轮核对需求。先服从用户已有规则，议题中与之冲突的假设应直接纠正。"
+            "规则已清晰时用一个边界操作和明确结果说明依据，文字描述即可，不写表达式或代码。"
+            "没有新缺陷就给出核对结论。返回紧凑 JSON，闭合后立即停止，不填充空白。"
+        )
     instructions.extend((
         "输出顶层键只允许使用：" + "、".join(output_fields) + "。把补充说明写进 text 或 plain_summary。",
         "点名角色和新增问题的负责人限于 allowed_roles。"

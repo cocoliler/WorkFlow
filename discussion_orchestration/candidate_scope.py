@@ -156,6 +156,21 @@ SQLITE_HINT = (
 RELOAD_HINT = "操作成功后再刷新是另一个触发步骤。保留刷新前后的状态，勿把恢复读取能力或刷新变成自动动作。"
 
 
+STORED_VALUE_HINT = (
+    "原值未变指同一存储值在写入前后未变。编辑区是另一个对象，即使编辑值不同，该条件也可能成立。"
+    "沿用原文的条件与验收顺序，区分失败当下的编辑值和后来重新加载的存储值，不添比较分支。"
+)
+_EDIT_COMPARISON = re.compile(
+    r"(?:当前)?(?:编辑|输入)(?:框|区)?(?:中的?|的)?(?:内容|值|文本)?(?:与|和|等于|等同于|为)"
+    r"(?:上次|原|旧|本地)?(?:已)?(?:存储|保存)(?:的)?(?:内容|值|文本)?(?:不?一致|不?相同|相等|不同)")
+
+
+def unchanged_storage(users):
+    source = "。".join("".join(s.split()) for s in users.values())
+    return bool(re.search(r"(?:写入|保存)[^。；]{0,24}(?:失败|拒绝)[^。；]{0,48}(?:若|当|如果)原值未变", source)
+                and not (_EDIT_COMPARISON.search(source) or re.search(r"撤销|改为|不再要求|[?？]", source)))
+
+
 def separate_reload(users):
     """A later observation after saving need not happen automatically."""
     source = "。".join("".join(text.split()) for text in users.values())
@@ -180,7 +195,8 @@ def implementation_conflict(content, users):
     raw = raw_numeric_grammar(users)
     sqlite = sqlite_only(users)
     reload = separate_reload(users)
-    if not (raw or sqlite or reload):
+    stored = unchanged_storage(users)
+    if not (raw or sqlite or reload or stored):
         return None
     texts = [content.get("supplemental_text"), content.get("background")]
     for section in ("goals", "acceptance_criteria", "confirmed_assumptions", "development_constraints",
@@ -201,6 +217,10 @@ def implementation_conflict(content, users):
             if sqlite and re.search(r"\bFOR\s+UPDATE\b|行级锁|按行加锁|行级写锁", line, re.I) and not re.search(
                     r"不(?:再|提供|用|具备|依赖|允许|需要|采用|使用|具有)|无需|避免|没有|未使用|放弃|移除|取消|而非|不可行|无行级锁", line):
                 return SQLITE_HINT
+            if (stored and _EDIT_COMPARISON.search(line)
+                    and re.search(r"(?:若|如果|当|仅当|原值未变|条件|否则|则|判定)", line)
+                    and not re.search(r"即使|无须|无需|不(?:要求|代表|等于|意味|依赖|以|需要)|无关|无论|即便|并非|而非|不是", line)):
+                return STORED_VALUE_HINT
             if reload and any(_adds_reload(part) for part in re.split(r"[，,]", line)):
                 return RELOAD_HINT
             if raw and re.search(r"\^(?:-\?|\[-\]\?)?0[+*](?:\\d|\[0-9\])\{\d+,\d+\}\$", line):
