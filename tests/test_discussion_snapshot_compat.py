@@ -18,3 +18,12 @@ def test_snapshot_retains_explicit_limits_and_extensions(limits):
     saved = json.loads(dump_session(restored))["data"]
     assert saved["consolidation"] == {"before": 122, "after": 48}
     assert all(saved[k] == v for k, v in limits.items())
+
+
+def test_new_and_pre_contract_sessions_resume_with_their_own_output_format():
+    envelope = json.loads(dump_session(DiscussionSession("s", "p")))
+    envelope["data"].pop("scribe_contract")
+    historical = load_session(json.dumps(envelope))
+    assert historical.scribe_contract == 0
+    historical.scribe_contract = 1
+    assert load_session(dump_session(historical)).scribe_contract == 1

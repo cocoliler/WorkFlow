@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
@@ -50,6 +51,21 @@ def verify(client, project, expected_draft=None):
     return data
 
 
+def wait_for_first_pass(client, path, timeout=900):
+    """Poll only. Never supply answers, retry failed roles or advance a paused session."""
+    deadline = monotonic() + timeout
+    while True:
+        state = get(client, path)
+        statuses = {p["status"] for p in state["participants"]}
+        if (state["status"] in {"awaiting_confirmation", "paused", "completed", "canceled"}
+                or state.get("awaiting_draft_direction") or state.get("waiting_for") in {"none", "user_input"}
+                or ("failed" in statuses and not statuses.intersection({"running", "queued"}))):
+            return state
+        if monotonic() >= deadline:
+            raise SystemExit(f"首次运行超时，保留现场。{state['status']} / {state.get('waiting_for')}")
+        sleep(1)
+
+
 def run(case):
     load_dotenv(ROOT / ".env")
     if not os.getenv("DEEPSEEK_API_KEY", "").strip():
@@ -66,7 +82,7 @@ def run(case):
         print(f"项目 {project}", flush=True)
         created = post(client, f"/api/v1/projects/{project}/discussions", idea=CASES[case]["idea"])
         path = "/api/v1/discussions/" + created["id"]
-        state = get(client, path)
+        state = wait_for_first_pass(client, path)
         print(state["status"], state["usage"]["calls"], state["usage"]["tokens"])
         if state["agent_mode"] != "real" or not (state.get("signoff_readiness") or {}).get("can_sign"):
             errors = [p.get("diagnostic") or p.get("error_code") for p in state["participants"] if p["status"] == "failed"]

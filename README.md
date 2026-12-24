@@ -43,13 +43,17 @@ $env:DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT = '0'
 
 ## 真实模型示例与交接验证
 
-安装快速开始中的依赖，在仓库根目录的 `.env` 配置 `DEEPSEEK_API_KEY`。在 PowerShell 中任选一条执行。[原始需求](scripts/s1_examples.json)中，掷骰子仅提供一句话，另外两例包含具体的验收条件。
+安装快速开始中的依赖，在仓库根目录的 `.env` 配置 `DEEPSEEK_API_KEY`。在 PowerShell 中任选一条执行。[原始需求](scripts/s1_examples.json)中，掷骰子仅提供一句话，其余样例包含具体的验收条件。S1 对照使用温度换算、离线便签与会议室预约，每次从空库开始。
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/run_s1_examples.py --run dice
 .\.venv\Scripts\python.exe scripts/run_s1_examples.py --run temp
 .\.venv\Scripts\python.exe scripts/run_s1_examples.py --run counter
+.\.venv\Scripts\python.exe scripts/run_s1_examples.py --run note
+.\.venv\Scripts\python.exe scripts/run_s1_examples.py --run booking
 ```
+
+新建的真实讨论默认使用精简成稿契约。如需单独回退该契约，在启动进程前设置 `$env:DISCUSSION_S1_CONTRACT = '0'`。已有会话沿用原契约，其他校验和澄清规则保持不变。
 
 每次运行会新建独立数据库并产生真实模型费用。脚本自动完善工作稿，执行独立评审、语义抽查和工程检查。语义抽查会额外调用模型，未完成时停止自动签收。评审与工程检查通过且抽查完成后，脚本自动签收示例并提交交接。随后重新打开数据库，核对第二部分读取的正文、版本和 SHA-256，成功后写入同目录的 `planning-input.json`。不会发起任务规划或开发执行。
 

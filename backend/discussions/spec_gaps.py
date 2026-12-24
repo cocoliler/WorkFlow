@@ -132,6 +132,11 @@ class GapReport(DraftModel):
     created_at: str
 
 
+def incomplete_semantic_check(report: GapReport) -> bool:
+    """A requested semantic pass cannot be downgraded to a rule-only success."""
+    return report.semantic_status not in {"disabled", "complete"}
+
+
 def current_engineering_check(report: GapReport) -> bool:
     return report.engineering_checked and report.engineering_ruleset == ENGINEERING_RULESET
 

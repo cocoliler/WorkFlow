@@ -177,6 +177,9 @@ class Issue(Contract):
 
 
 class PriorIssue(Issue):
+    # A round-tripped finding can contain the old quotation. Never project it
+    # as evidence for the next revision. Each blocking review must quote anew.
+    current_quote: Text | None = Field(default=None, exclude=True)
     # 交由评审复核的上轮整改说明与依据。原问题 ID 随版本保留。
     owner_role: Specialist | Literal["scribe"] | None
     proposed_resolution: Text | None = None

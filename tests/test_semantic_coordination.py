@@ -306,6 +306,22 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
     body = GapAnalysisRequest(kind="candidate", semantic=True, expected_state_version=state["state_version"])
     _, report = asyncio.run(analyze_gaps(service, state["id"], body, (path, "bad-source", "hash")))
     assert report["semantic_status"] == "failed"
+    session, meta = service._load(state["id"])
+    draft = session.current_draft
+    assert not service._render(session, meta)["signoff_readiness"]["can_sign"]
+    unchecked = body.model_copy(update={"semantic": False, "depth": "handoff_ready"})
+    _, again = asyncio.run(analyze_gaps(service, state["id"], unchecked, (path, "unchecked", "hash")))
+    assert again["semantic_status"] == "failed"
+    from backend.discussions.engineering_handoff import engineering_view
+    assert engineering_view(service, state["id"], draft.draft_id)["report_id"] is None
+    assert not service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version).ok
+
+    async def valid(*args, **kwargs):
+        return Completion('{"findings":[]}')
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", valid)
+    _, fixed = asyncio.run(analyze_gaps(service, state["id"], body, (path, "retry-valid", "hash")))
+    assert fixed["semantic_status"] == "complete"
+    assert service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version).ok
 
 
 def test_analysis_ignores_legacy_session_ceiling_and_settles_usage(workspace, monkeypatch):

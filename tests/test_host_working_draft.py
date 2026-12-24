@@ -43,6 +43,17 @@ class HostWorkingDraftTests(unittest.TestCase):
         session_id = response.json()["id"]
         return session_id, f"/api/v1/discussions/{session_id}"
 
+    def wait_for_agents(self, path):
+        # The server may return the creation response before the worker finishes.
+        deadline = time.monotonic() + 15
+        state = self.client.get(path).json()
+        while state["status"] in {"discussing", "reviewing"} and time.monotonic() < deadline:
+            if any(row["status"] == "failed" for row in state["participants"]):
+                break
+            time.sleep(0.1)
+            state = self.client.get(path).json()
+        return state
+
     def supplement(self, path, state, text, *, reply=None):
         response = self.client.post(f"{path}/messages", json={
             "text": text, "substantive": True, "reply_to_seq": reply,
@@ -273,7 +284,7 @@ class HostWorkingDraftTests(unittest.TestCase):
 
                 with patch.object(SimulationProvider, "complete", simulate):
                     _, path = self.create()
-                state = self.client.get(path).json()
+                    state = self.wait_for_agents(path)
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
                 self.assertEqual(len(prompts), 2)
                 if valid_hints:
@@ -572,13 +583,7 @@ class HostWorkingDraftTests(unittest.TestCase):
         with patch.dict(os.environ, {"DISCUSSION_FOCUSED_COLLABORATION": mode}), \
                 patch.object(SimulationProvider, "complete", simulate):
             sid, path = self.create()
-            deadline = time.monotonic() + 15
-            state = self.client.get(path).json()
-            while state["status"] == "discussing" and time.monotonic() < deadline:
-                if any(row["status"] == "failed" for row in state["participants"]):
-                    break
-                time.sleep(0.1)
-                state = self.client.get(path).json()
+            state = self.wait_for_agents(path)
         self.assertEqual(state["status"], "awaiting_confirmation", state["participants"])
         if merge:
             current = state["initial_draft"]

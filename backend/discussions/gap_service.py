@@ -313,7 +313,15 @@ async def _semantic(service, session, draft, kind, depth, previous, mode, index,
 
 def _record(service, session, draft, request, saved, report_id, semantic=(), usage=None, index=None):
     previous = GapReport.model_validate(saved["report"]) if saved else None
+    from .spec_gaps import incomplete_semantic_check
+
     depth = request.depth
+    if (not request.semantic and request.kind == "candidate" and previous
+            and is_current(session, previous) and incomplete_semantic_check(previous)):
+        # A rules-only refresh has not resolved the failed semantic request.
+        semantic = tuple(o for o in previous.observations if o.rule.detection_method == "semantic")
+        usage = {"semantic_status": previous.semantic_status, "semantic_error": previous.semantic_error,
+                 "semantic_total": previous.semantic_total, "semantic_reused": len(semantic)}
     handoff = service.repo.get_handoff(session.session_id) if request.kind == "candidate" else None
     signed = bool(handoff and handoff["draft_id"] == draft.draft_id and handoff["input_version"] == draft.input_version)
     state = saved if previous and is_current(session, previous) else {"deferred": [], "answers": {}, "paused": False}
@@ -322,7 +330,8 @@ def _record(service, session, draft, request, saved, report_id, semantic=(), usa
                     deferred=state["deferred"], answered=state["answers"], paused=state["paused"],
                     semantic=semantic, semantic_usage=usage, index=index, context_hash=context_fingerprint(session, draft))
     if request.kind == "candidate" and report.readiness == "signoff_ready" and not signed:
-        if not service._sign_off(session, draft_id=draft.draft_id, input_version=draft.input_version).ok:
+        if not service._sign_off(session, draft_id=draft.draft_id, input_version=draft.input_version,
+                                 candidate_report=report).ok:
             report = report.model_copy(update={"readiness": "decomposition_preview"})
     return {**state, "report": report.model_dump(mode="json"), "settings": request.model_dump(mode="json")}
 

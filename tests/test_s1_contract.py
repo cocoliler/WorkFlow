@@ -77,6 +77,9 @@ def test_open_blocker_requires_this_target_in_this_revision():
         with pytest.raises(RoleRuleError, match="current_quote"):
             validate_output(req, json.dumps(review))
     finding["current_quote"] = VERSIONS["2"]["acceptance_criteria"][1]
+    from backend.roles.contracts import PriorIssue
+    previous = PriorIssue.model_validate({k: v for k, v in finding.items() if k != "status"})
+    assert "current_quote" not in previous.model_dump(mode="json")
     assert validate_output(req, json.dumps(review)).findings[0].issue_id == "R"
 
 
@@ -97,3 +100,16 @@ def test_user_rules_are_not_replaced_by_examples_or_an_unrelated_exception():
         rows = deepcopy(VERSIONS["6"]["requirements"])
         rows[0]["text"] = rows[0]["text"].replace(original, bad)
         assert missing_explicit_rule(rows, sources)
+
+
+def test_example_driver_polls_without_retry_or_clarification_answers(monkeypatch):
+    from scripts import run_s1_examples as run
+    waiting = {"status": "discussing", "participants": [{"status": "running"}]}
+    for outcome in ({"status": "clarifying", "waiting_for": "user_input", "participants": []},
+                    {"status": "discussing", "participants": [{"status": "failed"}]},
+                    {"status": "discussing", "waiting_for": "none", "participants": []},
+                    {"status": "awaiting_confirmation", "participants": []}):
+        events = iter([waiting, outcome])
+        monkeypatch.setattr(run, "get", lambda *_: next(events))
+        monkeypatch.setattr(run, "sleep", lambda _: None)
+        assert run.wait_for_first_pass(None, "/room") == outcome

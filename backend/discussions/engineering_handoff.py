@@ -23,7 +23,7 @@ from discussion_orchestration.delivery_constraints import delivery_lines, normal
 from .project_design import effective_constraints
 from .project_design import frozen as frozen_design
 from .repository import utcnow
-from .spec_gaps import GapReport, current_engineering_check, linked_working_draft
+from .spec_gaps import GapReport, current_engineering_check, incomplete_semantic_check, linked_working_draft
 from .spec_patch import content_hash
 
 
@@ -56,7 +56,7 @@ def _snapshot(service, sid, draft_id):
 
 
 def _valid_report(session, draft, report, signed):
-    if (not report or not current_engineering_check(report)
+    if (not report or incomplete_semantic_check(report) or not current_engineering_check(report)
             or report.draft_id != draft.draft_id):
         return False
     if (report.base_revision != draft.version or report.input_version != draft.input_version
