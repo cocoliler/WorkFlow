@@ -93,7 +93,7 @@ def _json(value):
 def _validated(request, payload, *, assembled=False, reconsider=False):
     output = validate_output(request, _json(payload), assembled_initial_draft=assembled)
     if (reconsider and output.action == "ASK_USER"
-            and all(implementation_question(request, output, q) for q in output.questions)):
+            and all(implementation_question(request, output, q, reconsider=True) for q in output.questions)):
         # A question alone contains no draft. Reuse one existing retry, never fabricate an answer.
         raise InitialRoutingError("questions", SOURCE_GUIDANCE)
     return output.model_dump(mode="json")

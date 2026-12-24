@@ -26,9 +26,18 @@ class Comparison:
     detail: str
 
 
-def draft_line(obj, field):
+def draft_fields(obj):
+    """Use identical field names on the wire and in the evidence resolver."""
     fields = {"title": obj["title"], "description": obj["description"]}
-    fields.update({f"acceptance_criteria/{i}": line for i, line in enumerate(obj.get("acceptance_criteria", ()))})
+    if "acceptance_criteria" in obj:
+        fields.update({f"acceptance_criteria/{i}": line for i, line in enumerate(obj["acceptance_criteria"])})
+    else:
+        fields.update({key: line for key, line in obj.items() if re.fullmatch(r"acceptance_criteria/\d+", key)})
+    return fields
+
+
+def draft_line(obj, field):
+    fields = draft_fields(obj)
     if not fields.get(field):
         raise UnverifiedConflict()
     return fields[field]
@@ -133,8 +142,8 @@ def bind_claim(item, projection, *, source_seq=None):
         if not re.search(r"\d", line):
             raise UnverifiedConflict()
     elif (item.quote.rstrip("。；;！？") == line.rstrip("。；;！？") or
-          (item.basis == "omission" and any(whole_clause(item.quote, text) for text in (
-              obj["title"], obj["description"], *obj.get("acceptance_criteria", ())) if text))):
+          (item.basis == "omission" and any(whole_clause(item.quote, text)
+                                            for text in draft_fields(obj).values() if text))):
         raise UnverifiedConflict()
     # A second opinion cannot clear a suspected conflict merely by finding a shared value.
     # Require an identical explicit condition, or a unique scenario linked to that condition.

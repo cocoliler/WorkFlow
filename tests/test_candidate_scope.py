@@ -218,3 +218,14 @@ def test_later_refresh_does_not_authorize_automatic_page_reload(statement, confl
     rows = [{"text": "保存草稿", "acceptance_criteria": [statement]}]
     assert bool(missing_explicit_rule(rows, {1: "保存成功后刷新恢复原文。"})) is conflict
     assert not missing_explicit_rule(rows, {1: "保存成功后刷新恢复原文。允许自动刷新页面。"})
+
+
+def test_triggering_a_reload_is_distinct_from_observing_a_later_reload():
+    from discussion_orchestration.candidate_scope import implementation_conflict
+
+    user = {1: "保存成功后刷新原样恢复。"}
+    for text in ("若写入成功则提示成功并刷新页面显示新内容。", "保存成功则刷新页面以重新加载。"):
+        assert implementation_conflict({"technical_constraints": [text]}, user)
+    for text in ("若写入成功，用户刷新页面后显示新内容。", "保存成功后刷新页面时显示上次结果。",
+                 "保存成功后刷新页面显示新内容。"):
+        assert not implementation_conflict({"technical_constraints": [text]}, user)

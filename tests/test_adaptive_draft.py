@@ -1498,3 +1498,21 @@ def test_s1_scope_is_not_reopened_as_a_coding_question(draft_setup):
     assert retry[:-1] == original and "纯文字" in retry[-1]["content"]
     answer["text"] = "即使编辑内容与存储不同，只要原值未变，刷新仍恢复原文。"
     assert validate_output(work.request, json.dumps(answer))
+
+
+@pytest.mark.parametrize("extra,tries", [("", 2), ("必须实时同步。", 1), ("必须明确授权边界。", 1)])
+def test_source_interface_options_can_be_reconsidered_once_but_never_auto_answered(draft_setup, extra, tries):
+    service, job, owner, *_ = draft_setup(idea=IDEA + SUPPLIED + extra)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    question = {**SYNC, "question": "现有系统如何提供会议室和固定时段数据？通过 API、文件还是数据库视图？",
+                "reason": "需要决定缓存机制。"}
+
+    def repeat(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [question]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, repeat)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
+    assert result.questions[0].category == "blocking"

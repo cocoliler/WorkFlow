@@ -361,3 +361,36 @@ def test_error_banner_at_reload_is_a_precondition_and_does_not_prove_storage():
     with pytest.raises(UnverifiedConflict):
         decide(data, verdict(), claim())
     assert not projection(immediate=failure, reload="保存失败时刷新并再次保存失败。")["event_comparisons"]
+
+
+def test_semantic_wire_exposes_each_criterion_path_without_guessing_an_array_index():
+    from backend.discussions.semantic_evidence import draft_line
+    obj = SimpleNamespace(object_id="R", title="输入限制", description="", protected=False,
+                          source_seqs=[1], kind="requirement")
+    entries = {f"ac{i}": SimpleNamespace(title=txt, protected=False)
+               for i, txt in enumerate(("输入整数。", "输入含空格时，提示无效。"))}
+    links = [(key, SimpleNamespace(relation="acceptance", source_id="R")) for key in entries]
+    index = SimpleNamespace(objects={"R": obj, **entries}, adjacency={"R": links})
+    session = SimpleNamespace(messages=[SimpleNamespace(seq=1, replaces_answer_seq=None, substantive=True,
+                                kind=SimpleNamespace(value="user_input"), text="仅接收数字，不去空格。")])
+    for strict in (True, False):
+        _, _, msg, size, missing = gaps._semantic_input(session, index, [obj], set(), strict=strict)
+        row, = json.loads(msg[1]["content"])["objects"]
+        assert not missing and size <= 12500
+        assert ("acceptance_criteria/1" in row) is strict
+        assert draft_line(row, "acceptance_criteria/1") == entries["ac1"].title
+        with pytest.raises(UnverifiedConflict):
+            draft_line(row, "acceptance_criteria")
+        with pytest.raises(UnverifiedConflict):
+            draft_line(row, "acceptance_criteria/2")
+
+
+def test_singleton_quote_still_requires_a_real_cited_sentence(monkeypatch):
+    from backend.roles.review_evidence import numbered_sources
+    data = projection()
+    data["sources"] = numbered_sources(data["sources"])
+    _, ok = run_semantic(monkeypatch, [conflict(quote=["U1-2"])], [verdict()], data)
+    assert ok["semantic_status"] == "complete" and ok["model_calls"] == 2
+    for refs in (["U2-1"], ["U1-2", "U1-3"], [], ["U1-99"]):
+        _, failed = run_semantic(monkeypatch, [conflict(quote=refs)], data=data)
+        assert failed["semantic_status"] == "failed"

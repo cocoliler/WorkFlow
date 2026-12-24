@@ -13,11 +13,13 @@ ClarificationMode = Literal["blocking_before_draft", "manual"]
 SOURCE_GUIDANCE = (
     "用户已明确由现有系统提供的数据，沿用该边界。仅获取或同步方式未定时，"
     "将问题保留在 content.open_questions，category=deferred，不擅自指定实现。"
+    "区分数据由谁提供和用什么接口传输。能描述操作及结果时，接口形式、缓存实现不作为开题问题。"
+    "手动刷新时读到最新状态不等于要求定时同步，不主动索要轮询周期。"
     "来源不明、授权、时效或业务取舍确实影响主流程时仍须澄清。"
 )
 
 
-def implementation_question(request, output, question: ClarificationQuestion) -> bool:
+def implementation_question(request, output, question: ClarificationQuestion, *, reconsider=False) -> bool:
     """Only classify a first-pass question about a positively identified, supplied object."""
     task = request.initial_task
     if (not request.scribe_contract or not task or task.base_draft or task.previous_questions
@@ -31,6 +33,19 @@ def implementation_question(request, output, question: ClarificationQuestion) ->
         r"[“「]?(\w{2,48})[”」]?的(?:来源[和与及])?(?:同步|更新|获取|接入)(?:机制|方式)"
         r"(?:是什么|如何实现|如何确定|有哪些)?[?？]?", question.question,
     )
+    if reconsider and not match:
+        # Compound transport questions are *only* eligible for a second
+        # reading, never automatic deferral. A repeated question still pauses.
+        prompt = question.question
+        if (re.search(r"接口|API|文件|视图|缓存", prompt, re.I)
+                and re.search(r"如何提供|接入方式|接口形式|获取方式", prompt)
+                and not re.search(r"授权|权限|审批|时效|必须|延迟|范围|有效期|隐私|合规|安全|可用性|冲突|未确认|不确定",
+                                  prompt + question.reason)
+                and not re.search(r"权限|授权|实时|时效|同步|延迟|刷新频率|轮询|撤销|改由|不再|尚未|是否|[?？]", text)):
+            for supplied in re.finditer(r"(?:^|[。；;，,\n])([\w、]{2,64})由(?:现有|已有|上游|外部|既有)系统提供(?=[。；;，,\n]|$)", text):
+                names = re.split("[、与和及]", supplied[1])
+                if all(len(name) >= 2 and name in prompt for name in names):
+                    return True
     # Proposed mechanisms (e.g. real-time pull) are not a user-specified freshness guarantee.
     if not match or re.search(r"权限|授权|审批|范围|时效|实时|延迟|隐私|合规|安全|可用性|冲突|未确认|不确定",
                               question.question + question.reason):
