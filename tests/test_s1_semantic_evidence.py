@@ -546,3 +546,43 @@ def test_omission_rebuttal_needs_complete_consecutive_acceptance_and_matching_lo
         data["objects"][0]["acceptance_criteria"] = [changed]
         with pytest.raises(UnverifiedConflict):
             decide(data, EQUAL, item)
+
+
+def test_audit_of_closed_character_sets_must_be_consistent_on_both_sides():
+    from pydantic import ValidationError
+    from backend.discussions.semantic_evidence import Comparison
+    rules = [True, True, False]
+    def audit(user, candidate):
+        return gaps.InputAudit.model_validate({"user": user, "candidate": candidate, "findings": []})
+    audit(rules, rules).check_consistency({})
+    for other in ([False, True, False], [True, False, False], [True, True, True]):
+        with pytest.raises(UnverifiedConflict):
+            audit(other, other).check_consistency({})
+        with pytest.raises(UnverifiedConflict):
+            audit(rules, other).check_consistency({"C1": Comparison(True, "相同")})
+        audit(rules, other).check_consistency({"C1": Comparison(False, "有独立证据的冲突")})
+    for invalid in ([True], [1, 1, 0], ["true", "true", "false"], None):
+        with pytest.raises(ValidationError):
+            audit(rules, invalid)
+
+
+def test_closed_input_tasks_compare_before_reporting_and_keep_both_sources():
+    obj = SimpleNamespace(object_id="R", title=VALIDATION.replace("和提交", "与提交"), description="", protected=False,
+                          source_seqs=[1], kind="requirement")
+    index = SimpleNamespace(objects={"R": obj}, adjacency={"R": []})
+    msg = SimpleNamespace(seq=1, replaces_answer_seq=None, substantive=True,
+                          kind=SimpleNamespace(value="user_input"), text=DOMAIN)
+    session = SimpleNamespace(messages=[msg])
+    for strict in (True, False):
+        _, _, rows, size, missing = gaps._semantic_input(session, index, [obj], set(), strict=strict)
+        body = json.loads(rows[1]["content"])
+        assert ("input_checks" in body) is strict
+        assert not missing and size <= 12500
+        if strict:
+            assert len(body["input_checks"]) == 3
+            assert body["clause_index"][0]["draft_field"] == "title"
+            assert body["sources"][0]["sentences"]["U1-1"] == DOMAIN
+            assert "candidate" in rows[0]["content"] and "user" in rows[0]["content"]
+    msg.text = "自由输入文本，保留空格。"
+    _, _, rows, *_ = gaps._semantic_input(session, index, [obj], set(), strict=True)
+    assert "input_checks" not in json.loads(rows[1]["content"])

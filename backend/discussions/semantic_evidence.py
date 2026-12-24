@@ -163,7 +163,7 @@ def event_pairs(objects, sources):
 # restrictions. Only syntactic spacing is optional; never strip a sign, a zero
 # or a space from an input. Unrecognised clauses have no compact proof.
 _INTEGER_RULE = re.compile(
-    r"(?:提供)?(?:一个)?((?:文本框|输入框)(?:和|与)[\u4e00-\u9fff]{0,10}按钮)[，,]"
+    r"(?:提供)?(?:一个)?(文本框|输入框)(?:和|与)([\u4e00-\u9fff]{0,10}按钮)[，,]"
     r"(点击|提交)时(?:只接受|仅接受|校验输入(?:是否)?为|仅允许) *"
     r"(-?[0-9]+) *(?:至|到) *(-?[0-9]+) *的十进制整数[，,]"
     r"格式为可选半角负号和 *([0-9]+) *(?:至|到) *([0-9]+) *位半角数字[，,]"
@@ -237,7 +237,7 @@ def _matching_input_rule(item, line, projection, obj):
                      r"(?:首尾|前后|前导)?空格|含.{0,6}空格|trim\b|[?？]", text, re.I):
             return False
         for low, high in re.findall(r"(-?[0-9]+) *(?:到|至) *(-?[0-9]+)", text):
-            if (low, high) not in (source.groups()[2:4], source.groups()[4:6]):
+            if (low, high) not in (source.groups()[3:5], source.groups()[5:7]):
                 return False
     return True
 
