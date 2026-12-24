@@ -97,6 +97,48 @@ def test_open_blocker_requires_this_target_in_this_revision():
         validate_output(req, json.dumps(review))
 
 
+def test_review_can_cite_the_actual_module_and_delivery_fields_only():
+    from backend.roles.contracts import RoleRequest, RoleRuleError, build_messages, validate_output
+    from backend.roles.prompt_builder import ContextProblem, fit_role_prompt
+    from test_role_contracts import frozen, message
+
+    draft = frozen()
+    draft["design_context"] = {
+        "review_target_ids": ["M", "delivery-environment"],
+        "module_details": [{"id": "M", "name": "存储", "acceptance_criteria": ["断网仍可运行。", "禁止外部请求。"]}],
+        "constraint_details": [{"id": "delivery-environment", "text": "运行环境：离线。"}],
+    }
+    req = RoleRequest(session_id="s", logical_task_id="review", role="reviewer", topic_id="t", kind="review",
+                      input_version=2, user_input=CASE["idea"], messages=[message(role="user", text=CASE["idea"])],
+                      scribe_contract=1, draft=draft)
+    finding = dict(issue_id="R", description="需核对运行环境", target_item="M", severity="blocking",
+                   owner_role="product", source_seqs=[7], closure_condition="核对条文")
+    review = dict(text="独立检查", draft_id="d2", source_seqs=[7], verdict="REVISE", questions=[],
+                  new_findings=[finding], reassessments=[])
+    messages = build_messages(req)
+    fit_role_prompt(req, messages)
+    data = json.loads(messages[1]["content"])
+    refs = data["_task_constraints"]["quote_refs"]
+    assert set(refs) == {"M", "delivery-environment"}
+    code = refs["M"]["acceptance_criteria/0"]
+    for quote in [code, "「断网仍可运行。」", "断网仍可运行"]:
+        finding["current_quote"] = quote
+        assert validate_output(req, json.dumps(review)).findings[0].current_quote == "断网仍可运行。"
+    for bad in ("断网", "断网不可运行。", refs["delivery-environment"]["text"], "Q-bad"):
+        finding["current_quote"] = bad
+        with pytest.raises(RoleRuleError, match=code):
+            validate_output(req, json.dumps(review))
+    finding.update(target_item="delivery-environment", current_quote=refs["delivery-environment"]["text"])
+    assert validate_output(req, json.dumps(review)).findings[0].current_quote == "运行环境：离线。"
+    refs["delivery-environment"]["text"] = code
+    messages[1]["content"] = json.dumps(data)
+    with pytest.raises(ContextProblem):
+        fit_role_prompt(req, messages)
+    req.draft.design_context["ambiguous_ids"] = ["M"]
+    with pytest.raises(RoleRuleError, match="ambiguous"):
+        validate_output(req, json.dumps(review))
+
+
 def test_user_rules_are_not_replaced_by_examples_or_an_unrelated_exception():
     from copy import deepcopy
     from discussion_orchestration.candidate_scope import missing_explicit_rule

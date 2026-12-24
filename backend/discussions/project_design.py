@@ -97,6 +97,9 @@ def review_context(session, draft):
                           "interacts_with": list(item.interacts_with), "depends_on": list(item.depends_on)}
                          for item in modules],
         "module_details": [item.model_dump(mode="json", exclude_defaults=True) for item in modules],
+        **({"constraint_details": [{"id": item["id"], "text": item["text"]}
+                                   for item in bound.get("constraints", ())]}
+           if getattr(session, "scribe_contract", 0) else {}),
         "requirement_scopes": {item["id"]: scope.model_dump(mode="json") for item in draft.content.get("requirements", ())
                                if (scope := parse_scope(item)).module_ids or scope.constraint_ids},
         "design_decisions": list(draft.content.get("design_decisions", ())),

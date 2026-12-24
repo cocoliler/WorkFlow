@@ -30,25 +30,51 @@ def check_untouched_clauses(request, row):
         raise RoleRuleError(f"{rid}/text 仅允许修改被当前阻断指出的正文")
 
 
-def quote_entries(draft, target):
-    """A model must explicitly select a field from this exact target and revision."""
-    def entries():
-        value = draft.content.get(target)
-        if isinstance(value, str):
-            yield "text", value
-        elif isinstance(value, list):
-            for i, text in enumerate(value):
-                if isinstance(text, str):
-                    yield str(i), text
-        for row in draft.content.get("requirements", ()):
-            if row["id"] == target:
-                yield "text", row["text"]
-                for i, line in enumerate(row.get("acceptance_criteria", ())):
-                    yield f"acceptance_criteria/{i}", line
+def _quote_lines(draft, target):
+    """Use one projection for the advertised codes and the server-side lookup."""
+    design = draft.design_context or {}
+    if target in design.get("ambiguous_ids", ()):
+        return
+    value = draft.content.get("product_name" if target == "@product_name" else target)
+    if isinstance(value, str):
+        yield "text", value
+    elif isinstance(value, (tuple, list)):
+        for i, text in enumerate(value):
+            if isinstance(text, str):
+                yield str(i), text
+    if target.startswith("@") and target != "@product_name":
+        from discussion_orchestration.candidate_references import candidate_objects
+        for oid, _, title, _, _ in candidate_objects(draft.content):
+            if oid == target:
+                yield "text", title
 
-    for path, line in entries():
-        data = json.dumps([draft.id, draft.input_version, target, path, line], ensure_ascii=False)
-        yield path, "Q-" + hashlib.sha256(data.encode()).hexdigest()[:12], line
+    # A module's index entry repeats its name. Prefer the original detail row.
+    for rows in (draft.content.get("requirements", ()), design.get("module_details", ()),
+                 design.get("module_index", ()), design.get("design_decisions", ()),
+                 design.get("constraint_details", ())):
+        matches = [row for row in rows if isinstance(row, dict) and row.get("id") == target]
+        if not matches:
+            continue
+        if len(matches) != 1:
+            return
+        for key in ("text", "acceptance_criteria", "name", "objective", "conclusion", "topic",
+                    "description", "non_responsibilities", "local_constraints", "interfaces"):
+            item = matches[0].get(key)
+            if isinstance(item, str):
+                yield key, item
+            elif isinstance(item, (tuple, list)):
+                for i, text in enumerate(item):
+                    if isinstance(text, str):
+                        yield f"{key}/{i}", text
+        return
+
+
+def quote_entries(draft, target):
+    for path, line in _quote_lines(draft, target):
+        if not line.strip():
+            continue
+        data = json.dumps([draft.id, draft.revision, draft.input_version, target, path, line], ensure_ascii=False)
+        yield path, "Q-" + hashlib.sha256(data.encode()).hexdigest()[:12], line.strip()
 
 
 def quote_catalog(draft, targets):
@@ -60,31 +86,20 @@ def quote_catalog(draft, targets):
     return catalog
 
 
-def has_current_quote(draft, finding):
-    """Match the frozen target, never historical messages or a different requirement."""
-    quote, key = finding.current_quote, finding.target_item
+def resolve_quote(entries, quote):
+    """Accept a bound reference or a unique complete line, never a paraphrase or substring."""
     if not quote:
-        return False
-    content, design = draft.content, draft.design_context or {}
-    def texts(value):
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, (list, tuple)):
-            for entry in value:
-                yield from texts(entry)
-        elif isinstance(value, dict):
-            for name in ("name", "text", "acceptance_criteria", "conclusion", "topic", "description"):
-                yield from texts(value.get(name))
-
-    nodes = [content.get("product_name" if key == "@product_name" else key)]
-    for rows in (content.get("requirements", []), design.get("module_details", []),
-                 design.get("module_index", []), design.get("design_decisions", [])):
-        nodes.extend(item for item in rows if isinstance(item, dict) and item.get("id") == key)
-    if key.startswith("@"):
-        from discussion_orchestration.candidate_references import candidate_objects
-        nodes.extend(title for oid, _, title, _, _ in candidate_objects(content) if oid == key)
-    # Full lines avoid accepting a truncated JSON example as a prefix of its correction.
-    return any(quote == text.strip() for text in texts(nodes))
+        return None
+    if quote.startswith("Q-"):
+        matches = [line for _, code, line in entries if code == quote]
+    else:
+        matches = [line for _, _, line in entries if line == quote]
+        if not matches:
+            if (quote[0], quote[-1]) in {("「", "」"), ("“", "”")}:
+                quote = quote[1:-1]
+            # Only presentation around a full line may change. Keep JSON, signs and all whitespace.
+            matches = [line for _, _, line in entries if line == quote or line == quote + "。"]
+    return matches[0] if len(matches) == 1 else None
 
 
 def assigned_repairs(request: "RoleRequest") -> Iterator[tuple["PriorIssue", list[str]]]:

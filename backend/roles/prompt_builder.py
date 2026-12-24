@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v46"
+PROMPT_VERSION = "role-prompt/v47"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -212,6 +212,10 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
 
         if constraints.get("review_target_ids") != sorted(key for key in review_target_ids(request.draft) if not key.startswith("@")):
             raise ContextProblem("context_evidence_missing", "请求缺少冻结稿评审目标")
+        if request.scribe_contract:
+            from .repair_plan import quote_catalog
+            if constraints.get("quote_refs") != quote_catalog(request.draft, constraints["review_target_ids"]):
+                raise ContextProblem("context_evidence_missing", "评审引用与本版条文不一致")
     if request.working_review and constraints.get("draft_target_ids") != sorted(request.working_review.target_ids):
         raise ContextProblem("context_evidence_missing", "请求缺少工作稿目标")
     if request.initial_task:
