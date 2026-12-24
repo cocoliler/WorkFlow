@@ -1,6 +1,8 @@
 """Map a review response to a specific edit. Only the reviewer can close it."""
 
 from collections.abc import Iterator
+import hashlib
+import json
 from typing import TYPE_CHECKING
 
 from discussion_orchestration.review_validation import contains_criterion, requested_criterion
@@ -26,6 +28,36 @@ def check_untouched_clauses(request, row):
     if row.get("text", before["text"]) != before["text"] and not any(
             text.endswith(f"当前稿原文「{before['text']}」") for text in evidence):
         raise RoleRuleError(f"{rid}/text 仅允许修改被当前阻断指出的正文")
+
+
+def quote_entries(draft, target):
+    """A model must explicitly select a field from this exact target and revision."""
+    def entries():
+        value = draft.content.get(target)
+        if isinstance(value, str):
+            yield "text", value
+        elif isinstance(value, list):
+            for i, text in enumerate(value):
+                if isinstance(text, str):
+                    yield str(i), text
+        for row in draft.content.get("requirements", ()):
+            if row["id"] == target:
+                yield "text", row["text"]
+                for i, line in enumerate(row.get("acceptance_criteria", ())):
+                    yield f"acceptance_criteria/{i}", line
+
+    for path, line in entries():
+        data = json.dumps([draft.id, draft.input_version, target, path, line], ensure_ascii=False)
+        yield path, "Q-" + hashlib.sha256(data.encode()).hexdigest()[:12], line
+
+
+def quote_catalog(draft, targets):
+    catalog = {}
+    for key in targets:
+        refs = {path: code for path, code, _ in quote_entries(draft, key)}
+        if refs:
+            catalog[key] = refs
+    return catalog
 
 
 def has_current_quote(draft, finding):

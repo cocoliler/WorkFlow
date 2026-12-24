@@ -48,6 +48,8 @@ SHARDABLE = set(WorkingDraftContent.model_fields) - {"product_name", "positionin
 CHAPTER_TARGET = 5600
 FLOW_FIELDS = {"scenarios", "business_flows"}
 REFERENCE_SECTIONS = {"actors", "modules"}
+MODULE_LINKS = {"scenario_ids": "scenarios", "boundary_ids": "boundaries", "risk_ids": "risks",
+                "external_dependency_ids": "external_dependencies"}
 
 
 class FlowReferenceError(ValueError):
@@ -654,8 +656,7 @@ class AdaptiveDraftEngine:
                         affected["maxItems"] = 0
                 if mode == "create" and "modules" in fields and "Module" in definitions:
                     properties_by_name = definitions["Module"]["properties"]
-                    for ref_field, section in (("scenario_ids", "scenarios"), ("boundary_ids", "boundaries"),
-                                               ("risk_ids", "risks"), ("external_dependency_ids", "external_dependencies")):
+                    for ref_field, section in MODULE_LINKS.items():
                         allowed = [item["id"] for item in prior.get(section, ()) if "id" in item]
                         if allowed:
                             properties_by_name[ref_field]["items"]["enum"] = allowed
@@ -758,6 +759,16 @@ class AdaptiveDraftEngine:
             restore_trusted_constraints(payload, task)
             content = WorkingDraftContent.model_validate(payload)
             if "modules" in fields:
+                if request.scribe_contract:
+                    for link, section in MODULE_LINKS.items():
+                        known = {row["id"] for data in state["units"].values() if isinstance(data, dict)
+                                 for row in data.get(section, ())}
+                        for position, module in enumerate(content.modules):
+                            if set(getattr(module, link)) - known:
+                                raise SectionShapeError(
+                                    f"modules/{position}/{link}: 仅引用 prior_ids.{section} 中已生成的 ID，"
+                                    "尚无对应条目时用 []，保留模块职责与业务说明。"
+                                )
                 module_ids = {module.id for module in content.modules}
                 module_ids.update(item["id"] for item in state["units"].get("modules@index", {}).get("items", ()))
                 for refs, available, path in module_reference_checks(content.modules, module_ids):

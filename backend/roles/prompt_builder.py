@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v43"
+PROMPT_VERSION = "role-prompt/v44"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -370,6 +370,9 @@ def encode_task(request, *, review_targets=None):
             constraints["related_obligations"] = related
     if review_targets is not None:
         constraints["review_target_ids"] = review_targets
+        if request.scribe_contract:
+            from .repair_plan import quote_catalog
+            constraints["quote_refs"] = quote_catalog(request.draft, review_targets)
         if request.issues:
             constraints["reassessment_ids"] = [issue.issue_id for issue in request.issues]
         unproven = [issue.issue_id for issue in request.issues if issue.closure_source_seqs == []]

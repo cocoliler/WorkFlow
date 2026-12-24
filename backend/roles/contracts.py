@@ -1284,8 +1284,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
     if role == "reviewer":
         if request.scribe_contract:
             instructions.append(
-                "每个 open 且 blocking 的新发现和复审项必须填 current_quote，逐字复制本版目标的一条完整条文或完整错误示例，"
-                "禁止沿用旧版引文。缺失字段请引用本版对应父条目并说明触发条件与具体反例。"
+                "每个 blocking 新发现及未关闭的阻断复审项必须填 current_quote。"
+                "从 _task_constraints.quote_refs[target_item] 选择确有问题的具体字段，复制其 Q- 开头的完整编号，"
+                "或逐字复制本版目标的一整条原文。禁止沿用旧版引文。缺失字段请引用本版对应父条目并说明触发条件与具体反例。"
+                "顶层和每项分别填写 source_seqs，均只用支持该判断的消息序号。"
                 "同一验收分散在多条时逐项核实，严格区分正文、摘要和示例。已修正的旧错误不得仅凭旧记录再次退回。"
             )
         instructions.append(
@@ -1558,9 +1560,15 @@ def check_review(request, output, visible):
     for index, finding in enumerate(output.findings):
         check_sources(finding.source_seqs, visible, f"findings/{index}/source_seqs")
         if request.scribe_contract and finding.status == "open" and finding.severity == "blocking":
-            from .repair_plan import has_current_quote
+            from .repair_plan import has_current_quote, quote_entries
+            quote = finding.current_quote
+            if quote and quote.startswith("Q-"):
+                matches = [line for _, code, line in quote_entries(draft, finding.target_item) if code == quote]
+                if len(matches) == 1:
+                    finding.current_quote = matches[0].strip()
             if not has_current_quote(draft, finding):
-                raise RoleRuleError(f"findings/{index}/current_quote 必须逐字引用当前目标完整条文或错误样例，不得沿用历史稿")
+                reason = "缺少引文" if not quote else "引文与当前目标不符"
+                raise RoleRuleError(f"findings/{index}/current_quote {reason}，请从 quote_refs 对应目标复制具体字段的编号或整条原文")
         historical_closure = finding.issue_id in previous and finding.status == "closed"
         unresolved = finding.issue_id in previous and previous[finding.issue_id].successor_ids == []
         if finding.target_item not in targets and not historical_closure and not unresolved:
@@ -1659,7 +1667,7 @@ def merge_review_report(report: ReviewReport, issues: list[PriorIssue]) -> Revie
                 raise RoleRuleError(f"new_findings/{index}/issue_id is already tracked; use reassessments")
             metadata = prior.model_dump(include=HISTORICAL_FINDING_FIELDS)
             findings.append(Finding(issue_id=finding.issue_id, status="open", description=finding.description,
-                                    source_seqs=finding.source_seqs, **metadata))
+                                    source_seqs=finding.source_seqs, current_quote=finding.current_quote, **metadata))
         else:
             findings.append(Finding(**finding.model_dump(), status="open"))
     for index, entry in enumerate(report.reassessments):

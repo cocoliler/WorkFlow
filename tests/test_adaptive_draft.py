@@ -1064,8 +1064,10 @@ def test_parallel_roles_settle_independently_without_refunding_unknown_usage(dra
     assert charged == (reported or 36_216) * successes
 
 
-def test_foundation_repair_constrains_module_references_to_completed_chapters(draft_setup):
+@pytest.mark.parametrize("version", [0, 1])
+def test_foundation_repair_constrains_module_references_to_completed_chapters(draft_setup, version):
     service, job, owner, _, _ = draft_setup(long=True)
+    job.request.scribe_contract = version
 
     class MissingBoundary(DraftModel):
         async def complete_draft(self, messages, budget, **options):
@@ -1079,6 +1081,8 @@ def test_foundation_repair_constrains_module_references_to_completed_chapters(dr
             data = json.loads(messages[1]["content"])
             schema = json.loads(messages[0]["content"].split("JSON Schema: ")[1].splitlines()[0])
             fields = schema["$defs"]["Module"]["properties"]
+            if version:
+                assert "modules/0/boundary_ids" in messages[0]["content"] and not self.count["flows"]
             for key, section in (("boundary_ids", "boundaries"), ("risk_ids", "risks"),
                                  ("scenario_ids", "scenarios"), ("external_dependency_ids", "external_dependencies")):
                 allowed = [item["id"] for item in data["prior_ids"].get(section, [])]

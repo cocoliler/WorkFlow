@@ -81,6 +81,20 @@ def test_open_blocker_requires_this_target_in_this_revision():
     previous = PriorIssue.model_validate({k: v for k, v in finding.items() if k != "status"})
     assert "current_quote" not in previous.model_dump(mode="json")
     assert validate_output(req, json.dumps(review)).findings[0].issue_id == "R"
+    from backend.roles.contracts import build_messages
+    refs = json.loads(build_messages(req)[1]["content"])["_task_constraints"]["quote_refs"]
+    finding["current_quote"] = refs["acceptance_criteria"]["1"]
+    assert validate_output(req, json.dumps(review)).findings[0].current_quote == VERSIONS["2"]["acceptance_criteria"][1]
+    followup = req.model_copy(update={"issues": [previous]})
+    assert validate_output(followup, json.dumps(review)).findings[0].current_quote == VERSIONS["2"]["acceptance_criteria"][1]
+    for wrong in (refs["REQ_01"]["text"], "Q-invalid"):
+        finding["current_quote"] = wrong
+        with pytest.raises(RoleRuleError, match="current_quote"):
+            validate_output(req, json.dumps(review))
+    finding["current_quote"] = refs["acceptance_criteria"]["1"]
+    req.draft.id = review["draft_id"] = "new-revision"
+    with pytest.raises(RoleRuleError, match="current_quote"):
+        validate_output(req, json.dumps(review))
 
 
 def test_user_rules_are_not_replaced_by_examples_or_an_unrelated_exception():
