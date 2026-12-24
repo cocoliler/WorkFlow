@@ -162,17 +162,48 @@ def removes_spaces(text):
 def _accepts_spaced_number(text):
     # Only a positive verdict on a literal padded number or an explicit
     # whitespace case. Mentioning it as a boundary example is not approval.
-    for clause in re.split(r"[。；;\n]", text):
-        if re.search(r"无效|非法|不(?:应|得|能|再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
+    for clause in re.split(r"[。；;\n]|[，,](?=(?:用户)?输入\s*['“‘])", text):
+        for part in re.split("[，,]", clause):
+            if re.search(r"不|禁止|错误|反例|避免|勿|无效|拒绝|[?？]", part):
+                continue
+            if re.search(r"(?:允许|接受|支持)前导零(?:、[\w -]{1,14}){0,4}(?:和|与|及|、)空格", part):
+                return True
+        if re.search(r"无效|非法|不应|不可|不能|禁止|反例|错误示例|不(?:再)?(?:允许|通过|接受|视为)|拒绝|失败|[?？]", clause):
             continue
         if re.search(r"不(?:能|应|得)(?:认为|判为|判定为|声称|说|写成)?[^，,。]{0,12}不报错|不是不报错|不能不提示", clause):
             continue
         if (re.search(r"""(?:含|包含)(?:前导|尾部|前后|首尾)?空格|['"“‘](?: +-?[0-9]+ *|-?[0-9]+ +|[0-9]+ +[0-9]+)['"”’]""", clause)
                 and re.search(r"(?:判定|视|认定|验证|算)(?:为|作)?(?:有效|合法)|校验通过|换算成功"
+                              r"|(?:->|→|判为) *(?:有效|合法)|(?:应|可|直接)显示 *-?[0-9]"
                               r"|(?:不|不会|无需)(?:报错|提示错误|显示错误)|无错误提示"
                               r"|(?:解析|转换)为 *-?[0-9]+ *(?:并|后)(?:显示|输出|返回)", clause)):
             return True
     return False
+
+
+def outline_input_conflict(output):
+    """Check positive assertions that will be shown to other roles, not open questions."""
+    def visit(value, path):
+        if isinstance(value, str):
+            if removes_spaces(value) or _accepts_spaced_number(value):
+                return path
+        elif isinstance(value, list):
+            for i, child in enumerate(value):
+                if conflict := visit(child, f"{path}/{i}"):
+                    return conflict
+        elif isinstance(value, dict):
+            for key in ("text", "description", "action", "outcome", "steps", "acceptance_criteria"):
+                if key in value and (conflict := visit(value[key], f"{path}/{key}")):
+                    return conflict
+        return None
+
+    for key in ("plain_summary", "text"):
+        if conflict := visit(output.get(key), key):
+            return conflict
+    for section in ("assumptions", "constraints", "modules", "goals", "business_flows", "scope_in"):
+        if conflict := visit(output["content"].get(section), "content/" + section):
+            return conflict
+    return None
 
 
 def sqlite_only(users):

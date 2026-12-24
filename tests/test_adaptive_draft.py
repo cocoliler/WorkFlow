@@ -1570,3 +1570,33 @@ def test_anonymous_objects_need_one_named_provider_before_reconsideration(draft_
     result = validate_output(request, run(model, service, request, owner).content)
     assert model.count == {"whole": tries}
     assert result.action == "ASK_USER" and result.questions[0].question == prompt
+
+
+@pytest.mark.parametrize("field,wrong", [
+    ("plain_summary", "输入允许前导零和空格。"),
+    ("module", "整数允许前导零、半角负号、1-3 位数字及空格。"),
+    ("acceptance", "输入 ' 05 ' (含空格) -> 有效"),
+    ("flow", "输入 ' 05 ' 应显示 41.0 °F。"),
+])
+def test_outline_rejects_contradictions_in_shared_role_context(draft_setup, field, wrong):
+    idea = "输入整数。格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    service, job, owner, *_ = draft_setup(idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+
+    def inject(unit, count, prefix, thinking, seed, data):
+        if unit != "whole" or count != 1:
+            return
+        content = seed["content"]
+        if field == "plain_summary":
+            seed["plain_summary"] = wrong
+        elif field == "module":
+            content["modules"][0]["text"] = wrong
+        elif field == "acceptance":
+            content["modules"][0]["acceptance_criteria"] = [wrong]
+        else:
+            content["business_flows"][0]["steps"][0]["outcome"] = wrong
+
+    model = DraftModel(request, inject)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": 2}
+    assert wrong not in output.model_dump_json()
