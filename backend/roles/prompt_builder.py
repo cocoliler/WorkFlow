@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v72"
+PROMPT_VERSION = "role-prompt/v73"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -380,9 +380,9 @@ def input_rules(request, *, bind_format=False):
                 rules.append(RAW_INPUT_HINT)
                 if request.kind == "initial_outline":
                     rules.append(
-                        "验收只引用用户所给例子，不要自行构造带空格的新样例。"
-                        "前导零计入位数，含空格的输入无法通过校验。只在输入模块写完整规则，其他步骤引用该模块。"
-                        "这是已明确的业务条件，不作为讨论议题。"
+                        "数字规则只在一个业务模块中按 _task_constraints.input_format_source 原句写一次（如有）。"
+                        "其余位置引用该模块，不重述格式。验收只用用户给出的例子。前导零计入位数。"
+                        "此规则已经明确。不生成 plain_summary，不为解释规则而增加段落。输出单行紧凑 JSON。"
                     )
         if separate_reload(users):
             rules.append(RELOAD_HINT)
@@ -465,6 +465,10 @@ def encode_task(request, *, review_targets=None):
     if request.initial_task:
         task = request.initial_task
         constraints["initial_requirements"] = task.policy.plan(template=task.template).requirements
+        if request.scribe_contract and not task.base_draft:
+            from discussion_orchestration.candidate_scope import explicit_input_format
+            if source := explicit_input_format({m.seq: m.text for m in request.messages if m.role == "user"}):
+                constraints["input_format_source"] = source
         initial = data["initial_task"]
         if base := initial.get("base_draft"):
             new_seqs = set(task.new_source_seqs)

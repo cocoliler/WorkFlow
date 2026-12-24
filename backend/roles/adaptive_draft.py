@@ -476,7 +476,8 @@ class AdaptiveDraftEngine:
                     # Do not send a partial JSON result back into the prompt.
                     if (exc.code in {"output_truncated", "timeout"} and not attempt
                             and request.scribe_contract and not task.base_draft):
-                        state["repairs"]["whole"] = exc.code
+                        state["repairs"]["whole"] = ("excessive_json_whitespace"
+                            if exc.diagnostic == "excessive_json_whitespace" else exc.code)
                     elif exc.code == "output_truncated":
                         break
                     elif exc.code == "invalid_output":
@@ -683,6 +684,8 @@ class AdaptiveDraftEngine:
             previous = state["repairs"].get(unit)
             if previous == "timeout":
                 directive += " 上次生成超时。直接返回紧凑 JSON，保留所有必填项、用户约束与来源，删去重复叙述，闭合后停止。"
+            elif previous == "excessive_json_whitespace":
+                directive += " 上次输出连续空白。重写同一部分的紧凑 JSON，字段间不要填充空白，闭合后停止。"
             elif previous:
                 directive += f" 修复服务端校验路径 {previous}。保留已分配字段及无冲突的有效 ID。"
                 if "duplicate ID:" in previous:
@@ -901,13 +904,17 @@ class AdaptiveDraftEngine:
                     diagnostic = exc.diagnostic
                     if error == "timeout" and request.scribe_contract:
                         state["repairs"][unit] = error
-                    if diagnostic == "excessive_json_whitespace":
-                        state["repairs"][unit] = "Return compact JSON without padding. Stop at the closing brace."
+                    padded = diagnostic == "excessive_json_whitespace"
+                    if padded:
+                        state["repairs"][unit] = diagnostic
                     if exc.code in TERMINAL:
                         break
                     if error in CONTEXT_ERRORS and already_compact:
                         break
-                    if (error == "output_truncated" and not unit.endswith("@index")
+                    # Use the existing retry slot once for JSON padding. Genuine
+                    # length exhaustion still falls back to smaller units.
+                    if (error == "output_truncated" and not (padded and request.scribe_contract and index == 0)
+                            and not unit.endswith("@index")
                             and (len(fields) > 1 or (state["mode"] == "create" and unit in SHARDABLE)
                                  or len(state["shards"].get(unit, ())) > 1)):
                         return None

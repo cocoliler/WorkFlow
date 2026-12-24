@@ -335,8 +335,12 @@ class DeepSeekProvider:
         if (adaptive and finish in {"length", "stop"} and isinstance(message, dict)
                 and message.get("reasoning_content") and not (isinstance(content, str) and content.strip())):
             raise ProviderError("reasoning_exhausted", usage=usage)
-        if (isinstance(content, str) and finish in ("length", "stop")
-                and len(content) - len(content.rstrip()) >= 8000):
+        padding = len(content) - len(content.rstrip()) if isinstance(content, str) else 0
+        # A long run of whitespace can consume the output window even for
+        # a small chapter. Keep length as a hard failure, without replaying it.
+        if adaptive and finish == "length" and padding >= 512:
+            raise ProviderError("output_truncated", usage=usage, diagnostic="excessive_json_whitespace")
+        if finish in ("length", "stop") and padding >= 8000:
             raise ProviderError("invalid_output", usage=usage, diagnostic="excessive_json_whitespace")
         if finish == "length":
             raise ProviderError("output_truncated", usage=usage)

@@ -1405,7 +1405,9 @@ def _serialized_schema(model, version, compact=False, *, focused=False, create_r
             schema["then"] = {"properties": {"new_findings": {"minItems": 1}}}
     if model is InitialDraftModelOutput and create_roles is not None:
         props = schema["properties"]
-        for key in ("changes", "base_draft_id"):
+        # New outlines ask for a single publication sentence. Older responses
+        # with a summary still undergo full validation.
+        for key in ("changes", "base_draft_id", "plain_summary"):
             del props[key]
         schema["$defs"].pop("InitialDraftChange", None)
         step = schema["$defs"]["FlowStep"]["properties"]

@@ -1382,6 +1382,7 @@ def test_raw_numeric_brief_blocks_a_conflicting_assumption_before_specialists(dr
     request = job.request.model_copy(update={"scribe_contract": 1})
     prompt = build_messages(request)
     assert "含空格无效" in prompt[0]["content"] and idea not in prompt[0]["content"]
+    assert json.loads(prompt[1]["content"])["_task_constraints"]["input_format_source"] == idea.split("。")[1]
     assert "只有一个角色时所有步骤同一个 actor_id" in prompt[0]["content"]
 
     def fault(unit, attempt, prefix, thinking, seed, data):
@@ -1619,3 +1620,37 @@ def test_recovered_outline_corrects_invalid_examples_before_other_units_see_them
     output = validate_output(request, run(model, service, request, owner).content)
     assert model.count["foundation"] == 2 and model.count["flows"] == 1
     assert wrong not in output.model_dump_json()
+
+
+@pytest.mark.parametrize("spaces,padded", [(4, False), (511, False), (512, True), (7136, True), (8192, True)])
+def test_interrupted_adaptive_json_preserves_usage_and_marks_padding(spaces, padded):
+    provider = DeepSeekProvider(model="deepseek-flash", api_key="local-test-key")
+    envelope = {"usage": {"total_tokens": 8046}, "choices": [
+        {"message": {"content": '{"never_replay":' + " " * spaces}, "finish_reason": "length"}]}
+    with pytest.raises(ProviderError) as error:
+        provider._parse_response(bytearray(json.dumps(envelope).encode()), adaptive=True)
+    assert error.value.code == "output_truncated"
+    assert (error.value.diagnostic == "excessive_json_whitespace") is padded
+    assert error.value.usage["total_tokens"] == 8046 and not error.value.partial
+
+
+def test_padding_retries_same_unit_once_instead_of_fanning_out(draft_setup):
+    service, job, owner, *_ = draft_setup(long=True)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompts = []
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget):
+            prompts.append(str(messages))
+            return await super().complete_draft(messages, budget)
+
+    def fault(unit, count, *_):
+        if unit == "scope" and count == 1:
+            raise ProviderError("output_truncated", diagnostic="excessive_json_whitespace",
+                                partial="never_replay", usage={"total_tokens": 8046})
+
+    model = Capture(request, fault)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert output.action == "CREATE_OUTLINE"
+    assert model.count == {"plan": 1, "foundation": 1, "flows": 1, "scope": 2, "verification": 1}
+    assert "never_replay" not in str(prompts) and "紧凑 JSON" in prompts[4]
