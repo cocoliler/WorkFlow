@@ -126,7 +126,7 @@ def wire_messages(request, mode, sizes):
             "逐项落实 _task_constraints.repair_plan 的整改条件，引用对应回应，不能自行关闭问题。"
         )
     system, parts = stable_system(PROMPT_VERSION, "scribe/" + mode + "/v1", policy_version(request),
-                                   request.role, request.kind, (*rules, *input_rules(request)),
+                                   request.role, request.kind, (*rules, *input_rules(request, bind_format=mode == "initial")),
                                    (detail, json.dumps(schema, ensure_ascii=False, separators=(",", ":"))))
     if sizes is not None:
         sizes.update(parts)
@@ -156,6 +156,20 @@ def assemble(request, payload, mode):
     if not base:
         data.update(_bound(request))
     users = {m.seq for m in request.messages if m.role == "user"}
+    # The writer designates the action. Only expand the whole placeholder,
+    # from the exact same visible source used when constructing the prompt.
+    # Never replace a conflicting claim or repair a truncated document.
+    references = json.dumps(payload, ensure_ascii=False).count("@input_format")
+    if references:
+        from discussion_orchestration.candidate_scope import explicit_input_format
+        original = {m.seq: m.text for m in request.messages if m.role == "user"}
+        source = explicit_input_format(original)
+        matches = [row for row in rows if row.get("text") == "@input_format"]
+        if (mode != "initial" or not source or len(matches) != 1
+                or references != 1
+                or not users.intersection(matches[0]["source_seqs"])):
+            raise RoleRuleError("@input_format 只能单独用于一条引用对应用户原文的首稿需求 text")
+        matches[0]["text"] = source + "。"
     reserved = request.working_review.target_ids | set(request.previous_requirement_ids)
     serial = 1
     refs = []

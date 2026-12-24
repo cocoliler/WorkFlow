@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v69"
+PROMPT_VERSION = "role-prompt/v70"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -353,7 +353,7 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
     }
 
 
-def input_rules(request):
+def input_rules(request, *, bind_format=False):
     """Only fixed, server-owned instructions may be added to the system prefix."""
     if request.scribe_contract:
         from discussion_orchestration.candidate_scope import (
@@ -364,8 +364,13 @@ def input_rules(request):
         rules = []
         if raw_numeric_grammar(users):
             if request.kind == "draft" and not request.draft:
+                binding = (
+                    '如有 _task_constraints.input_format_source，在对应输入需求中写 "text":"@input_format"。'
+                    "这个标识只使用一次，只能单独作为需求 text。程序将按本条用户来源还原原句，不必改写。"
+                    if bind_format else "如有 _task_constraints.input_format_source，将该用户原句直接写在输入操作的需求 text，"
+                )
                 rules.append(
-                    "如有 _task_constraints.input_format_source，将该用户原句直接写在输入操作的需求 text，"
+                    binding +
                     "保留范围、符号、位数、前导零和空格处理。不要单独拆一条需求。"
                     "前导零是数字，计入位数；空格保留在原串中就无法匹配数字格式，二者绝不能并列为合法。"
                     "以 input_acceptance_sources 的原文为验收依据，禁止添加讨论中假设的额外输入值。"

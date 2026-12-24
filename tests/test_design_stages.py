@@ -964,3 +964,36 @@ def test_initial_format_rule_is_cited_as_data_and_examples_cannot_replace_it():
     assert not explicit_input_format({1: text, 2: "改为任意字符串。"})
     assert not explicit_input_format({1: text + "改为允许前导空格。"})
     assert not explicit_input_format({1: "保留输入中的全部空格。"})
+
+
+def test_verbatim_format_reference_is_scoped_and_does_not_replace_untrusted_prose():
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    row = wire["requirements"][0]
+    row["text"] = "@input_format"
+    with pytest.raises(ValueError, match="@input_format"):
+        validate_output(task, json.dumps(wire))
+    source = "点击时只接受整数，格式为可选半角负号和1至4位半角数字，允许前导零，不去空格。"
+    task.messages[0] = task.messages[0].model_copy(update={"text": task.user_input + source})
+    prompt = build_messages(task)
+    assert "@input_format" in prompt[0]["content"] and source not in prompt[0]["content"]
+    result = validate_output(task, json.dumps(wire))
+    assert result.content["requirements"][0]["text"] == source
+    assert row["text"] == "@input_format"
+    assert result.source_map[result.content["requirements"][0]["id"]] == [1]
+    for bad in ("允许空格 @input_format", "@input_format 允许空格"):
+        row["text"] = bad
+        with pytest.raises(ValueError, match="@input_format"):
+            validate_output(task, json.dumps(wire))
+    row["text"] = "@input_format"
+    row["acceptance_criteria"].append("@input_format")
+    with pytest.raises(ValueError, match="@input_format"):
+        validate_output(task, json.dumps(wire))
+    row["acceptance_criteria"].pop()
+    row["source_seqs"] = [77]
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(wire))
+    row["source_seqs"] = [1]
+    row["acceptance_criteria"].append("输入 ' 6' 校验通过。")
+    with pytest.raises(ValueError, match="含空格无效"):
+        validate_output(task, json.dumps(wire))
