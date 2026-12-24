@@ -96,6 +96,11 @@ export function reviewGate(canSign: boolean, status?: {
 }
 export type ReviewGate = ReturnType<typeof reviewGate>;
 
+// Gap reports outlive their session state. Both views must use the live gate.
+export function reviewTitle(gate: ReviewGate | undefined, sessionTitle: string) {
+  return gate?.label || gate?.signed ? gate.title : sessionTitle;
+}
+
 export function semanticSummary(report?: {
   semantic_status: string; semantic_error?: string | null; semantic_total?: number | null; semantic_reused?: number;
   observations?: {scope: string; outcome: string; targets: string[]; rule: {detection_method: string}}[];

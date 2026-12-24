@@ -25,3 +25,12 @@ test('a Markdown preview retains trailing link definitions and a complete code b
   assert.equal(messagePreview(source, 0), '## 推荐方案\n\n[依据][ref]\n\n[ref]: https://example.com');
   assert.equal(messagePreview('```json\n{"seq": 12}\n```\n\n解释', 0), '```json\n{"seq": 12}\n```');
 });
+
+test('clarification keeps concrete choices and never presents a generic answer as a decision', async () => {
+  const { clarificationOptions } = await import('../src/clarificationReading.ts');
+  const q = '刷新后计数归零还是保留？';
+  assert.deepEqual(clarificationOptions(q, ['保留读数', '归零']), ['保留读数', '归零']);
+  assert.equal(clarificationOptions(q).length, 2);
+  assert.deepEqual(clarificationOptions('冲突按谁的版本处理？', ['沿用讨论中已确认的信息，继续推进']), []);
+  assert.deepEqual(clarificationOptions('谁有权撤销付款？'), []);
+});

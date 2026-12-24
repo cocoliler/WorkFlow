@@ -12,6 +12,29 @@ from .delivery_profile import REPRODUCE
 from .runtime import ExecutionFailure
 
 
+def case_results(profile, evidence):
+    """把验收记录中的逐用例结果映射回声明的用例集；记录缺失即视为未执行。
+
+    清单不能只凭"产物存在"就写 PASS——否则一个用例失败或根本没跑的交付包
+    仍然会被标成全部通过。
+    """
+    recorded = {}
+    for row in evidence.get("cases") or []:
+        if isinstance(row, dict) and isinstance(row.get("case_id"), str):
+            recorded[row["case_id"]] = row
+    results = []
+    for case in profile["cases"]:
+        row = recorded.get(case["id"])
+        if row is None:
+            status = "NOT_RUN"
+        else:
+            status = "PASS" if row.get("status") == "PASS" else "FAIL"
+        results.append({"case_id": case["id"], "requirement_ids": case["requirement_ids"], "status": status,
+                        "steps": row.get("steps") if isinstance(row, dict) else None,
+                        "failure": row.get("failure") if isinstance(row, dict) else None})
+    return results
+
+
 def create(conn, run, binding, spec, read):
     profile = binding["ir"]["delivery"]
     artifacts = journal.artifacts(conn, run["id"])
@@ -45,16 +68,32 @@ def create(conn, run, binding, spec, read):
         SELECT n.node_id,a.id FROM execution_nodes n JOIN execution_attempts a
           ON a.run_id=n.run_id AND a.node_id=n.node_id AND a.status='SUCCEEDED'
         WHERE n.run_id=?""", (run["id"],))}
+    cases = case_results(profile, evidence)
     check_nodes = []
-    for case in profile["cases"]:
-        check_nodes.append({"case_id": case["id"], "requirement_ids": case["requirement_ids"],
-                           "node_id": profile["check_node_id"], "attempt_id": producer[profile["check_node_id"]],
-                           "status": "PASS", "evidence_id": verification_row["id"]})
+    for row in cases:
+        entry = {"case_id": row["case_id"], "requirement_ids": row["requirement_ids"],
+                 "node_id": profile["check_node_id"], "attempt_id": producer[profile["check_node_id"]],
+                 "status": row["status"], "evidence_id": verification_row["id"]}
+        if row["steps"] is not None:
+            entry["steps"] = row["steps"]
+        if row["failure"] is not None:
+            entry["failure"] = row["failure"]
+        check_nodes.append(entry)
+    failed = [row["case_id"] for row in check_nodes if row["status"] != "PASS"]
+    if failed:
+        raise ExecutionFailure("DELIVERY_CHECK_FAILED")
     coverage = []
     for req in spec["requirements"]:
-        checks = [row["case_id"] for row in check_nodes if req["id"] in row["requirement_ids"]]
-        coverage.append({"requirement_id": req["id"], "status": "PASS" if checks else "NOT_VERIFIED",
-                         "checks": checks, "artifact_ids": [package["id"], verification_row["id"]] if checks else []})
+        matched = [row for row in check_nodes if req["id"] in row["requirement_ids"]]
+        if not matched:
+            status = "NOT_VERIFIED"
+        elif all(row["status"] == "PASS" for row in matched):
+            status = "PASS"
+        else:
+            status = "FAIL"
+        coverage.append({"requirement_id": req["id"], "status": status,
+                         "checks": [row["case_id"] for row in matched],
+                         "artifact_ids": [package["id"], verification_row["id"]] if matched else []})
     source = binding["ir"]["source"]
     now = timestamp()
     manifest = {"schema_version": "delivery-manifest/v1", "run_id": run["id"], "project_id": run["project_id"],

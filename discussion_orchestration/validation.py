@@ -27,6 +27,15 @@ def normalize_issue_text(value: str | None) -> str:
     return re.sub(r"[\s。！？；.!?;，,：:*]+", "", value or "").casefold()
 
 
+def empty_remedy(treatment: str, verification: str, problem: str) -> bool:
+    """Reject a bare question, restatement or deferral; substance is independently reviewed."""
+    placeholder = r"(?:建议)?(?:后续|以后|稍后|后面|下次|有待|待|再|进一步)*(?:讨论|确认|沟通|核查|处理|验证|检查)(?:一下|是否解决|即可)?|尚不明确|待定|同上|暂无|待补充|正常即可|TBD"
+    return (normalize_issue_text(treatment) == normalize_issue_text(problem)
+            or any(not value.strip() or value.strip().endswith(("?", "？"))
+                   or re.fullmatch(placeholder, normalize_issue_text(value), re.I)
+                   for value in (treatment, verification)))
+
+
 def issue_fingerprint(issue: Issue) -> tuple:
     return (issue.topic_id, issue.kind, normalize_issue_text(issue.summary),
             normalize_issue_text(issue.closure_condition), tuple(sorted(set(issue.draft_refs))))

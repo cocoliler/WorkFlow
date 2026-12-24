@@ -39,6 +39,16 @@ class RoleContractTests(unittest.TestCase):
     def check(self, req, output):
         return validate_output(req, json.dumps(output, ensure_ascii=False))
 
+    def test_review_prompt_allows_reassessment_only_for_existing_issues(self):
+        for issues in ([], [issue()], []):
+            req = task("reviewer", kind="review", draft=frozen(), issues=issues)
+            schema = json.loads(build_messages(req)[0]["content"].splitlines()[-1])
+            item = schema["properties"]["reassessments"]
+            if issues:
+                self.assertNotIn("maxItems", item)
+            else:
+                self.assertEqual(item.get("maxItems"), 0)
+
     def test_current_and_legacy_role_contracts_and_scoped_prompts(self):
         self.assertEqual(set(OUTPUT_MODELS), {"host", "product", "research", "architect", "designer", "market", "critic", "scribe", "reviewer"})
         prompts = set()

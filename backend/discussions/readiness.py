@@ -1,6 +1,6 @@
 """Read-only projection of the active candidate and its independent review."""
 
-from discussion_orchestration.review_validation import finding_key
+from discussion_orchestration.review_validation import answered_blockers, finding_key, review_binding, review_parent
 from discussion_orchestration.validation import blocking_issue_ids, review_hash_valid
 from spec_handoff.signoff import check_signoff
 
@@ -12,6 +12,9 @@ def readiness(session, draft, version, signed, report, participants):
     blockers = {}
     advisory = 0
     if review:
+        parent = review_parent(session, draft)
+        prior = {finding_key(item): item for item in parent.findings} if parent else {}
+        answered = answered_blockers(session)
         for f in review.findings:
             if f.severity.value != "blocking":
                 advisory += 1
@@ -21,6 +24,8 @@ def readiness(session, draft, version, signed, report, participants):
                                  target_item=f.target_item, summary=f.summary, close_condition=f.close_condition,
                                  responsible_role=f.responsible_role.value if f.responsible_role else None,
                                  source_seqs=list(f.source_seqs))
+            if status == "awaiting_confirmation":
+                blockers[key]["repair"] = repair_state(session, draft, prior.get(key), answered.get(key))
     for key in blocking_issue_ids(session, signing=True):
         issue = session.issues[key]
         item = blockers.setdefault(key, dict(code="unverified_issue" if issue.response_seq else "missing_response",
@@ -64,3 +69,22 @@ def readiness(session, draft, version, signed, report, participants):
     return dict(draft_id=draft.draft_id, review_id=review.review_id if review else None,
                 input_version=session.input_version, state_version=version, can_sign=action == "sign",
                 next_action=action, stop_reason=reason, blockers=list(blockers.values()), advisory_count=advisory)
+
+
+def repair_state(session, draft, prior, issue):
+    """Explain the last review without making a new signoff decision."""
+    if not prior:
+        return {"stage": "new"}
+    if not issue:
+        return {"stage": "pending"}
+    binding = review_binding(session, draft, prior.target_item, issue, prior.close_condition,
+                             issue_id=finding_key(prior))
+    if not binding.successors:
+        stage = "missing_target"
+    elif binding.original_criteria:
+        stage = "unchanged"
+    elif not binding.proofs:
+        stage = "missing_proof"
+    else:
+        stage = "review_open"
+    return {"stage": stage, "response_seq": issue.response_seq, "verification": issue.response.verification}

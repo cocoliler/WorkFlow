@@ -1,5 +1,5 @@
 import type { Draft } from './discussions';
-import { compareRequirements } from './specDiff';
+import { compareRequirements, describeRevision } from './specDiff';
 
 const states = { added: '+ 新增', removed: '− 移除', modified: '~ 修改', unchanged: '未变化' };
 const fieldLabels = { text: '正文', priority: '优先级', kind: '需求类型' };
@@ -9,13 +9,19 @@ export function SpecChanges({ previous, draft, locate, show }: {
   previous: Draft; draft: Draft; locate: (seq: number) => void; show: (id: string, draftId: string) => void;
 }) {
   const entries = compareRequirements(previous.content.requirements ?? [], draft.content.requirements ?? []);
+  const { summary, counts, destinations } = describeRevision(entries, draft.content.requirement_changes);
   const changed = entries.filter(entry => entry.status !== 'unchanged');
   const untouched = entries.filter(entry => entry.status === 'unchanged');
   return <div className="spec-changes">
     <p className="spec-meta">v{previous.version} → v{draft.version} · {changed.length} 项变化</p>
+    <p>{summary}</p>
+    {!!destinations.size && <p className="spec-meta">移出项去向　{Object.entries(counts)
+      .map(([label, n]) => label + ' ' + n + ' 条').join(' · ')}</p>}
     {!changed.length && <p>此版本的需求结构与父版本一致。</p>}
     {changed.map(entry => <section key={entry.id}>
       <header><strong>{entry.id}</strong><span data-diff={entry.status}>{states[entry.status]}</span></header>
+      {entry.status === 'removed' && <p className="spec-meta">{destinations.get(entry.id)?.label}
+        {destinations.get(entry.id)?.reason && ' · ' + destinations.get(entry.id)?.reason}</p>}
       {entry.status !== 'modified' ? <p>{entry.after?.text ?? entry.before?.text}</p> : entry.fields.map(field => {
         const before = entry.before?.[field] ?? '未记录';
         const after = entry.after?.[field] ?? '未记录';

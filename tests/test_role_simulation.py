@@ -72,6 +72,10 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checked["verdict"], "PASS")
         self.assertEqual(checked["findings"][0]["status"], "closed")
         self.assertEqual(checked["findings"][0]["issue_id"], failed["findings"][0]["issue_id"])
+        history[0]["closure_source_seqs"] = []
+        missing_proof = await self.run_role("reviewer", draft=new, issues=history)
+        self.assertEqual(missing_proof["verdict"], "REVISE")
+        self.assertEqual(missing_proof["findings"][0]["status"], "open")
 
     async def test_user_clarification_is_applied_only_with_evidence(self):
         self.base["user_input"] = self.base["messages"][0]["text"] = "做一个离线星图工具"
@@ -127,5 +131,8 @@ class SimulationTests(unittest.IsolatedAsyncioTestCase):
             dict(self.base["messages"][0], seq=3, text="目标用户：学生、图书馆员。"),
         ]
         out = await self.run_role("scribe", messages=messages, consensus=[fact])
-        self.assertEqual(out["source_map"], {"FR-01": [1], "FR-02": [2]})
+        self.assertEqual(out["source_map"], {"FR-01": [1]})  # 专家建议不能自行确认范围
+        messages[1]["role"] = "user"
+        confirmed = await self.run_role("scribe", messages=messages, consensus=[fact])
+        self.assertEqual(confirmed["source_map"], {"FR-01": [1], "FR-02": [2]})
         self.assertEqual(out["content"]["target_users"], ["学生", "图书馆员"])

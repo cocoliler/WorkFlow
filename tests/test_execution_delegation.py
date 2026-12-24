@@ -4,11 +4,12 @@ from threading import Event
 
 import pytest
 
-from backend.execution.delegation import Budget, DelegationManager
+from backend.execution.delegation import Budget, DelegationManager, _child_tokens
 from backend.execution.runtime import ExecutionFailure
 
 
-LIMITS = {"total_tokens": 22000, "model_calls": 10, "tool_calls": 28, "output_tokens": 512,
+# 父会话额度要能覆盖两个子会话按调用轮次派生的真实预算（当前每个约 45k、5 次调用）。
+LIMITS = {"total_tokens": 300_000, "model_calls": 12, "tool_calls": 28, "output_tokens": 512,
           "max_repairs": 2, "duration_seconds": 30}
 
 
@@ -44,16 +45,16 @@ def create_manager(worker, *, free=None, record=None, adopted=None, budget=None,
 
 
 def test_budget_reservation_is_independent_and_refunds_only_once():
-    budget = Budget(LIMITS)
+    budget = Budget({**LIMITS, "total_tokens": 22_000, "model_calls": 10})
     assert budget.take_model() == 1
     child = budget.reserve(4000)
-    assert (budget.tokens, budget.model_calls, budget.tool_calls) == (18000, 6, 22)
+    assert (budget.tokens, budget.model_calls, budget.tool_calls) == (18000, 6, 16)
     assert child.deadline <= budget.deadline
     assert child.take_model() == 1
     child.take_tools(2)
     child.charge_tokens(1000)
-    assert (child.tokens, child.model_calls, child.tool_calls) == (3000, 2, 4)
-    assert (budget.tokens, budget.model_calls, budget.tool_calls) == (18000, 6, 22)
+    assert (child.tokens, child.model_calls, child.tool_calls) == (3000, 2, 10)
+    assert (budget.tokens, budget.model_calls, budget.tool_calls) == (18000, 6, 16)
     budget.release(child)
     budget.release(child)
     assert (budget.tokens, budget.model_calls, budget.tool_calls) == (21000, 8, 26)
@@ -94,7 +95,8 @@ def test_real_child_workers_expose_only_granted_scope_and_verified_results():
             spawn(manager, objective="Conflicting work")
         two = spawn(manager, target="cli")["child_id"]
         assert started_cli.wait(2)
-        assert budget.tokens == 14000
+        grant = _child_tokens("implementation", {"api"}, 4000)
+        assert budget.tokens == LIMITS["total_tokens"] - 2 * grant
         proceed.set()
         result = manager.wait_agent(one)
         assert result["status"] == "SUCCEEDED" and result["budget_consumed"]["total_tokens"] == 600
@@ -103,7 +105,7 @@ def test_real_child_workers_expose_only_granted_scope_and_verified_results():
             manager.adopt_agent_output(one, "cli", None)
         assert manager.adopt_agent_output(one, "api", None) == {"deliverable_id": "api"}
         assert manager.wait_agent(two)["status"] == "SUCCEEDED"
-        assert budget.tokens == 20800
+        assert budget.tokens == LIMITS["total_tokens"] - 2 * 600
         assert adopted == [("api", None, "child result for api")]
         assert [kind for uid, kind, payload in events if uid == one] == [
             "agent.spawned", "agent.started", "agent.completed", "agent.joined", "agent.output.adopted",
@@ -217,4 +219,4 @@ def test_actual_child_token_overrun_stops_parent_requests_and_verified_adoption(
         budget.take_model()
     with pytest.raises(ExecutionFailure, match="TOKEN_BUDGET_EXCEEDED"):
         manager.close()
-    assert budget.tokens == LIMITS["total_tokens"] - 4000
+    assert budget.tokens == LIMITS["total_tokens"] - _child_tokens("implementation", {"api"}, 4000)

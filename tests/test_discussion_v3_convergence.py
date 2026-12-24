@@ -353,90 +353,6 @@ def test_automatic_topic_switches_share_the_step_limit(tmp_path):
     assert saved.issues[dispute.issue_id].needs_user
 
 
-def optional_review_fixture(tmp_path, module_count):
-    topic = AgendaItem("payment", "支付", "如何恢复")
-    _, session = discussion_with_topics(topic)
-    service = build_service(tmp_path / "sections.sqlite3")
-    execution = AgentExecution(ModelSettings("real", "deepseek-flash", "mock-key"))
-    job = execution._job(session, session.messages, "保留退款依据", "architect", "statement", topic.topic_id)
-    modules = [{"id": f"module-{n}"} for n in range(module_count)]
-    session.initial_draft = DraftRevision("working", 0, session.input_version, {"content": {"modules": modules}},
-                                          current=False, working_schema_version=2)
-    provider = DeepSeekProvider(api_key="mock-key", model="deepseek-flash")
-    return session, lambda: execution._can_review_optionally(service, session, job, provider)
-
-
-def test_optional_review_reserves_modules_drafting_and_review(tmp_path):
-    session, allowed = optional_review_fixture(tmp_path, 4)
-    session.call_budget = 17
-    assert not allowed()
-    session.call_budget = 18
-    assert not allowed()  # 17 mandatory calls and a continuation page.
-    session.call_budget = 20
-    assert not allowed()  # One recoverable retry in each segmented stage.
-    session.call_budget = 21
-    assert allowed()
-
-
-def test_optional_review_reserves_each_known_inherited_requirement_page(tmp_path):
-    session, allowed = optional_review_fixture(tmp_path, 4)
-    session.call_budget = 21
-    inherited = [{"id": f"REQ-{index}", "module_ids": ["module-0"]} for index in range(8)]
-    session.drafts.append(DraftRevision("candidate", 1, session.input_version, {"requirements": inherited}))
-    assert allowed()
-
-    inherited.append({"id": "REQ-8", "module_ids": ["module-0"]})
-    assert not allowed()  # The ninth inherited requirement needs its own page.
-    session.call_budget = 22
-    assert allowed()
-
-
-def test_optional_review_reserves_global_inherited_pages_without_a_parent(tmp_path):
-    session, allowed = optional_review_fixture(tmp_path, 4)
-    inherited = [
-        {"id": f"REQ-{index}", "module_ids": [f"module-{index // 8}"] if index < 32 else []}
-        for index in range(40)
-    ]
-    session.drafts.append(DraftRevision("previous", 1, session.input_version, {"requirements": inherited}))
-    session.call_budget = 24
-    assert not allowed()  # Without a selected parent, all 40 IDs can enter the global pages.
-    session.call_budget = 25
-    assert allowed()
-
-
-def test_optional_review_reserves_segmented_review_for_small_module_index(tmp_path):
-    session, allowed = optional_review_fixture(tmp_path, 2)
-    session.call_budget = 16
-    inherited = [{"id": f"REQ-{index}"} for index in range(36)]
-    session.drafts.append(DraftRevision("candidate", 1, session.input_version, {"requirements": inherited}))
-    assert allowed()
-
-    inherited.append({"id": "REQ-36"})
-    assert not allowed()  # Same drafting page count, but two more module reviews and review retry headroom.
-    session.call_budget = 17
-    assert allowed()
-
-
-def test_optional_review_reserves_tokens_for_segmented_page_and_retry_headroom(tmp_path):
-    session, allowed = optional_review_fixture(tmp_path, 4)
-    session.token_budget = 210_000  # Above the old minimum and below the page/retry reserve.
-    assert not allowed()
-    session.token_budget = 300_000
-    assert allowed()
-
-
-@pytest.mark.parametrize("requirements", [
-    None,
-    [None, {}, {"id": "legacy", "module_ids": None}],
-    [{"id": "legacy", "module_ids": ["module-0"], "scope": []}],
-])
-def test_optional_review_can_estimate_legacy_candidate_without_scope_metadata(tmp_path, requirements):
-    session, allowed = optional_review_fixture(tmp_path, 4)
-    session.call_budget = 21
-    session.drafts.append(DraftRevision("legacy", 1, session.input_version, {"requirements": requirements}))
-    assert allowed()
-
-
 def test_optional_review_retry_cannot_spend_required_calls(tmp_path, monkeypatch):
     topic = AgendaItem("payment", "支付", "如何恢复", required_roles=(Role.ARCHITECT,))
     engine, session = discussion_with_topics(topic)
@@ -445,7 +361,7 @@ def test_optional_review_retry_cannot_spend_required_calls(tmp_path, monkeypatch
     task, = decision.tasks
     task = replace(task, peer_review_refs=("module-payment",))
     session.tasks[task.task_id] = task
-    session.call_budget = 5  # One optional attempt and four estimated mandatory calls.
+    session.call_budget = 0  # Legacy snapshot; optional attempts keep their own retry limit.
 
     service = build_service(tmp_path / "optional.sqlite3")
     service.repo.create_session(session, agent_mode="real")
@@ -488,23 +404,6 @@ def test_legacy_scoring_does_not_claim_new_coverage_for_unassigned_tradeoffs():
     assert task.issue_ids == ()
     assert job.kind == "scoring"
     assert not job.request.issues
-
-
-def test_optional_review_accounts_for_user_evidence_in_both_required_stages(tmp_path):
-    topic = AgendaItem("payment", "交易", "如何验收")
-    _, session = discussion_with_topics(topic)
-    service = build_service(tmp_path / "reserve.sqlite3")
-    execution = AgentExecution(ModelSettings("real", "deepseek-flash", "mock-key"))
-    session.messages[0] = replace(session.messages[0], text="禁止跨租户检索。" * 1800)
-    job = execution._job(session, session.messages, session.messages[0].text, "architect", "statement", topic.topic_id)
-    provider = DeepSeekProvider(api_key="mock-key", model="deepseek-flash")
-    from backend.roles.prompt_builder import estimate_prompt_tokens
-    from backend.roles.contracts import build_messages
-    quote = estimate_prompt_tokens(build_messages(job.request)) + provider.output_budget(job.request)
-    session.token_budget = quote + 50_000
-    assert not execution._can_review_optionally(service, session, job, provider)
-    session.token_budget = quote + 220_000
-    assert execution._can_review_optionally(service, session, job, provider)
 
 
 def test_repeated_question_keeps_both_issue_ids_and_decision_scope():

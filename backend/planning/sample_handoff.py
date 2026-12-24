@@ -1,9 +1,10 @@
 """Inject a signed one-stage handoff directly into a project.
 
-This module lets the planning and execution stages be exercised without
+This module exists only to test the planning and execution stages without
 running the discussion. It writes the same immutable records a successful
-discussion sign-off and engineering handoff would produce, then validates the
-result through the normal ``SpecHandoffService.planning_source`` path.
+discussion sign-off and engineering handoff would produce, using the same
+services and hash algorithms, and validates the result through the normal
+``SpecHandoffService.planning_source`` path before returning.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ from spec_handoff import SpecHandoff, check_export, content_hash, export_handoff
 from .se_contracts import DesignSpecContent
 
 SAMPLE_DIR = Path(__file__).with_name("samples")
+#: name -> (spec file, design package template). The design file may be omitted for a
+#: SPEC_ONLY handoff; when present the package is stored and drives DESIGN_PACKAGE planning.
 SAMPLE_NAMES = {
     "e2e": ("e2e-handoff.spec.json", "e2e-handoff.design.json"),
     "spec-only": ("e2e-handoff.spec.json", None),
@@ -83,12 +86,8 @@ class SampleHandoffService:
                     **signoff.as_dict(),
                     "content_json": json.dumps(model.model_dump(mode="json"), ensure_ascii=False),
                 }
-                self.discussion.write_test_handoff(
-                    conn, project_id, session_id, draft_id, review_id, now, digest, record,
-                )
-                revision = self.services.specs.register_signed(
-                    conn, project_id, session_id, record, request_id,
-                )
+                self.discussion.write_test_handoff(conn, project_id, session_id, draft_id, review_id, now, digest, record)
+                revision = self.services.specs.register_signed(conn, project_id, session_id, record, request_id)
 
                 requirement_sources = {item.id: [1] for item in model.requirements}
                 manifest = {
@@ -109,23 +108,16 @@ class SampleHandoffService:
                     "requirement_sources": requirement_sources,
                 }
                 context = {
-                    "interface_refs": [
-                        {"spec_pointer": "/technical_constraints/0", "source_seqs": [1]},
-                    ],
+                    "interface_refs": [{"spec_pointer": "/technical_constraints/0", "source_seqs": [1]}],
                 }
                 if design_template is not None:
-                    package = self._design_package(
-                        design_template, model, project_id, session_id, draft_id, now, review_id,
-                    )
+                    package = self._design_package(design_template, model, project_id, session_id,
+                                                   draft_id, now, review_id)
                     self._write_design_package(conn, session_id, draft_id, package)
                     manifest["design_package_hash"] = content_hash(package)
-                    context["design_package"] = {
-                        key: value for key, value in package.items() if key != "spec"
-                    }
+                    context["design_package"] = {key: value for key, value in package.items() if key != "spec"}
                 manifest["engineering_context_hash"] = content_hash(context)
-                bundle = export_handoff_bundle(
-                    signoff, engineering_context=context, manifest=manifest,
-                )
+                bundle = export_handoff_bundle(signoff, engineering_context=context, manifest=manifest)
                 submission_id = str(uuid4())
                 receipt = {
                     "submission_id": submission_id,
@@ -167,8 +159,12 @@ class SampleHandoffService:
 
     @staticmethod
     def _design_package(template, model, project_id, session_id, draft_id, now, review_id):
-        """Merge the fixed template with the signed spec and its identity."""
-        return {
+        """Merge the fixed template with the signed spec and its identity.
+
+        Mirrors `backend.discussions.project_design.assemble` output so the normal
+        `read_frozen` / `PlanningContext` path validates it unchanged.
+        """
+        package = {
             **template,
             "spec": model.model_dump(mode="json"),
             "source": {
@@ -184,6 +180,7 @@ class SampleHandoffService:
             },
             "review": {**template["review"], "id": review_id},
         }
+        return package
 
     @staticmethod
     def _write_design_package(conn, session_id, draft_id, package):

@@ -533,3 +533,15 @@ def test_offline_remediation_requires_changed_text_and_independent_review(live):
         saved = service.repo.get_signed_draft(state["id"], receipt["handoff"]["draft_id"])
         assert json.loads(saved["content_json"])["requirements"][0]["text"] == fixed
         assert saved["content_hash"] == receipt["handoff"]["content_hash"]
+
+
+def test_patch_cannot_use_the_approved_target_to_introduce_an_unrelated_service(live):
+    client, _, _, path, state, _ = live
+    item = state["active_draft"]["content"]["requirements"][0]
+    url = app_plan(client, path, state, f"修改 `{item['id']}` 的预约说明")
+    patch = manual_preview(client, url, state, [operation(
+        "foreign", "requirement", "UPDATE_FIELD", item["id"], field="text",
+        expected=item["text"], value="预约页面支持积分商城支付")])
+    assert not patch["preview"]["can_merge"]
+    assert apply(client, url, state, patch).status_code != 200
+    assert client.get(path).json()["active_draft"] == state["active_draft"]

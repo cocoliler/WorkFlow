@@ -23,6 +23,7 @@ from backend.initial_drafts.delivery import candidate_delivery_fields, delivery_
 from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
 from backend.initial_drafts.contracts import DesignDecision, RequirementScope
 from backend.discussions.project_design import validate_design
+from backend.discussions import consolidation
 from backend.discussions.spec_gaps import engineering_acceptance
 from spec_handoff.draft import DraftSpec
 from spec_handoff.validation import build_report
@@ -44,6 +45,10 @@ TECHNICAL_CONSTRAINTS_SCHEMA = SPEC_SCHEMA["properties"]["technical_constraints"
 
 class RoleRuleError(ValueError):
     """可记录的语义错误；消息仅使用固定规则描述、Schema 字段或数组索引。"""
+
+
+class DuplicateJSONKey(RoleRuleError):
+    """Never put untrusted model keys or values in stored diagnostics."""
 
 
 class InitialRoutingError(RoleRuleError):
@@ -152,6 +157,7 @@ class SourceMessage(Contract):
 
 
 class Issue(Contract):
+    delivery_impact: Literal["goal", "implementation", "acceptance", "optimization"] | None = None
     issue_id: Text
     severity: Literal["blocking", "advisory"]
     target_item: Text
@@ -171,6 +177,8 @@ class PriorIssue(Issue):
     verification: Text | None = None
     source_seqs: Seqs = Field(default_factory=list)
     closure_source_seqs: Seqs | None = None
+    original_target: Text | None = None
+    successor_ids: list[Text] | None = None
 
 
 class DraftSnapshot(Contract):
@@ -251,6 +259,7 @@ class RoleRequest(Contract):
     consensus: list[Text] = Field(default_factory=list)
     candidate_options: list[CandidateOption] = Field(default_factory=list)
     previous_requirement_ids: list[Text] = Field(default_factory=list)
+    user_roots: dict[int, list[int]] = Field(default_factory=dict, exclude=True)
     revision_focus: list[Text] = Field(default_factory=list)
     issues: list[PriorIssue] = Field(default_factory=list)
     allowed_roles: list[Specialist] = Field(default_factory=lambda: ["product", "architect", "designer"])
@@ -516,7 +525,35 @@ class WorkingIntegrationOutput(IntegrationOutput):
     draft_decisions: list[DraftDecision] = Field(default_factory=list)
 
 
+class ModuleRevision(Contract):
+    depends_on: list[Text]
+    interacts_with: list[Text]
+    acceptance_criteria: list[Text] = Field(min_length=1)
+    source_seqs: Seqs = Field(min_length=1)
+
+
+def check_module_updates(updates, modules, visible):
+    from graphlib import CycleError, TopologicalSorter
+    ids = {module["id"] for module in modules}
+    if set(updates) - ids:
+        raise RoleRuleError("module_updates 只能修订现有模块")
+    dependencies = {module["id"]: module.get("depends_on", []) for module in modules}
+    for mid, raw in updates.items():
+        change = raw if isinstance(raw, ModuleRevision) else ModuleRevision.model_validate(raw)
+        check_sources(change.source_seqs, visible)
+        for refs in (change.depends_on, change.interacts_with):
+            unique(refs, "module_updates references")
+            if set(refs) - (ids - {mid}):
+                raise RoleRuleError("module_updates 不能引用自身或未知模块")
+        dependencies[mid] = change.depends_on
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError:
+        raise RoleRuleError("module_updates 依赖不能形成环，双向协作请使用 interacts_with") from None
+
+
 class ScribeOutput(IntegrationOutput):
+    module_updates: dict[Text, ModuleRevision] = Field(default_factory=dict)
     content: dict[str, Any]
     source_map: dict[Text, Seqs]
     requirement_changes: list[RequirementChange] = Field(default_factory=list)
@@ -658,7 +695,17 @@ def _expand_focused_revision(payload, request):
     changed = {item["id"]: item for item in changes if isinstance(item, dict) and isinstance(item.get("id"), str)}
     if len(changed) != len(changes):
         raise RoleRuleError("focused revision requires unique requirement IDs")
-    # Full responses remain compatible, but only affected requirements can change.
+    original = {r["id"]: r for r in base.content["requirements"]}
+    if set(changed) - original.keys() or not focus <= changed.keys() or payload.get("requirement_changes"):
+        raise RoleRuleError("focused revision must update assigned IDs only; no additions or removals")
+    if any({**original[k], **row} != original[k] for k, row in changed.items() if k not in focus):
+        raise RoleRuleError("focused revision cannot rewrite unrelated requirements")
+    if any(k != "requirements" and v != base.content.get(k) for k, v in content.items()):
+        raise RoleRuleError("focused revision cannot change global fields")
+    if isinstance(mapping := payload.get("source_map"), dict) and any(
+            k not in focus and v != base.source_map.get(k) for k, v in mapping.items()):
+        raise RoleRuleError("focused revision cannot change unrelated source_map entries")
+    # Apply the validated delta to the complete baseline.
     payload["content"] = {**base.content, "requirements": [
         {**item, **changed.get(item["id"], {})} if item["id"] in focus else item
         for item in base.content["requirements"]
@@ -667,6 +714,8 @@ def _expand_focused_revision(payload, request):
         payload["source_map"] = {**base.source_map, **{key: seqs for key, seqs in mapping.items() if key in focus}}
     payload["requirement_changes"] = []
     payload["requirement_scopes"] = (base.design_context or {}).get("requirement_scopes", {})
+    # The application reattaches the frozen decisions and checks their
+    # recorded user events. A focused role cannot issue approvals itself.
     payload["design_decisions"] = []
 
 
@@ -686,6 +735,9 @@ class Finding(NewFinding):
         if isinstance(value, dict) and isinstance(issue_id := value.get("issue_id"), str):
             original = (info.context or {}).get("prior_issues", {}).get(issue_id.strip())
             if original is not None:
+                if (original.original_target and original.original_target != original.target_item
+                        and value.get("target_item", original.target_item) != original.target_item):
+                    raise ValueError("historical target must match the resolved target_item")
                 return {**value, **original.model_dump(include=HISTORICAL_FINDING_FIELDS)}
         return value
 
@@ -720,6 +772,10 @@ class ReviewReport(ReviewSummary):
     reassessments: list[Reassessment]
 
 
+class InitialReviewReport(ReviewReport):
+    reassessments: list[Reassessment] = Field(max_length=0)
+
+
 OUTPUT_MODELS: dict[str, type[RoleOutput]] = {
     **dict.fromkeys(get_args(Specialist), OpinionOutput),
     "host": HostOutput,
@@ -734,6 +790,8 @@ OPINION_TASK_FIELDS = {"response": "responses", "stance": "stances"}
 def output_model(request: RoleRequest) -> type[RoleOutput]:
     if request.directed:
         return DirectedAnswer
+    if request.kind == "review" and not request.issues:
+        return InitialReviewReport
     if request.kind == "initial_outline":
         return InitialDraftModelOutput
     if request.kind == "agenda":
@@ -881,6 +939,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "根据信息写整体骨架，略过技术细节；未经确认的用户、范围和流程标明为暂定，勿写成已批准的规格。"
             "只有无法判断核心目标或不同理解会根本改变项目时才选 ASK_USER，此时 questions 只列必要的问题，省略 initial_outline。"
         )
+        instructions.append(MODULE_GUIDANCE)
         instructions.append("当 agenda_only 为 true，只排议程或澄清，省略 initial_outline。")
     if request.initial_task:
         instructions = [
@@ -1057,8 +1116,23 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         instructions.append("软件交付取舍按适用性将环境兼容与集成难度归入可行性或风险，将构建交付与维护负担归入成本；同一因素不要重复扣分。")
         instructions.append("covered_issue_ids 原样复制 _task_constraints.scored_tradeoff_ids 中由该方案实际解决的 ID，"
                             "未覆盖任何分派问题时填空数组。" + SCORE_EVIDENCE_RULES)
+    if request.kind in {"response", "draft", "integration", "review", "challenge", "statement"}:
+        instructions.append("目标是交付已确认的最小完整用户流程。完成度分数不是通过门槛，禁止为凑分或填满模板新增事项。"
+                            "在授权范围内由责任角色选定最小可逆实现，写明决定与验证，停止枚举替代方案。"
+                            "涉及新增用户承诺、不可逆操作、安全风险或相互冲突的业务规则才请求裁决。")
+    if request.kind == "response":
+        instructions.append("逐项处理原问题，不扩大范围。treatment 写可直接替换或补充到目标的具体条文，"
+                            "对具体需求或模块，verification 使用“验收条文：”加一句可直接纳入规格的触发条件和可观察结果，"
+                            "无需复述分析。相同验收复用同一句，独立失败分别给出。清单问题列明受影响 ID 和各自去向。"
+                            "若条款已满足，引用原文解释如何核实。"
+                            "不能只重复问题或要求后续讨论；缺少用户授权时明确唯一待决项和各选项的影响。")
+    if request.kind == "review":
+        instructions.append("按每个可独立验收的用户行为合并核查。引用存在还要核实内容支持该行为。"
+                            "只对会改变约定结果的实质问题提出阻断。复核通过的旧问题照原编号关闭，"
+                            "同一根因不要换编号重提。避免要求未采纳的备选或新功能。")
     if request.kind == "integration":
-        instructions.append("已派发并收到处理方案的问题，等待成稿落实和独立评审复核。"
+        instructions.append("按独立业务动作汇总共识，每个动作合并展示、异常恢复与约束，保留具体数值和反例。"
+                            "已派发并收到处理方案的问题，等待成稿落实和独立评审复核。"
                             "异议的 divergence 仅用 fact、value、tradeoff 或 routine，严重性只写入 severity。"
                             "仅因尚未生成修订稿，不要再把相同问题作为新 objections 派发。"
                             "如有新证据或方案仍有具体缺口，仍须明确提出。")
@@ -1088,15 +1162,32 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "每条只写一个完整约束。超长时拆成各自可读的完整约束，或精简措辞并保留条件、例外和数值。"
         )
         instructions.append(
+            "先列独立业务动作，再把每个动作的前置状态、步骤、边界和结果写入它的 acceptance_criteria。"
+            "若用户只需一个操作，requirements 就只有一条，包含初始显示、操作效果和刷新行为的所有验收。"
+            "禁止照抄模块、步骤或约束逐个建需求。不同权限或独立业务结果必须保留。"
+            "同一操作的初始状态、重复执行、重新打开、失败重试和防重复提交属于该操作的验收条件，不单列需求。"
+            "一个行为覆盖多个模块时在同一 requirement_scopes 条目列出全部模块。"
+            "新需求和设计决定分配独立 ID，不可占用模块或约束 ID。已有 ID 不得重编号。"
+            "逐条核对原始用户授权，source_map 包含支持本条的具体用户消息；角色建议和用户要求继续推进不授权扩展。"
+            "只在用户新增范围时新增功能。未决定的方案和验证任务留在 assumptions 或 alternatives，不能写入正式验收。"
+            "退修只改命中问题的条款，其他条款和依据保持原样；每项处理须在对应条款写出可以观察的结果。"
             "source_map 的键必须与新 content.requirements 的 id 逐一对应，不能遗漏或保留旧键。"
             "优先使用任务内结构化判断、验证方法和候选方案立场；把反对和有条件赞同的理由保留在 disagreements。"
             "从现有要求补全普通验收条件，给出触发操作和可观察结果。可逆且低风险的默认值写入 assumptions，说明依据。"
+            "按有效原话分别写明目标平台与交付形式。用户明确要求开发 Web 应用时可写“交付形式：Web 应用”，"
+            "仅指定平台时不能猜测制品，也不要额外承诺部署、安装包或服务。"
             "如收到上次校验诊断，按提示修正并返回完整 JSON；只引用当前任务快照中的消息。"
             "修复引用时保留原有关系并指向有依据的目标 ID，禁止通过移除失效引用绕过校验。"
         )
         instructions.append(
             "previous_id 只使用 draft.source_map 的键，或 previous_requirement_ids。"
             "只登记删除、合并或拆分；每个未沿用的旧 ID 都须登记，replacement_ids 只引用本次正文。"
+            "交付优先。逐项落实阻断的处理与验证，缺少依据保留未决，不能宣称已完成测试。"
+            "模块依赖或验收缺失时用 module_updates 按模块 ID 提交完整依赖、协作关系、验收条件与依据。"
+            "成稿前按独立用户行为归并，同一行为只有一个主责和一个 ID。正反例、异常、状态、技术分层及各模块实现写入该条的验收条件。"
+            "跨模块行为在 requirement_scopes 关联各模块。评审指出的缺陷优先改原文或验收，不得每项生成一条需求。"
+            "同一输入版本的整改不得新增独立需求。合并或拆分需保留原有依据和模块，不能靠删除需求解除阻断。"
+            "待验证、暂定和备选规则仅写入 deferred 设计决策，不列入正式需求和全局验收。"
             "新增需求和普通改写无需登记。若只提供 previous_requirement_ids，根据当前快照重建。"
             "没有旧需求基线时，输出 requirement_changes: []。"
         )
@@ -1105,7 +1196,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "对于有明确归属的需求，在独立的 requirement_scopes 对象中按需求 ID 绑定现有模块与约束 ID。"
                 "可关联多个模块，scope 填 modules。全局需求可明确标为 global，依据不足时省略。"
                 "在 design_decisions 只记录有依据的重要取舍，保留原 ID、理由、备选、影响和来源；"
-                "仅以 proposed 或 deferred 记录新建议。省略仍适用的已确认决定，由服务端保留。"
+                "module_ids 和 constraint_ids 分别从 _task_constraints.allowed_module_ids 和 "
+                "allowed_constraint_ids 中逐字选择，不得重复。无关联约束时 constraint_ids 填 []。"
+                "design_decisions 无新取舍时填 []，新建议 status 只能是 proposed 或 deferred，禁止输出 accepted。"
+                "已确认的决定由服务端保留并核对用户批准记录。"
             )
         spec_schema_index = len(instructions)
         instructions.append("content 必须符合此 FlowStudio Schema：" + _SPEC_SCHEMA_JSON)
@@ -1115,22 +1209,37 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "仅在证据变化时补充对应的 source_map；系统会保留其他需求、原有范围与设计决策。"
         )
     if request.kind == "draft" and any(issue.severity == "blocking" and issue.treatment for issue in request.issues):
-        instructions.append("把已回应的阻断项落实到对应需求及可观察验收条件，并在该需求的 source_map 中引用实际回应或新增依据。")
+        instructions.append("按 _task_constraints.repair_plan 的目标→问题→回应编号逐项落实，优先修订原 ID。"
+                            "把 verification 中“验收条文：”后的完整一句写入目标的 acceptance_criteria，重复条文只写一次。"
+                            "需求使用 source_map，模块使用 module_updates.source_seqs 引用对应回应。"
+                            "有冲突或越权则在 disagreements 以“问题ID：具体原因”保留未决，禁止为了关闭而伪造依据。")
+    if request.kind in {"draft", "review", "response", "integration"}:
+        instructions.append("_task_constraints.related_obligations 提供可能相关的阻断编号分组。"
+                            "核对是否同因，能一次修复的合并处理，不按意见数量扩写规格。"
+                            "保留每项原关闭条件和证据，逐条复核，不因分组推定已解决。不得换编号重提同一缺陷。"
+                            "整理补丁回执中的需求条数只是该版本统计，不是用户规定的最终数量，不能作为新增需求或阻断依据。")
     if role == "reviewer":
         instructions.append(
             "在 plain_summary 用连贯段落告诉用户草稿能否继续推进、最需要改什么、这些改动为什么重要。"
             "可以把相关发现合在一个段落里。若需要用户决定，最后直接问他需要确认的具体事项。"
             "draft_id 原样复制 draft.id。每条记录的 source_seqs 至少填一个当前 messages 中的整数 seq。"
+            "先逐项复核历史问题。与旧问题或模块摘要同一根因的现象只能补充原问题证据，禁止换 ID 新增。"
+            "只有违反已确认用户目标、造成不可实施或无法验收的具体缺陷才阻断。未确认策略、优化建议、"
+            "缺少开发阶段才会产生的测试结果不阻断规格签收。每个阻断明确冲突依据和最小关闭条件。"
             "新增问题放入 new_findings，系统将登记为开放。填写全新的 issue_id、target_item、severity 和可验证的 closure_condition。"
             "新发现的 target_item 直接复制 _task_constraints.review_target_ids 中的 ID。"
             "验收项等子字段使用所属需求 ID，在 description 指明具体条目。"
             "核对跨模块职责、数据边界与依赖，缺少依据的细节应留待验证。"
-            "severity 仅 blocking/advisory。"
+            "severity 仅 blocking/advisory。为新增发现填写 delivery_impact。goal 违反用户明确目标，"
+            "implementation 无法实现主流程，acceptance 无法验证约定结果，optimization 为其余优化。"
+            "前三者须指出已约定行为、具体失败场景、最小修复，优化记 advisory。模块切片未展示的内容不能推定缺失。"
+            "对照已修改条款复核，满足原关闭条件就 closed，不能因更高标准或可选改进维持阻断。"
             "历史项只放入 reassessments，逐项复制 issues 中的 issue_id，按原关闭条件填 open 或 closed，"
             "在 description 说明复核结果并引用证据。关闭时，如果该问题有 issues.source_seqs 或当前需求的 draft.source_map，"
-            "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已移除，核对移除是否实际解决问题。"
+            "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已迁移，按 original_target 核对全部 successor_ids 的具体改动和验收，缺一项保留 open。"
             "新增阻断以需要修改的实际需求或模块为目标，未采纳的设计建议不能作为落实依据。"
             "提供 closure_source_seqs 时关闭必须引用其中实际支持整改的一条，列表为空时务必保留 open。"
+            "若原文已满足条件且未修改，复核误报时在说明中逐字引用原验收条文，并附“反例：具体输入与核对结果”，引用原始来源。"
             "有 treatment 的阻断项，只有在冻结条目中找到对应处理及验收内容，且能引用实际回应或新增依据时才关闭。"
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
             "PASS 不可含开放阻断项。若冻结稿已满足已确认的交付条件，剩余问题可以延期，只列为 advisory 并给 PASS。"
@@ -1224,6 +1333,38 @@ def check_host(request, output, *, allow_missing_agenda_outline: bool = False):
         raise RoleRuleError("a scoring task must answer with action=SCORE")
 
 
+def compact_scribe(request, output):
+    """Compact the complete, source-checked response before freezing or caching it."""
+    prior = set(request.draft.source_map if request.draft else request.previous_requirement_ids)
+    content = build_draft_content(output.model_dump(mode="json"))
+    choices = consolidation.automatic(content["requirements"], prior)
+    if not choices:
+        return output
+    if len(choices) == len(content["requirements"]):
+        raise RoleRuleError("全部条目都是暂定策略，请先按已确认用户目标撰写正式需求")
+    merged = consolidation.consolidate(content, prior, choices)
+    rows = merged["requirements"]
+    fields = {"module_ids", "constraint_ids", "scope"}
+    payload = output.model_dump(mode="json")
+    payload["content"]["requirements"] = [
+        {k: v for k, v in row.items() if k not in fields and k != "source_seqs"} for row in rows]
+    payload["source_map"] = {row["id"]: row["source_seqs"] for row in rows}
+    payload["requirement_scopes"] = {row["id"]: {k: row[k] for k in fields if k in row}
+                                    for row in rows if fields.intersection(row)}
+    payload["design_decisions"] = merged["design_decisions"]
+    payload["requirement_changes"] = merged["requirement_changes"]
+    return ScribeOutput.model_validate(payload)
+
+
+def revision_evidence(request):
+    used = {seq for group in request.draft.source_map.values() for seq in group}
+    fresh = {m.seq for m in request.messages if m.role == "user" and m.seq not in used}
+    evidence = {seq for issue in request.issues for seq in (*issue.source_seqs, *(issue.closure_source_seqs or ()))}
+    # A prior citation is evidence for changing an existing requirement, not for
+    # inventing another one every time the same review finding is replayed.
+    return fresh | (evidence - used)
+
+
 def check_draft_changes(request, output):
     previous = set(request.draft.source_map if request.draft else request.previous_requirement_ids)
     current = output.source_map.keys()
@@ -1237,7 +1378,14 @@ def check_draft_changes(request, output):
         unique(change.replacement_ids, "replacement IDs")
         if set(change.replacement_ids) - current:
             raise RoleRuleError("requirement_changes references an unknown replacement requirement")
-    output.requirement_changes = changes
+    if request.draft and previous:
+        fresh = revision_evidence(request)
+        replacements = {rid for change in changes for rid in change.replacement_ids}
+        for rid in current - previous - replacements:
+            if not fresh.intersection(output.source_map[rid]):
+                raise RoleRuleError(f"source_map/{rid}: 新增需求须引用新增用户或评审问题依据，否则修改原 ID")
+    output.requirement_changes = [change for change in changes
+                                  if change.replacement_ids != [change.previous_id]]
 
 
 def build_draft_content(output: dict) -> dict:
@@ -1245,7 +1393,8 @@ def build_draft_content(output: dict) -> dict:
     source_map = output["source_map"]
     scopes = output.get("requirement_scopes", {})
     changes = output["requirement_changes"]
-    return {**content, "requirements": [
+    return {**content, **({"module_updates": output["module_updates"]} if output.get("module_updates") else {}),
+            "requirements": [
         {**item, **scopes.get(item["id"], {}), "source_seqs": source_map[item["id"]]}
         for item in content["requirements"]
     ], "removed_requirement_ids": [change["previous_id"] for change in changes if change["previous_id"] not in source_map],
@@ -1263,6 +1412,27 @@ def review_target_ids(draft):
     return targets
 
 
+def apply_delivery_impact(output, issues):
+    """Only the independent reviewer's explicit new, optional work can be deferred."""
+    if output.questions or output.verdict == "NEEDS_INPUT":
+        return
+    tracked = {item.issue_id for item in issues}
+    optional = {item.issue_id for item in output.findings
+                if item.issue_id not in tracked and item.delivery_impact == "optimization"}
+    if not optional:
+        return
+    for item in output.findings:
+        if item.issue_id in optional:
+            item.severity = "advisory"
+    blockers = {item.issue_id for item in output.findings if item.status == "open" and item.severity == "blocking"}
+    if not blockers and output.verdict == "REVISE":
+        output.verdict = "PASS"
+    for report in output.module_reviews.values():
+        if (report.verdict == "REVISE" and optional.intersection(report.finding_ids)
+                and not blockers.intersection(report.finding_ids)):
+            report.verdict = "PASS"
+
+
 def check_review(request, output, visible):
     draft = request.draft
     if output.draft_id != draft.id:
@@ -1270,6 +1440,7 @@ def check_review(request, output, visible):
     design = draft.design_context or {}
     if design.get("ambiguous_ids"):
         raise RoleRuleError("candidate contains ambiguous object IDs")
+    apply_delivery_impact(output, request.issues)
     if output.module_reviews.keys() - {item["id"] for item in design.get("module_index", ())}:
         raise RoleRuleError("module_reviews contains an unknown module")
     for report in output.module_reviews.values():
@@ -1285,7 +1456,8 @@ def check_review(request, output, visible):
     for index, finding in enumerate(output.findings):
         check_sources(finding.source_seqs, visible, f"findings/{index}/source_seqs")
         historical_closure = finding.issue_id in previous and finding.status == "closed"
-        if finding.target_item not in targets and not historical_closure:
+        unresolved = finding.issue_id in previous and previous[finding.issue_id].successor_ids == []
+        if finding.target_item not in targets and not historical_closure and not unresolved:
             raise RoleRuleError(f"findings/{index}/target_item: finding targets an unknown draft item")
         if finding.issue_id not in previous:
             if finding.owner_role not in request.allowed_roles:
@@ -1312,6 +1484,59 @@ def check_review(request, output, visible):
         raise RoleRuleError("only NEEDS_INPUT asks user questions and it must ask at least one")
     if set(output.question_options) - set(output.questions):
         raise RoleRuleError("question_options keys must match questions from this review")
+
+
+def related_obligations(issues):
+    """Hints for one repair per cause. Never use similarity to close or discard an issue."""
+    groups = []
+    for issue in issues:
+        if issue.severity != "blocking":
+            continue
+        terms = consolidation.features(issue.description + " " + issue.closure_condition)
+        if len(terms) < 8:
+            continue
+        score, index = max(((2 * len(terms & ref) / (len(terms) + len(ref)), n)
+                            for n, (ref, _) in enumerate(groups)), default=(0, -1))
+        if score >= .36:
+            groups[index][1].append(issue.issue_id)
+        else:
+            groups.append((terms, [issue.issue_id]))
+    return [ids for _, ids in groups if len(ids) > 1]
+
+
+def finding_identity(target, condition, description):
+    # Keep operator signs, case, numbers and negation. A different
+    # counterexample can share both the same target and the same condition.
+    def canonical(text):
+        return " ".join(text.split()).removesuffix("。")
+    return target, canonical(condition), canonical(description)
+
+
+def coalesce_findings(output, issues):
+    """Fold newly repeated obligations into open ones, never drop tracked reassessments."""
+    prior = {issue.issue_id: issue for issue in issues}
+    aliases, active = {}, {}
+    ordered = sorted(output.findings, key=lambda f: f.issue_id not in prior)
+    for finding in ordered:
+        if finding.status != "open":
+            continue
+        key = finding.severity, finding_identity(finding.target_item, finding.closure_condition, finding.description)
+        # A reassessment can explain progress in new words. The original
+        # description remains an alias while the same obligation is open.
+        if finding.issue_id in prior and (original := getattr(prior[finding.issue_id], "description", None)):
+            original_key = finding_identity(finding.target_item, finding.closure_condition, original)
+            active.setdefault((finding.severity, original_key), finding)
+        match = active.get(key)
+        if match is None or finding.issue_id in prior:
+            active.setdefault(key, finding)
+            continue
+        aliases[finding.issue_id] = match.issue_id
+        match.source_seqs = list(dict.fromkeys([*match.source_seqs, *finding.source_seqs]))
+    if aliases:
+        output.findings = [finding for finding in output.findings if finding.issue_id not in aliases]
+        for module in output.module_reviews.values():
+            module.finding_ids = list(dict.fromkeys(aliases.get(key, key) for key in module.finding_ids))
+    return output
 
 
 def merge_review_report(report: ReviewReport, issues: list[PriorIssue]) -> ReviewOutput:
@@ -1354,7 +1579,7 @@ def _json_object(pairs, *, allow_identical=False):
         if key in result:
             if allow_identical and _same_json_value(result[key], value):
                 continue
-            raise RoleRuleError("output contains a duplicate JSON key")
+            raise DuplicateJSONKey("output contains a duplicate JSON key")
         result[key] = value
     return result
 
@@ -1575,7 +1800,7 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         context = {"prior_issues": {issue.issue_id: issue for issue in request.issues}}
     working_statement = request.kind == "statement" and request.working_review is not None and not request.focus
     if request.kind in {"challenge", "scoring", "stance", "response", "draft", "review"} or working_statement:
-        payload = _recover_role_json(raw, allow_identical=request.kind == "challenge")
+        payload = _recover_role_json(raw, allow_identical=request.kind in {"challenge", "draft"})
     else:
         payload = json.loads(raw, object_pairs_hook=_json_object)
     visible = {message.seq for message in request.messages}
@@ -1736,7 +1961,12 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             unique(ids, "response issue IDs")
             if set(ids) != {issue.issue_id for issue in request.issues}:
                 raise RoleRuleError("responses must include exactly one entry for each assigned issue_id")
+            from discussion_orchestration.validation import empty_remedy
+            assigned = {issue.issue_id: issue for issue in request.issues}
             for index, response in enumerate(output.responses):
+                issue = assigned[response.issue_id]
+                if issue.severity == "blocking" and empty_remedy(response.treatment, response.verification, issue.description):
+                    raise RoleRuleError(f"responses/{index} 需给出可写回原条款的整改和可观察的验证结果")
                 check_sources(response.source_seqs, visible, f"responses/{index}/source_seqs")
         elif any(issue.severity == "blocking" for issue in request.issues) and not output.verification:
             raise RoleRuleError("blocking responses need a verification procedure")
@@ -1760,10 +1990,21 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             ]))
         output.content = split_technical_constraints(output.content)
         check_source_map(output.content, output.source_map, visible)
-        check_draft_changes(request, output)
         if output.requirement_scopes.keys() - output.source_map.keys():
             raise RoleRuleError("requirement_scopes contains an unknown requirement ID")
+        check_draft_changes(request, output)
+        from .repair_plan import missing_repairs
+        gaps = missing_repairs(request, output, visible)
+        if gaps:
+            sample = ", ".join(f"{key}→{rid}" for key, rid in gaps[:8])
+            raise RoleRuleError(f"整改漏项 {len(gaps)} 处：{sample}。按原 verification 补齐对应验收条文和回应来源，"
+                                "确有冲突请在 disagreements 逐项注明编号和理由，交独立复核。")
         working = request.working_review
+        if output.module_updates:
+            modules = [item.content for item in working.entries if item.section == "modules"] if working else []
+            check_module_updates(output.module_updates, modules, visible)
+            output.source_seqs = list(dict.fromkeys([*output.source_seqs,
+                *(seq for update in output.module_updates.values() for seq in update.source_seqs)]))
         candidate = build_draft_content(output.model_dump())
         try:
             validate_design(candidate, (item.target_id for item in working.entries if item.section == "modules") if working else (),
@@ -1777,6 +2018,25 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             first = report.errors[0]
             hint = " (limit 1 MiB)" if first.code.value == "EXPORT_TOO_LARGE" else ""
             raise RoleRuleError(f"delivery preflight: {first.code.value} at {first.path}{hint}")
+        if not request.revision_focus:
+            compact = compact_scribe(request, output)
+            if compact is not output:
+                check_draft_changes(request, compact)
+                candidate = build_draft_content(compact.model_dump())
+                check = build_report(DraftSpec.parse(candidate), known_seqs=sorted(visible), parent=parent)
+                if not check.ok:
+                    raise RoleRuleError(f"合并后验收校验失败 {check.errors[0].path}，请精简重复验收条件")
+                output = compact
+        from discussion_orchestration.candidate_scope import candidate_scope_problem
+        from backend.initial_drafts.delivery import delivery_conflict
+        if delivery_conflict(candidate.get("delivery_requirements", ())):
+            raise RoleRuleError("交付平台和制品冲突，请按当前有效的用户要求统一")
+        if problem := candidate_scope_problem(
+            candidate, request.draft.content if request.draft else None,
+            same_input=bool(request.draft and request.draft.input_version == request.input_version),
+            users={m.seq: m.text for m in request.messages if m.role == "user"}, roots=request.user_roots,
+        ):
+            raise RoleRuleError(problem)
     elif isinstance(output, IntegrationOutput):
         if not output.source_seqs:
             raise RoleRuleError("integration source_seqs must cite at least one snapshot message")
@@ -1793,4 +2053,6 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         check_review(request, output, visible)
     elif isinstance(output, ReviewOutput):
         check_review(request, output, visible)
+    if isinstance(output, ReviewOutput):
+        coalesce_findings(output, request.issues)
     return output

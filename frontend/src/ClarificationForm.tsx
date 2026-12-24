@@ -3,25 +3,7 @@ import { formatInlineText } from './DiscussionMessageText';
 import { reviewOption, reviewQuestion, reviewSummary } from './designReview';
 import type { ClarificationAnswer, InitialQuestionDetail } from './discussions';
 
-const deliveryQuestion = /目标平台|运行平台|交付形式|交付物|桌面软件.*安卓|platform|delivery artifact/i;
-const undecidedDelivery = '交付形式和目标平台暂未确定，先继续讨论并请 Agent 推荐';
-
-function suggestedAnswers(question: string) {
-  if (deliveryQuestion.test(question)) {
-    return ['目标平台：Windows；交付形式：EXE', '目标平台：Android；交付形式：APK',
-      '目标平台：Web；交付形式：可部署 Web 应用', undecidedDelivery];
-  }
-  if (/中国大陆|地区|地域|市场范围|分发范围|region/i.test(question)) {
-    return ['首版只做内部试用，暂不公开分发', '首版面向中国大陆用户', '首版仅面向中国大陆以外用户', '上线地区尚未确定，先按内部试用讨论'];
-  }
-  if (/目标人群|用户是谁|谁使用|谁会使用|目标用户|主要用户|target users/i.test(question)) {
-    return ['同一组织内的员工或成员', '已有关系的小群体，例如家人、朋友或同学', '有共同需求的行业或兴趣社区', '面向普通用户，先招募小规模试用者'];
-  }
-  if (/具体动作|核心操作|使用场景|完成什么|如何使用|使用频率|场景是什么/.test(question)) {
-    return ['完成一项日常高频操作，优先缩短完成时间', '多人协作，优先减少反复沟通和状态不一致', '查询或整理信息，优先解决难找和重复录入', '先验证一个场景，其他场景留待试用反馈'];
-  }
-  return ['沿用讨论中已确认的信息，继续推进', '先采用最小可行假设，后续安排验证', '暂不纳入首版，记录为后续需求', '仍需确认，先暂停与此问题相关的决定'];
-}
+import { clarificationOptions } from './clarificationReading';
 
 type Answer = { choice: string | null; custom: string };
 
@@ -40,18 +22,11 @@ export function ClarificationForm({ questions, options, details, busy, error, in
   const customFields = useRef<Array<HTMLTextAreaElement | null>>([]);
   const titleId = useId();
   const prompts = questions.length ? questions : ['你想补充什么？'];
-  const suggestions = prompts.map((question) => {
-    const supplied = options && Object.hasOwn(options, question) ? options[question] : undefined;
-    if (compact) return [...new Set(supplied ?? [])];
-    if (deliveryQuestion.test(question)) {
-      return supplied?.length ? [...new Set([...supplied, undecidedDelivery])] : suggestedAnswers(question);
-    }
-    if (details && Object.hasOwn(details, question)) return supplied ?? [];
-    return supplied?.length === 4 ? supplied : suggestedAnswers(question);
-  });
+  const suggestions = prompts.map(question =>
+    clarificationOptions(question, options && Object.hasOwn(options, question) ? options[question] : []));
   const [answers, setAnswers] = useState<Answer[]>(() => prompts.map((_, index) => {
     const answer = initialAnswers?.[index]?.answer;
-    if (!answer) return { choice: null, custom: '' };
+    if (!answer) return { choice: suggestions[index].length ? null : '', custom: '' };
     return suggestions[index].includes(answer) ? { choice: answer, custom: '' } : { choice: '', custom: answer };
   }));
   const values = answers.map((answer) => answer.choice === '' ? answer.custom.trim() : answer.choice ?? '');
@@ -98,7 +73,6 @@ export function ClarificationForm({ questions, options, details, busy, error, in
               <input type="radio" name={group} checked={current.choice === suggestion}
                 onChange={() => updateAnswer(index, { choice: suggestion })} />
               <span>{optionLabels[optionIndex] || `选项 ${optionIndex + 1}（见原文）`}</span>
-              {optionIndex === 0 && (compact || !deliveryQuestion.test(question)) && <small className="clarification-recommended">推荐</small>}
             </label>)}
             <label className="clarification-option">
               <input type="radio" name={group} checked={current.choice === ''} onChange={() => {

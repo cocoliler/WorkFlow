@@ -37,6 +37,11 @@ MAX_BLOCKING_QUESTIONS: Final[int] = 30
 MAX_ISSUE_REFS: Final[int] = 200
 MAX_PLAN_REVISION_NAME: Final[int] = 80
 
+# 原生执行器的单节点预算：一个 deliverable 必须是一个不超过该字节数的完整文件，
+# 单个节点最多承接这么多个产物。规划必须按此粒度拆分任务，执行侧也据此派生预算。
+MAX_ARTIFACT_BYTES: Final[int] = 16_384
+MAX_NODE_DELIVERABLES: Final[int] = 4
+
 # 规划调用预算
 MAX_PLANNING_ATTEMPTS: Final[int] = 3
 PLANNING_REQUEST_TIMEOUT_SECONDS: Final[int] = 60

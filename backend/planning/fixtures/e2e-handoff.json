@@ -11,24 +11,16 @@
       "assigned_role": "backend",
       "dependencies": [],
       "inputs": [
-        {
-          "kind": "spec",
-          "requirement_id": "R1"
-        }
+        { "kind": "spec", "requirement_id": "R1" }
       ],
       "deliverables": [
-        {
-          "id": "store",
-          "text": "本地待办存储模块与去重测试"
-        }
+        { "id": "store", "text": "本地待办存储模块与去重测试" }
       ],
       "acceptance_criteria": [
         "断网新增后刷新仍可见",
         "同一标题重复提交只保留一条"
       ],
-      "source_requirement_ids": [
-        "R1"
-      ],
+      "source_requirement_ids": ["R1"],
       "rationale": "先建立可依赖的本地数据层",
       "assumptions": [],
       "estimated_effort": null
@@ -41,38 +33,20 @@
       "stage": "implementation",
       "priority": "high",
       "assigned_role": "backend",
-      "dependencies": [
-        "T1"
-      ],
+      "dependencies": ["T1"],
       "inputs": [
-        {
-          "kind": "spec",
-          "requirement_id": "R2"
-        },
-        {
-          "kind": "spec",
-          "requirement_id": "R3"
-        },
-        {
-          "kind": "task",
-          "task_id": "T1",
-          "deliverable_id": "store"
-        }
+        { "kind": "spec", "requirement_id": "R2" },
+        { "kind": "spec", "requirement_id": "R3" },
+        { "kind": "task", "task_id": "T1", "deliverable_id": "store" }
       ],
       "deliverables": [
-        {
-          "id": "sync",
-          "text": "完成状态与同步服务及重试测试"
-        }
+        { "id": "sync", "text": "完成状态与同步服务及重试测试" }
       ],
       "acceptance_criteria": [
         "完成后重新打开仍为已完成",
         "同步重试后服务端状态一致"
       ],
-      "source_requirement_ids": [
-        "R2",
-        "R3"
-      ],
+      "source_requirement_ids": ["R2", "R3"],
       "rationale": "复用本地存储实现同步与失败提示",
       "assumptions": [],
       "estimated_effort": null

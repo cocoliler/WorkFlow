@@ -16,7 +16,13 @@ from backend.planning.se_contracts import (
     canonical_json,
     sha256_hex,
 )
-from backend.planning.se_contracts.constants import MAX_BLOCKING_QUESTIONS, MAX_EDGES, MAX_TASKS
+from backend.planning.se_contracts.constants import (
+    MAX_ARTIFACT_BYTES,
+    MAX_BLOCKING_QUESTIONS,
+    MAX_EDGES,
+    MAX_NODE_DELIVERABLES,
+    MAX_TASKS,
+)
 
 from .parser import ProposalError
 from .types import Message, ProviderResponse
@@ -38,6 +44,15 @@ _SYSTEM = (
     "保持任务简明，合并同一交付物的细小步骤；验收标准应可检查且避免复述规格。"
     "只有会阻止拆解的关键信息缺失才写入 blocking_questions，非关键推断放 assumptions。"
     "dependencies 只引用候选任务。图关系由独立编排器校验，不声称已执行或已保存。"
+    f"每个 deliverable 必须是一个可直接运行的单文件，控制在 {MAX_ARTIFACT_BYTES} 字节（约 400 行）以内；"
+    f"单个任务最多 {MAX_NODE_DELIVERABLES} 个产物。放不下时拆成有依赖关系的多个任务，"
+    "不要把多个文件或整个模块塞进同一个产物，也不要让单个任务承担反复重写。"
+    "每个 deliverable 必须给出 target_path：产物在构建目录中的相对文件名，例如 todo_store.py。"
+    "target_path 在整个提案内唯一，只写文件名或一级子目录（如 tests/test_store.py），"
+    "禁止绝对路径、盘符、.. 与以 / 开头的路径；文件名用 ASCII 小写字母、数字、下划线和点。"
+    "被其他任务 import 的产物必须先于使用它的任务产出，且文件名与 import 语句一致。"
+    "测试交付物（文件名含 test）必须放在依赖实现产物的独立任务里，不要与它要验证的实现同任务；"
+    "测试断言必须对应真实行为，不得依赖中文排序、字典遍历顺序或本机绝对路径。"
 )
 _REPAIR = "如有 repair 字段，请依据反馈修复结构，保留输入的原需求，并返回完整 JSON 提案。"
 _GRAPH_REPAIR = (

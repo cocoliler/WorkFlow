@@ -1,0 +1,74 @@
+"""Map a review response to a specific edit. Only the reviewer can close it."""
+
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+from discussion_orchestration.review_validation import requested_criterion
+
+if TYPE_CHECKING:
+    from .contracts import PriorIssue, RoleRequest, ScribeOutput
+
+
+def assigned_repairs(request: "RoleRequest") -> Iterator[tuple["PriorIssue", list[str]]]:
+    if request.kind != "draft" or not request.draft or request.draft.input_version != request.input_version:
+        return
+    for issue in request.issues:
+        if issue.severity != "blocking" or not issue.treatment or not issue.closure_source_seqs:
+            continue
+        targets = issue.successor_ids if issue.successor_ids is not None else [issue.target_item]
+        yield issue, targets
+
+
+def repair_plan(request: "RoleRequest") -> dict[str, dict[str, list[int]]]:
+    # Full treatment and verification are already in issues. Keep this index small.
+    plan = {}
+    for issue, targets in assigned_repairs(request):
+        for target in targets:
+            plan.setdefault(target, {})[issue.issue_id] = issue.closure_source_seqs
+    return plan
+
+
+def missing_repairs(request: "RoleRequest", output: "ScribeOutput", visible: set[int]) -> list[tuple[str, str]]:
+    """Check explicit, independently attributable acceptance clauses before freezing.
+
+    Only restore a dropped citation on an exact new clause. Do not inject role
+    suggestions into the specification or infer completion from a message ID.
+    """
+    if not request.draft:
+        return []
+    before = {row["id"]: row for row in request.draft.content["requirements"]}
+    after = {row["id"]: row for row in output.content["requirements"]}
+    replacements = {change.previous_id: change.replacement_ids for change in output.requirement_changes}
+    modules = {entry.target_id for entry in request.working_review.entries
+               if entry.section == "modules"} if request.working_review else set()
+    missing = []
+    for issue, targets in assigned_repairs(request):
+        clause = requested_criterion(issue.verification)
+        prefixes = (issue.issue_id + "：", issue.issue_id + ":")
+        if any(note.startswith(prefixes) and note[len(issue.issue_id) + 1:].strip() for note in output.disagreements):
+            continue  # Explicit unresolved exception, never a closure.
+        if not clause:
+            continue  # Legacy free-form verification still goes to independent review.
+        for target in targets:
+            if target not in before:
+                if target in modules:
+                    update = output.module_updates.get(target)
+                    if (not update or clause not in update.acceptance_criteria
+                            or not set(update.source_seqs).intersection(issue.closure_source_seqs)):
+                        missing.append((issue.issue_id, target))
+                continue
+            if (target in after and clause in before[target].get("acceptance_criteria", ())
+                    and clause in after[target].get("acceptance_criteria", ())):
+                continue  # Possible false alarm. Reviewer must quote and refute it.
+            for rid in replacements.get(target, [target]):
+                row = after.get(rid)
+                if not row or clause not in row.get("acceptance_criteria", ()):
+                    missing.append((issue.issue_id, rid))
+                    continue
+                refs = [seq for seq in issue.closure_source_seqs if seq in visible]
+                if not refs:
+                    missing.append((issue.issue_id, rid))
+                    continue
+                output.source_map[rid] = list(dict.fromkeys([*output.source_map[rid], *refs]))
+                output.source_seqs = list(dict.fromkeys([*output.source_seqs, *refs]))
+    return missing

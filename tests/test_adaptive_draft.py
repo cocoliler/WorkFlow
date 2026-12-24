@@ -847,20 +847,20 @@ def test_incremental_assembles_more_changes_than_a_single_call(incremental_setup
             assert any(item["id"] == change["item_id"] and item["source_seqs"] == fresh_sources for item in items)
 
 
-def test_role_reservations_and_draft_share_one_discussion_limit(draft_setup, monkeypatch):
+def test_role_reservations_and_draft_are_accounted_beyond_old_limits(draft_setup):
     service, job, owner, _, _ = draft_setup()
-    request = job.request
-    sid = request.session_id
-    monkeypatch.setattr(adaptive, "SESSION_TOKENS", 30_000)
-    assert service.repo.reserve_role_tokens(sid, owner, 29_999, 30_000)
-    assert not service.repo.reserve_role_tokens(sid, owner, 2, 30_000)
-    model = DraftModel(request)
-    with pytest.raises(ProviderError, match="discussion_budget_exhausted"):
-        run(model, service, request, owner)
-    assert not model.calls
-    service.repo.settle_role_tokens(sid, owner, 29_999, 100)
-    validate_output(request, run(model, service, request, owner).content)
-    assert service.repo.adaptive_session_reservations(sid) == 300
+    sid = job.request.session_id
+    assert service.repo.reserve_role_tokens(sid, owner, 600_001)
+    assert service.repo.reserve_role_tokens(sid, owner, 2)
+    model = DraftModel(job.request)
+    validate_output(job.request, run(model, service, job.request, owner).content)
+    assert service.repo.adaptive_session_reservations(sid) == 600_203
+    service.repo.settle_role_tokens(sid, owner, 600_001, 100)
+    assert service.repo.adaptive_session_reservations(sid) == 302
+    with service.repo._write() as conn:
+        conn.execute("UPDATE discussion_role_token_budget SET charged_calls=96 WHERE session_id=?", (sid,))
+    assert service.repo.reserve_model_call(sid, owner)
+    assert service.repo.charged_model_calls(sid) == 97
 
 
 def test_real_provider_call_budget_survives_restart_and_counts_physical_requests(draft_setup):
@@ -874,18 +874,17 @@ def test_real_provider_call_budget_survives_restart_and_counts_physical_requests
 
     provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash", transport=httpx.MockTransport(respond))
     messages = [{"role": "user", "content": "{}"}]
-    with provider_context(service.repo, sid, admit=lambda: service.repo.reserve_model_call(sid, owner, 1)):
+    with provider_context(service.repo, sid, admit=lambda: service.repo.reserve_model_call(sid, owner)):
         asyncio.run(provider.complete(job.request, messages))
-        with pytest.raises(ProviderError, match="discussion_call_budget_exhausted"):
-            asyncio.run(provider.complete_draft(messages, 32))
-    assert len(sent) == 1
+        asyncio.run(provider.complete_draft(messages, 32))
+    assert len(sent) == 2
     service.repo.release_run(sid, owner, generation, finished=False)
     restarted = build_service(database)
     assert restarted.repo.claim_run(sid, "real", "new-owner", 120) is not None
-    assert restarted.repo.charged_model_calls(sid) == 1
-    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner", 2)):
+    assert restarted.repo.charged_model_calls(sid) == 2
+    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner")):
         asyncio.run(provider.complete_draft(messages, 32))
-    assert restarted.repo.charged_model_calls(sid) == len(sent) == 2
+    assert restarted.repo.charged_model_calls(sid) == len(sent) == 3
 
 
 def test_denied_call_does_not_use_the_last_local_draft_attempt(draft_setup, monkeypatch):
@@ -902,7 +901,7 @@ def test_denied_call_does_not_use_the_last_local_draft_attempt(draft_setup, monk
                                                       "message": {"content": completion.content}}]})
 
     provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash", transport=httpx.MockTransport(respond))
-    with provider_context(service.repo, sid, admit=lambda: service.repo.reserve_model_call(sid, owner, 0)):
+    with provider_context(service.repo, sid, admit=lambda: False):
         with pytest.raises(ProviderError, match="discussion_call_budget_exhausted"):
             run(provider, service, request, owner)
     assert not sent
@@ -910,24 +909,10 @@ def test_denied_call_does_not_use_the_last_local_draft_attempt(draft_setup, monk
 
     restarted = build_service(database)
     assert restarted.repo.claim_run(sid, "real", "new-owner", 120) == generation
-    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner", 1)):
+    with provider_context(restarted.repo, sid, admit=lambda: restarted.repo.reserve_model_call(sid, "new-owner")):
         result = run(provider, restarted, request, "new-owner")
     assert validate_output(request, result.content).action == "CREATE_OUTLINE"
     assert progress(restarted, request)["calls"] == restarted.repo.charged_model_calls(sid) == len(sent) == 1
-
-
-def test_optional_peer_review_leaves_budget_for_candidate_and_reviewer(draft_setup):
-    service, job, _, _, _ = draft_setup()
-    state, _ = service.repo.load_state(job.request.session_id)
-    state.topic_id = "T1"
-    state.agenda = Agenda(summary="必要的讨论范围", items=(AgendaItem("T1", "运行环境", "确认目标平台"),))
-    provider = DeepSeekProvider(api_key="test-key", model="deepseek-flash")
-    assert AgentExecution._can_review_optionally(service, state, job, provider)
-    state.call_budget = 4
-    assert not AgentExecution._can_review_optionally(service, state, job, provider)
-    state.call_budget = 96
-    state.token_budget = 1000
-    assert not AgentExecution._can_review_optionally(service, state, job, provider)
 
 
 def test_cancelled_session_revokes_inflight_checkpoint_writer(draft_setup):
@@ -1032,8 +1017,8 @@ def test_compacted_incremental_unit_keeps_long_explicitly_targeted_item(incremen
     assert model.count["flows"] == 2
 
 
-@pytest.mark.parametrize("reported,successes", [(8500, 3), (None, 1), (35500, 1)])
-def test_parallel_roles_wait_for_settlement_without_refunding_unknown_usage(draft_setup, reported, successes):
+@pytest.mark.parametrize("reported,successes", [(8500, 3), (None, 3), (35500, 3)])
+def test_parallel_roles_settle_independently_without_refunding_unknown_usage(draft_setup, reported, successes):
     service, job, owner, _, _ = draft_setup()
     sent = []
 
@@ -1049,7 +1034,7 @@ def test_parallel_roles_wait_for_settlement_without_refunding_unknown_usage(draf
             return Completion("{}", {"total_tokens": reported} if reported is not None else None)
 
     async def batch():
-        provider = adaptive.DiscussionBudgetProvider(SlowRole(), service.repo, owner, token_limit=61_014)
+        provider = adaptive.DiscussionBudgetProvider(SlowRole(), service.repo, owner)
         calls = [provider.complete(job.request.model_copy(update={"role": role}),
                                    [{"role": "user", "content": "x" * 28_000}])
                  for role in ("architect", "designer", "product")]

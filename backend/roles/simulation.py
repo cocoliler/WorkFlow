@@ -282,7 +282,8 @@ def _new_draft(req):
                 supplemental_text="", confirmed_assumptions=[])
     mapping = {"FR-01": [source.seq]}
     for agreement in dict.fromkeys(req.consensus):
-        evidence = [m.seq for m in req.messages if agreement in m.text]
+        evidence = [m.seq for m in req.messages if agreement in m.text and (
+            m.role == "user" or req.user_roots.get(m.seq))]
         if evidence and agreement != goal and len(mapping) < 200:
             key = f"FR-{len(mapping) + 1:02d}"
             mapping[key] = sorted(evidence)
@@ -414,6 +415,8 @@ def _review(req):
             resolved = bool(_supporting_messages(req, items[target], sources))
         if target in items and issue.treatment in values:
             resolved |= bool(set(_treatment_refs(req, issue)).intersection(sources))
+        if issue.closure_source_seqs is not None and not set(sources).intersection(issue.closure_source_seqs):
+            resolved = False
         if resolved:
             resolution = issue.treatment if issue.treatment in values else issue.closure_condition
             if target == "target_users":

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 import json
+import logging
 import math
 import re
 from time import monotonic
@@ -15,11 +16,14 @@ import httpx
 from .runtime import ExecutionFailure
 
 
+logger = logging.getLogger("flowstudio.execution.model")
 _URL = "https://api.deepseek.com/chat/completions"
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CALL_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
-_MAX_STREAM_BYTES = 1024 * 1024
+# 每个 SSE 分块约 200-400 字节（含 id/model/choices 等字段），单块通常只承载一个
+# token。8192 输出预算的原始流可达 2-3MB，1MB 上限会在正常生成中途误判超限。
+_MAX_STREAM_BYTES = 8 * 1024 * 1024
 _MAX_TOOL_CALLS = 16
 _MAX_TOOL_ARGUMENT_CHARS = 65536
 _NO_ACTION = {"length", "content_filter", "insufficient_system_resource", "aborted"}
@@ -61,14 +65,29 @@ def _finite_number(text):
     return value
 
 
+def _invalid(reason, **detail):
+    """记录具体违规点（只记结构与长度，不记模型正文），便于判断是谁的格式问题。"""
+    logger.warning("model_invalid_tool_call reason=%s detail=%s", reason,
+                   json.dumps(detail, ensure_ascii=False, default=str)[:600])
+    return ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+
+
+def _bad_response(reason, **detail):
+    logger.warning("model_invalid_response reason=%s detail=%s", reason,
+                   json.dumps(detail, ensure_ascii=False, default=str)[:600])
+    return ExecutionFailure("MODEL_INVALID_RESPONSE")
+
+
 def _read_object(text, error_code):
     try:
         value = json.loads(text, object_pairs_hook=_unique_object,
                            parse_float=_finite_number, parse_constant=_finite_number)
         if isinstance(value, dict):
             return value
-    except (ValueError, RecursionError):
-        pass
+    except (ValueError, RecursionError) as error:
+        if error_code == "MODEL_INVALID_TOOL_CALL":
+            logger.warning("model_invalid_tool_arguments chars=%s head=%r tail=%r error=%s",
+                           len(text), text[:1], text[-1:], str(error)[:120])
     raise ExecutionFailure(error_code) from None
 
 
@@ -116,29 +135,34 @@ class _PendingCall:
     fragments: list[str] = field(default_factory=list)
     length: int = 0
 
-    def consume(self, delta):
+    def consume(self, delta, index=None):
         identity = delta.get("id")
         kind = delta.get("type")
         function = delta.get("function")
         if ((identity is not None and (not isinstance(identity, str) or not _CALL_ID.fullmatch(identity)))
                 or kind not in (None, "function") or not isinstance(function, dict)):
-            raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+            raise _invalid("call envelope", index=index, id_type=type(identity).__name__,
+                           kind=kind, function_type=type(function).__name__)
         name = function.get("name")
         segment = function.get("arguments")
         if ((name is not None and (not isinstance(name, str) or not _NAME.fullmatch(name)))
                 or (segment is not None and not isinstance(segment, str))):
-            raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+            raise _invalid("call name or arguments type", index=index,
+                           name=name if isinstance(name, str) else type(name).__name__,
+                           segment_type=type(segment).__name__)
         if self.id is None:
             # DeepSeek 在该调用首块提供身份及函数名，后续只补齐参数。
             if identity is None or name is None or kind != "function":
-                raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+                raise _invalid("first fragment lacks identity", index=index, has_id=identity is not None,
+                               has_name=name is not None, kind=kind)
             self.id, self.name = identity, name
         elif identity not in (None, self.id) or name not in (None, self.name):
-            raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+            raise _invalid("call identity changed", index=index, expected_id=self.id,
+                           received_id=identity, expected_name=self.name, received_name=name)
         if segment:
             self.length += len(segment)
             if self.length > _MAX_TOOL_ARGUMENT_CHARS:
-                raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+                raise _invalid("arguments too long", index=index, name=self.name, chars=self.length)
             self.fragments.append(segment)
 
     def build(self):
@@ -169,7 +193,8 @@ class _Stream:
     def consume(self, chunk):
         choices = chunk.get("choices")
         if not isinstance(choices, list) or len(choices) > 1:
-            raise ExecutionFailure("MODEL_INVALID_RESPONSE")
+            raise _bad_response("choices shape", choices_type=type(choices).__name__,
+                                count=len(choices) if isinstance(choices, list) else None)
         if chunk.get("usage") is not None:
             usage = _usage(chunk["usage"])
             if self.usage is not None and self.usage != usage:
@@ -180,31 +205,35 @@ class _Stream:
         choice = choices[0]
         if (self.finish is not None or not isinstance(choice, dict)
                 or type(choice.get("index")) is not int or choice["index"] != 0):
-            raise ExecutionFailure("MODEL_INVALID_RESPONSE")
+            raise _bad_response("choice shape", finished=self.finish,
+                                choice_type=type(choice).__name__,
+                                index=choice.get("index") if isinstance(choice, dict) else None)
         delta = choice.get("delta")
         finish = choice.get("finish_reason")
         if not isinstance(delta, dict) or (finish is not None and (
             not isinstance(finish, str) or finish not in _FINISH_REASONS
         )):
-            raise ExecutionFailure("MODEL_INVALID_RESPONSE")
+            raise _bad_response("delta shape", delta_type=type(delta).__name__, finish=finish)
         self.finish = finish
         content = delta.get("content")
         calls = delta.get("tool_calls")
         if content is not None:
             if not isinstance(content, str):
-                raise ExecutionFailure("MODEL_INVALID_RESPONSE")
+                raise _bad_response("content type", content_type=type(content).__name__)
             self.text.append(content)
         if calls is not None:
             self._assemble_calls(calls)
 
     def _assemble_calls(self, calls):
         if not isinstance(calls, list) or len(calls) > _MAX_TOOL_CALLS:
-            raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+            raise _invalid("call list shape", call_type=type(calls).__name__,
+                           count=len(calls) if isinstance(calls, list) else None)
         for call in calls:
             index = call.get("index") if isinstance(call, dict) else None
             if type(index) is not int or not 0 <= index < _MAX_TOOL_CALLS:
-                raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
-            self.calls.setdefault(index, _PendingCall()).consume(call)
+                raise _invalid("call index", index=index if type(index) is int else type(index).__name__,
+                               keys=sorted(call) if isinstance(call, dict) else type(call).__name__)
+            self.calls.setdefault(index, _PendingCall()).consume(call, index)
 
     def result(self, key):
         if self.finish is None:
@@ -216,10 +245,10 @@ class _Stream:
             return ModelReply("", (), *self.usage[:3], self.finish, *self.usage[3:])
         if ((self.finish == "tool_calls") != bool(self.calls)
                 or set(self.calls) != set(range(len(self.calls)))):
-            raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+            raise _invalid("finish and call set disagree", finish=self.finish, indexes=sorted(self.calls))
         calls = tuple(self.calls[index].build() for index in range(len(self.calls)))
         if len({call.id for call in calls}) != len(calls):
-            raise ExecutionFailure("MODEL_INVALID_TOOL_CALL")
+            raise _invalid("duplicate call ids", count=len(calls))
         text = "".join(self.text)
         echoed = _json_text([text, *[call.arguments for call in calls]], "MODEL_INVALID_RESPONSE")
         if key in echoed or json.dumps(key)[1:-1] in echoed or any(key in call.id or key in call.name for call in calls):

@@ -38,9 +38,8 @@ type Run = {
   } | null;
 };
 type Plan = { id: string; revision: number; run_id: string };
-type Options = {
-  fixtures: string[]; real_configured: boolean; model: string; offline_real_fixture?: string | null;
-};
+type Options = { fixtures: string[]; real_configured: boolean; model: string; offline_real_fixture?: string | null };
+type SampleInstall = { sample: string; spec_revision: Spec; planning_context: { mode: string } };
 
 const labels: Record<string, string> = {
   QUEUED: '排队中', RUNNING: '规划中', SUCCEEDED: '待审核', NEEDS_INPUT: '待补充',
@@ -269,28 +268,17 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
         if (busy) return;
         const controller = new AbortController();
         commandRequest.current = controller;
-        setBusy(true);
-        setError('');
-        setNotice('');
-        void api<{ sample: string; spec_revision: Spec }>(root + '/planning-samples',
-          { sample: 'e2e' }, crypto.randomUUID(), controller.signal)
+        setBusy(true); setError(''); setNotice('');
+        void api<SampleInstall>(root + '/planning-samples', { sample: 'e2e' }, crypto.randomUUID(), controller.signal)
           .then(value => {
             setNotice(`已导入测试规格 v${value.spec_revision.revision}，可直接发起规划`);
-            if (options?.fixtures.includes('e2e-handoff')) setFixture('e2e-handoff');
             onSelectSpec();
             return load().then(() => selectSpec(value.spec_revision.id));
           })
-          .catch(cause => {
-            if (!controller.signal.aborted) {
-              setError(cause instanceof Error ? cause.message : '导入测试样例失败');
-            }
-          })
-          .finally(() => {
-            if (commandRequest.current === controller) commandRequest.current = null;
-            setBusy(false);
-          });
+          .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '导入测试样例失败'); })
+          .finally(() => { if (commandRequest.current === controller) commandRequest.current = null; setBusy(false); });
       }}>导入测试样例（跳过讨论）</button>
-      <small>写入一份已签收规格及工程交接回执，用于验证规划与执行流程。</small>
+      <small>写入一份已签收规格及交接回执，用于验证规划与执行流程。</small>
     </div>}
     {panel === 'launch' && (!!specs.length ? <form className="backend-section" onSubmit={event => {
       event.preventDefault();

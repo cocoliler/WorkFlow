@@ -12,7 +12,7 @@ from typing import Callable, Literal, Protocol
 from pydantic import BaseModel, ValidationError
 
 from .contracts import ReviewOutput, RoleRequest, RoleRuleError, build_messages, output_model, validate_output
-from .prompt_builder import ContextProblem, compact_integration_messages, fit_role_prompt, retry_messages
+from .prompt_builder import ContextProblem, candidate_output_estimate, compact_integration_messages, fit_role_prompt, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import PromptMeter
 
@@ -114,7 +114,12 @@ class RoleRunner:
         digest = hashlib.sha256(snapshot.encode()).hexdigest()
         task_id = request.logical_task_id
         simple_outline = request.kind == "initial_outline"
-        short_task = request.kind not in {"draft", "review"}
+        if request.kind == "draft":
+            # One retry owner. Legacy candidate checkpoints and partial text
+            # must never feed a new write or trigger a second retry loop.
+            adaptive_draft = None
+            max_attempts = min(max_attempts, 1 if validation_diagnostic else self.MAX_ATTEMPTS)
+        retry_truncation = request.kind != "review"
         result = RoleResult(logical_task_id=task_id, session_id=self.session_id, role=request.role,
                             input_version=request.input_version, snapshot_ref=digest,
                             mode=self.mode, model=getattr(self.provider, "model", None), attempts=[])
@@ -131,7 +136,7 @@ class RoleRunner:
             result = previous.model_copy(deep=True)
             if previous.attempts and previous.attempts[-1].error == "invalid_output":
                 validation_diagnostic = previous.attempts[-1].diagnostic
-            elif previous.attempts and previous.attempts[-1].error == "output_truncated" and short_task:
+            elif previous.attempts and previous.attempts[-1].error == "output_truncated" and retry_truncation:
                 validation_diagnostic = "output_truncated"
 
         system_sizes = {}
@@ -174,6 +179,9 @@ class RoleRunner:
                         capability = getattr(self.provider, "draft_capabilities", None)
                         output_budget = getattr(self.provider, "output_budget", None)
                         budget = output_budget(provider_request) if output_budget else 0
+                        if budget and (needed := candidate_output_estimate(request)) > budget:
+                            raise ContextProblem("context_exhausted",
+                                                 f"完整候选稿预计需要 {needed} token，单次输出上限为 {budget}。已保留原稿。")
                         prompt, visible_request, context = fit_role_prompt(
                             request, prompt, capability[0] if capability and not adaptive_draft else None, budget)
                         prompt_metrics = self._prompt_meter.measure(request, result.model, prompt, system_sizes)
@@ -195,8 +203,6 @@ class RoleRunner:
                             assembled_initial_draft=bool(adaptive_draft and request.initial_task),
                         )
                         result.output = output.model_dump(mode="json")
-                        if adaptive_draft and response.module_topics:
-                            result.output["module_topics"] = dict(response.module_topics)
                     except ValidationError as exc:
                         error = "invalid_output"
                         diagnostic = _validation_diagnostic(request, exc)
@@ -234,7 +240,7 @@ class RoleRunner:
                 if error == "invalid_output":
                     validation_diagnostic = diagnostic
                     retryable = self.calls_used < self.call_limit
-                elif error == "output_truncated" and short_task:
+                elif error == "output_truncated" and retry_truncation:
                     validation_diagnostic = error
                     retryable = self.calls_used < self.call_limit
                 elif error in CONTEXT_ERRORS and allow_compaction:
@@ -248,5 +254,9 @@ class RoleRunner:
             return result
         finally:
             self._active.remove(task_id)
-            if result.error or result.output is not None:
+            # An explicit task cancellation is terminal. Only an interrupted
+            # draft provider may restart the same write without a partial result.
+            interrupted = (request.kind == "draft" and result.error == "cancelled"
+                           and not asyncio.current_task().cancelling())
+            if not interrupted and (result.error or result.output is not None):
                 self._completed[task_id] = result.model_copy(deep=True)

@@ -71,7 +71,12 @@ def working_base(session, draft):
 
 def working_content(session, draft):
     linked = working_base(session, draft)
-    return WorkingDraftContent.model_validate(linked.content["content"]) if linked else WorkingDraftContent()
+    if not linked:
+        return WorkingDraftContent()
+    raw = linked.content["content"]
+    if draft.content.get("module_updates"):
+        raw = {**raw, "modules": bound_design(session, draft)["modules"]}
+    return WorkingDraftContent.model_validate(raw)
 
 
 def review_context(session, draft):
@@ -85,6 +90,8 @@ def review_context(session, draft):
     targets, ambiguous = candidate_review_targets(draft.content, bound.get("modules", ()), bound.get("constraints", ()))
     return {
         "review_target_ids": sorted(targets),
+        "closed_issue_ids": [key for key, issue in getattr(session, "issues", {}).items()
+                             if key.startswith("module-") and issue.status.value == "closed"],
         "ambiguous_ids": sorted(ambiguous),
         "module_index": [{"id": item.id, "name": item.name, "parent_id": item.parent_id,
                           "interacts_with": list(item.interacts_with), "depends_on": list(item.depends_on)}
@@ -144,11 +151,26 @@ def retain_design_links(content, parent, decided_ids=()):
         if not scope_fields.intersection(item) and (previous := prior.get(item["id"])) else item
         for item in content["requirements"]
     ]
-    confirmed = {item["id"]: item for item in parent.get("design_decisions", ()) if item["id"] in decided_ids}
-    decisions = [confirmed.get(item["id"], item) for item in content.get("design_decisions", ())]
+    # Only inherited links may become stale when a revision removes requirements.
+    # Newly generated references must still pass validate_design unchanged.
+    current = {item["id"] for item in requirements}
+    removed = prior.keys() - current
+    successors = {change["previous_id"]: change["replacement_ids"]
+                  for change in content.get("requirement_changes", ())}
+    inherited = {}
+    for item in parent.get("design_decisions", ()):
+        refs = item.get("requirement_ids", ())
+        if removed.intersection(refs):
+            remapped = (key for rid in refs for key in (successors.get(rid, ()) if rid in removed else (rid,)))
+            item = {**item, "requirement_ids": list(dict.fromkeys(remapped))}
+        inherited[item["id"]] = item
+    decisions = [inherited.get(item["id"], item) if item["id"] in decided_ids else item
+                 for item in content.get("design_decisions", ())]
     current_ids = {item["id"] for item in decisions}
-    decisions.extend(item for item in parent.get("design_decisions", ()) if item["id"] not in current_ids)
-    return {**content, "requirements": requirements, **({"design_decisions": decisions} if decisions else {})}
+    decisions.extend(item for key, item in inherited.items() if key not in current_ids)
+    updates = {**parent.get("module_updates", {}), **content.get("module_updates", {})}
+    return {**content, "requirements": requirements, **({"design_decisions": decisions} if decisions else {}),
+            **({"module_updates": updates} if updates else {})}
 
 
 def review_summary(review):

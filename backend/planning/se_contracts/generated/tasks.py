@@ -13,7 +13,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Literal, Union
 
-from pydantic import Field, model_validator
+from pydantic import Field, StringConstraints, model_validator
 
 from .base import BodyText, Identifier, LongText, RationaleText, ShortText, StrictModel, duplicates, enum_value
 from .constants import (
@@ -43,6 +43,10 @@ class Deliverable(StrictModel):
 
     id: Identifier
     text: BodyText
+    # 本地扩展（FlowStudio 组装）：产物在构建目录里的相对路径。真源 SE-lib 需同步该字段，
+    # 否则重新导出会丢失；缺失时执行侧按 id 推断并在清单里标记 inferred。
+    target_path: Annotated[str, StringConstraints(
+        strip_whitespace=True, max_length=200, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.\-/]*$")] | None = None
 
 
 class TaskAssumption(StrictModel):

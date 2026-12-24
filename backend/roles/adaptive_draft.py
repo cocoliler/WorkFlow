@@ -29,7 +29,6 @@ from .telemetry import USAGE_FIELDS
 
 OUTPUT_LIMIT = 8046
 DRAFT_TOKENS = 280_000
-SESSION_TOKENS = 600_000
 LIFETIME_CALLS = 48
 RECOVERY_CALLS = 20
 CALLS_PER_RUN = 18
@@ -206,18 +205,13 @@ def _replace_units(plan, unit, replacements, *, keep=False):
 
 
 class DiscussionBudgetProvider:
-    """Reserve all other real role calls under the same session token ceiling."""
+    """Reserve and settle usage under the lease. Unknown physical usage stays reserved."""
 
-    def __init__(self, provider, repository, owner, *, token_limit=None):
+    def __init__(self, provider, repository, owner):
         self.provider = provider
         self.repo = repository
         self.owner = owner
         self.model = provider.model
-        self.token_limit = token_limit
-        # One provider per leased run. Never wait on a reservation whose owner
-        # may be gone (interrupted work stays charged in the database).
-        self._in_flight = 0
-        self._settled = asyncio.Event()
 
     async def complete(self, request, messages):
         return await self._complete(request, messages, self.provider.output_budget(request),
@@ -230,21 +224,10 @@ class DiscussionBudgetProvider:
     def output_budget(self, request):
         return self.provider.output_budget(request)
 
-    async def complete_section(self, request, messages, budget):
-        budget = min(budget, self.provider.max_tokens, self.provider.draft_capabilities[1])
-        return await self._complete(request, messages, budget, lambda: self.provider.complete_draft(messages, budget))
-
     async def _complete(self, request, messages, budget, call):
         reservation = _tokens(messages) + budget
         session_id = request.session_id
-        limit = self.token_limit or SESSION_TOKENS
-        while not self.repo.reserve_role_tokens(session_id, self.owner, reservation, limit):
-            if not self._in_flight or reservation > limit:
-                raise ProviderError("discussion_budget_exhausted")
-            # Only concurrent requests on this event loop can free capacity.
-            # Recheck the lease and the atomic ceiling after every settlement.
-            await self._settled.wait()
-        self._in_flight += 1
+        self.repo.reserve_role_tokens(session_id, self.owner, reservation)
         usage = None
         try:
             response = await call()
@@ -255,26 +238,20 @@ class DiscussionBudgetProvider:
             usage = {"total_tokens": 0} if exc.code == "discussion_call_budget_exhausted" else exc.usage
             raise
         finally:
-            try:
-                total = reported_total(usage)
-                if total is not None:
-                    self.repo.settle_role_tokens(session_id, self.owner, reservation, total)
-            finally:
-                self._in_flight -= 1
-                self._settled.set()
-                self._settled = asyncio.Event()
+            total = reported_total(usage)
+            if total is not None:
+                self.repo.settle_role_tokens(session_id, self.owner, reservation, total)
 
 
 class AdaptiveDraftEngine:
     """Checkpoint one immutable request; resume its saved plan under the discussion lease."""
 
-    def __init__(self, provider, repository, owner, lease_seconds, *, timeout=45, token_limit=None):
+    def __init__(self, provider, repository, owner, lease_seconds, *, timeout=45):
         self.provider = provider
         self.repo = repository
         self.owner = owner
         self.lease_seconds = lease_seconds
         self.timeout = timeout
-        self.token_limit = token_limit
 
     async def complete(self, request, messages):
         def snapshot_key(task_request):
@@ -314,8 +291,6 @@ class AdaptiveDraftEngine:
             "active_unit": None, "error": None, "partial": "", "elapsed_ms": 0,
             "attempts": {}, "repairs": {}, "compact": [], "nonthinking": [], "shards": {},
         }
-        previous_charge = state["charged_tokens"]
-        session_charge = self.repo.adaptive_session_reservations(session_id) - previous_charge
         new_usage = {}
         starting_calls, started = state["calls"], perf_counter()
         starting_recoveries = state["recoveries"]
@@ -347,8 +322,6 @@ class AdaptiveDraftEngine:
             if (state["calls"] >= LIFETIME_CALLS or state["charged_tokens"] + reserve > DRAFT_TOKENS
                     or (had_attempt and state["recoveries"] >= RECOVERY_CALLS)):
                 pause("draft_budget_exhausted")
-            if session_charge + state["charged_tokens"] + reserve > (self.token_limit or SESSION_TOKENS):
-                pause("discussion_budget_exhausted")
             if (state["calls"] - starting_calls >= CALLS_PER_RUN
                     or (had_attempt and state["recoveries"] - starting_recoveries >= RECOVERIES_PER_RUN)):
                 pause("draft_resume_required")

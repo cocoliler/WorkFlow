@@ -11,6 +11,8 @@ from .se_contracts.constants import MAX_OUTPUT_TOKENS, TOKEN_RESERVE_PER_RUN
 
 FIXTURES = {p.stem: p for p in Path(__file__).with_name("fixtures").glob("*.json")}
 
+#: Test-only: run REAL planning from a fixture so a frozen REAL plan (and thus the
+#: execution stage) is reachable without an online model key.
 OFFLINE_REAL_ENV = "FLOWSTUDIO_PLANNING_OFFLINE_FIXTURE"
 
 

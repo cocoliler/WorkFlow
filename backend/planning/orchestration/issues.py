@@ -17,7 +17,8 @@ from backend.planning.se_contracts import Issue, IssueCode, IssueSeverity, TaskE
 
 #: 契约中唯一允许 warning 严重度的错误码；其余必须是 error。
 ADVISORY_CODES: frozenset[IssueCode] = frozenset(
-    {IssueCode.POSSIBLE_DUPLICATE, IssueCode.ORPHAN}
+    {IssueCode.POSSIBLE_DUPLICATE, IssueCode.ORPHAN, IssueCode.TARGET_PATH_MISSING,
+     IssueCode.TEST_AUTHOR_NOT_INDEPENDENT}
 )
 
 

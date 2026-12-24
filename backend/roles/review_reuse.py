@@ -58,6 +58,26 @@ def review_inputs(request, provider):
         if (set(decision.get("requirement_ids", ())) - requirements.keys()
                 or not attach(decision, decision.get("module_ids", ()), decision.get("source_seqs"))):
             return None
+    for change in design.get("requirement_changes", ()):
+        if not isinstance(change, dict):
+            return None
+        for mid, rows in local.items():
+            if any(mid in scopes.get(key, {}).get("module_ids", ()) for key in change.get("replacement_ids", ())):
+                rows.append(change)
+    for issue in request.issues:
+        targets = {issue.target_item, *(issue.successor_ids or ())}
+        if len(targets) > 1:
+            # Joint reassessments read other modules' successor text and evidence.
+            shared.append([issue.model_dump(mode="json"), sorted(targets),
+                           [requirements.get(key) for key in sorted(targets)]])
+            for mid in modules:
+                if any(mid in scopes.get(key, {}).get("module_ids", ()) for key in targets):
+                    links[mid] = sorted(set(links[mid]).union(*(
+                        scopes.get(key, {}).get("module_ids", ()) for key in targets)) - {mid})
+        for mid, rows in local.items():
+            if (mid in targets or any(mid in scopes.get(key, {}).get("module_ids", ()) for key in targets)
+                    or any(d["id"] in targets and mid in d.get("module_ids", ()) for d in decisions)):
+                rows.append([issue.model_dump(mode="json"), [(seq, evidence.get(seq)) for seq in issue.source_seqs]])
     return {"shared": digest(shared), "links": links, "modules": {mid: digest(rows) for mid, rows in local.items()}}
 
 

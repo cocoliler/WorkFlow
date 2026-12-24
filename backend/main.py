@@ -28,9 +28,9 @@ from .planning.engineering_package import EngineeringPlanPackages
 from .planning.lock import InstanceLock
 from .planning.provider import open_provider
 from .planning.repository import PlanningRepository
+from .planning.sample_handoff import SampleHandoffService, create_router as create_sample_router
 from .planning.review_api import create_router as create_review_router
 from .planning.review import PlanningReview
-from .planning.sample_handoff import SampleHandoffService, create_router as create_sample_router
 from .planning.service import PlanningService
 from .planning.spec_handoff import SpecHandoffService
 from .planning.workflow_api import create_router as create_workflow_router, create_spec_router
@@ -86,6 +86,7 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
         services.specs, repository.engineering_state,
         lambda session_id, draft_id: read_frozen(repository, session_id, draft_id),
     )
+    sample_handoff = SampleHandoffService(store, services, spec_handoff, repository)
     discussion = DiscussionService(
         repository, engineering=LocalEngineering(services, spec_handoff), model_settings=settings.models,
     )
@@ -97,7 +98,6 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
     review = PlanningReview(planning)
     engineering_packages = EngineeringPlanPackages(review)
     workflows = WorkflowService(WorkflowRepository(store, services.projects), spec_handoff)
-    sample_handoff = SampleHandoffService(store, services, spec_handoff, repository)
     execution_online = os.getenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK") == "1"
     execution_key = settings.models.api_key if execution_online else ""
     model = execution_provider_factory(execution_key, "deepseek-flash") if execution_key else None
@@ -143,7 +143,6 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
     app.state.engineering_plan_packages = engineering_packages
     app.state.workflows = workflows
     app.state.discussion = discussion
-    app.state.sample_handoff = sample_handoff
     app.state.observation = observation
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 

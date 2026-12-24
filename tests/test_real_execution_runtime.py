@@ -366,7 +366,7 @@ def test_child_context_compacts_before_refusing_an_admissible_turn(tmp_path):
     provider = Provider(reply(call("list_workspace"), text="x" * 1500, total_tokens=1250), reply(write(GOOD), call("submit")))
     [artifact] = execute_real_node(
         setup(tmp_path), source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
-        emit=lambda *event: events.append(event), provider=provider, budget={**BUDGET, "total_tokens": 2600},
+        emit=lambda *event: events.append(event), provider=provider, budget={**BUDGET, "total_tokens": 5000},
         check=CHECK, cancelled=lambda: False, skill_profile="implementation",
         node={"node_id": "T1", "objective": "Implement title", "requirement_refs": ["R-1"],
               "acceptance_criteria": ["Declare title"], "output_ports": [{"id": "script"}]},
@@ -389,7 +389,7 @@ def test_native_repair_reserves_inside_remaining_budget_with_full_provenance(tmp
                   "spec_hash", "plan_hash", "engineering_workflow_hash", "workflow_revision_hash", "workflow_hash",
               )}}
     total_budget = 5350
-    first_usage = 900
+    first_usage = 2400
 
     def repair(messages):
         assert messages[:2] == provider.requests[0][0][:2]

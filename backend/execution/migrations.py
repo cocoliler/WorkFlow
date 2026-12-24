@@ -18,6 +18,9 @@ def initialize(store):
                 conn.execute("ALTER TABLE execution_nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'")
             if "outcome" not in columns:
                 conn.execute("ALTER TABLE execution_nodes ADD COLUMN outcome TEXT")
+            verifications = {row["name"] for row in conn.execute("PRAGMA table_info(execution_verifications)")}
+            if "origin" not in verifications:
+                conn.execute("ALTER TABLE execution_verifications ADD COLUMN origin TEXT NOT NULL DEFAULT 'HOST'")
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("execution schema migration failed foreign key validation")
             conn.execute("COMMIT")
