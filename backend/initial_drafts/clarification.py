@@ -21,6 +21,33 @@ SOURCE_GUIDANCE = (
 )
 
 
+def _witnessed_format_choice(text, seq, output, question):
+    """Keep a redundant presentation question visible without inventing an answer."""
+    from discussion_orchestration.candidate_scope import explicit_input_format
+
+    if (not output.content or len(question.affected_modules) != 1 or question.suggested_options
+            or re.search(r"必须确认|需确认后|先确认|待确认|撤销|另行|冲突|权限|删除|[?？]", text)
+            or re.search(r"权限|授权|审批|删除|隐私|安全|敏感|冲突|时效", question.reason)):
+        return False
+    prompt = re.fullmatch(
+        r"当用户输入(?:含|包含)空格(?:（如[ '0-9或-]{1,48}）)?时，"
+        r"是(?:严格)?判定为(“[^”。]{1,35}”)(?:直接)?清空，还是(?:尝试)?去除空格后校验[?？]", question.question)
+    if not prompt or not explicit_input_format({seq: text}):
+        return False
+    rejection = "清空结果并显示" + prompt[1]
+    if rejection not in text or "不去空格" not in text:
+        return False
+    for module in output.content.modules:
+        if module.id != question.affected_modules[0] or seq not in module.source_seqs:
+            continue
+        criteria = module.acceptance_criteria
+        return (any("不去空格" in line for line in (module.text, *criteria))
+                and any(re.fullmatch(r"输入(?:含|包含)空格(?:、非整数(?:（如 [0-9.]+）)?)?"
+                                     r"(?:、超出范围(?:（如 [0-9]+）)?)?(?:或空值)?时，"
+                                     + re.escape(rejection) + "。?", line) for line in criteria))
+    return False
+
+
 def implementation_question(request, output, question: ClarificationQuestion, *, reconsider=False) -> bool:
     """Only classify a first-pass question about a positively identified, supplied object."""
     task = request.initial_task
@@ -31,6 +58,8 @@ def implementation_question(request, output, question: ClarificationQuestion, *,
     if len(sources) != 1 or set(sources) != set(task.evidence.confirmed_source_seqs):
         return False
     text = next((m.text for m in request.messages if m.seq == sources[0] and m.role == "user"), "")
+    if not reconsider and _witnessed_format_choice(text, sources[0], output, question):
+        return True
     match = re.fullmatch(
         r"[“「]?(\w{2,48})[”」]?的(?:来源[和与及])?(?:同步|更新|获取|接入)(?:机制|方式)"
         r"(?:是什么|如何实现|如何确定|有哪些)?[?？]?", question.question,

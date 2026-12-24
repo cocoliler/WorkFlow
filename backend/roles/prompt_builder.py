@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v75"
+PROMPT_VERSION = "role-prompt/v76"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -385,7 +385,8 @@ def input_rules(request, *, bind_format=False):
                     rules.append(
                         "数字规则只在一个业务模块中按 _task_constraints.input_format_source 原句写一次（如有）。"
                         "其余位置引用该模块，不重述格式。验收只用用户给出的例子。前导零计入位数。"
-                        "此规则已经明确。不生成 plain_summary，不为解释规则而增加段落。输出单行紧凑 JSON。"
+                        "格式已由用户确定，不再询问是否去空格。按原始字符进行校验，匹配失败沿用用户的异常处理。"
+                        "不生成 plain_summary，不为解释规则而增加段落。输出单行紧凑 JSON。"
                     )
         if separate_reload(users):
             rules.append(RELOAD_HINT)

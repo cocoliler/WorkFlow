@@ -1654,3 +1654,39 @@ def test_padding_retries_same_unit_once_instead_of_fanning_out(draft_setup):
     assert output.action == "CREATE_OUTLINE"
     assert model.count == {"plan": 1, "foundation": 1, "flows": 1, "scope": 2, "verification": 1}
     assert "never_replay" not in str(prompts) and "紧凑 JSON" in prompts[4]
+
+
+
+@pytest.mark.parametrize("changed", ["none", "format", "message", "scope", "module", "decision"])
+def test_only_already_witnessed_trim_choice_is_deferred(draft_setup, changed):
+    grammar = "格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    idea = ("输入整数。" + grammar + "验收：空、abc、1.5 均清空结果并显示“格式错误”。")
+    if changed == "format":
+        idea = idea.replace("不去空格", "允许空格")
+    if changed == "decision":
+        idea += "发布前必须确认空格策略。"
+    service, job, owner, *_ = draft_setup(idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    q = "当用户输入包含空格（如 ' 10' 或 '10 '）时，是严格判定为“格式错误”直接清空，还是尝试去除空格后校验？"
+    if changed == "scope":
+        q += "需要同步清空云端历史吗？"
+
+    def inject(unit, count, prefix, thinking, seed, data):
+        mod = seed["content"]["modules"][0]
+        mod.update(text="用户提交整数，按原格式进行校验。", source_seqs=[1])
+        mod["acceptance_criteria"] = [grammar, "输入含空格、非整数或空值时，清空结果并显示“格式错误”。"]
+        if changed == "message":
+            mod["acceptance_criteria"][1] = mod["acceptance_criteria"][1].replace("格式错误", "已清空")
+        seed["content"]["open_questions"] = [
+            dict(question_id="q_space", question=q, category="blocking", source_seqs=[1],
+                 reason="需核对交互提示。", affected_modules=[] if changed == "module" else [mod["id"]])]
+
+    model = DraftModel(request, inject)
+    result = validate_output(request, run(model, service, request, owner).content)
+    if changed == "none":
+        assert result.action == "CREATE_OUTLINE"
+        pending, = result.content.open_questions
+        assert pending.question == q and pending.category == "deferred"
+        assert not result.resolved_questions
+    else:
+        assert result.action == "ASK_USER" and result.questions[0].question == q
