@@ -12,10 +12,11 @@ _FORMULA = re.compile(
     r"(?:\s*/\s*([1-9][0-9]{0,8}))?\s*([+-])\s*([0-9]{1,9})"
     r"(?=\s*(?:计算|换算|显示|输出|保留|并显示|并保留|[。，；,;]|$))")
 _EXAMPLE = re.compile(
-    r"""(?:^|[，；。])\s*(?:输入\s*)?(?P<quote>['"]?)(?P<inputs>-?[0-9]{1,9}(?:、-?[0-9]{1,9})*)(?P=quote)"""
-    r"\s*(?:\(前导零\)|（前导零）)?\s*(?:解析为\s*(?P<parsed>-?[0-9]{1,9})\s*并)?"
-    r"(?:点击(?:按钮)?(?:后)?)?\s*显示\s*(?P<result>-?[0-9]{1,12}(?:\.[0-9]{1,8})?)"
-    r"\s*(?P<unit>°?[A-Za-z])?(?=[。，；]|$)")
+    r"""(?:^|[，；。])\s*(?:输入\s*)?(?P<quote>['"‘“]?)(?P<inputs>-?[0-9]{1,9}(?:、-?[0-9]{1,9})*)(?P<end>['"’”]?)"""
+    r"\s*(?:\(含?前导零\)|（含?前导零）)?\s*(?:解析为\s*(?P<parsed>-?[0-9]{1,9})\s*并)?"
+    r"""(?:点击(?:按钮)?(?:后)?)?\s*显示\s*(?P<out>['"‘“]?)(?P<result>-?[0-9]{1,12}(?:\.[0-9]{1,8})?)"""
+    r"""\s*(?P<unit>°?[A-Za-z])?(?P<close>['"’”]?)(?=[。，；]|$)""")
+_QUOTES = {"": "", "'": "'", '"': '"', "‘": "’", "“": "”"}
 
 
 # One named integer input and one named result, with an explicit reference value.
@@ -115,6 +116,8 @@ def numeric_findings(draft):
         for path, criteria in groups:
             for position, line in enumerate(criteria):
                 for example in _EXAMPLE.finditer(line):
+                    if _QUOTES[example["quote"]] != example["end"] or _QUOTES[example["out"]] != example["close"]:
+                        continue
                     if shared_unit and path != groups[0][0] and example["unit"] != shared_unit:
                         continue
                     inputs, result = example["inputs"], example["result"]

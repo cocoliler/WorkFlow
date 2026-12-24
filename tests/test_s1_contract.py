@@ -479,3 +479,14 @@ def test_existing_data_does_not_authorize_polling_intervals_or_shutdown():
     for kind in ("initial_outline", "statement", "integration", "draft"):
         request = SimpleNamespace(scribe_contract=1, role="host", kind=kind, messages=[msg])
         assert "上游" in "".join(input_rules(request))
+
+
+def test_quoted_results_and_unit_labels_use_the_same_exact_formula_check():
+    rule = "根据公式 F=C×9/5+32 计算结果，显示单位 °F。"
+    wrong = ["输入 '007'（含前导零）显示 '32.9 °F'。", "输入 '7' 显示 \"32.9 °F\"。",
+             "输入 7 显示“32.9 °F”。", "输入 ‘7’ 显示 ‘32.9 °F’。"]
+    errors = list(numeric_findings(_formula_draft(rule, wrong)))
+    assert len(errors) == len(wrong) and all("44.6" in e.message for e in errors)
+    valid = [entry.replace("32.9", "44.6") for entry in wrong]
+    unknown = ["输入 '7' 显示 '32.9 °F。", "输入'7'显示“32.9 °F’。", "输入' 7'显示'32.9 °F'。"]
+    assert not list(numeric_findings(_formula_draft(rule, valid + unknown)))
