@@ -291,11 +291,41 @@ def separate_reload(users):
         for part in re.split(r"[。；;\n]", source))
 
 
+UNSAVED_HINT = (
+    "区分未保存和保存成功。未保存就刷新，按用户原句恢复上次成功保存的内容。"
+    "如有写入失败，保留编辑仅描述当时的状态。目标、全局验收和每条需求都要核对。"
+)
+
+
+def saved_on_reload(users):
+    """Use an explicit user rule. Never infer the unsaved path from a write failure."""
+    if len(users) != 1:
+        return False
+    source = next(iter(users.values()))
+    return not re.search(r"改为|撤销|自动保存|自动暂存|不再|是否|[?？]", source) and any(
+        re.fullmatch(r"(?:用户)?输入未保存(?:的)?内容后刷新(?:页面)?(?:仍)?(?:显示|恢复)上次(?:成功)?保存的内容",
+                     clause.strip())
+        for clause in re.split(r"[。；;\n]", source))
+
+
+def _keeps_unsaved(line):
+    """An explicit result for the same unsaved edit, not a rejection before refresh."""
+    if "刷新" not in line or re.search(r"禁止|反例|假设|可能|如果|若|不再|不会|是否|[?？]", line):
+        return False
+    if re.search(r"输入(?:未保存的?|新)内容后(?:直接)?刷新(?:页面)?[，,]?(?:页面|文本框|输入框)?"
+                 r"(?:仍|继续)?(?:显示|保留)(?:新输入|当前编辑|未保存)的?内容$", line):
+        return True
+    pair = re.search(r"已保存“([^”]{1,60})”[，,]输入“([^”]{1,60})”后(?:直接)?刷新(?:页面)?[，,]"
+                     r"(?:文本框|输入框|页面)(?:仍)?显示“\2”$", line)
+    return bool(pair and pair[1] != pair[2])
+
+
 def _adds_reload(part):
     if re.search(r"不|禁止|无需|避免|取消|禁用|[？?]", part):
         return False
     return bool(re.search(
-        r"(?:(?:自动刷新|(?:直接|自动)?触发刷新)(?:当前|整个)?(?:页面|浏览器)"
+        r"(?:页面(?:自动刷新|执行刷新操作)(?=$|后|并)|系统(?:成功)?写入(?:成功)?并刷新页面"
+        r"|(?:自动刷新|(?:直接|自动)?触发刷新)(?:当前|整个)?(?:页面|浏览器)"
         r"|(?:直接|自动)?触发(?:当前|整个)?(?:页面|浏览器)刷新"
         r"|(?:写入|保存|提交)成功(?:后系统|则)(?:提示[^，。；]{1,12}并)?刷新页面(?:显示|以|来))"
         r"(?!中的|内的|上的|数据|状态|列表)", part))
@@ -308,9 +338,10 @@ def implementation_conflict(content, users):
     raw = raw_numeric_grammar(users)
     sqlite = sqlite_only(users)
     reload = separate_reload(users)
+    saved = saved_on_reload(users)
     stored = unchanged_storage(users)
     upstream = "。".join(users.values()) if upstream_inputs(users) else ""
-    if not (raw or sqlite or reload or stored or upstream):
+    if not (raw or sqlite or reload or saved or stored or upstream):
         return None
     texts = [content.get("supplemental_text"), content.get("background")]
     for section in ("goals", "acceptance_criteria", "confirmed_assumptions", "development_constraints",
@@ -344,6 +375,8 @@ def implementation_conflict(content, users):
                     and re.search(r"(?:若|如果|当|仅当|原值未变|条件|否则|则|判定|时[，,]刷新)", line)
                     and not re.search(r"即使|无须|无需|不(?:要求|代表|等于|意味|依赖|以|需要)|无关|无论|即便|并非|而非|不是", line)):
                 return STORED_VALUE_HINT
+            if saved and _keeps_unsaved(line):
+                return UNSAVED_HINT
             if reload and any(_adds_reload(part) for part in re.split(r"[，,]", line)):
                 return RELOAD_HINT
             if raw and re.search(r"\^(?:-\?|\[-\]\?)?0[+*](?:\\d|\[0-9\])\{\d+,\d+\}\$", line):

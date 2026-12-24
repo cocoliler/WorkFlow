@@ -247,3 +247,32 @@ def test_negative_addition_neither_requests_nor_authorizes_a_feature():
     assert check("新增修改入口。")
     assert check("新增积分兑换。", "无新增积分兑换。")
     assert not check("新增积分兑换。", "新增积分兑换。")
+
+
+def test_a_later_reload_cannot_retain_an_edit_when_the_user_specifies_saved_content():
+    from discussion_orchestration.candidate_scope import implementation_conflict, UNSAVED_HINT
+
+    source = "输入未保存内容后刷新仍显示上次成功保存的内容。"
+    changed = "输入新内容后刷新，页面仍显示新输入内容。"
+    sample = "场景一：用户已保存“草稿”，输入“改动”后直接刷新页面，文本框仍显示“改动”。"
+    for line in (changed, sample, "输入未保存内容后刷新，文本框保留当前编辑内容。"):
+        for body in ({"acceptance_criteria": [line]}, {"goals": [line]},
+                     {"requirements": [{"text": "编辑", "acceptance_criteria": [line]}]}):
+            assert implementation_conflict(body, {1: source}) == UNSAVED_HINT
+            assert not implementation_conflict(body, {1: "允许恢复未保存内容。"})
+            assert not implementation_conflict(body, {1: source, 2: "改为自动保存。"})
+    for line in (source, "写入被拒绝时保留当前编辑，随后刷新恢复上次成功保存的内容。",
+                 "输入新内容后刷新，页面不再显示新输入内容。", "输入新内容并点保存后刷新，页面仍显示新输入内容。",
+                 sample.replace("显示“改动”", "显示“草稿”"), sample.replace("改动", "草稿"), "反例：" + changed):
+        assert not implementation_conflict({"acceptance_criteria": [line]}, {1: source}), line
+
+
+def test_page_as_subject_does_not_turn_a_reload_into_a_save_side_effect():
+    from discussion_orchestration.candidate_scope import implementation_conflict, RELOAD_HINT
+
+    for line in ("页面自动刷新后，文本框显示刚保存的内容。", "点击保存按钮且写入成功后，页面执行刷新操作。",
+                 "系统成功写入并刷新页面。"):
+        assert implementation_conflict({"goals": [line]}, {1: "保存成功后刷新恢复原文。"}) == RELOAD_HINT
+        assert not implementation_conflict({"goals": [line]}, {1: "保存成功后自动刷新页面。"})
+    for line in ("保存成功后页面自动刷新列表。", "写入成功后，用户主动刷新页面。", "页面不自动刷新。"):
+        assert not implementation_conflict({"goals": [line]}, {1: "保存成功后刷新恢复原文。"})

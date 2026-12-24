@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v85"
+PROMPT_VERSION = "role-prompt/v86"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -359,6 +359,7 @@ def input_rules(request, *, bind_format=False):
         from discussion_orchestration.candidate_scope import (
             RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, raw_numeric_grammar,
             separate_reload, specified_reload, sqlite_only, unchanged_storage, upstream_inputs, UPSTREAM_HINT,
+            saved_on_reload, UNSAVED_HINT,
         )
         users = {m.seq: m.text for m in request.messages if m.role == "user"}
         rules = []
@@ -396,6 +397,10 @@ def input_rules(request, *, bind_format=False):
             if request.kind in {"initial_outline", "integration", "draft"}:
                 rules.append("分开写成功时的结果和用户随后刷新时的结果。初稿或讨论如把刷新写成成功触发的动作，"
                              "以用户原话为准，不能纳入共识和验收。")
+        if saved_on_reload(users) and request.kind in {"initial_outline", "integration", "draft", "review"}:
+            rules.append(UNSAVED_HINT)
+            if request.kind == "draft":
+                rules.append("未保存就刷新的验收直接沿用用户原句。拒写时的提示、所见编辑和恢复读取后的结果另列验收。")
         if unchanged_storage(users):
             rules.append(STORED_VALUE_HINT)
             if specified_reload(users):
@@ -556,7 +561,9 @@ def compact_integration_messages(request, messages):
 
 
 def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
-    from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UPSTREAM_HINT
+    from discussion_orchestration.candidate_scope import (
+        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UNSAVED_HINT, UPSTREAM_HINT,
+    )
 
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
@@ -594,7 +601,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "重查异议和验证结果，勿重复询问已确定的规则。保留其他有依据的问题。返回完整单行 JSON。"
         )
     elif kind in {"statement", "response", "integration"} and diagnostic in {
-        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UPSTREAM_HINT,
+        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UNSAVED_HINT, UPSTREAM_HINT,
     }:
         feedback["format_instruction"] = (
             "按用户原话重新核对。只返回一个简短的 JSON 对象，text 直接给纠正后的纯文字方案和可验证结果。"
@@ -663,6 +670,11 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
         feedback["format_instruction"] = (
             "把 _task_constraints.input_format_source 的用户原句写入已有输入需求的 text，"
             "保留 module_ids、source_seqs、原有验收与异常结果。不要编造额外输入样例。返回完整 JSON。"
+        )
+    elif kind == "draft" and diagnostic in {RELOAD_HINT, UNSAVED_HINT}:
+        feedback["format_instruction"] = (
+            "重新生成完整候选稿，逐处纠正错误结果。全局和明细验收均按用户原句写明每一步操作和结果。"
+            "不将保存成功改写为系统执行刷新。不要在原有矛盾后追加相反结论。其余依据与结构保留。"
         )
     elif kind == "draft" and ("缺少可观察验收" in diagnostic or diagnostic.startswith("scribe/initial oneOf")):
         feedback["format_instruction"] = (

@@ -490,3 +490,21 @@ def test_quoted_results_and_unit_labels_use_the_same_exact_formula_check():
     valid = [entry.replace("32.9", "44.6") for entry in wrong]
     unknown = ["输入 '7' 显示 '32.9 °F。", "输入'7'显示“32.9 °F’。", "输入' 7'显示'32.9 °F'。"]
     assert not list(numeric_findings(_formula_draft(rule, valid + unknown)))
+
+
+def test_writer_and_reviewer_receive_the_same_explicit_unsaved_reload_rule():
+    from types import SimpleNamespace
+    from backend.roles.prompt_builder import input_rules, retry_messages
+    from discussion_orchestration.candidate_scope import UNSAVED_HINT
+
+    source = SimpleNamespace(role="user", seq=1, text="输入未保存内容后刷新仍显示上次成功保存的内容。")
+    for kind in ("draft", "review"):
+        request = SimpleNamespace(kind=kind, scribe_contract=1, messages=[source])
+        assert UNSAVED_HINT in input_rules(request)
+        request.scribe_contract = 0
+        assert not input_rules(request)
+    source.text = "写入被拒绝时保留当前输入。"
+    request.scribe_contract = 1
+    assert UNSAVED_HINT not in input_rules(request)
+    feedback = json.loads(retry_messages([], UNSAVED_HINT, kind="draft")[-1]["content"])
+    assert "全局和明细" in feedback["format_instruction"]
