@@ -91,6 +91,18 @@ def implementation_question(request, output, question: ClarificationQuestion, *,
                 r"(?:^|[。；;，,\n])([\w、]{2,64})由((?:现有|已有|上游|外部|既有)系统)(?:已)?提供(?=[。；;，,\n]|$)", text))
             for supplied in providers:
                 names = re.split("[、与和及]", supplied[1])
+                described = re.match(supplied[2] + r"提供([\w、]{2,64}?)数据的(?:具体)?接口形式", prompt)
+                if described:
+                    # Permit a shortened name only for a unique, ordered set of inputs.
+                    # Never infer a new data object or select an integration method.
+                    terms = re.split("[、与和及]", described[1])
+                    if (len(providers) == 1 and len(terms) == len(names)
+                            and not re.search(r"可能|如果|待确认|未定|其他来源|来源不明", text)
+                            and all(len(term) >= 2 and name.endswith(term)
+                                    and sum(other.endswith(term) for other in names) == 1
+                                    for term, name in zip(terms, names))):
+                        return True
+                    continue
                 if all(len(name) >= 2 and name in prompt for name in names):
                     return True
                 # A transport-only question may identify the provider instead of

@@ -1717,3 +1717,26 @@ def test_recheck_distinguishes_recovery_precondition_from_an_extra_action(draft_
     assert model.count == {"whole": tries}
     assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
     assert result.questions[0].category == "blocking"
+
+
+@pytest.mark.parametrize("objects,extra,retry", [
+    ("会议室和时段", "", True),
+    ("会议室和时段", "必须明确授权边界。", False),
+    ("会议室和时段", "其他时段由外部系统提供。", False),
+    ("会议室和时段", "仍需实时同步。", False),
+    ("会议室和支付", "", False),
+    ("会议室和时段及订单", "", False),
+    ("会议室和固定时段及订单", "", False),
+])
+def test_recheck_abbreviated_data_names_only_for_a_unique_provider(draft_setup, objects, extra, retry):
+    from types import SimpleNamespace
+    from backend.initial_drafts.clarification import implementation_question
+    from backend.initial_drafts.contracts import ClarificationQuestion
+
+    _, job, *_ = draft_setup(idea=IDEA + SUPPLIED + extra)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompt = f"现有系统提供{objects}数据的具体接口形式是什么？是否需要我方开发适配层？"
+    question = ClarificationQuestion.model_validate({**SYNC, "source_seqs": [1], "question": prompt})
+    output = SimpleNamespace(content=None)
+    assert implementation_question(request, output, question, reconsider=True) is retry
+    assert not implementation_question(request, output, question)
