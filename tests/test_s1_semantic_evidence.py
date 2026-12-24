@@ -608,3 +608,43 @@ def test_closed_input_tasks_compare_before_reporting_and_keep_both_sources():
     msg.text = "自由输入文本，保留空格。"
     _, _, rows, *_ = gaps._semantic_input(session, index, [obj], set(), strict=True)
     assert "input_checks" not in json.loads(rows[1]["content"])
+
+
+def test_click_and_error_examples_require_the_same_action_rule_and_explicit_error():
+    from backend.discussions.semantic_evidence import input_checks
+
+    title = ("点击提交按钮时，仅接受 -25 到 120 的十进制整数，格式为可选半角负号和 1 至 4 位半角数字，"
+             "允许前导零，不去空格；若输入包含空格、非整数、超出范围或为空，则判定为无效。")
+    data, _ = _domain_projection(title)
+    data["sources"][0]["text"] += "验收：空、x、1.1、121 均清空结果并显示“错误”。"
+    line = "输入空值、'x'、'1.1'、'121' 或包含任何空格（如' 5'或'5 '）点击时，清空结果显示区域并显示“错误”。"
+    obj = data["objects"][0]
+    obj["acceptance_criteria"] = [line]
+    data["objects"].append(dict(id="M", title="校验模块", evidence=[1],
+                                description="保留空格（空格视为非法字符），不先 trim 空格。若输入包含空格，则判定为无效。"))
+    data["candidate_rules"] = {"goals": ["对无效输入（非整数、越界、含空格等）进行拦截。"],
+                               "acceptance_criteria": ["输入空、x、1.1、121 或含空格均清空结果并显示“错误”。"]}
+    item = claim(quote=DOMAIN, draft_field="acceptance_criteria/0")
+    assert decide(data, EQUAL, item).agrees
+    audit, = input_checks(data["sources"], data["objects"])
+    assert audit["examples"][0]["computed"] == dict.fromkeys(["", "x", "1.1", "121", " 5", "5 "], False)
+    for changed in (line.replace("121", "120"), line.replace("5 '", "5'"), line.replace("错误", "成功"),
+                    line.replace("点击", "提交"), line.replace("清空", "不清空"), line + "不提示错误。"):
+        obj["acceptance_criteria"] = [changed]
+        with pytest.raises(UnverifiedConflict):
+            decide(data, EQUAL, item)
+    obj["acceptance_criteria"] = [line]
+    for wrong in (title.replace("提交按钮", "取消按钮"), title.replace("点击", "提交"), title.replace("-25", "25"),
+                  title.replace("无效", "有效"), title.replace("4 位", "3 位")):
+        obj["title"] = wrong
+        with pytest.raises(UnverifiedConflict):
+            decide(data, EQUAL, item)
+    obj["title"] = title
+    rules = data["candidate_rules"]["acceptance_criteria"]
+    rules[0] = rules[0].replace("错误", "通过")
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)
+    rules[0] = rules[0].replace("通过", "错误")
+    data["constraints"] = [{"text": "允许前导空格。"}]
+    with pytest.raises(UnverifiedConflict):
+        decide(data, EQUAL, item)

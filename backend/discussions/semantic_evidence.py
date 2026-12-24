@@ -225,6 +225,40 @@ def _literal_verdict(line):
     return samples, match[2] == "有效"
 
 
+def _action_domain(sentence, title):
+    """Check an explicit button action when the UI controls have a separate requirement."""
+    source = _INTEGER_RULE.fullmatch(sentence)
+    if not source:
+        return None
+    control, button, event = source.groups()[:3]
+    prefix = event + button + "时，"
+    if not title.startswith(prefix):
+        return None
+    rule, separator, outcome = title[len(prefix):].partition("；")
+    if separator and not re.fullmatch(
+            r"若输入(?:包含空格|非整数|超出范围|为空)(?:(?:、|或)(?:包含空格|非整数|超出范围|为空))*，则判定为无效。?", outcome):
+        return None
+    # Compare the action predicate only. This does not prove a missing UI control exists.
+    return _same_integer_domain(sentence, f"{control}和{button}，{event}时{rule}")
+
+
+def _error_examples(line, source, text):
+    """A list of explicitly rejected literals, possibly with quoted whitespace examples."""
+    rejection = re.fullmatch(
+        r"输入(.{1,260}?) *(点击|提交)时，清空结果(?:显示区域)?并显示(“[^”。]{1,35}”)。?", line)
+    if not rejection or rejection[2] != source[3] or "清空结果并显示" + rejection[3] not in text:
+        return None
+    raw = rejection[1]
+    padded = re.fullmatch(r"(.*?) *(?:或|、)(?:包含|含)(?:任何)?空格（如(.+)）", raw)
+    samples = []
+    for group in (padded[1], padded[2]) if padded else (raw,):
+        values = _literal_verdict("输入" + re.sub(r"^空值(?=[、或 ])", "空字符串", group) + "视为无效")
+        if not values or (padded and samples and any(" " not in s for s in values[0])):
+            return None
+        samples.extend(values[0])
+    return samples, False
+
+
 def _integer_limits(rule):
     if not rule or any(len(n) > 18 for n in rule.groups()[3:]):
         return None
@@ -251,13 +285,18 @@ def input_checks(sources, objects):
         if not limits:
             continue
         for obj in objects:
-            if source["seq"] not in obj["evidence"] or not _same_integer_domain(sentence, obj["title"]):
+            if source["seq"] not in obj["evidence"]:
+                continue
+            domain = _same_integer_domain(sentence, obj["title"]) or _action_domain(sentence, obj["title"])
+            if not domain:
                 continue
             check = {"quote": key, "object_id": obj["id"], "draft_field": "title",
                      "range": limits[:2], "digits": limits[2:], "grammar": "-?[0-9]+",
                      "trim": False, "leading_zero_counts": True, "examples": []}
             for field, line in draft_fields(obj).items():
-                if field.startswith("acceptance_criteria/") and (example := _literal_verdict(line)):
+                if not field.startswith("acceptance_criteria/"):
+                    continue
+                if example := _literal_verdict(line) or _error_examples(line, domain, sources[0]["text"]):
                     samples, declared = example
                     check["examples"].append({"field": field, "declared": declared,
                                               "computed": {raw: _accepts(limits, raw) for raw in samples}})
@@ -273,12 +312,16 @@ def _matching_input_rule(item, line, projection, obj):
     if field not in ("title", "description"):
         return False
     source = _same_integer_domain(item.quote, obj[field])
+    if not source and criterion and item.basis == "opposite":
+        source = _action_domain(item.quote, obj[field])
     limits = _integer_limits(source)
     if not limits:
         return False
     checked = {field}
     for name, text in draft_fields(obj).items():
-        if name.startswith("acceptance_criteria/") and (example := _literal_verdict(text)):
+        if not name.startswith("acceptance_criteria/"):
+            continue
+        if example := _literal_verdict(text) or _error_examples(text, source, projection["sources"][0]["text"]):
             samples, declared = example
             if any(_accepts(limits, raw) != declared for raw in samples):
                 return False
@@ -298,7 +341,13 @@ def _matching_input_rule(item, line, projection, obj):
                   if obj["id"] != item.object_id or k not in checked)
     others.extend(v for lines in projection.get("candidate_rules", {}).values() for v in lines)
     others.extend(c["text"] for c in projection.get("constraints", ()))
+    rejections = re.findall(r"清空结果并显示“[^”。]{1,35}”", projection["sources"][0]["text"])
     for text in others:
+        for rejection in rejections:
+            text = text.replace("含空格均" + rejection, "")
+        # Explicit invalidity or a prohibition on trimming is not a competing instruction.
+        text = re.sub(r"保留空格（空格视为非法字符）|不先 trim 空格|含空格(?=，则判定为无效)|"
+                      r"无效输入（[^（）。，]{0,32}含空格等?）", "", text)
         if re.search(r"改为|改成|取消限制|不再|禁止前导零|不允许前导零|全角|(?:去除|忽略|接受|允许|剔除|保留)"
                      r"(?:首尾|前后|前导)?空格|含.{0,6}空格|trim\b|[?？]", text, re.I):
             return False
