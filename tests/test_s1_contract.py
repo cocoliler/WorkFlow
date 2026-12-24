@@ -452,3 +452,8 @@ def test_sqlite_discussion_does_not_ask_product_to_choose_a_lock():
     assert "用户可见" in reply["format_instruction"] and "单行" in reply["format_instruction"]
     source.text = "PostgreSQL 或 SQLite。"
     assert SQLITE_HINT not in input_rules(req)
+    req.kind = "draft"
+    assert "所有历史记录" not in "".join(input_rules(req))
+    source.text += "服务重启后已生效的记录仍在。"
+    assert "沿用原句" in "".join(input_rules(req))
+    assert "所有历史记录" in "".join(input_rules(req))

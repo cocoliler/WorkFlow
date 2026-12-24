@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v80"
+PROMPT_VERSION = "role-prompt/v81"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -404,6 +404,10 @@ def input_rules(request, *, bind_format=False):
                              "不要开设两者是否相等的议题。")
             if request.kind == "initial_outline":
                 rules.append("已给出异常提示及存储保护时，据此建立失败流程。留待讨论的页面呈现细节不构成用户阻断。")
+        if request.kind in {"initial_outline", "draft", "integration"} and any(
+                re.search(r"重启后|重新启动后", text) for text in users.values()):
+            rules.append("用户已写明重启后可观察结果时，在对应验收中沿用原句，保留记录对象、状态与时间范围。"
+                         "有效数据仍在不表示保留所有历史记录。仅在用户要求时才约定历史、轮询或自动推送。")
         if sqlite_only(users):
             if request.kind in {"statement", "response"} and request.role == "architect":
                 rules.append(SQLITE_HINT)
