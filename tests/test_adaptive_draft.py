@@ -1702,7 +1702,9 @@ def test_recheck_distinguishes_recovery_precondition_from_an_extra_action(draft_
     service, job, owner, *_ = draft_setup(idea=IDEA + idea + extra)
     request = job.request.model_copy(update={"scribe_contract": 1})
     from backend.roles.prompt_builder import input_rules
-    assert ("重新可读的前提" in "".join(input_rules(request))) == (tries == 2)
+    hints = "".join(input_rules(request))
+    assert ("重新可读的前提" in hints) == (tries == 2)
+    assert ("目标和验收使用相同的主语和时点" in hints) == (tries == 2)
     question = {**SYNC, "question": "刷新页面时系统应自动执行“恢复读取”动作吗？还是必须再次保存？",
                 "reason": "验收中描述“恢复读取后刷新显示旧文”，触发读取的时机需要确认。"}
 
