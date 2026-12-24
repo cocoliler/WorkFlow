@@ -1,0 +1,163 @@
+{
+  "origin": "3fcbc53 / qwen3.5-flash",
+  "idea": "名称：包裹运费试算。给小店店员在本机离线试算单个包裹的运费。只做运费计算一个功能，用现成的本地网页 JSON 输入框提交参数，结果原样显示，不新增其他界面或服务。\n输入为含 kg 字段的 JSON 对象。重量只接受 1 到 30 的整数（千克）。首千克 8 元，每多 1 千克加 2 元，正确时只返回 {\"fee\":整数元数}。例如 {\"kg\":1} 返回 {\"fee\":8}，{\"kg\":3} 返回 {\"fee\":12}，{\"kg\":30} 返回 {\"fee\":66}。缺少 kg、0、31、小数、字符串、布尔值均只返回 {\"error\":\"invalid_kg\"}。其他字段忽略。无登录、无网络依赖、不保留历史。\n目标平台：Web。交付形式：可部署 Web 应用。运行环境：离线。技术栈：Python 标准库。使用平台已有 python-web/v1 网页壳、验收和打包，开发工作仅限一个 logic.py 的 handle(state, request) 函数，函数返回 {\"state\":{},\"result\":上述业务返回对象}。不另建前端、服务、测试脚本或部署脚本。",
+  "verification": "验收条文：输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}；输入 {\"kg\": 2} 返回 {\"state\": {}, \"result\": {\"fee\": 10}}；输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}；输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}；输入非法值返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}。解析任意正常示例，断言 keys 仅为 [\"state\", \"result\"]，state 值为 {}，result 仅含 \"fee\" 键。",
+  "revisions": {
+    "1": {
+      "requirements": [
+        {
+          "acceptance_criteria": [
+            "当输入包含合法的 kg 字段且值为 1 到 30 之间的整数时，返回 {\"fee\": 计算结果}。计算公式：首千克 8 元，每多 1 千克加 2 元。",
+            "当输入缺少 kg 字段、kg 值为 0、31、小数、字符串、布尔值或非字典类型时，返回 {\"error\": \"invalid_kg\"}。",
+            "当输入包含除 kg 以外的其他字段时，忽略这些字段，不影响计算结果。",
+            "示例验证：{\"kg\":1} 返回 {\"fee\":8}；{\"kg\":3} 返回 {\"fee\":12}；{\"kg\":30} 返回 {\"fee\":66}。",
+            "示例验证：{\"kg\":1.5}, {\"kg\":\"10\"}, {\"kg\":true}, {\"kg\":null}, {\"kg\":0}, {\"kg\":31}, {\"other\":1} 均返回 {\"error\": \"invalid_kg\"}。"
+          ],
+          "id": "REQ_01",
+          "kind": "functional",
+          "priority": "must",
+          "text": "运费计算与校验"
+        }
+      ],
+      "acceptance_criteria": [
+        "输入 {\"kg\": 1} 返回 {\"fee\": 8}",
+        "输入 {\"kg\": 3} 返回 {\"fee\": 12",
+        "输入 {\"kg\": 30} 返回 {\"fee\": 66",
+        "输入缺少 kg、0、31、小数、字符串、布尔值时返回 {\"error\": \"invalid_kg\"}",
+        "额外字段被忽略",
+        "输入非字典类型返回 {\"error\": \"invalid_kg\"}",
+        "state 对象始终为空字典 {}"
+      ]
+    },
+    "2": {
+      "requirements": [
+        {
+          "acceptance_criteria": [
+            "当输入包含合法的 kg 字段且值为 1 到 30 之间的整数时，返回 {\"state\": {}, \"result\": {\"fee\": 计算结果}}。计算公式：首千克 8 元，每多 1 千克加 2 元。例如输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}；输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}；输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}。",
+            "当输入缺少 kg 字段、kg 值为 0、31、小数、字符串、布尔值或非字典类型时，返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}。",
+            "当输入包含除 kg 以外的其他字段时，忽略这些字段，不影响计算结果。",
+            "示例验证：{\"kg\":1.5}, {\"kg\":\"10\"}, {\"kg\":true}, {\"kg\":null}, {\"kg\":0}, {\"kg\":31}, {\"other\":1} 均返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}。",
+            "输入非字典类型（如列表、字符串）返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}。"
+          ],
+          "id": "REQ_01",
+          "kind": "functional",
+          "priority": "must",
+          "text": "运费计算与校验"
+        }
+      ],
+      "acceptance_criteria": [
+        "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+        "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+        "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+        "输入缺少 kg、0、31、小数、字符串、布尔值时返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}",
+        "额外字段被忽略",
+        "输入非字典类型返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}",
+        "state 对象始终为空字典 {}"
+      ]
+    },
+    "3": {
+      "requirements": [
+        {
+          "acceptance_criteria": [
+            "当输入包含合法的 kg 字段且值为 1 到 30 之间的整数时，返回 {\"state\": {}, \"result\": {\"fee\": 计算结果}}。计算公式：首千克 8 元，每多 1 千克加 2 元。例如输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}；输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}；输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}。",
+            "当输入缺少 kg 字段、kg 值为 0、31、小数、字符串、布尔值或非字典类型时，返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}。",
+            "当输入包含除 kg 以外的其他字段时，忽略这些字段，不影响计算结果。",
+            "示例验证：{\"kg\":1.5}, {\"kg\":\"10\"}, {\"kg\":true}, {\"kg\":null}, {\"kg\":0}, {\"kg\":31}, {\"other\":1} 均返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}。",
+            "输入非字典类型（如列表、字符串）返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}。"
+          ],
+          "id": "REQ_01",
+          "kind": "functional",
+          "priority": "must",
+          "text": "运费计算与校验"
+        }
+      ],
+      "acceptance_criteria": [
+        "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+        "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+        "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+        "输入缺少 kg、0、31、小数、字符串、布尔值时返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}",
+        "额外字段被忽略",
+        "输入非字典类型返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}",
+        "state 对象始终为空字典 {}"
+      ]
+    },
+    "4": {
+      "requirements": [
+        {
+          "acceptance_criteria": [
+            "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+            "输入 {\"kg\": 2} 返回 {\"state\": {}, \"result\": {\"fee\": 10}}",
+            "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+            "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+            "输入非法值返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}",
+            "解析任意正常示例，断言 keys 仅为 [\"state\", \"result\"]，state 值为 {}，result 仅含 \"fee\" 键"
+          ],
+          "id": "REQ_01",
+          "kind": "functional",
+          "priority": "must",
+          "text": "运费计算与校验"
+        }
+      ],
+      "acceptance_criteria": [
+        "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+        "输入 {\"kg\": 2} 返回 {\"state\": {}, \"result\": {\"fee\": 10}}",
+        "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+        "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+        "输入非法值返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}",
+        "解析任意正常示例，断言 keys 仅为 [\"state\", \"result\"]，state 值为 {}，result 仅含 \"fee\" 键"
+      ]
+    },
+    "5": {
+      "requirements": [
+        {
+          "acceptance_criteria": [
+            "四个整重样例的返回值均可解析，且仅含空字典 state 和带正确费用的 result 对象。",
+            "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+            "输入 {\"kg\": 2} 返回 {\"state\": {}, \"result\": {\"fee\": 10}}",
+            "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+            "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+            "输入非法值返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}"
+          ],
+          "id": "REQ_01",
+          "kind": "functional",
+          "priority": "must",
+          "text": "运费计算与校验"
+        }
+      ],
+      "acceptance_criteria": [
+        "四个整重样例的返回值均可解析，且仅含空字典 state 和带正确费用的 result 对象。",
+        "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+        "输入 {\"kg\": 2} 返回 {\"state\": {}, \"result\": {\"fee\": 10}}",
+        "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+        "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+        "输入非法值返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}"
+      ]
+    },
+    "6": {
+      "requirements": [
+        {
+          "id": "REQ_01",
+          "kind": "functional",
+          "priority": "must",
+          "text": "运费计算与校验。输入为含 kg 字段的 JSON 对象。重量只接受 1 到 30 的整数（千克）。首千克 8 元，每多 1 千克加 2 元，计算公式为 fee = 8 + 2 * (kg - 1)。忽略其他字段。缺失、非整数（包括布尔、浮点、字符串、null）或越界时返回 {\"error\":\"invalid_kg\"}。handle 返回 {\"state\":{},\"result\":上述业务返回对象}，网页显示 result。",
+          "acceptance_criteria": [
+            "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+            "输入 {\"kg\": 2} 返回 {\"state\": {}, \"result\": {\"fee\": 10}}",
+            "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+            "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+            "输入非整数或越界值返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}",
+            "四个整重样例的返回值均可解析，且仅含空字典 state 和带正确费用的 result 对象"
+          ]
+        }
+      ],
+      "acceptance_criteria": [
+        "四个整重样例的返回值均可解析，且仅含空字典 state 和带正确费用的 result 对象。",
+        "输入 {\"kg\": 1} 返回 {\"state\": {}, \"result\": {\"fee\": 8}}",
+        "输入 {\"kg\": 2} 返回 {\"state\": {}, \"result\": {\"fee\": 10}}",
+        "输入 {\"kg\": 3} 返回 {\"state\": {}, \"result\": {\"fee\": 12}}",
+        "输入 {\"kg\": 30} 返回 {\"state\": {}, \"result\": {\"fee\": 66}}",
+        "输入非整数或越界值返回 {\"state\": {}, \"result\": {\"error\": \"invalid_kg\"}}"
+      ]
+    }
+  }
+}
