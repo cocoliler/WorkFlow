@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v47"
+PROMPT_VERSION = "role-prompt/v48"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 

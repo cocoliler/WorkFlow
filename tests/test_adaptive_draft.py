@@ -226,6 +226,78 @@ def test_timeouts_and_json_truncation_resume_unfinished_sections_after_restart(d
     assert progress(restarted, request)["calls"] == sum(first.count.values()) + sum(next_model.count.values())
 
 
+SUPPLIED = "现有登录系统已提供可信员工 ID，会议室和固定时段由现有系统提供。无须开发登录或时段管理。"
+SYNC = {
+    "question_id": "q_fixed_schedule_source", "category": "blocking",
+    "question": "“指定会议室已发布的固定时段”的来源与更新机制是什么？",
+    "reason": "需要确定数据获取模块的依赖关系。", "suggested_options": ["推送", "实时调用已有接口", "轮询"],
+    "source_seqs": [],
+}
+
+
+def test_existing_source_keeps_sync_question_without_blocking_or_answering(draft_setup):
+    service, job, owner, _, _ = draft_setup(idea=IDEA + SUPPLIED)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+
+    def add_question(unit, count, prefix, thinking, seed, data):
+        if unit == "whole":
+            seed["content"]["open_questions"] = [SYNC]
+            return Completion(json.dumps(seed))
+
+    model = DraftModel(request, add_question)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert result.action == "CREATE_OUTLINE"
+    question, = result.content.open_questions
+    assert question.model_dump(mode="json") == {**SYNC, "affected_modules": [], "category": "deferred"}
+    assert model.count == {"whole": 1}
+
+
+@pytest.mark.parametrize("supply,question,contract,tries", [
+    (SUPPLIED, SYNC["question"], 1, 2),
+    (SUPPLIED, SYNC["question"], 0, 1),
+    ("固定时段的数据源尚不确定。", SYNC["question"], 1, 1),
+    ("会议室由现有系统提供。", SYNC["question"], 1, 1),
+    ("固定时段由现有系统提供吗？", SYNC["question"], 1, 1),
+    (SUPPLIED + "固定时段改由人工登记。", SYNC["question"], 1, 1),
+    (SUPPLIED, "固定时段的更新机制以及取消权限如何确定？", 1, 1),
+    (SUPPLIED, "固定时段的更新机制是否必须实时同步？", 1, 1),
+    (SUPPLIED, "固定时段由哪个部门审批？", 1, 1),
+])
+def test_sync_clarification_reconsidered_only_once_on_explicit_evidence(
+    draft_setup, supply, question, contract, tries,
+):
+    service, job, owner, _, _ = draft_setup(idea=IDEA + supply)
+    request = job.request.model_copy(update={"scribe_contract": contract})
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        return Completion(json.dumps({
+            "action": "ASK_USER", "text": "请确认。", "questions": [{**SYNC, "question": question}],
+            "source_seqs": [1],
+        }))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert result.action == "ASK_USER" and result.questions[0].question == question
+    assert model.count == {"whole": tries}
+
+
+def test_mixed_clarification_not_rewritten_or_retried(draft_setup):
+    service, job, owner, _, _ = draft_setup(idea=IDEA + SUPPLIED)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    permission = {**SYNC, "question_id": "cancel", "question": "管理员是否可取消他人预约？"}
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        return Completion(json.dumps({
+            "action": "ASK_USER", "text": "请确认。", "questions": [SYNC, permission], "source_seqs": [1],
+        }))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert result.action == "ASK_USER"
+    assert [q.question_id for q in result.questions] == [SYNC["question_id"], "cancel"]
+    assert model.count == {"whole": 1}
+
+
 def test_malformed_whole_gets_one_diagnostic_retry(draft_setup):
     service, job, owner, _, _ = draft_setup()
 

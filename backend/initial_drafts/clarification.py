@@ -1,5 +1,6 @@
 """Budgeted planning for already identified information gaps."""
 
+import re
 from collections.abc import Iterable
 from typing import Literal
 
@@ -8,6 +9,41 @@ from pydantic import Field
 from .contracts import ClarificationQuestion, DraftModel, QuestionCategory, VersionRef
 
 ClarificationMode = Literal["blocking_before_draft", "manual"]
+
+SOURCE_GUIDANCE = (
+    "用户已明确由现有系统提供的数据，沿用该边界。仅获取或同步方式未定时，"
+    "将问题保留在 content.open_questions，category=deferred，不擅自指定实现。"
+    "来源不明、授权、时效或业务取舍确实影响主流程时仍须澄清。"
+)
+
+
+def implementation_question(request, output, question: ClarificationQuestion) -> bool:
+    """Only classify a first-pass question about a positively identified, supplied object."""
+    task = request.initial_task
+    if (not request.scribe_contract or not task or task.base_draft or task.previous_questions
+            or task.asked_ids or task.evidence.pending_questions or question.category != "blocking"):
+        return False
+    sources = question.source_seqs or output.source_seqs
+    if len(sources) != 1 or set(sources) != set(task.evidence.confirmed_source_seqs):
+        return False
+    text = next((m.text for m in request.messages if m.seq == sources[0] and m.role == "user"), "")
+    match = re.fullmatch(
+        r"[“「]?(\w{2,48})[”」]?的(?:来源[和与及])?(?:同步|更新|获取|接入)(?:机制|方式)"
+        r"(?:是什么|如何实现|如何确定|有哪些)?[?？]?", question.question,
+    )
+    # Proposed mechanisms (e.g. real-time pull) are not a user-specified freshness guarantee.
+    if not match or re.search(r"权限|授权|审批|范围|时效|实时|延迟|隐私|合规|安全|可用性|冲突|未确认|不确定",
+                              question.question + question.reason):
+        return False
+    subject = match[1].rsplit("的", 1)[-1]
+    if (len(subject) < 2 or re.search(r"是否|可能|如果|尚未|不再|不能|无法|待确认|不提供|改由|应否|[?？]", text)
+            or any(subject in item.text for item in task.evidence.required_constraints)):
+        return False
+    for clause in re.split(r"[。；;，,\n]", text):
+        supplied = re.fullmatch(r"\s*([\w、]{2,64})由(?:现有|已有|上游|外部|既有)系统(?:已)?提供\s*", clause)
+        if supplied and subject in re.split("[、与和及]", supplied[1]):
+            return True
+    return False
 
 
 def classify_question(*, prevents_safe_outline: bool, affects_important_decision: bool) -> QuestionCategory:

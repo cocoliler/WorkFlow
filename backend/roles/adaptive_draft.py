@@ -8,6 +8,7 @@ from time import perf_counter
 
 from pydantic import ValidationError
 
+from backend.initial_drafts.clarification import SOURCE_GUIDANCE, implementation_question
 from backend.initial_drafts.contracts import WorkingDraftContent
 from backend.initial_drafts.generation import (
     InitialChangeSourceError, InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes,
@@ -86,8 +87,13 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _validated(request, payload, *, assembled=False):
-    return validate_output(request, _json(payload), assembled_initial_draft=assembled).model_dump(mode="json")
+def _validated(request, payload, *, assembled=False, reconsider=False):
+    output = validate_output(request, _json(payload), assembled_initial_draft=assembled)
+    if (reconsider and output.action == "ASK_USER"
+            and all(implementation_question(request, output, q) for q in output.questions)):
+        # A question alone contains no draft. Reuse one existing retry, never fabricate an answer.
+        raise InitialRoutingError("questions", SOURCE_GUIDANCE)
+    return output.model_dump(mode="json")
 
 
 def reported_total(usage):
@@ -430,7 +436,7 @@ class AdaptiveDraftEngine:
                 limit = min(cap, task.policy.retry_output_token_budget or budget) if attempt else budget
                 try:
                     raw = await call("whole", prompt, limit)
-                    output = _validated(request, _recover_role_json(raw, allow_identical=False))
+                    output = _validated(request, _recover_role_json(raw, allow_identical=False), reconsider=not attempt)
                 except ProviderError as exc:
                     if exc.code in CONTEXT_ERRORS:
                         if "plan" not in state["compact"]:
@@ -525,6 +531,7 @@ class AdaptiveDraftEngine:
                     f"不要生成 content、changes 或 plain_summary。{base_rule}"
                     "在 discussion_focus 说明已确定的边界、主题及需要覆盖的关键流程。保留来源和已有澄清决议。"
                     "同一场景下仍有效的用户硬约束互相排斥时返回 ASK_USER，写明冲突及需要用户裁决的选项。"
+                    f"{SOURCE_GUIDANCE if request.scribe_contract and not task.base_draft else ''}"
                     f"生成草稿时，target_roles 只选择 {request.allowed_roles} 中的角色，每个最多一次，questions 返回空数组。"
                     "只有 initial_task.previous_questions 中存在的问题才能写入 resolved_questions，须引用较新的用户答复。"
                     "previous_questions 为空时，resolved_questions 返回空数组。"
@@ -731,7 +738,7 @@ class AdaptiveDraftEngine:
                 payload, briefs = _plan_fields(payload, state["mode"])
                 parsed = InitialDraftOutput.model_validate(payload)
                 if parsed.action == "ASK_USER":
-                    return _validated(request, payload)
+                    return _validated(request, payload, reconsider=state["attempts"].get(unit) == 1)
                 validate_initial_routing(request, parsed, {message.seq for message in request.messages})
                 if (not isinstance(briefs, dict) or set(briefs) - GROUPS.keys()
                         or any(not isinstance(items, list) or len(items) > 16

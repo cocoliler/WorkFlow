@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal, get_args
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 
+from backend.initial_drafts.clarification import SOURCE_GUIDANCE, implementation_question
 from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE
 
 from .prompt_builder import (
@@ -1024,6 +1025,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "同时遵循 _task_constraints.initial_requirements。",
         ]
         if request.scribe_contract and not request.initial_task.base_draft:
+            instructions.append(SOURCE_GUIDANCE)
             instructions.append(
                 f"本轮没有旧稿。CREATE_OUTLINE 先填写非空 target_roles（从 {request.allowed_roles} 逐字选取）"
                 "和 discussion_focus，再写 content。不要返回更新操作。所有条目 ID 跨字段唯一，可按字段名加序号。"
@@ -1907,6 +1909,12 @@ def validate_initial_routing(request: RoleRequest, output: InitialDraftOutput, v
         raise InitialRoutingError("discussion_focus", "initial_outline requires discussion_focus")
     if output.action == "UPDATE_OUTLINE" and (not task.base_draft or output.base_draft_id != task.base_draft.draft_id):
         raise InitialRoutingError("base_draft_id", "UPDATE_OUTLINE must reference the assigned base_draft_id")
+    if output.action == "CREATE_OUTLINE" and output.content and output.content.open_questions:
+        questions = tuple(
+            q.model_copy(update={"category": "deferred"}) if implementation_question(request, output, q) else q
+            for q in output.content.open_questions
+        )
+        output = output.model_copy(update={"content": output.content.model_copy(update={"open_questions": questions})})
     return output
 
 
