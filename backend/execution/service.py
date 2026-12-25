@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
+from backend.planning.se_contracts.constants import MAX_TASKS
 from spec_handoff import content_hash
 from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
                journal, model_nodes, rework, verification_agent)
@@ -27,7 +28,9 @@ from .workflow_operations import execute_builtin
 
 logger = logging.getLogger("flowstudio.execution")
 MAX_PENDING = 25
-MAX_DEEPSEEK_NODES = 4
+# 分阶段规划产出的冻结计划最多 MAX_TASKS 个任务；真实执行按完整冻结计划展开，
+# 不再用早期小样例的固定小上限拦截。
+MAX_DEEPSEEK_NODES = MAX_TASKS
 CANCELED = "EXECUTION_CANCELED"
 
 
@@ -274,6 +277,7 @@ class ExecutionService:
                                    ORDER BY created_at DESC,id DESC LIMIT ?""", (pid, limit))
             return {"enabled": self.enabled, "real_enabled": self.model is not None,
                     "delivery_enabled": self.delivery_enabled, "git_repositories": sorted(self.git_repositories),
+                    "max_model_nodes": MAX_DEEPSEEK_NODES,
                     "items": [dict(row) for row in rows]}
 
     def get(self, pid, run_id):

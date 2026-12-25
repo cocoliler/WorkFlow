@@ -69,6 +69,8 @@ def _parse_usage(raw_usage: object) -> TokenUsage | None:
 def _http_failure(status: int) -> ProviderFailureKind:
     if status in (401, 403):
         return ProviderFailureKind.AUTH
+    if status == 402:
+        return ProviderFailureKind.INSUFFICIENT_BALANCE
     if status == 429:
         return ProviderFailureKind.RATE_LIMIT
     if status == 408:

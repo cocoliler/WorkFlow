@@ -24,43 +24,15 @@ def _withdrawn(rid, users):
     return any(re.fullmatch(pattern, line.strip()) for line in (users or {}).values())
 
 
-# A simulated passive state describes the test fixture, not a permission.
-# Match the entire condition so a separate positive action still gets checked.
-_SIMULATED_STATE = re.compile(
-    r"(?:若|如果|当|假如)模拟(?:环境|场景|条件|过程)?允许[^，。；、]{1,24}被(?:部分|意外|提前|重复)?"
-    r"(?:改写|覆盖|清空|删除|破坏|截断|重置|中断)(?:时)?[。.]?"
-)
-
-
 def _capabilities(line):
     for clause in re.split(r"[。；;，,\n]", line):
-        if _SIMULATED_STATE.fullmatch(clause.strip()):
-            continue
         if re.search(r"不(?:可|允许|支持|提供|需要)|禁止|拒绝|无需|不得|失败|异常", clause):
             continue
-        marker = re.search(r"可(?:以)?(?=使用|进行|发起|查看|创建|导出|购买)|支持|提供|(?<!不)(?:增加|新增|开通)|允许|必须实现|应实现|要求实现", clause)
+        marker = re.search(r"可(?:以)?(?=使用|进行|发起|查看|创建|导出|购买)|支持|提供|增加|新增|允许|开通|必须实现|应实现|要求实现", clause)
         if marker:
             yield clause[marker.end():]
         elif re.match(r"^(?:用户|管理员|员工|访客|成员)在.+", clause):
             yield clause
-
-
-def _strengthens_optional(evidence, statements):
-    """Only compare an explicit optional action to the same standalone action."""
-    def clauses(lines):
-        return {part.strip() for line in lines for part in re.split(r"[，,。；;：:\n]", line)}
-
-    sources = clauses(evidence)
-    optional = {m[1] for text in sources
-                if (m := re.fullmatch(r"(?:本版|首版|用户)?(?:不要求|不强制(?:要求)?)([^？?]{2,80})", text))}
-    if not optional:
-        return False
-    claims = clauses(statements)
-    for action in optional:
-        hard = {prefix + action for prefix in ("不", "不得", "禁止", "必须", "强制")}
-        if hard.intersection(claims) - sources:
-            return True
-    return False
 
 
 def _single_control(rows):
@@ -166,21 +138,13 @@ def candidate_scope_problem(content, parent=None, *, same_input=False, users=Non
         if approved := (authorized_changes or {}).get(rid):
             clauses.extend(s for s in re.split(r"[，。；;、\n]", approved)
                            if not re.search(r"不(?:需要|支持|允许|提供|做|要)|无需|禁止|暂不|排除", s))
-        evidence = [users[k] for k in user_ids]
-        if approved:
-            evidence.append(approved)
-        if _strengthens_optional(evidence, statements):
-            return f"{rid} 将用户不要求的事项写成了强制或禁止条款。保留可选语义，具体实现取舍移至方案说明"
         anchors = _topics(" ".join(clauses))
         # Do not mistake an observable outcome in an acceptance test for an additional feature.
         for line in statements:
             for capability in _capabilities(line):
                 words = _topics(capability)
                 if words and not words.intersection(anchors):
-                    location = ("text" if line == text else
-                                f"acceptance_criteria/{item['acceptance_criteria'].index(line)}")
-                    return (f"{rid}/{location} 的新增能力在所引用户原话中没有对应对象。"
-                            "核对引用，移除无依据的新增功能，保留原目标与整改要求的可观察结果")
+                    return f"{rid} 的新增能力在所引用户原话中没有对应对象，请改为有依据的目标或并入原需求验收"
     return None
 
 

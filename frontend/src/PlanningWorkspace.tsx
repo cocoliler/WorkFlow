@@ -40,6 +40,14 @@ type Run = {
 type Plan = { id: string; revision: number; run_id: string };
 type Options = { fixtures: string[]; real_configured: boolean; model: string; offline_real_fixture?: string | null };
 type SampleInstall = { sample: string; spec_revision: Spec; planning_context: { mode: string } };
+type SampleList = { samples: string[] };
+const sampleLabels: Record<string, string> = {
+  campus: '跨园区会议室预约（8 需求 / 9 任务节点）',
+  e2e: '离线待办清单（3 需求 / 2 任务节点）',
+  ledger: '命令行记账本（4 需求 / 约 8 任务）',
+  'spec-only': '纯规格样例（无设计包）',
+};
+const sampleFixture: Record<string, string> = { campus: 'campus', e2e: 'e2e-handoff' };
 
 const labels: Record<string, string> = {
   QUEUED: '排队中', RUNNING: '规划中', SUCCEEDED: '待审核', NEEDS_INPUT: '待补充',
@@ -138,6 +146,8 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
   const [selected, selectRun] = useWorkspaceState('planning.run', () => '');
   const [constraints, setConstraints] = useWorkspaceState('planning.constraints', () => '');
   const [busy, setBusy] = useState(false);
+  const [samples, setSamples] = useState<string[]>(['e2e']);
+  const [sample, setSample] = useState('e2e');
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
   const [runError, setRunError] = useState('');
@@ -181,15 +191,18 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     if (!commandRequest.current) void refresh();
     const signal = controller.signal;
     try {
-      const [settings, revisions, real, test] = await Promise.all([
+      const [settings, revisions, real, test, sampleList] = await Promise.all([
         api<Options>(root + '/planning-options', undefined, undefined, signal),
         listSpecs(root, signal),
         api<Plan[]>(root + '/planning-plans?mode=REAL', undefined, undefined, signal),
         api<Plan[]>(root + '/planning-plans?mode=TEST', undefined, undefined, signal),
+        api<SampleList>(root + '/planning-samples', undefined, undefined, signal),
       ]);
       if (signal.aborted) return;
       setOptions(settings);
       setSpecs(revisions);
+      setSamples(sampleList.samples);
+      setSample(current => sampleList.samples.includes(current) ? current : sampleList.samples[0] ?? 'e2e');
       selectSpec(current => preferredDraft === 'latest' ? revisions.at(-1)?.id ?? '' :
         revisions.find(item => item.draft_id === preferredDraft)?.id ||
         (revisions.some(row => row.id === current) ? current : '') || revisions.at(-1)?.id || '');
@@ -264,14 +277,22 @@ function ProjectPlanning({ projectId, preferredDraft, onReview, showSpec, onSele
     {visibleError && <p role="alert">{visibleError} <button onClick={() => { setError(''); void load(); }}>刷新</button></p>}
     {notice && <p role="status">{notice}</p>}
     {panel === 'launch' && <div className="planning-sample-install">
+      <label>导入样例<select value={sample} disabled={busy} onChange={event => setSample(event.target.value)}>
+        {samples.map(name => <option key={name} value={name}>{sampleLabels[name] ?? name}</option>)}
+      </select></label>
       <button type="button" disabled={busy} onClick={() => {
         if (busy) return;
         const controller = new AbortController();
         commandRequest.current = controller;
+        const chosen = sample;
         setBusy(true); setError(''); setNotice('');
-        void api<SampleInstall>(root + '/planning-samples', { sample: 'e2e' }, crypto.randomUUID(), controller.signal)
+        void api<SampleInstall>(root + '/planning-samples', { sample: chosen }, crypto.randomUUID(), controller.signal)
           .then(value => {
-            setNotice(`已导入测试规格 v${value.spec_revision.revision}，可直接发起规划`);
+            const matchedFixture = sampleFixture[chosen] ?? chosen;
+            const fixtureReady = !!options?.fixtures.includes(matchedFixture);
+            if (fixtureReady) setFixture(matchedFixture);
+            setNotice(`已导入测试样例「${sampleLabels[chosen] ?? chosen}」规格 v${value.spec_revision.revision}` +
+              (fixtureReady ? `，固定样例可选 ${matchedFixture}` : '') + '，可直接发起规划');
             onSelectSpec();
             return load().then(() => selectSpec(value.spec_revision.id));
           })

@@ -24,7 +24,7 @@ def derive(proposal, spec, policy):
             "code": "REQUIREMENT_COVERAGE", "path": "/tasks", "severity": "error",
             "message": "未覆盖需求：" + "、".join(report["coverage"]["uncovered_ids"]),
         })
-    findings = [*_target_path_findings(proposal), *_test_independence_findings(proposal)]
+    findings = [*target_path_findings(proposal), *_test_independence_findings(proposal)]
     for item in findings:
         if item["severity"] == "error":
             report["valid"] = False
@@ -52,7 +52,7 @@ def _test_independence_findings(proposal):
                    "task_ids": [task.task_id], "edges": [], "suggestion": "把测试拆到依赖实现产物的独立任务"}
 
 
-def _target_path_findings(proposal):
+def target_path_findings(proposal):
     """组装依赖唯一的相对路径：非法或重名必须在冻结前拦下，缺失只作提示。"""
     seen = {}
     for index, task in enumerate(proposal.tasks):
@@ -66,10 +66,17 @@ def _target_path_findings(proposal):
                 continue
             normalized = value.replace("\\", "/")
             parts = normalized.split("/")
-            if (normalized.startswith("/") or ":" in normalized or ".." in parts or "" in parts
-                    or any(part in {".", ".."} for part in parts)):
+            reason = None
+            if normalized.startswith("/") or ":" in normalized:
+                reason = "不能以 / 开头或包含盘符"
+            elif any(part in {".", ".."} for part in parts):
+                reason = "不能包含 . 或 .. 段"
+            elif "" in parts:
+                reason = "不能以 / 结尾或包含连续的 /"
+            if reason:
                 yield {"code": "TARGET_PATH_INVALID", "path": path + "/target_path", "severity": "error",
-                       "message": f"{item.id} 的 target_path 必须是构建目录内的相对路径",
+                       "message": f"{item.id} 的 target_path 必须是构建目录内的规范相对路径（{reason}），"
+                                  "请改写为不带结尾 / 的路径，例如 app/modules/booking",
                        "task_ids": [task.task_id], "edges": [], "suggestion": ""}
                 continue
             key = normalized.casefold()

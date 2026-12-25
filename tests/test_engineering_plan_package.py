@@ -173,6 +173,15 @@ def test_campus_delivery_validates_artifacts_and_registers_once_under_concurrenc
         assert client.get(archived["handoff"]["execution_preparation_path"]).status_code == 409
 
 
+def test_historical_directory_target_paths_resolve_to_allowed_files():
+    from backend.execution.assembly import path_issue
+    from backend.execution.compiler import resolved_target_path
+    target, inferred = resolved_target_path("src/modules/booking/domain", "d-booking-domain")
+    assert target == "src/modules/booking/domain/d_booking_domain.py" and inferred
+    assert path_issue(target) is None
+    assert resolved_target_path("docs/api.md", "d-api") == ("docs/api.md", False)
+
+
 def test_rag_keeps_runtime_requirements_separate_from_engineering_tasks(scenario):
     app, _ = scenario
     with TestClient(app) as client:
@@ -344,12 +353,11 @@ def test_staged_package_and_native_execution_share_frozen_source(tmp_path, monke
             compile_package(EngineeringPlanPackage.model_validate(corrupted), RESOURCE)
         assert mismatch.value.code == "INVALID_EXECUTION_GRAPH"
 
-        incompatible = deepcopy(package)
-        incompatible["content"]["capability_requirements"]["engineering"][0]["capability"] = "engineering.release"
-        incompatible["package_hash"] = sha256_hex(incompatible["content"])
-        with pytest.raises(ApiError) as unsupported:
-            compile_package(EngineeringPlanPackage.model_validate(incompatible), deepseek_resource("deepseek-flash"))
-        assert unsupported.value.code == "EXECUTION_CAPABILITY_UNSUPPORTED"
+        portable = deepcopy(package)
+        portable["content"]["capability_requirements"]["engineering"][0]["capability"] = "engineering.release"
+        portable["package_hash"] = sha256_hex(portable["content"])
+        compiled = compile_package(EngineeringPlanPackage.model_validate(portable), deepseek_resource("deepseek-flash"))
+        assert any(node["task_context"]["capability"] == "engineering.release" for node in compiled["nodes"])
         assert binding["ir"]["source"]["plan_hash"] == package["content"]["frozen_plan"]["content_hash"]
         assert binding["ir"]["source"]["spec_hash"] == package["content"]["source_spec"]["content_hash"]
         assert {node["source_task_id"] for node in binding["ir"]["nodes"]} == {
@@ -403,11 +411,10 @@ def test_signed_runtime_flow_never_becomes_host_work(tmp_path, monkeypatch):
         }
         intent = {"plan_revision_id": plan["id"], "expected_package_hash": data["package_hash"]}
         route = base + "/execution-bindings"
-        blocked = client.post(route, json={**intent, "mode": "DEEPSEEK", "check": {"kind": "python"}})
-        assert blocked.status_code == 422, blocked.text
-        error = blocked.json()["error"]
-        assert error["code"] == "EXECUTION_CAPABILITY_UNSUPPORTED"
-        assert any(row["capability"] == "engineering.release" for row in error["issues"])
+        deepseek = client.post(route, json={**intent, "mode": "DEEPSEEK", "check": {"kind": "python"}})
+        assert deepseek.status_code == 200, deepseek.text
+        assert any(node["task_context"]["capability"] == "engineering.release"
+                   for node in deepseek.json()["ir"]["nodes"])
         fixture_binding = client.post(route, json=intent)
         assert fixture_binding.status_code == 200, fixture_binding.text
         ir = fixture_binding.json()["ir"]

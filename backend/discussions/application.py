@@ -1117,20 +1117,6 @@ class DiscussionService:
             )
         return 200, envelope
 
-    def _semantic_conflicts(self, session):
-        from .gap_service import GapReport, is_current
-        from spec_handoff.codes import Code, Finding
-
-        saved = self.repo.latest_gap_report(session.session_id, "candidate")
-        if not saved:
-            return ()
-        report = GapReport.model_validate(saved["report"])
-        if not is_current(session, report):
-            return ()
-        return tuple(Finding(Code.INVALID_VALUE, "/requirements", gap.description)
-                     for gap in report.gaps if gap.rule_id == "semantic.conflict"
-                     and gap.severity == "blocking" and gap.status in {"open", "reopened", "deferred"})
-
     def _sign_off(self, session: Any, *, draft_id: str, input_version: int) -> Any:
         """调用成员 5 的签收门禁。纯读：只回答"能不能签"，不推进状态。"""
         try:
@@ -1141,9 +1127,7 @@ class DiscussionService:
                 "缺少 spec_handoff 模块，无法校验签收条件",
                 status=500,
             ) from exc
-        result = sign_off(session, draft_id=draft_id, input_version=input_version)
-        conflicts = self._semantic_conflicts(session) if result.ok else ()
-        return replace(result, ok=False, findings=conflicts, handoff=None) if conflicts else result
+        return sign_off(session, draft_id=draft_id, input_version=input_version)
 
     def _signoff_rejected(self, session: Any, meta: Mapping[str, Any], result: Any) -> dict[str, Any]:
         """签收门禁拒绝：200 + decision.ok=false，附可定位的 findings（不占用幂等键）。"""
@@ -1277,10 +1261,6 @@ class DiscussionService:
         directed_tasks = directed.views(session, attempts)
         report = build_report(DraftSpec.parse(draft.content), session=session,
                               parent=parent_draft(session.drafts, draft)) if draft else None
-        if report and report.ok and draft.draft_id not in signed_drafts:
-            conflicts = self._semantic_conflicts(session)
-            if conflicts:
-                report = replace(report, findings=report.findings + conflicts)
         gate = readiness(session, draft, meta["state_version"], draft.draft_id in signed_drafts, report, participants) if draft else None
         return {
             "id": session.session_id,

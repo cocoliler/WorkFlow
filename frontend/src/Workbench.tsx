@@ -995,7 +995,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const selectedRole = allowedRoles.find((role) => role.role === analysisRole);
   const directedById = new Map(session?.directed_tasks?.map((task) => [task.interaction_id, task]));
   const activeWork = session?.initial_draft;
-  const impactDraft = activeDraft && activeDraft.input_version === session?.input_version && (!showWorking || canReopen) ? 'candidate'
+  const impactDraft = activeDraft && activeDraft.input_version === session?.input_version && !showWorking ? 'candidate'
     : activeWork && activeWork.input_version === session?.input_version ? 'working_draft' : undefined;
   const draftVersion = directedContext.draft === activeDraft?.draft_id ? activeDraft?.version
     : directedContext.draft === activeWork?.draft_id ? activeWork?.revision ?? 1 : undefined;
@@ -1255,16 +1255,9 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     if (!engineeringPath || !['awaiting_confirmation', 'completed'].includes(session?.status ?? '')) return;
     const controller = new AbortController();
     void api<EngineeringStatus>(engineeringPath, undefined, undefined, controller.signal).then(status => {
-      if (controller.signal.aborted || inFlight.current === engineeringKey) return;
-      if (!matches(status)) {
-        if (session?.status === 'completed') setSnapshot({ key: engineeringKey, failed: true });
-        return;
-      }
-      setSnapshot(old => old?.key === engineeringKey ? old : { key: engineeringKey, status });
-    }).catch(() => {
-      if (!controller.signal.aborted && session?.status === 'completed')
-        setSnapshot({ key: engineeringKey, failed: true });
-    });
+      if (!controller.signal.aborted && matches(status) && inFlight.current !== engineeringKey)
+        setSnapshot(old => old?.key === engineeringKey ? old : { key: engineeringKey, status });
+    }).catch(() => { /* The sign action retries the authoritative read before proceeding. */ });
     return () => controller.abort();
   }, [engineeringPath, engineeringKey, session?.status]);
   const engineering = snapshot?.key === engineeringKey ? snapshot.status : undefined;
@@ -1670,11 +1663,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 return review ? [[review.review_id, message.text] as const] : [];
               }))}
               onChecking={setCheckingGaps} onChecked={() => setEngineeringCheck(value => value + 1)}
-              dirtyReview={dirtyReview} gate={impactDraft === 'candidate' ? gate : undefined} retryCheck={() => {
-                if (session.status !== 'completed') return void checkBeforeSign(false);
-                void refresh.current();
-                setEngineeringCheck(value => value + 1);
-              }}
+              dirtyReview={dirtyReview} gate={impactDraft === 'candidate' ? gate : undefined} retryCheck={() => void checkBeforeSign(false)}
               onConfirm={impactDraft === 'candidate' ? confirmSpec : undefined}
               onRevise={impactDraft === 'candidate' && (canRevise || canReopen) ? () => openRevision() : undefined}
               busy={busy || inspecting} roleLabels={roleLabels} locate={locate} onStatus={setGapStatus} externalRefresh={engineeringCheck + gapRefresh}
@@ -1683,8 +1672,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 await runImpact(proposal.change_id, proposal.scope);
               }} />}
             {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)}
-              plan={artifact.signed && (artifact.draft.draft_id !== activeDraft?.draft_id || engineering?.handoff_ready)
-                ? () => void handSignedSpec(artifact.draft.draft_id) : undefined} />}
+              plan={artifact.signed ? () => void handSignedSpec(artifact.draft.draft_id) : undefined} />}
             {session && impactData?.id === session.id && impactData.proposals.map(proposal => {
               const report = impactData.reports.find(item => item.change_id === proposal.change_id);
               if (!report && (!proposal.analysis_required || proposal.status !== 'proposed')) return null;

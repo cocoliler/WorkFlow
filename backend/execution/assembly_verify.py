@@ -8,11 +8,12 @@ import subprocess
 from time import monotonic
 from zipfile import ZipFile
 
+from . import rework
 from .delivery_process import _limited_process, registered_interpreter
 from .runtime import ExecutionFailure
 
 
-MAX_TAIL = 2000
+MAX_TAIL = 8000
 _TEST_PATTERN = "*test*.py"
 _ENTRY_NAMES = ("demo.py", "self_check.py", "main.py")
 
@@ -53,9 +54,14 @@ def _execute(directory, argv, timeout):
         return {"status": "FAIL", "exit_code": None, "duration_ms": round((monotonic() - started) * 1000),
                 "stdout_tail": "", "stderr_tail": "PROCESS_START_FAILED"}
     passed = code == 0
-    return {"status": "PASS" if passed else "FAIL", "exit_code": code,
-            "duration_ms": round((monotonic() - started) * 1000),
-            "stdout_tail": _tail(out), "stderr_tail": _tail(err)}
+    outcome = {"status": "PASS" if passed else "FAIL", "exit_code": code,
+               "duration_ms": round((monotonic() - started) * 1000),
+               "stdout_tail": _tail(out), "stderr_tail": _tail(err)}
+    if not passed and any(str(part) == "unittest" for part in argv):
+        # 失败用例摘要在完整输出上解析，避免只保留尾部时丢掉前面的失败用例。
+        outcome.update(rework.unittest_output(err.decode("utf-8", errors="replace"),
+                                              out.decode("utf-8", errors="replace")))
+    return outcome
 
 
 def checks(directory):
@@ -113,9 +119,14 @@ def extract(archive_path, directory):
 def cold_run(archive_path, directory):
     """交付包复验：在解包后的干净目录重跑同一组检查，含冻结的独立测试。"""
     root = extract(archive_path, directory)
-    results = [{"case_id": "cold:" + item["case_id"],
-                **{key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}}
-               for item in run(root)]
+    results = []
+    for item in run(root):
+        row = {"case_id": "cold:" + item["case_id"],
+               **{key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}}
+        row.update({key: item[key] for key in
+                    ("failed_cases", "failed_case_count", "test_summary", "failed_cases_truncated")
+                    if key in item})
+        results.append(row)
     if any(path.is_file() for path in (root / "verification").glob("test_*.py")):
         outcome = _execute(root, [str(registered_interpreter()), "-m", "unittest", "discover", "-s", "verification",
                                   "-p", "test_*.py"], 120)

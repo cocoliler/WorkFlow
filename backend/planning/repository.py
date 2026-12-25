@@ -28,6 +28,14 @@ def plan_content_hash(plan):
     return sha256_hex(content)
 
 
+def _staged_tasks_match(draft_proposal, outcome_proposal):
+    """确认假设或清空阻塞问题不改变任务结构与工作包归属，其余修改仍需与运行结果完全一致。"""
+    def normalize(proposal):
+        return {**proposal, "blocking_questions": [],
+                "tasks": [{**task, "assumptions": []} for task in proposal["tasks"]]}
+    return outcome_proposal is not None and normalize(draft_proposal) == normalize(outcome_proposal)
+
+
 def _elapsed_ms(started_at, finished_at):
     if started_at is None:
         return 0
@@ -381,7 +389,7 @@ class PlanningRepository:
                     "confirmed_assumption_ids": assumptions, "created_at": timestamp()}
             if row["context_json"]:
                 plan["planning_context"] = json.loads(row["context_json"])
-            if outcome.get("staged_plan") and plan["proposal"] == outcome.get("proposal"):
+            if outcome.get("staged_plan") and _staged_tasks_match(plan["proposal"], outcome.get("proposal")):
                 plan["staged_plan"] = outcome["staged_plan"]
             if incremental_review:
                 plan["incremental_review"] = incremental_review

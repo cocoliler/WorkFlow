@@ -75,7 +75,7 @@ export function engineeringBlockers(count: number) {
 
 type Blocker = { gap_id?: string; rule_id?: string; description: string; target_object_refs: string[]; evidence_refs?: number[] };
 export function reviewGate(canSign: boolean, status?: {
-  signed: boolean; handoff_ready: boolean; review_accepted?: boolean; report_id: string | null; blockers: Blocker[];
+  signed: boolean; handoff_ready: boolean; report_id: string | null; blockers: Blocker[];
 }, failed = false) {
   const unique = new Map<string, Blocker>();
   for (const gap of status?.blockers ?? []) {
@@ -86,18 +86,13 @@ export function reviewGate(canSign: boolean, status?: {
   const blockers = signed && status?.handoff_ready ? [] : [...unique.values()];
   const checked = !!status?.report_id;
   const only = !status?.signed && canSign && (blockers.length > 0 || failed);
-  const recovery = !signed || status?.handoff_ready ? undefined
-    : !checked && status?.review_accepted !== false ? 'check' : 'revise';
-  const title = signed ? !recovery ? '已签收 · 可交接'
-    : recovery === 'check' ? '已签收 · 待检查工程交接'
-    : blockers.length ? `已签收 · 工程交接受阻 ${blockers.length} 项`
-    : status?.review_accepted === false ? '已签收 · 需修订并重新评审' : '已签收 · 需重新修订签收'
+  const title = status?.signed ? status.handoff_ready ? '已签收 · 可交接' : '已签收 · 暂不可交接'
     : !canSign ? '需要确认或修订'
     : failed ? '检查未完成，可重试'
     : blockers.length ? `规格可签收 · 工程交接受阻 ${blockers.length} 项`
     : checked ? '规格可签收 · 工程预检通过' : '工程尚未检查';
   const label = !canSign || status?.signed ? '' : only ? '仅签收规格' : checked ? '确认并签收' : '检查并签收';
-  return { blockers, title, label, only, failed, signed, recovery };
+  return { blockers, title, label, only, failed, signed };
 }
 export type ReviewGate = ReturnType<typeof reviewGate>;
 

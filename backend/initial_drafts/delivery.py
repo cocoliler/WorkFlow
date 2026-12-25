@@ -332,52 +332,18 @@ def merge_delivery_constraints(messages, constraints, *, network_correction_seq=
     return tuple(merged.values())
 
 
-def _cited_delivery_detail(label, detail, source):
-    """Match whole clauses in order, including a joined restriction from the same sentence."""
-    # A paraphrase must not gain authority by matching part of a negated clause.
-    original = [part.strip() for part in re.split(r"[，,]", detail)]
-    for sentence, alternative in scoped_sentences(source):
-        if alternative:
-            continue
-        clauses = list(current_clauses(sentence))
-        if not clauses or re.sub(rf"^{label}\s*[:：]\s*", "", clauses[0]) != original[0]:
-            continue
-        if clauses[1:len(original)] == original[1:]:
-            return True
-        # A final restriction may be joined to the preceding clause with 且.
-        head, sep, tail = original[-1].partition("且")
-        if sep and head and clauses[1:len(original)] == [*original[1:-1], head]:
-            restriction = re.sub(r"^(?:页面|应用|系统)(?=不|不得|禁止)", "", tail)
-            if restriction.startswith(("不", "禁止")) and restriction in clauses[len(original):]:
-                return True
-    return False
-
-
-def candidate_delivery_fields(content: dict, constraints, messages=()) -> dict:
+def candidate_delivery_fields(content: dict, constraints) -> dict:
     """Project the scoped working-draft values into the unmodified v1.0 schema."""
     additions = {}
-    sources = {m.seq: m.text for m in messages if m.role == "user"}
-    result = dict(content)
     for entry in constraints:
         kind = delivery_kind(entry.target_id)
         if not kind:
             continue
         field = "delivery_requirements" if kind in {"software", "platform", "artifact"} else "technical_constraints"
-        label, value = DELIVERY_LABELS[kind], entry.content["text"]
-        additions.setdefault(field, {})[label] = value
-        # A repeated label in the other section may include verbatim user detail.
-        # Preserve that detail as prose; never treat a prefix alone as approval.
-        other = "technical_constraints" if field == "delivery_requirements" else "delivery_requirements"
-        for index, line in enumerate(result.get(other, ())):
-            if not isinstance(line, str):
-                continue
-            match = re.fullmatch(rf"{label}\s*[:：]\s*({re.escape(value)}[，,][^；;。]+)。?", line.strip())
-            if match and any(_cited_delivery_detail(label, match[1], sources.get(seq, ""))
-                             for seq in entry.content.get("source_seqs", ())):
-                result[other] = list(result[other])
-                result[other][index] = label + "为" + match[1] + "。"
+        additions.setdefault(field, {})[DELIVERY_LABELS[kind]] = entry.content["text"]
+    result = dict(content)
     for field, values in additions.items():
-        result[field] = replace_delivery_lines(result.get(field, ()), values)
+        result[field] = replace_delivery_lines(content.get(field, ()), values)
     return result
 
 

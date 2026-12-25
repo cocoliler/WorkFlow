@@ -59,6 +59,7 @@ class ProviderResponse:
 
 class ProviderFailureKind(StrEnum):
     AUTH = "auth"
+    INSUFFICIENT_BALANCE = "insufficient_balance"
     RATE_LIMIT = "rate_limit"
     TIMEOUT = "timeout"
     NETWORK = "network"
@@ -68,6 +69,7 @@ class ProviderFailureKind(StrEnum):
 
 _FAILURE_MESSAGES = {
     ProviderFailureKind.AUTH: "模型服务认证失败",
+    ProviderFailureKind.INSUFFICIENT_BALANCE: "模型服务余额不足，请充值后重试",
     ProviderFailureKind.RATE_LIMIT: "模型服务限流",
     ProviderFailureKind.TIMEOUT: "模型请求超时",
     ProviderFailureKind.NETWORK: "模型服务连接失败",

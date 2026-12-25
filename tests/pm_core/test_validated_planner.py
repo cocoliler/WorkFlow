@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pm_support
 from backend.planning.se_contracts import IssueCode, PlanningMode, RunFailureCode, TaskProposal
-from backend.planning.se_contracts.constants import MAX_EDGES
+from backend.planning.se_contracts.constants import MAX_EDGES, PLANNING_DEADLINE_SECONDS
 from backend.planning.orchestration import validate_workflow
 from backend.planning.pm import planner
 from backend.planning.pm.planner import ProposalKind
@@ -295,7 +295,7 @@ class ValidatedPlannerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_freezing_inputs_consumes_the_global_deadline(self):
         provider = SequenceProvider(ProviderResponse(CANDIDATE, USAGE))
-        with patch.object(planner, "_snapshot_clock", side_effect=(10.0, 190.0), create=True):
+        with patch.object(planner, "_snapshot_clock", side_effect=(10.0, 10.0 + PLANNING_DEADLINE_SECONDS), create=True):
             result = await self.run_plan(provider)
 
         self.assertIs(result.kind, ProposalKind.FAILED)
@@ -303,23 +303,13 @@ class ValidatedPlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.attempt_count, 0)
         self.assertEqual(provider.calls, [])
 
-    async def test_insufficient_remaining_tokens_prevent_graph_repair_request(self):
-        provider = SequenceProvider(ProviderResponse(response(missing_dependency()).content))
-        result = await self.run_plan(provider, estimate_input_tokens=lambda _: 13_000)
-        self.assertIs(result.kind, ProposalKind.FAILED)
-        self.assertIs(result.error.code, RunFailureCode.MODEL_BUDGET)
-        self.assertEqual(result.attempt_count, 1)
-        self.assertEqual(len(provider.calls), 1)
-        self.assertTrue(result.diagnostics[0].usage_unknown)
-        self.assertEqual(result.graph_check.report.errors[0].code, IssueCode.MISSING_DEPENDENCY)
-
     async def test_parser_deadline_prevents_starting_d(self):
         clock = Clock()
         parse = planner.parse_proposal
 
         def late_parser(reply):
             parsed = parse(reply)
-            clock.now += 180
+            clock.now += PLANNING_DEADLINE_SECONDS
             return parsed
 
         provider = SequenceProvider(ProviderResponse(CANDIDATE, USAGE))
@@ -335,7 +325,7 @@ class ValidatedPlannerTests(unittest.IsolatedAsyncioTestCase):
 
         def late_validator(*args):
             report = validate_workflow(*args)
-            clock.now += 180
+            clock.now += PLANNING_DEADLINE_SECONDS
             return report
 
         provider = SequenceProvider(ProviderResponse(CANDIDATE, USAGE))
@@ -354,7 +344,7 @@ class ValidatedPlannerTests(unittest.IsolatedAsyncioTestCase):
 
         def late_feedback(prompt, *args):
             feedback = original(prompt, *args)
-            clock.now += 180
+            clock.now += PLANNING_DEADLINE_SECONDS
             return feedback
 
         provider = SequenceProvider(response(missing_dependency()))

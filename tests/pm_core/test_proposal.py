@@ -96,6 +96,13 @@ class CriticalAssumptionTests(unittest.TestCase):
         self.assertEqual(proposal.blocking_questions, ["现有问题？", "现有问题？"])
         self.assertEqual(with_blocking_questions(blocked), blocked)
 
+    def test_extra_questions_merge_with_existing_and_critical_questions(self):
+        proposal = TaskProposal.model_validate(self.payload)
+        blocked = with_blocking_questions(proposal, ["模块问题？", "现有问题？"])
+        self.assertEqual(blocked.blocking_questions[:2], ["模块问题？", "现有问题？"])
+        self.assertIn("A-01", blocked.blocking_questions[2])
+        self.assertEqual(with_blocking_questions(blocked), blocked)
+
     def test_full_question_list_keeps_critical_information_or_fails(self):
         self.payload["blocking_questions"] = [f"已有问题 {i}？" for i in range(MAX_BLOCKING_QUESTIONS)]
         proposal = TaskProposal.model_validate(self.payload)

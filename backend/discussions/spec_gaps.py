@@ -23,7 +23,7 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=14)
+RULESET = VersionRef(id="design-gaps", version=11)
 ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=6)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
@@ -132,10 +132,6 @@ class GapReport(DraftModel):
     created_at: str
 
 
-def current_engineering_check(report: GapReport) -> bool:
-    return report.engineering_checked and report.engineering_ruleset == ENGINEERING_RULESET
-
-
 def rule(key, dimension, kinds, condition, depth, severity, gap_type, description, action,
          roles=("product",), method="deterministic"):
     return GapRule(rule_id=key, category=dimension, applicable_object_types=kinds,
@@ -144,7 +140,7 @@ def rule(key, dimension, kinds, condition, depth, severity, gap_type, descriptio
                    capabilities=roles, detection_method=method)
 
 
-VAGUE = re.compile(r"尽快|适当|便捷|快速(?!再?(?:连续|点击|输入|切换))|流畅|体验良好|高效|足够|友好|及时|易用|性能良好|as needed|user.friendly|and so on|fast enough", re.I)
+VAGUE = re.compile(r"尽快|适当|便捷|快速(?!连续|点击|输入|切换)|流畅|体验良好|高效|足够|友好|及时|易用|性能良好|as needed|user.friendly|and so on|fast enough", re.I)
 EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开|无效|拒绝|库存不足|error|fail|retry|reject|conflict|invalid", re.I)
 _GENERIC_ACCEPTANCE = re.compile(r"^(?:完成目标|满足需求|符合预期|测试通过|功能正常|正常运行)\s*[:：。\s]", re.I)
 _UI_INVENTORY = re.compile(r"(?:页面|界面)中?(?:仅|只)?提供[^。；，]{0,40}(?:输入框|文本框|按钮|复选框|下拉框)$")
@@ -309,8 +305,7 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
         applicable = active and DEPTHS.index(depth) >= DEPTHS.index(config.target_depth)
         fingerprint = content_hash([RULESET.version, config.model_dump(mode="json"), inputs, applicable, targets, evidence, details])
         saved = previous_observations.get((config.rule_id, scope))
-        if (saved and saved.fingerprint == fingerprint
-                and (not config.rule_id.startswith("engineering.") or current_engineering_check(previous))):
+        if saved and saved.fingerprint == fingerprint:
             reused += 1
             observations.append(saved)
             return
@@ -439,16 +434,10 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
                     details=item["text"])
 
     scenarios = [obj for obj in objects.values() if obj.kind in {"flow", "flow_step", "scenario", "requirement"}]
-    scenario_text = {}
-    for obj in scenarios:
-        req = reqs.get(obj.object_id)
-        criteria = req.acceptance_criteria if req else ()
-        scenario_text[obj.object_id] = " ".join((obj.title, obj.description, *criteria))
-
     def coverage(key, condition, pattern, message, action, kinds, dimension="scenarios", gap_type="UNCOVERED_SCENARIO"):
         config = rule(key, dimension, kinds, condition, "detailed", "important", gap_type, message,
                       action, ("product", "architect"))
-        matching = [key for key, text in scenario_text.items() if re.search(pattern, text, re.I)]
+        matching = [obj.object_id for obj in scenarios if re.search(pattern, f"{obj.title} {obj.description}", re.I)]
         eligible = [obj for obj in scenarios if obj.kind in {"flow", "requirement"}]
         target = tuple(obj.object_id for obj in eligible) if len(eligible) == 1 else ()
         present(config, "@draft", matching, active=(condition == "存在核心业务行为" and bool(eligible)) or condition in traits,
@@ -462,8 +451,7 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
              "constraints", "UNDERSPECIFIED")
     coverage("realtime.recovery", "realtime", r"重连|断开|冲突|reconnect|conflict",
              "缺少实时同步异常规则", "明确冲突修改和连接恢复时如何处理共享状态。", ("flow", "requirement"))
-    coverage("personal.persistence", "personal", r"保存|恢复|持久化|persist|save|(?:无需|不)存储|"
-             r"(?:刷新(?:或重新加载)?|重新打开|重新加载)(?:页面)?(?:后)?(?:归零|清空|重置|(?:重新)?显示\s*0(?!\d))",
+    coverage("personal.persistence", "personal", r"保存|恢复|持久化|persist|save",
              "缺少保存和恢复行为", "说明数据在退出、重启或写入失败后如何处理。", ("flow", "requirement"),
              "requirements", "UNDERSPECIFIED")
 
@@ -537,11 +525,6 @@ def assess(session, draft, *, kind, depth, previous, report_id, created_at, sign
         if prior.rule_id == "risk.unresolved" and prior.target_object_refs:
             resolved = resolved or prior.target_object_refs[0] not in objects
         status = "closed" if resolved or prior.status == "closed" else "stale"
-        # Skipping or failing a check cannot clear a conflict on unchanged content.
-        if (prior.rule_id == "semantic.conflict" and prior.severity == "blocking"
-                and prior.content_hash == digest and prior.draft_id == draft.draft_id
-                and status == "stale" and prior.status in {"open", "reopened", "deferred"}):
-            status = prior.status
         gaps.append(prior.model_copy(update={"status": status}))
     gaps.sort(key=lambda item: (("blocking", "important", "optional").index(item.severity), item.rule_id, item.gap_id))
     suggestions = []

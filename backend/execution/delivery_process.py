@@ -18,6 +18,7 @@ MAX_PROGRESS_BYTES = 8 * 1024
 MAX_PROGRESS_FRAMES = 24
 RUN_TIMEOUT = 8
 MEMORY_LIMIT = 192 * 1024 * 1024
+PROCESS_LIMIT = 32
 _PROGRESS_PREFIX = PROGRESS_PREFIX.encode("ascii")
 _PROGRESS_STAGES = {
     "--check": {
@@ -92,7 +93,7 @@ def _attach_job(process):
         raise ExecutionFailure("PROCESS_ISOLATION_UNAVAILABLE")
     limits = Extended()
     limits.basic.flags = 0x00000008 | 0x00000100 | 0x00002000
-    limits.basic.process_count = 1
+    limits.basic.process_count = PROCESS_LIMIT
     limits.process_memory = MEMORY_LIMIT
     if not (kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits))
             and kernel.AssignProcessToJobObject(job, int(process._handle)) and resume(int(process._handle)) == 0):

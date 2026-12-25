@@ -1,0 +1,266 @@
+{
+  "schema_version": "1.0",
+  "design": {
+    "product_name": "命令行记账本",
+    "positioning": {
+      "id": "pos-1",
+      "text": "面向个人用户的本地命令行记账工具，数据保存在本地 JSON 文件，离线可用且写入可靠。",
+      "status": "confirmed",
+      "source_seqs": [1]
+    },
+    "goals": [
+      { "id": "goal-record", "text": "记录每一笔收入与支出并在重启后保留", "status": "confirmed", "source_seqs": [1] },
+      { "id": "goal-report", "text": "按月份查询明细并汇总收入、支出与结余", "status": "confirmed", "source_seqs": [1] },
+      { "id": "goal-safe", "text": "拒绝非法输入并在账本损坏时保护原文件", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "actors": [
+      { "id": "actor-user", "text": "在个人电脑上记录收支的个人用户", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "scenarios": [
+      {
+        "id": "scn-add",
+        "text": "添加一笔收入或支出",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-user"],
+        "trigger": "用户执行 add 子命令提交金额、分类、日期和备注",
+        "outcome": "合法记录写入账本并可在后续查询中看到，非法输入被拒绝且账本不新增记录"
+      },
+      {
+        "id": "scn-query",
+        "text": "按月份查询明细与统计",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-user"],
+        "trigger": "用户执行 list 或 report 子命令并指定月份",
+        "outcome": "只返回该月记录并给出总收入、总支出和结余，空月份三项汇总为 0"
+      },
+      {
+        "id": "scn-delete",
+        "text": "删除记录与处理损坏账本",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-user"],
+        "trigger": "用户执行 delete 子命令，或读取到的账本文件内容损坏",
+        "outcome": "删除生效并同步影响统计；不存在的 ID 返回明确错误；损坏文件报错且原文件不被改写"
+      },
+      {
+        "id": "scn-cli",
+        "text": "使用命令行入口与查看说明",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-user"],
+        "trigger": "用户运行 main.py 或查看 README.md",
+        "outcome": "四个子命令可用，成功退出码为 0，错误退出码非 0 且信息写入标准错误，无参数运行时打印用法并以 0 退出"
+      }
+    ],
+    "business_flows": [
+      {
+        "id": "flow-add",
+        "text": "添加记录流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-add-1", "text": "校验金额、日期、分类与备注并生成带唯一 ID 的记录", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-ledger", "actor_id": "actor-user", "outcome": "合法记录待写入，非法输入被拒绝" },
+          { "id": "step-add-2", "text": "通过临时文件原子替换写入账本", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-ledger", "actor_id": "actor-user", "outcome": "账本文件完整写入新记录" }
+        ]
+      },
+      {
+        "id": "flow-query",
+        "text": "月度查询与统计流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-query-1", "text": "读取账本并按月份过滤记录", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-report", "actor_id": "actor-user", "outcome": "得到目标月份的记录列表" },
+          { "id": "step-query-2", "text": "精确汇总总收入、总支出与结余", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-report", "actor_id": "actor-user", "outcome": "汇总结果与明细一致且保留两位小数" },
+          { "id": "step-query-3", "text": "向标准输出打印明细与汇总", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-cli", "actor_id": "actor-user", "outcome": "命令行输出可读的明细和汇总" }
+        ]
+      },
+      {
+        "id": "flow-delete",
+        "text": "删除记录与损坏处理流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-delete-1", "text": "按 ID 查找并删除记录，找不到时报告错误", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-ledger", "actor_id": "actor-user", "outcome": "目标记录被移除或返回记录不存在" },
+          { "id": "step-delete-2", "text": "读取或解析账本失败时报告可读错误并保留原文件", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-ledger", "actor_id": "actor-user", "outcome": "进程返回非 0 且原文件内容未改变" }
+        ]
+      },
+      {
+        "id": "flow-cli",
+        "text": "命令行解析与退出码流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-cli-1", "text": "解析子命令与参数，无参数时打印用法", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-cli", "actor_id": "actor-user", "outcome": "得到待执行的子命令或用法说明" },
+          { "id": "step-cli-2", "text": "调用账本与统计能力并返回退出码", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-cli", "actor_id": "actor-user", "outcome": "成功返回 0，错误返回非 0 并输出到标准错误" }
+        ]
+      }
+    ],
+    "scope_in": [
+      { "id": "scope-in-1", "text": "本地 JSON 账本的添加、查询、月度统计与删除", "status": "confirmed", "source_seqs": [1] },
+      { "id": "scope-in-2", "text": "命令行入口、退出码约定、自动化测试与 README 说明", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "scope_out": [
+      { "id": "scope-out-1", "text": "多用户账号、联网同步与数据库服务", "status": "confirmed", "source_seqs": [1] },
+      { "id": "scope-out-2", "text": "图形界面、图表与银行流水导入", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "boundaries": [
+      { "id": "boundary-json", "text": "账本数据只保存在本地 JSON 文件中，默认路径为当前目录的 ledger.json", "status": "confirmed", "source_seqs": [1] },
+      { "id": "boundary-atomic", "text": "账本写入必须先写临时文件再原子替换，避免产生半写文件", "status": "confirmed", "source_seqs": [1] },
+      { "id": "boundary-stderr", "text": "错误信息输出到标准错误，且退出码与成功或失败一致", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "external_dependencies": [],
+    "constraints": [
+      { "id": "con-stdlib", "text": "仅使用 Python 3 标准库实现，不依赖第三方包或网络服务", "origin": "user", "rule_ref": null, "source_seqs": [1] },
+      { "id": "con-decimal", "text": "金额校验与计算使用十进制精确运算，不使用二进制浮点累加", "origin": "user", "rule_ref": null, "source_seqs": [1] },
+      { "id": "con-flat-modules", "text": "Python 模块放在构建目录根下并可直接互相 import，测试文件以 test_ 开头位于根目录", "origin": "user", "rule_ref": null, "source_seqs": [1] }
+    ],
+    "suggestions": [],
+    "assumptions": [
+      { "id": "asm-single-user", "text": "个人单机使用，不需要账号、多用户或联网同步", "status": "assumed", "source_seqs": [1] },
+      { "id": "asm-date-format", "text": "日期只接受公历 YYYY-MM-DD 格式，时区不参与统计", "status": "assumed", "source_seqs": [1] }
+    ],
+    "risks": [
+      { "id": "risk-corrupt", "text": "账本文件损坏时被错误覆盖，导致已有记录丢失", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-precision", "text": "使用二进制浮点累计金额导致汇总出现小数误差", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-atomic", "text": "写入中途失败留下半写或空账本文件", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "open_questions": [],
+    "custom_sections": {
+      "project_type": "本地命令行工具",
+      "technical_architecture": "Python 标准库 + 本地 JSON 账本；按账本存储、月度统计、命令行入口三个模块拆分",
+      "interface_contract": [
+        "接口契约：CLI 入口为 python main.py [--ledger PATH] <子命令> ...；无参数或 --help 时向 stdout 打印用法并以 0 退出。",
+        "接口契约：add <amount> <category> <date> [--kind expense|income] [--note TEXT]；金额/分类/日期为位置参数。",
+        "接口契约：list [YYYY-MM] [--month YYYY-MM] [--kind expense|income]；report [YYYY-MM] [--month YYYY-MM]；delete <record_id>。",
+        "接口契约：--ledger/-l PATH 只定义在顶层 parser 且只能放在子命令之前；子命令 parser 不得重复定义 --ledger。",
+        "接口契约：未指定 --ledger 时使用当前工作目录的 ledger.json；增删改只作用于该路径，不写其他路径。",
+        "接口契约：退出码：成功 0；输入/数据/记录不存在/参数错误非 0 且 stderr 非空；无参数运行例外返回 0。",
+        "接口契约：账本为 JSON 对象 {\"version\":1,\"records\":[...]}；version 必须为整数 1，records 必须为数组。",
+        "接口契约：每条记录为对象，须含 id、kind、amount、category、date、note 六字段；id 为账本内唯一非空字符串。",
+        "接口契约：kind 为 expense/income（--kind 不区分大小写，其它值报错）；note 为字符串可空；category 去空白后非空。",
+        "接口契约：amount 为正十进制字符串且最多两位小数，保存与输出统一为两位小数，拒绝 0/负数/非数字/科学计数法/超两位；date 为 YYYY-MM-DD 有效公历日期。",
+        "接口契约：损坏判据：非法 JSON、根非对象、version 缺失或非整数 1、records 缺失或非数组、记录字段缺失或类型/值非法、id 重复。",
+        "接口契约：账本损坏时 load 抛 LedgerCorruptError；CLI 非 0 退出并把可读错误写到 stderr，且不得改写或覆盖原文件。",
+        "接口契约：账本缺失视为空账本：list/report 成功且不创建文件；add 创建文件；delete 不存在 id 失败且不创建或改写文件。",
+        "接口契约：记录行格式为 <id>\\t<date>\\t<收入|支出>\\t<category>\\t<amount>[\\t<note>]，字段用单个 \\t 分隔，空 note 省略第 6 列。",
+        "接口契约：add/delete 成功输出记录行（add 行为新记录 id）；list 每条记录一行且无记录不含 \\t；测试按 \\t 字段解析。",
+        "接口契约：report 输出该月记录行及含“总收入”“总支出”“结余”与对应两位小数金额的汇总，空月三项均为 0.00；只断言标签与金额。",
+        "接口契约：ledger_store.py 类 LedgerStore(path=\"ledger.json\")：load()、save(records=None)、list_all()、list_by_month(year,month)。",
+        "接口契约：LedgerStore.add(amount,category,date,note=\"\",kind=\"expense\") 与 delete(record_id) 均返回记录 dict。",
+        "接口契约：异常基类 LedgerError(Exception)；LedgerValidationError、LedgerCorruptError、RecordNotFoundError 均继承 LedgerError。",
+        "接口契约：load() 缺失文件返回 []、损坏抛 LedgerCorruptError；save(records=None) 先写同目录临时文件再 os.replace 原子替换。",
+        "接口契约：add 校验输入并加载现有账本（缺失按空），生成唯一 id 追加后原子保存；校验失败抛 LedgerValidationError 且文件不变。",
+        "接口契约：delete 找不到 id 抛 RecordNotFoundError 且文件不变；list_by_month(year,month) 按记录日期年月过滤，非法月份抛 LedgerValidationError。",
+        "接口契约：ledger_report.py 定义 parse_month(value)->(int,int)（接受 YYYY-MM，拒绝非法月份）与 LedgerReport(store)。",
+        "接口契约：LedgerReport.records(year,month) 返回该月记录；summary(year,month) 返回含 income/expense/balance 三项两位小数字符串的 dict。",
+        "接口契约：LedgerReport 用 Decimal 计算且 balance=income-expense，空月三项为 \"0.00\"，只统计目标月份且不修改账本。",
+        "接口契约：main.py 只做 CLI 解析并调用 LedgerStore/LedgerReport；捕获 LedgerError 与 OSError，错误写 stderr 并返回非 0。",
+        "接口契约：测试只断言本契约规定的语法、选项、退出码、记录行、汇总金额、JSON 结构、方法签名与异常；不得断言中文提示文案、id 算法或未列出的格式。",
+        "接口契约：测试必须用临时目录并以 --ledger PATH（子命令前）运行 CLI，不得在构建目录留下 ledger.json 等运行产物，不得改弱断言。"
+      ]
+    }
+  },
+  "modules": [
+    {
+      "id": "mod-ledger", "name": "账本存储与校验", "text": "负责账本记录的读取、输入校验、添加、删除与原子持久化，金额使用十进制字符串保存。", "status": "confirmed",
+      "parent_id": null, "depends_on": [], "interacts_with": ["mod-report", "mod-cli"],
+      "objective": "提供可靠且可被统计与命令行复用的账本读写能力",
+      "non_responsibilities": ["不负责月度统计与命令行参数解析"],
+      "interfaces": ["LedgerStore"],
+      "local_constraints": ["默认账本路径为当前目录的 ledger.json", "写入使用临时文件加原子替换", "金额以两位小数字符串保存"],
+      "acceptance_criteria": ["非法金额或日期被拒绝且账本不变", "合法记录在进程重启后仍可读取", "损坏账本报错且原文件内容不被覆盖"],
+      "scenario_ids": ["scn-add", "scn-delete"], "boundary_ids": ["boundary-json", "boundary-atomic"],
+      "external_dependency_ids": [], "risk_ids": ["risk-corrupt", "risk-atomic", "risk-precision"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R1", "R3"], "flow_ids": ["flow-add", "flow-delete"],
+      "decision_ids": ["dec-json", "dec-atomic", "dec-decimal"]
+    },
+    {
+      "id": "mod-report", "name": "查询与月度统计", "text": "按月份过滤账本记录，并计算该月总收入、总支出和结余。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-ledger"], "interacts_with": ["mod-cli"],
+      "objective": "保证查询与汇总结果基于账本真实记录且金额精确",
+      "non_responsibilities": ["不负责写入或修改账本"],
+      "interfaces": ["LedgerReport"],
+      "local_constraints": ["结余必须等于总收入减总支出，金额按十进制精确计算"],
+      "acceptance_criteria": ["只返回目标月份的记录", "收入、支出和结余与手工计算一致", "空月份返回明细为空且三项汇总为 0"],
+      "scenario_ids": ["scn-query"], "boundary_ids": ["boundary-json"],
+      "external_dependency_ids": [], "risk_ids": ["risk-precision"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R2"], "flow_ids": ["flow-query"],
+      "decision_ids": ["dec-decimal"]
+    },
+    {
+      "id": "mod-cli", "name": "命令行入口与文档", "text": "解析 add、list、report、delete 子命令与参数，统一错误输出与退出码，并维护 README 使用说明。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-ledger", "mod-report"], "interacts_with": ["mod-ledger", "mod-report"],
+      "objective": "提供一致且可脚本化调用的命令行界面",
+      "non_responsibilities": ["不直接读写账本文件"],
+      "interfaces": ["main.py", "README.md"],
+      "local_constraints": ["main.py 为唯一入口", "无参数运行时打印用法并以 0 退出"],
+      "acceptance_criteria": ["四个子命令均可用且退出码符合约定", "输入或数据错误以非 0 退出并写入标准错误", "README 包含每个子命令的参数格式与示例"],
+      "scenario_ids": ["scn-cli", "scn-query"], "boundary_ids": ["boundary-stderr"],
+      "external_dependency_ids": [], "risk_ids": [],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R4"], "flow_ids": ["flow-cli", "flow-query"],
+      "decision_ids": ["dec-cli"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "dec-json", "topic": "账本存储格式", "conclusion": "账本以 JSON 对象保存记录列表，包含版本号和记录数组",
+      "rationale": "无需数据库即可持久化，便于人工查看与恢复", "alternatives": ["CSV 文件", "SQLite 数据库"],
+      "tradeoffs": ["每次写入需要读取并重写整个文件，适合个人规模数据"],
+      "module_ids": ["mod-ledger"], "requirement_ids": ["R1"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-atomic", "topic": "账本写入方式", "conclusion": "先写入同目录临时文件并刷新，再原子替换目标账本文件",
+      "rationale": "避免进程中断留下半写文件或覆盖损坏的源文件", "alternatives": ["直接覆盖写入账本文件"],
+      "tradeoffs": ["需要处理临时文件清理与跨平台替换行为"],
+      "module_ids": ["mod-ledger"], "requirement_ids": ["R3"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-decimal", "topic": "金额表示与计算", "conclusion": "金额以最多两位小数的字符串保存，校验与汇总使用 Decimal 运算",
+      "rationale": "避免二进制浮点误差导致结余与明细不一致", "alternatives": ["直接使用 float"],
+      "tradeoffs": ["读写时需要做字符串与 Decimal 的转换"],
+      "module_ids": ["mod-ledger", "mod-report"], "requirement_ids": ["R1", "R2"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-cli", "topic": "命令行接口与退出码", "conclusion": "使用 argparse 实现四个子命令，成功返回 0，错误写入标准错误并返回非 0",
+      "rationale": "符合命令行工具惯例，便于脚本调用和自动化测试验证", "alternatives": ["位置参数判断子命令类型"],
+      "tradeoffs": ["无参数运行需要单独处理为打印用法并返回 0"],
+      "module_ids": ["mod-cli"], "requirement_ids": ["R4"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    }
+  ],
+  "review": {
+    "status": "PASS",
+    "verdict": "pass",
+    "source_seqs": [1],
+    "summary": "设计结构完整，4 项需求均由三个模块承载，关键约束、风险与决策已登记。",
+    "findings": [],
+    "verified_findings": [],
+    "questions": [],
+    "module_reviews": {}
+  },
+  "traceability": {
+    "source_seqs": [1],
+    "requirements": {
+      "R1": { "module_ids": ["mod-ledger"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R2": { "module_ids": ["mod-report"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R3": { "module_ids": ["mod-ledger"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R4": { "module_ids": ["mod-cli"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] }
+    },
+    "module_changes": {},
+    "module_topics": {}
+  }
+}

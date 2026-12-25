@@ -7,7 +7,7 @@ from .pm.providers.deepseek import DeepSeekProvider
 from .pm.providers.fixture import TestFixtureProvider
 from .pm.types import ModelLimits, ProviderResponse
 from .se_contracts import PlanningMode
-from .se_contracts.constants import MAX_OUTPUT_TOKENS, TOKEN_RESERVE_PER_RUN
+from .se_contracts.constants import MAX_OUTPUT_TOKENS, MODEL_CONTEXT_TOKENS
 
 FIXTURES = {p.stem: p for p in Path(__file__).with_name("fixtures").glob("*.json")}
 
@@ -37,6 +37,6 @@ async def open_provider(settings, mode, fixture_id):
         cls = OfflineRealFixtureProvider if mode == "REAL" else TestFixtureProvider
         yield cls(fixture_id=selected, fixtures={selected: reply})
     else:
-        limits = {settings.planning_model: ModelLimits(TOKEN_RESERVE_PER_RUN, MAX_OUTPUT_TOKENS)}
+        limits = {settings.planning_model: ModelLimits(MODEL_CONTEXT_TOKENS, MAX_OUTPUT_TOKENS)}
         async with DeepSeekProvider(api_key=settings.api_key, allowed_models=limits) as provider:
             yield provider

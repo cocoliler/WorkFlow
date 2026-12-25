@@ -421,3 +421,31 @@ def test_child_can_write_and_explicitly_submit_in_one_call(tmp_path):
     )
     assert (workspace / artifact["path"]).read_bytes() == GOOD.encode()
     assert len(provider.requests) == 1
+
+
+def test_mixed_deliverable_types_choose_static_checks_by_extension(tmp_path):
+    workspace = setup(tmp_path)
+    provider = Provider(reply(
+        call("write_candidate", deliverable_id="mod", expected_sha256=None,
+             content="def title():\n    return 'ok'\n"),
+        call("write_candidate", deliverable_id="readme", expected_sha256=None, content="# Readme\n\n说明\n"),
+        call("write_candidate", deliverable_id="data", expected_sha256=None, content='{"name": "demo"}'),
+        call("submit"),
+    ))
+    artifacts = execute_real_node(
+        workspace, source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
+        emit=lambda *event: None, provider=provider, budget=BUDGET, check=CHECK, cancelled=lambda: False,
+        node={"node_id": "T1", "objective": "产出源码、文档和数据", "requirement_refs": ["R-1"],
+              "acceptance_criteria": ["三份产物均可校验"], "output_ports": [
+                  {"id": "mod", "required": True, "description": "模块", "target_path": "src/app.py"},
+                  {"id": "readme", "required": True, "description": "说明", "target_path": "docs/readme.md"},
+                  {"id": "data", "required": True, "description": "配置", "target_path": "data/config.json"},
+              ]},
+    )
+    paths = {item["deliverable_id"]: item["path"] for item in artifacts}
+    assert paths["mod"].endswith(".v1.py")
+    assert paths["readme"].endswith(".v1.md")
+    assert paths["data"].endswith(".v1.json")
+    task = json.loads(provider.requests[0][0][1]["content"])
+    assert task["verification"]["by_output_kind"] == {"mod": "python", "readme": "text", "data": "json"}
+    assert "verification_note" in task

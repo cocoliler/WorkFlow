@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
-from discussion_orchestration.review_validation import contains_criterion, requested_criterion
+from discussion_orchestration.review_validation import requested_criterion
 
 if TYPE_CHECKING:
     from .contracts import PriorIssue, RoleRequest, ScribeOutput
@@ -12,37 +12,19 @@ if TYPE_CHECKING:
 def assigned_repairs(request: "RoleRequest") -> Iterator[tuple["PriorIssue", list[str]]]:
     if request.kind != "draft" or not request.draft or request.draft.input_version != request.input_version:
         return
-    editable = set(request.draft.source_map)
-    if request.working_review:
-        editable.update(entry.target_id for entry in request.working_review.entries if entry.section == "modules")
     for issue in request.issues:
         if issue.severity != "blocking" or not issue.treatment or not issue.closure_source_seqs:
             continue
-        if issue.successor_ids is not None:
-            yield issue, issue.successor_ids
-        elif issue.target_item == "background" and issue.draft_refs:
-            # Discussion items use a placeholder until an independent review binds the target.
-            refs = editable.intersection(issue.draft_refs)
-            if len(refs) == 1:
-                yield issue, list(refs)
-        else:
-            yield issue, [issue.target_item]
+        targets = issue.successor_ids if issue.successor_ids is not None else [issue.target_item]
+        yield issue, targets
 
 
-def repair_plan(request: "RoleRequest") -> dict[str, dict[str, dict]]:
-    """Show the scribe the exact acceptance text checked by missing_repairs."""
-    from .contracts import _split_long_sentences
-
+def repair_plan(request: "RoleRequest") -> dict[str, dict[str, list[int]]]:
+    # Full treatment and verification are already in issues. Keep this index small.
     plan = {}
     for issue, targets in assigned_repairs(request):
-        clause = requested_criterion(issue.verification)
         for target in targets:
-            edit = {"source_seqs": issue.closure_source_seqs}
-            if clause and target == "acceptance_criteria":
-                edit[target] = _split_long_sentences({target: [clause]}, target)[target]
-            elif clause:
-                edit["acceptance_criterion"] = clause
-            plan.setdefault(target, {})[issue.issue_id] = edit
+            plan.setdefault(target, {})[issue.issue_id] = issue.closure_source_seqs
     return plan
 
 
@@ -68,10 +50,6 @@ def missing_repairs(request: "RoleRequest", output: "ScribeOutput", visible: set
         if not clause:
             continue  # Legacy free-form verification still goes to independent review.
         for target in targets:
-            if target == "acceptance_criteria":
-                if not contains_criterion(output.content.get(target, ()), clause):
-                    missing.append((issue.issue_id, target))
-                continue
             if target not in before:
                 if target in modules:
                     update = output.module_updates.get(target)

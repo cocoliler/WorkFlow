@@ -14,7 +14,7 @@ from backend.main import create_app
 from backend.planning.pm.providers.deepseek import DeepSeekProvider
 from backend.planning.pm.types import ModelLimits
 from backend.planning.se_contracts import PlanningConfig
-from backend.planning.se_contracts.constants import MAX_OUTPUT_TOKENS, TOKEN_RESERVE_PER_RUN
+from backend.planning.se_contracts.constants import MAX_OUTPUT_TOKENS, MODEL_CONTEXT_TOKENS
 from backend.platform.contracts import timestamp
 from spec_handoff import content_hash
 from spec_handoff.signoff import SpecHandoff, export_handoff_bundle
@@ -187,7 +187,7 @@ def test_real_provider_protocol_repairs_and_cancels_without_network(tmp_path, ex
     @asynccontextmanager
     async def stub_transport(settings, mode, fixture):
         async with DeepSeekProvider(api_key=settings.api_key, allowed_models={
-            settings.planning_model: ModelLimits(TOKEN_RESERVE_PER_RUN, MAX_OUTPUT_TOKENS),
+            settings.planning_model: ModelLimits(MODEL_CONTEXT_TOKENS, MAX_OUTPUT_TOKENS),
         }, transport=httpx.MockTransport(reply)) as provider:
             yield provider
 

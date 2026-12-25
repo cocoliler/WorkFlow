@@ -26,6 +26,8 @@ SAMPLE_DIR = Path(__file__).with_name("samples")
 #: SPEC_ONLY handoff; when present the package is stored and drives DESIGN_PACKAGE planning.
 SAMPLE_NAMES = {
     "e2e": ("e2e-handoff.spec.json", "e2e-handoff.design.json"),
+    "campus": ("campus.spec.json", "campus.design.json"),
+    "ledger": ("ledger.spec.json", "ledger.design.json"),
     "spec-only": ("e2e-handoff.spec.json", None),
 }
 
@@ -78,7 +80,8 @@ class SampleHandoffService:
             if existing:
                 revision = self.services.specs.get(project_id, existing["id"])
             else:
-                session_id, draft_id, review_id = str(uuid4()), "sample-e2e-v1", "sample-e2e-review"
+                session_id = str(uuid4())
+                draft_id, review_id = f"sample-{name}-v1", f"sample-{name}-review"
                 now = timestamp()
                 signoff = SpecHandoff(session_id, project_id, draft_id, 1, review_id, 1,
                                       model.model_dump(mode="json"), digest, now)
@@ -103,7 +106,7 @@ class SampleHandoffService:
                     "spec_schema_version": content["schema_version"],
                     "content_hash": digest,
                     "engineering_context_hash": content_hash({}),
-                    "check_report_id": "sample-e2e-check",
+                    "check_report_id": f"sample-{name}-check",
                     "checked_content_hash": digest,
                     "requirement_sources": requirement_sources,
                 }

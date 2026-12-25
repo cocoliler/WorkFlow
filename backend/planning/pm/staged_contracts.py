@@ -54,9 +54,7 @@ class Blueprint(StrictModel):
     blocking_questions: list[BodyText] = Field(default_factory=list, max_length=30)
 
     def check(self, requirement_ids, design_ids):
-        if self.blocking_questions:
-            if self.packages or self.milestones:
-                raise StageIssue("需要补充信息时，暂不提交骨架工作包和里程碑")
+        if self.blocking_questions and not (self.packages or self.milestones):
             return
         if not (self.packages and self.milestones and self.integration_strategy and self.delivery_strategy):
             raise StageIssue("骨架必须包含工作包、集成与交付策略及验收里程碑")
@@ -108,8 +106,6 @@ class ModulePlan(StrictModel):
     implementation_constraints: dict[Identifier, list[BodyText]] = Field(default_factory=dict, max_length=MAX_PACKAGE_TASKS)
 
     def check(self, package):
-        if self.proposal.is_blocked:
-            return
         tasks = {task.task_id: task for task in self.proposal.tasks}
         if not 0 < len(self.proposal.tasks) <= MAX_PACKAGE_TASKS or len(tasks) != len(self.proposal.tasks):
             raise StageIssue("模块任务为空、超出规模或任务 ID 重复")
@@ -117,19 +113,34 @@ class ModulePlan(StrictModel):
         covered = {rid for task in tasks.values() for rid in task.source_requirement_ids}
         if allowed != covered:
             raise StageIssue("任务必须完整覆盖本工作包的需求，保留原始 ID")
-        outputs = {item.output_id for item in self.exports}
-        if outputs != {item.id for item in package.outputs} or len(outputs) != len(self.exports):
-            raise StageIssue("每个工作包输出必须映射到一项实际任务产物")
+        expected_outputs = {item.id for item in package.outputs}
+        targets: dict[str, set[tuple[str, str]]] = {}
+        for item in self.exports:
+            targets.setdefault(item.output_id, set()).add((item.task_id, item.deliverable_id))
+        conflicting = {output_id: values for output_id, values in targets.items() if len(values) > 1}
+        if conflicting:
+            detail = "；".join(
+                f"{output_id}：" + "、".join(f"{task_id}/{deliverable_id}" for task_id, deliverable_id in sorted(values)[:5])
+                for output_id, values in sorted(conflicting.items())[:3])
+            raise StageIssue("同一工作包输出只能映射到一项任务产物，exports 中每个 output_id 只能保留一条映射"
+                             f"（冲突：{detail[:400]}）")
+        outputs = set(targets)
+        if outputs != expected_outputs:
+            missing = "、".join(sorted(expected_outputs - outputs)) or "无"
+            extra = "、".join(sorted(outputs - expected_outputs)) or "无"
+            raise StageIssue(f"exports 的 output_id 必须覆盖本工作包 outputs 且不能多出（缺少：{missing}；多余：{extra}）")
         deliverables = {(task.task_id, item.id) for task in tasks.values() for item in task.deliverables}
-        if any((item.task_id, item.deliverable_id) not in deliverables for item in self.exports):
-            raise StageIssue("工作包输出引用的生产任务或产物不存在")
+        missing_refs = [f"{item.output_id} → {item.task_id}/{item.deliverable_id}"
+                        for item in self.exports if (item.task_id, item.deliverable_id) not in deliverables]
+        if missing_refs:
+            raise StageIssue("exports 引用的任务或产物不存在：" + "；".join(missing_refs[:5]))
         imports = {(item.package_id, item.output_id) for item in self.imports}
         slots = {(item.task_id, item.package_id, item.output_id) for item in self.imports}
         if (imports != {(item.package_id, item.output_id) for item in package.inputs}
                 or len(slots) != len(self.imports) or any(item.task_id not in tasks for item in self.imports)):
             raise StageIssue("每项上游产物必须绑定到有效的消费任务且不能重复")
-        if any(key not in tasks or len(values) > 12 for key, values in self.implementation_constraints.items()):
-            raise StageIssue("实施约束必须引用本模块任务，每个任务最多 12 项")
+        if any(len(values) > 12 for key, values in self.implementation_constraints.items() if key in tasks):
+            raise StageIssue("每个任务的实施约束最多 12 项")
 
 
 def qualified_id(package_id, local_id):

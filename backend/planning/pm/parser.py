@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Iterable
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -63,6 +64,35 @@ def _schema_fields(schema: dict) -> set[str]:
 _SCHEMA_FIELDS = _schema_fields(TaskProposal.model_json_schema()) | {"spec", "task"}
 _MAX_REPORTED_ERRORS = 5
 _MAX_QUESTION_CHARS = TypeAdapter(BodyText).json_schema()["maxLength"]
+_FIELD_HINTS = {
+    "inputs": "inputs 仅允许 kind/task_id/deliverable_id（kind=task）或 kind/requirement_id（kind=spec）",
+    "deliverables": "deliverables 仅允许 id/text/target_path",
+    "assumptions": "assumptions 仅允许 id/text/impact",
+    "tasks": ("task 仅允许 task_id/name/description/category/stage/priority/assigned_role/dependencies/"
+              "inputs/deliverables/acceptance_criteria/source_requirement_ids/rationale/assumptions/estimated_effort"),
+}
+_INPUT_KIND_HINT = "inputs 的 kind 只能是 task（配合 task_id、deliverable_id）或 spec（配合 requirement_id）"
+
+
+def _structure_hints(errors):
+    hints = []
+    for item in errors:
+        location = tuple(item["loc"])
+        if item["type"] in {"union_tag_invalid", "union_tag_not_found"} and "inputs" in location:
+            hint = _INPUT_KIND_HINT
+        elif item["type"] == "extra_forbidden":
+            base = location[:-1] if location else ()
+            for container in ("inputs", "deliverables", "assumptions"):
+                if container in base:
+                    hint = _FIELD_HINTS[container]
+                    break
+            else:
+                hint = _FIELD_HINTS["tasks"] if base[:1] == ("tasks",) and len(base) >= 2 else None
+        else:
+            continue
+        if hint and hint not in hints:
+            hints.append(hint)
+    return "；".join(hints[:3])
 
 
 def _pointer(location: tuple[str | int, ...]) -> str:
@@ -118,7 +148,9 @@ def parse_proposal(response: ProviderResponse) -> TaskProposal:
         return proposal
     path = details[0][0]
     locations = "、".join(f"{location or '/'} ({kind})" for location, kind in details)
-    raise ProposalError(RunFailureCode.MODEL_SCHEMA, f"提案结构不符合契约，检查 {locations}", path)
+    hint = _structure_hints(errors)
+    detail = f"提案结构不符合契约，检查 {locations}" + (f"；{hint}" if hint else "")
+    raise ProposalError(RunFailureCode.MODEL_SCHEMA, detail, path)
 
 
 def _check_estimate_literal(data: dict) -> None:
@@ -150,9 +182,16 @@ def _check_finite_estimates(proposal: TaskProposal) -> None:
                     )
 
 
-def with_blocking_questions(proposal: TaskProposal) -> TaskProposal:
-    """保留原问题与关键假设，并在上限内追加可追溯的确认问题。"""
-    questions = list(dict.fromkeys(proposal.blocking_questions))
+def with_blocking_questions(proposal: TaskProposal, extra_questions: Iterable[str] = ()) -> TaskProposal:
+    """保留原问题、模块问题与关键假设，并在上限内追加可追溯的确认问题。"""
+    questions: list[str] = []
+    for question in (*proposal.blocking_questions, *extra_questions):
+        if not _add_question(questions, question):
+            raise ProposalError(
+                RunFailureCode.MODEL_SCHEMA,
+                "阻塞问题已达契约上限，无法完整表达全部问题",
+                "/blocking_questions",
+            )
     for task in proposal.tasks:
         for assumption in task.assumptions:
             if assumption.impact is not AssumptionImpact.CRITICAL:

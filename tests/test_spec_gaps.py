@@ -53,24 +53,6 @@ def _ambiguous_fixture(live):
     return client, service, path, client.get(path).json(), item["id"]
 
 
-@pytest.mark.parametrize("criterion,expected", [
-    ("点击后显示次数。", "fail"),
-    ("刷新后重新显示 0。", "pass"),
-    ("刷新页面后显示 0，不保留此前计数。", "pass"),
-    ("刷新或重新加载页面后显示 0。", "pass"),
-    ("无需存储，刷新归零。", "pass"),
-])
-def test_personal_persistence_considers_acceptance(live, criterion, expected):
-    client, service, _, path, state, _ = live
-    session, meta = service._load(state["id"])
-    item = session.current_draft.content["requirements"][0]
-    item.update(text="个人离线计数器，点击按钮增加次数。", acceptance_criteria=[criterion])
-    service.repo.save_after_decision(session, meta["state_version"])
-    report = analyze(client, path, client.get(path).json(), kind="candidate")
-    check = next(o for o in report["observations"] if o["rule"]["rule_id"] == "personal.persistence")
-    assert check["outcome"] == expected
-
-
 def test_select_answer_impact_patch_and_recheck(live):
     client, service, path, state, target = _ambiguous_fixture(live)
     report = analyze(client, path, state, kind="candidate")

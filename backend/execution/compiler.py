@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
+from pathlib import PurePosixPath
 import re
 
 from backend.discussions.errors import ApiError
@@ -12,6 +13,7 @@ from .runtime import NODE_DEADLINE_SECONDS
 
 PROFILE = "engineering.native.fixture/v1"
 EXECUTOR = "engineering.native"
+CONTRACT_PREFIX = "接口契约："
 RESOURCE = {
     "binding_id": "native-fixture",
     "executor": EXECUTOR,
@@ -31,16 +33,17 @@ DELEGATION_PROFILE = "engineering.native.deepseek.delegation/v1"
 # 调用次数已经授权，token 额度就必须覆盖这些调用，否则节点会在调用次数还没用完时先耗尽额度。
 TOKENS_PER_MODEL_CALL = 12_000
 DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 6 * TOKENS_PER_MODEL_CALL,
-                   "output_tokens": 8192, "duration_seconds": 90, "max_repairs": 2}
+                   "output_tokens": 8192, "duration_seconds": 180, "max_repairs": 2}
 
 
 DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 16, "tool_calls": 44,
-                     "total_tokens": 16 * TOKENS_PER_MODEL_CALL, "duration_seconds": 150}
+                     "total_tokens": 16 * TOKENS_PER_MODEL_CALL, "duration_seconds": 240}
 
 MODEL_CALLS_PER_EXTRA_OUTPUT = 8
 TOOL_CALLS_PER_EXTRA_OUTPUT = 10
 TOKENS_PER_EXTRA_OUTPUT = 32_000
 TOKENS_PER_INPUT_ARTIFACT = 8_000
+DURATION_PER_EXTRA_OUTPUT = 60
 
 
 def node_budget(output_count, input_count=0, *, allow_delegation=False):
@@ -63,6 +66,7 @@ def node_budget(output_count, input_count=0, *, allow_delegation=False):
     return {**base,
             "model_calls": calls,
             "tool_calls": base["tool_calls"] + TOOL_CALLS_PER_EXTRA_OUTPUT * extra,
+            "duration_seconds": base["duration_seconds"] + DURATION_PER_EXTRA_OUTPUT * extra,
             # 追加产物与输入带来的读写开销之外，再按已授权的调用数兜底每次调用的上下文成本；
             # 输入额度单独叠加，避免按调用数兜底后把「读更多上游产物」的增量吃掉。
             "total_tokens": max(base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra,
@@ -81,6 +85,25 @@ def inferred_target_path(deliverable_id):
     """
     stem = re.sub(r"[^a-z0-9]+", "_", str(deliverable_id).casefold()).strip("_")
     return (stem or "artifact") + ".py"
+
+
+def resolved_target_path(target_path, deliverable_id):
+    """把冻结计划里的产物路径落到具体文件；历史目录型路径在目录下补唯一文件名。"""
+    raw = target_path.replace("\\", "/").rstrip("/") if isinstance(target_path, str) else None
+    if not raw:
+        return inferred_target_path(deliverable_id), True
+    if PurePosixPath(raw).suffix:
+        return raw, False
+    return f"{raw}/{inferred_target_path(deliverable_id)}", True
+
+
+def split_interface_contract(lines):
+    """把规格技术约束中的接口契约行拆出来，单独交给执行任务作为实现与测试的共同依据。"""
+    contract = [line[len(CONTRACT_PREFIX):].strip() for line in lines
+                if isinstance(line, str) and line.startswith(CONTRACT_PREFIX)]
+    remaining = [line for line in lines
+                 if not (isinstance(line, str) and line.startswith(CONTRACT_PREFIX))]
+    return remaining, [line for line in contract if line]
 
 
 def run_budget_limits(ir, attempts=1):
@@ -210,8 +233,15 @@ def compile_ir(package, resource=RESOURCE):
     return graph
 
 def capability_issues(content):
-    """Only implementation tasks have a general native source-output executor."""
-    supported = {"engineering.implementation"}
+    """原生 Agent 执行器按冻结产物端口承接全部工程能力。
+
+    能力标签来自规划侧对任务分类的提示，不授予额外执行器或工具权限；所有工程
+    任务都由同一受限原生源码/文本产物执行器产出文件。未知能力由契约校验拦住，
+    这里只保留扩展点，不再把设计、评审、测试、文档等任务当成不可执行。
+    """
+    supported = {"engineering.implementation", "engineering.design", "engineering.review",
+                 "engineering.verification", "engineering.integration", "engineering.documentation",
+                 "engineering.packaging", "engineering.release", "engineering.task"}
     return [{"path": f"/capability_requirements/engineering/{row.task_id}", "task_id": row.task_id,
              "capability": row.capability, "message": f"{row.task_id} 缺少可执行的能力映射（{row.capability}）"}
             for row in content.capability_requirements.engineering if row.capability not in supported]
@@ -421,11 +451,12 @@ def compile_package(package, resource, *, workflow=None):
         ports = []
         for port in node["output_ports"]:
             item = next(entry for entry in task.deliverables if entry.id == port["id"])
-            ports.append({**port, "description": item.text,
-                          "target_path": item.target_path or inferred_target_path(port["id"]),
-                          "target_path_inferred": item.target_path is None})
+            target, inferred = resolved_target_path(item.target_path, port["id"])
+            ports.append({**port, "description": item.text, "target_path": target,
+                          "target_path_inferred": inferred})
         node["output_ports"] = ports
         understanding = content.blueprint.understanding
+        technical, contract = split_interface_contract(spec.content.technical_constraints)
         node["task_context"] = {
             "capability": capabilities[task_id],
             "project": {"name": spec.content.product_name,
@@ -435,7 +466,7 @@ def compile_package(package, resource, *, workflow=None):
                          "local_constraints": row.local_constraints} for row in modules],
             "planning_constraints": content.planning_constraints,
             "implementation_constraints": content.implementation_constraints.get(task_id, []),
-            "spec_constraints": {"technical": spec.content.technical_constraints,
+            "spec_constraints": {"technical": technical,
                                  "development": spec.content.development_constraints,
                                  "delivery": spec.content.delivery_requirements},
             "confirmed_assumptions": [row.model_dump(mode="json") for row in task.assumptions],
@@ -449,4 +480,6 @@ def compile_package(package, resource, *, workflow=None):
             "workspace_access": node["policy"]["workspace_access"],
             "package_artifacts": [row.model_dump(mode="json") for row in content.work_package_artifacts if row.task_id == task_id],
         }
+        if contract:
+            node["task_context"]["interface_contract"] = contract
     return ir

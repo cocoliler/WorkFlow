@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from backend.planning.se_contracts import PlanningMode
-from backend.planning.se_contracts.constants import MAX_OUTPUT_TOKENS, TOKEN_RESERVE_PER_RUN
+from backend.planning.se_contracts.constants import MAX_OUTPUT_TOKENS, MODEL_CONTEXT_TOKENS
 
 from ..types import Message, ModelLimits, ProviderResponse, validate_completion_options
 
@@ -30,7 +30,7 @@ class TestFixtureProvider:
     def model_limits(self, model: str) -> ModelLimits:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("测试模式缺少有效模型名")
-        return ModelLimits(TOKEN_RESERVE_PER_RUN, MAX_OUTPUT_TOKENS)
+        return ModelLimits(MODEL_CONTEXT_TOKENS, MAX_OUTPUT_TOKENS)
 
     async def complete_json(
         self,

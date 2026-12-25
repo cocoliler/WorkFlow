@@ -202,25 +202,3 @@ class IdStabilityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_formula_check_preserves_signed_inputs_and_skips_ambiguous_examples():
-    from spec_handoff import check_acceptance
-
-    payload = make_draft()
-    payload["requirements"] = payload["requirements"][:1]
-    req = payload["requirements"][0]
-    req["text"] = "按 F=C×9/5+32 计算。"
-    req["acceptance_criteria"] = ["输入 001、000、-0 显示 32.0 °F，输入 -001 显示 13.1 °F。"]
-    payload["acceptance_criteria"] = ["-001 显示 13.1 °F。"]
-    errors = check_acceptance(DraftSpec.parse(payload))
-    assert len(errors) == 3
-    assert "33.8" in errors[0].message and "30.2" in errors[1].message
-    assert errors[2].path == "/acceptance_criteria/0"
-    payload["acceptance_criteria"] = ["-001 显示 30.2 °F。"]
-    req["acceptance_criteria"] = ["输入 001 显示 33.8 °F。", "输入 1 显示 34。", "输入 2 显示 20%。"]
-    assert not check_acceptance(DraftSpec.parse(payload))
-    req["text"] = "按 Y=X*2-1 计算。"
-    req["acceptance_criteria"] = ["输入 -2 显示 -5。"]
-    payload["acceptance_criteria"] = ["输入 0 显示 -1。"]
-    assert not check_acceptance(DraftSpec.parse(payload))

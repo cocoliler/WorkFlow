@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pm_support
 from backend.planning.se_contracts import PlanningMode, RunFailureCode, TaskProposal, TokenUsage
-from backend.planning.se_contracts.constants import MAX_OUTPUT_TOKENS, TOKEN_RESERVE_PER_RUN
+from backend.planning.se_contracts.constants import MAX_OUTPUT_TOKENS, MODEL_CONTEXT_TOKENS, PLANNING_DEADLINE_SECONDS
 from backend.planning.pm.planner import ProposalKind, generate_proposal
 from backend.planning.pm.providers.fixture import TestFixtureProvider
 from backend.planning.pm.types import ModelLimits, ProviderFailure, ProviderFailureKind, ProviderResponse
@@ -16,7 +16,7 @@ from backend.planning.pm.types import ModelLimits, ProviderFailure, ProviderFail
 CANDIDATE = pm_support.example("task-proposal")
 BLOCKED = pm_support.example("task-proposal-blocked")
 USAGE = TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
-MODEL_LIMITS = ModelLimits(context_tokens=120_000, max_output_tokens=MAX_OUTPUT_TOKENS)
+MODEL_LIMITS = ModelLimits(context_tokens=MODEL_CONTEXT_TOKENS + 20_000, max_output_tokens=MAX_OUTPUT_TOKENS)
 
 
 class Clock:
@@ -191,6 +191,7 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_auth_timeout_and_network_are_terminal_without_fallback(self):
         for kind, code, retryable in (
             (ProviderFailureKind.AUTH, RunFailureCode.MODEL_AUTH, False),
+            (ProviderFailureKind.INSUFFICIENT_BALANCE, RunFailureCode.MODEL_INSUFFICIENT_BALANCE, False),
             (ProviderFailureKind.TIMEOUT, RunFailureCode.MODEL_TIMEOUT, True),
             (ProviderFailureKind.NETWORK, RunFailureCode.MODEL_NETWORK, True),
             (ProviderFailureKind.INVALID_RESPONSE, RunFailureCode.MODEL_SCHEMA, False),
@@ -218,9 +219,10 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             response_after(59, ProviderResponse("bad", USAGE)),
             response_after(63, ProviderResponse(CANDIDATE, USAGE)),
         )
+        advances = iter((10, 10, PLANNING_DEADLINE_SECONDS - 170))
         def advancing_estimate(_):
             # 注入本地处理时间：总期限包含预留和请求间的 Prompt 处理。
-            clock.now += 10
+            clock.now += next(advances)
             return 100
 
         with patch("backend.planning.pm.planner._snapshot_clock", side_effect=(10.0, 13.0)):
@@ -251,7 +253,7 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_local_processing_deadline_blocks_initial_or_final_result(self):
         clock = Clock()
         def consuming_estimator(_):
-            clock.now += 180
+            clock.now += PLANNING_DEADLINE_SECONDS
             return 100
 
         provider = SequenceProvider()
@@ -273,37 +275,35 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             ProviderResponse("bad", TokenUsage(prompt_tokens=6500)),
             ProviderResponse(CANDIDATE, USAGE),
         )
-        result = await self.run_plan(provider, estimate_input_tokens=lambda _: 13_000)
-        self.assertIs(result.error.code, RunFailureCode.MODEL_BUDGET)
-        self.assertEqual(result.attempt_count, 1)
-        self.assertEqual(result.usage, TokenUsage(prompt_tokens=6500))
+        estimate = MODEL_CONTEXT_TOKENS - 80_000
+        result = await self.run_plan(provider, estimate_input_tokens=lambda _: estimate)
+        self.assertIs(result.kind, ProposalKind.CANDIDATE)
+        self.assertEqual(result.attempt_count, 2)
         attempt = result.diagnostics[0]
-        self.assertEqual(attempt.reserved_tokens, 13_000 + MAX_OUTPUT_TOKENS)
+        self.assertEqual(attempt.reserved_tokens, estimate + MAX_OUTPUT_TOKENS)
         self.assertEqual(attempt.accounted_tokens, attempt.reserved_tokens)
         self.assertTrue(attempt.usage_unknown)
+        self.assertEqual(result.diagnostics[1].accounted_tokens, 15)
 
-    async def test_overspent_actual_usage_is_not_clamped_or_continued(self):
+    async def test_overspent_actual_usage_is_recorded_without_stopping_planning(self):
         for usage in (
-            TokenUsage(prompt_tokens=40_000, completion_tokens=2, total_tokens=40_002),
-            TokenUsage(total_tokens=40_002),
+            TokenUsage(prompt_tokens=1_000_000, completion_tokens=2, total_tokens=1_000_002),
+            TokenUsage(total_tokens=1_000_002),
         ):
             provider = SequenceProvider(ProviderResponse(CANDIDATE, usage), ProviderResponse(CANDIDATE, USAGE))
             result = await self.run_plan(provider)
-            self.assertIs(result.error.code, RunFailureCode.MODEL_BUDGET)
+            self.assertIs(result.kind, ProposalKind.CANDIDATE)
             self.assertEqual(result.attempt_count, 1)
             self.assertEqual(result.usage, usage)
             self.assertEqual(result.diagnostics[0].accounted_tokens, usage.total_tokens)
+            self.assertEqual(len(provider.calls), 1)
 
-    async def test_input_budget_and_model_context_fail_before_call(self):
-        cases = (
-            (SequenceProvider(), lambda _: TOKEN_RESERVE_PER_RUN),
-            (SequenceProvider(limits=ModelLimits(context_tokens=9000, max_output_tokens=8192)), lambda _: 1000),
-        )
-        for provider, estimate in cases:
-            result = await self.run_plan(provider, estimate_input_tokens=estimate)
-            self.assertIs(result.error.code, RunFailureCode.MODEL_BUDGET)
-            self.assertEqual(result.attempt_count, 0)
-            self.assertEqual(provider.calls, [])
+    async def test_model_context_limit_fails_before_call(self):
+        provider = SequenceProvider(limits=ModelLimits(context_tokens=9000, max_output_tokens=8192))
+        result = await self.run_plan(provider, estimate_input_tokens=lambda _: 1000)
+        self.assertIs(result.error.code, RunFailureCode.MODEL_BUDGET)
+        self.assertEqual(result.attempt_count, 0)
+        self.assertEqual(provider.calls, [])
 
     async def test_model_output_cap_and_default_estimate_include_the_wire_prompt(self):
         provider = SequenceProvider(

@@ -228,7 +228,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
           checked={currentAnswer(item) === choice && selected.includes(id!)}
           onChange={() => chooseAnswer(item, choice)} /> {reviewOption(choice) || `选项 ${index + 1}（见原文）`}
           {choice === recommended && <small>推荐</small>}</label>)}
-        <details open={engineering && !choices.length || undefined}><summary>自定义回答</summary>
+        <details><summary>自定义回答</summary>
           <input aria-label={question?.question ?? group.label} disabled={disabled}
             value={answer[id!] ?? history?.answers[gap!.gap_id]?.text ?? ''} maxLength={650}
             onChange={event => chooseAnswer(item, event.target.value)} />
@@ -274,13 +274,10 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   const confirmationTotal = confirming.length + (confirmation ? confirmationCount : reviewBlockers.length);
   const primary = conflict ? groups.find(group => group.items.some(item => item.gap?.gap_id === conflict.gap_id))
     : confirmation ? undefined : reviewBlockers[0] ?? confirming[0] ?? repairs[0];
-  const handoffGroups = gate?.recovery === 'revise'
-    ? groups.filter(group => group.items.some(entry => entry.gap && handoffIds.has(entry.gap.gap_id))) : [];
-  const visible = handoffGroups.length ? handoffGroups : primary ? [primary] : [];
-  const others = [...confirming, ...(!confirmation ? reviewBlockers : []), ...repairs, ...advice].filter(group => !visible.includes(group));
+  const others = [...confirming, ...(!confirmation ? reviewBlockers : []), ...repairs, ...advice].filter(group => group !== primary);
   const missing = gate?.blockers.filter(blocker => !groups.some(group => group.items.some(
     entry => entry.gap && entry.gap.gap_id === blocker.gap_id))) ?? [];
-  const revise = !!onRevise && (!!conflict || gate?.recovery === 'revise' || !onConfirm && !readOnly);
+  const revise = !!onRevise && (!!conflict || !onConfirm && !readOnly);
   const title = reviewTitle(gate, reviewStatus);
   useEffect(() => {
     onStatus(title);
@@ -301,13 +298,12 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     </div>
     {error && <p role="alert">{error}</p>}
     {(versionNotice || detached) && <p role="status">版本或检查范围已变更，请重新核对未提交的回答和选择。</p>}
-    {gate?.recovery === 'revise' && <p className="room-meta">请补齐交接要求或创建修订，重新评审并签收新版本。原签收稿保留。</p>}
     {confirmation}
     {!!missing.length && <ul className="gap-items">{missing.map(item => <li key={item.gap_id ?? item.description}>
       <small className="gap-blocking">影响交接 · </small>{item === conflict ? conflictText : item.description}
       {!!item.evidence_refs?.length && <button onClick={() => locate(item.evidence_refs![0])}>定位来源</button>}
     </li>)}</ul>}
-    {!!visible.length && <ul className="gap-items gap-lead">{visible.map(renderGroup)}</ul>}
+    {primary && <ul className="gap-items gap-lead">{renderGroup(primary)}</ul>}
     {confirmation && !!reviewBlockers.length && <details className="review-original">
       <summary>审查依据与关联需求</summary>
       <ReviewFindings findings={reviewBlockers.flatMap(group => group.items.flatMap(item => item.finding ? [item.finding] : []))}
@@ -320,9 +316,6 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
         {selected.length > 0 ? <button type="button" className="primary" disabled={disabled || missingAnswer || detached}
           onClick={() => action('select', selected, Object.fromEntries(needsAnswer.map(item =>
             [item.suggestion_id, currentAnswer(item)])))}>应用所选 {selected.length} 项</button>
-          : gate?.recovery === 'check' ? <button className="primary" disabled={disabled}
-            onClick={() => void submit(path, { kind, depth: 'handoff_ready', automatic: true, semantic: false })}>检查工程交接</button>
-          : gate?.failed && session.status === 'completed' ? <button disabled={disabled} onClick={retryCheck}>重试读取交接状态</button>
           : gate?.failed && onConfirm ? <button className="primary" disabled={disabled} onClick={retryCheck}>重试工程预检</button>
           : revise ? <button className="primary" disabled={disabled} onClick={onRevise}>{readOnly ? '创建修订' : '退回修订'}</button>
           : onConfirm && <button className="primary" disabled={disabled} onClick={onConfirm}>{gate?.label}</button>}

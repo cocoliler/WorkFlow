@@ -7,8 +7,8 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v40"
-SCHEMA_VERSION = "role-output/v3"
+PROMPT_VERSION = "role-prompt/v27"
+SCHEMA_VERSION = "role-output/v2"
 CONTEXT_MARGIN = 128
 
 SCORE_EVIDENCE_RULES = (
@@ -27,19 +27,10 @@ DRAFT_SUGGESTION_LINK_RULES = (
 )
 
 
-CANDIDATE_SCOPE_RULES = (
-    "requirement_scopes 是以本稿需求 ID 为键的对象，每项仅含 module_ids、constraint_ids 和可选的 scope。"
-    "scope=modules 须有非空 module_ids，已列模块时可省略 scope。scope=global 须用空 module_ids，"
-    "跨多个模块的行为仍列出所有相关模块，不能同时标为 global。归属不明时省略该条映射。"
-    "module_ids 和 constraint_ids 分别从 _task_constraints.allowed_module_ids 和 allowed_constraint_ids "
-    "逐字选取且不重复，无关联约束时 constraint_ids 填 []。"
-)
-
-
 CANDIDATE_EVIDENCE_RULES = (
     "confirmed_assumptions 仅记录用户明确确认的事实，以当前有效的用户原话为准。"
     "角色提案、主持人的暂定默认及待验证事项在 supplemental_text 标注状态和验证条件，"
-    "不要写成已经确认的事实或强制验收口径。用户不要求某行为时，不能自行改成禁止该行为。"
+    "不要写成已经确认的事实或强制验收口径。"
     "同一操作在不同前置状态下有不同结果时，分别写明触发条件和可观察结果，"
     "避免在全局与模块间定义互斥的行为。"
 )
@@ -277,7 +268,7 @@ def policy_version(request):
 
 
 @lru_cache(maxsize=64)
-def stable_system(prompt_version, schema_version, policy, role, kind, global_rules, instructions):
+def stable_system(prompt_version, schema_version, policy, role, kind, global_rules, instructions, spec_schema_index):
     header = f"Prompt {prompt_version} | Schema {schema_version} | Policy {policy} | {role}/{kind}"
     lines = (*global_rules, header, *instructions)
 
@@ -286,6 +277,8 @@ def stable_system(prompt_version, schema_version, policy, role, kind, global_rul
         return len(json.dumps(value, ensure_ascii=False).encode("utf-8")) - 2
 
     schema_size = byte_length(instructions[-1])
+    if spec_schema_index is not None:
+        schema_size += byte_length(instructions[spec_schema_index])
     role_size = byte_length(instructions[0])
     sizes = (
         ("role_instruction", role_size),
@@ -368,11 +361,6 @@ def encode_task(request, *, review_targets=None):
             constraints["related_obligations"] = related
     if review_targets is not None:
         constraints["review_target_ids"] = review_targets
-        if request.issues:
-            constraints["reassessment_ids"] = [issue.issue_id for issue in request.issues]
-        unproven = [issue.issue_id for issue in request.issues if issue.closure_source_seqs == []]
-        if unproven:
-            constraints["must_remain_open"] = unproven
         frozen = data["draft"]
         frozen.pop("analysis", None)
     if request.kind == "draft":
@@ -462,39 +450,12 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
     scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
     scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
-    if diagnostic == "review must account for all previous issues":
-        feedback["format_instruction"] = (
-            "核对 _task_constraints.reassessment_ids，包括建议项。每个编号都要在 reassessments 逐项复核，"
-            "不可遗漏或移入 new_findings。缺乏实证保留 open；开放阻断不得 PASS。"
-        )
-    elif kind == "draft" and "与有效约束或批准来源不一致" in diagnostic:
-        feedback["format_instruction"] = (
-            "只保留 working_review.constraints 确认的交付标签和原值。对照用户依据，"
-            "把补充细节另写为普通句子，不得改变主值、增加交付目标或遗漏限制。返回完整候选稿。"
-        )
-    elif kind == "draft" and diagnostic.startswith("整改漏项 "):
-        feedback["format_instruction"] = (
-            "按 _task_constraints.repair_plan 先逐项复制再成稿。顶层验收用已分条的数组；"
-            "需求或模块每个问题各用一个完整原文字符串，连同标点、反引号与数值。"
-            "相似但不同的条文不可合并。保留无关条文，删除被替换的错误表述，核对来源后返回完整 JSON。"
-        )
-    elif kind == "draft" and diagnostic.startswith("仅有一个独立操作 "):
+    if kind == "draft" and diagnostic.startswith("仅有一个独立操作 "):
         feedback["format_instruction"] = (
             "重新返回完整候选稿。content.requirements 数组长度必须为 1。"
             "这一项的 text 描述操作本身，acceptance_criteria 逐条列出初始界面、每次操作结果、"
             "重复操作、重开状态和否定约束，带齐原数值与反例。合并所有相关的来源、模块和约束引用。"
             "允许一项引用多个模块。不要照着模块个数生成需求，也不要删减原条件。"
-        )
-    elif kind == "draft" and diagnostic.startswith("invalid DesignSpecContent at ['acceptance_criteria',") and "maxLength" in diagnostic:
-        feedback["format_instruction"] = (
-            "仅精简 content.acceptance_criteria 超长项，按诊断的 limit 拆为独立可读的短句，保留触发条件、数值、否定与例外。"
-            "目标需求或模块内的完整整改条文及依据保持原样，返回完整候选稿。"
-        )
-    elif kind == "draft" and (diagnostic == "dict_type at module_updates" or diagnostic.startswith("module_updates ")):
-        feedback["format_instruction"] = (
-            "返回完整候选稿。顶层 module_updates 是以已有模块 ID 为键的对象，无改动填 {}。"
-            "每项包含 depends_on、interacts_with、acceptance_criteria 和 source_seqs。"
-            "依赖和协作只能引用其他已知模块，没有则填 []。保留整改验收原文及来源。"
         )
     elif diagnostic == "output_truncated" and kind == "draft":
         feedback["format_instruction"] = (
@@ -554,7 +515,7 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "实际支持结论的消息。不要推算连续编号，也不要照抄历史消息正文中的旧引用。"
         )
     elif diagnostic.startswith("a value objection needs ") or re.fullmatch(
-        r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification|literal_error at objections/\d+/user_decision_scope)",
+        r"(?:objections/\d+/user_question is reserved for value objections|missing at objections/\d+/verification)",
         diagnostic,
     ):
         feedback["format_instruction"] = (
@@ -590,22 +551,6 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "诊断中的路径指向包含非法键的对象。按当前任务 JSON Schema 核对该对象及其子对象，"
             "删除未声明的键，将有依据的有效内容放入契约允许的字段。保留合法的父字段与必填字段，"
             "并返回完整 JSON 对象。不要把未知字段移到另一层。"
-        )
-    if kind == "draft" and diagnostic.endswith(" at requirement_scopes"):
-        feedback["format_instruction"] = CANDIDATE_SCOPE_RULES + "保留已确认的关联，返回完整候选稿。"
-    if kind == "draft" and (diagnostic.startswith("extra_forbidden at <root>")
-                            or diagnostic == "invalid DesignSpecContent at []: additionalProperties"):
-        from .contracts import SPEC_SCHEMA, ScribeOutput
-        feedback["format_instruction"] = (
-            "按以下两层字段分别重建完整候选稿，删除未声明的键，保留有效依据。"
-            "顶层仅允许：" + "、".join(ScribeOutput.model_fields)
-            + "。content 内仅允许：" + "、".join(SPEC_SCHEMA["properties"]) + "。"
-        )
-    if kind == "draft" and re.fullmatch(r"extra_forbidden at design_decisions/\d+", diagnostic):
-        from .contracts import ScribeDecision
-        feedback["format_instruction"] += (
-            "每条设计决策仅允许以下字段：" + "、".join(ScribeDecision.model_fields)
-            + "。constraint_ids 仅用于 requirement_scopes 中的需求范围，不能写入设计决策。"
         )
     if re.fullmatch(r"extra_forbidden at objections/\d+", diagnostic):
         from .contracts import ObjectionInput

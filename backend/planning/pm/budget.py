@@ -1,4 +1,4 @@
-"""单次规划的尝试、期限和 Token 预留记账。"""
+"""单次规划的尝试、期限和 Token 用量记账。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from backend.planning.se_contracts.constants import (
     MAX_PLANNING_ATTEMPTS,
     PLANNING_DEADLINE_SECONDS,
     PLANNING_REQUEST_TIMEOUT_SECONDS,
-    TOKEN_RESERVE_PER_RUN,
 )
 
 from .types import ModelLimits
@@ -60,8 +59,6 @@ class RunBudget:
         reserved = input_tokens + (output_tokens if self.dynamic_output else MAX_OUTPUT_TOKENS)
         if input_tokens + output_tokens > limits.context_tokens:
             raise BudgetError(RunFailureCode.MODEL_BUDGET, "模型请求超过所配置的上下文窗口")
-        if self.accounted_tokens + reserved > TOKEN_RESERVE_PER_RUN:
-            raise BudgetError(RunFailureCode.MODEL_BUDGET, "剩余 Token 预算不足以预留本次请求")
         self.attempt_count += 1
         self.accounted_tokens += reserved
         return reserved, min(PLANNING_REQUEST_TIMEOUT_SECONDS, remaining)
@@ -75,10 +72,6 @@ class RunBudget:
         accounted = max(reserved, total or 0, (prompt or 0) + (completion or 0)) if unknown else total
         self.accounted_tokens += accounted - reserved
         return accounted, unknown
-
-    def check_accounted_tokens(self) -> None:
-        if self.accounted_tokens > TOKEN_RESERVE_PER_RUN:
-            raise BudgetError(RunFailureCode.MODEL_BUDGET, "模型报告的用量已超出规划 Token 预算")
 
 
 def aggregate_usage(attempts: Sequence[TokenUsage | None]) -> TokenUsage:

@@ -42,12 +42,13 @@ MAX_PLAN_REVISION_NAME: Final[int] = 80
 MAX_ARTIFACT_BYTES: Final[int] = 16_384
 MAX_NODE_DELIVERABLES: Final[int] = 4
 
-# 规划调用预算
+# 规划调用限制
 MAX_PLANNING_ATTEMPTS: Final[int] = 3
 PLANNING_REQUEST_TIMEOUT_SECONDS: Final[int] = 60
-PLANNING_DEADLINE_SECONDS: Final[int] = 180
+PLANNING_DEADLINE_SECONDS: Final[int] = 600
 MAX_OUTPUT_TOKENS: Final[int] = 8192
-TOKEN_RESERVE_PER_RUN: Final[int] = 40_000
+# 单次模型请求的上下文窗口硬限制（不是 Token 用量预算）。
+MODEL_CONTEXT_TOKENS: Final[int] = 180_000
 RETRY_BACKOFF_SECONDS: Final[tuple[int, int]] = (1, 3)
 
 # 本进程队列与分页

@@ -112,6 +112,7 @@ class ProposalResult:
 
 _PROVIDER_CODES = {
     ProviderFailureKind.AUTH: RunFailureCode.MODEL_AUTH,
+    ProviderFailureKind.INSUFFICIENT_BALANCE: RunFailureCode.MODEL_INSUFFICIENT_BALANCE,
     ProviderFailureKind.RATE_LIMIT: RunFailureCode.MODEL_RATE_LIMITED,
     ProviderFailureKind.TIMEOUT: RunFailureCode.MODEL_TIMEOUT,
     ProviderFailureKind.NETWORK: RunFailureCode.MODEL_NETWORK,
@@ -330,7 +331,6 @@ async def _generate_proposal(
         next_prompt = None
         try:
             budget.check_deadline()
-            budget.check_accounted_tokens()
             if request_late:
                 raise BudgetError(RunFailureCode.MODEL_TIMEOUT, '模型请求已达到单次截止时间')
             if failure is not None:

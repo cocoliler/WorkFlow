@@ -74,6 +74,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         for status, kind in (
             (401, ProviderFailureKind.AUTH),
             (403, ProviderFailureKind.AUTH),
+            (402, ProviderFailureKind.INSUFFICIENT_BALANCE),
             (429, ProviderFailureKind.RATE_LIMIT),
             (500, ProviderFailureKind.TRANSIENT_SERVER),
             (503, ProviderFailureKind.TRANSIENT_SERVER),

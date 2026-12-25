@@ -1,0 +1,107 @@
+{
+  "schema_version": "1.0",
+  "product_name": "命令行记账本",
+  "background": "个人用户希望用一个本地运行的命令行工具记录日常收支，并按月份查看明细与结余。工具不依赖网络、账号或数据库服务，数据保存在本地 JSON 文件中。",
+  "goals": [
+    "记录每一笔收入与支出，并在进程重启后保留数据",
+    "按月份查询明细并准确汇总收入、支出与结余",
+    "对非法输入和损坏的账本文件给出明确错误，不破坏已有数据"
+  ],
+  "target_users": [
+    "在个人电脑上记录日常收支的个人用户"
+  ],
+  "requirements": [
+    {
+      "id": "R1",
+      "kind": "functional",
+      "priority": "must",
+      "text": "支持添加收入或支出记录，每条记录包含金额、分类、日期和备注。金额必须为大于 0 的十进制数且最多两位小数，日期使用 YYYY-MM-DD 且为有效日期；记录保存到本地 JSON 账本文件，进程重启后仍可读取。",
+      "acceptance_criteria": [
+        "添加一笔 2026-01-05 的餐饮支出 12.50 后，按月份查询能列出该记录",
+        "进程重启后读取账本，之前添加的记录仍然存在",
+        "金额为 0、负数、非数字或超过两位小数时命令返回非 0 并提示输入无效，且账本不新增记录"
+      ]
+    },
+    {
+      "id": "R2",
+      "kind": "functional",
+      "priority": "must",
+      "text": "支持按月份查询收支明细，并分别汇总该月总收入、总支出和结余；结余等于总收入减总支出，金额计算保持两位小数精度。",
+      "acceptance_criteria": [
+        "查询 2026-01 只返回该月记录，不包含其他月份的记录",
+        "给定两笔收入和一笔支出时，汇总值分别等于收入之和、支出之和与两者之差",
+        "查询没有任何记录的月份时返回空明细并显示三项汇总为 0，且命令正常结束"
+      ]
+    },
+    {
+      "id": "R3",
+      "kind": "functional",
+      "priority": "should",
+      "text": "支持按记录 ID 删除记录，记录不存在时返回明确错误。账本文件缺失时视为空账本；文件内容损坏时报告可读错误并保留原文件，写入账本采用先写临时文件再原子替换的方式。",
+      "acceptance_criteria": [
+        "删除一条记录后再次查询，该记录不再出现且汇总同步变化",
+        "删除不存在的 ID 时命令返回非 0 并提示记录不存在",
+        "账本文件包含非法 JSON 时命令报错且原文件内容未被改写"
+      ]
+    },
+    {
+      "id": "R4",
+      "kind": "nonfunctional",
+      "priority": "must",
+      "text": "提供 main.py 作为唯一命令行入口，支持 add、list、report、delete 子命令；命令行语法、选项位置、输出格式与模块接口以 technical_constraints 中的接口契约为准；成功时退出码为 0，输入或数据错误时退出码非 0 且错误信息输出到标准错误。提供 README.md 说明运行方式和每个子命令的示例。不带任何参数运行 main.py 时打印用法说明并以 0 退出。",
+      "acceptance_criteria": [
+        "依次执行 add、list、report、delete 子命令均可用且退出码符合约定",
+        "不带参数运行 python main.py 时打印用法说明且退出码为 0",
+        "README.md 包含每个子命令的参数格式与可复制示例"
+      ]
+    }
+  ],
+  "technical_constraints": [
+    "使用 Python 3 标准库实现，不依赖第三方包或网络服务；金额校验与计算使用 Decimal，不使用二进制浮点累加。",
+    "所有 Python 模块放在构建目录根下，模块之间使用顶层文件名直接 import；测试文件以 test_ 开头放在根目录，确保 python -m unittest discover 可以发现",
+    "接口契约：CLI 入口为 python main.py [--ledger PATH] <子命令> ...；无参数或 --help 时向 stdout 打印用法并以 0 退出。",
+    "接口契约：add <amount> <category> <date> [--kind expense|income] [--note TEXT]；金额/分类/日期为位置参数。",
+    "接口契约：list [YYYY-MM] [--month YYYY-MM] [--kind expense|income]；report [YYYY-MM] [--month YYYY-MM]；delete <record_id>。",
+    "接口契约：--ledger/-l PATH 只定义在顶层 parser 且只能放在子命令之前；子命令 parser 不得重复定义 --ledger。",
+    "接口契约：未指定 --ledger 时使用当前工作目录的 ledger.json；增删改只作用于该路径，不写其他路径。",
+    "接口契约：退出码：成功 0；输入/数据/记录不存在/参数错误非 0 且 stderr 非空；无参数运行例外返回 0。",
+    "接口契约：账本为 JSON 对象 {\"version\":1,\"records\":[...]}；version 必须为整数 1，records 必须为数组。",
+    "接口契约：每条记录为对象，须含 id、kind、amount、category、date、note 六字段；id 为账本内唯一非空字符串。",
+    "接口契约：kind 为 expense/income（--kind 不区分大小写，其它值报错）；note 为字符串可空；category 去空白后非空。",
+    "接口契约：amount 为正十进制字符串且最多两位小数，保存与输出统一为两位小数，拒绝 0/负数/非数字/科学计数法/超两位；date 为 YYYY-MM-DD 有效公历日期。",
+    "接口契约：损坏判据：非法 JSON、根非对象、version 缺失或非整数 1、records 缺失或非数组、记录字段缺失或类型/值非法、id 重复。",
+    "接口契约：账本损坏时 load 抛 LedgerCorruptError；CLI 非 0 退出并把可读错误写到 stderr，且不得改写或覆盖原文件。",
+    "接口契约：账本缺失视为空账本：list/report 成功且不创建文件；add 创建文件；delete 不存在 id 失败且不创建或改写文件。",
+    "接口契约：记录行格式为 <id>\\t<date>\\t<收入|支出>\\t<category>\\t<amount>[\\t<note>]，字段用单个 \\t 分隔，空 note 省略第 6 列。",
+    "接口契约：add/delete 成功输出记录行（add 行为新记录 id）；list 每条记录一行且无记录不含 \\t；测试按 \\t 字段解析。",
+    "接口契约：report 输出该月记录行及含“总收入”“总支出”“结余”与对应两位小数金额的汇总，空月三项均为 0.00；只断言标签与金额。",
+    "接口契约：ledger_store.py 类 LedgerStore(path=\"ledger.json\")：load()、save(records=None)、list_all()、list_by_month(year,month)。",
+    "接口契约：LedgerStore.add(amount,category,date,note=\"\",kind=\"expense\") 与 delete(record_id) 均返回记录 dict。",
+    "接口契约：异常基类 LedgerError(Exception)；LedgerValidationError、LedgerCorruptError、RecordNotFoundError 均继承 LedgerError。",
+    "接口契约：load() 缺失文件返回 []、损坏抛 LedgerCorruptError；save(records=None) 先写同目录临时文件再 os.replace 原子替换。",
+    "接口契约：add 校验输入并加载现有账本（缺失按空），生成唯一 id 追加后原子保存；校验失败抛 LedgerValidationError 且文件不变。",
+    "接口契约：delete 找不到 id 抛 RecordNotFoundError 且文件不变；list_by_month(year,month) 按记录日期年月过滤，非法月份抛 LedgerValidationError。",
+    "接口契约：ledger_report.py 定义 parse_month(value)->(int,int)（接受 YYYY-MM，拒绝非法月份）与 LedgerReport(store)。",
+    "接口契约：LedgerReport.records(year,month) 返回该月记录；summary(year,month) 返回含 income/expense/balance 三项两位小数字符串的 dict。",
+    "接口契约：LedgerReport 用 Decimal 计算且 balance=income-expense，空月三项为 \"0.00\"，只统计目标月份且不修改账本。",
+    "接口契约：main.py 只做 CLI 解析并调用 LedgerStore/LedgerReport；捕获 LedgerError 与 OSError，错误写 stderr 并返回非 0。",
+    "接口契约：测试只断言本契约规定的语法、选项、退出码、记录行、汇总金额、JSON 结构、方法签名与异常；不得断言中文提示文案、id 算法或未列出的格式。",
+    "接口契约：测试必须用临时目录并以 --ledger PATH（子命令前）运行 CLI，不得在构建目录留下 ledger.json 等运行产物，不得改弱断言。"
+  ],
+  "development_constraints": [
+    "目标平台：Windows/Linux 命令行；交付形式：可本地运行的 Python 命令行程序"
+  ],
+  "delivery_requirements": [
+    "交付可运行的命令行记账本源码、单元测试与操作说明",
+    "交付覆盖添加校验、月度汇总、删除以及损坏账本处理的自动化测试"
+  ],
+  "acceptance_criteria": [
+    "能在本地命令行完成添加、查询、月度统计和删除的完整流程",
+    "python -m unittest 测试全部通过，且 python main.py 无参数运行以 0 退出"
+  ],
+  "supplemental_text": "样例用于以较小任务量验证规划与执行链路，不包含真实账目数据。",
+  "confirmed_assumptions": [
+    "个人单机使用，不需要账号、多用户或联网同步",
+    "日期只接受公历 YYYY-MM-DD 格式，时区不参与统计"
+  ]
+}

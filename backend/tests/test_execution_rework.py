@@ -15,8 +15,8 @@ for entry in (ROOT, ROOT / "backend"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
-from backend.execution import journal, rework  # noqa: E402
-from backend.execution.compiler import run_budget_limits  # noqa: E402
+from backend.execution import assembly_verify, journal, rework  # noqa: E402
+from backend.execution.compiler import run_budget_limits, split_interface_contract  # noqa: E402
 from backend.execution.evidence import load_checkpoint  # noqa: E402
 from backend.execution.real_runtime import WorkspaceTools, _candidate_stem  # noqa: E402
 from backend.execution.runtime import ExecutionFailure, _Workspace, _file_name  # noqa: E402
@@ -84,6 +84,75 @@ class EvidenceTest(unittest.TestCase):
     def test_failure_count_is_capped(self):
         checks = [_check(f"case{index}", "FAIL", 1) for index in range(20)]
         self.assertEqual(len(rework.evidence(checks, [], 2)["failures"]), rework.MAX_FAILURES)
+
+    def test_all_failed_cases_and_summary_are_forwarded(self):
+        text = (
+            "======================================================================\n"
+            "FAIL: test_a (test_cli.CorruptLedgerTest.test_a) (command='add', content='bad')\n"
+            "----------------------------------------------------------------------\n"
+            "Traceback (most recent call last):\n"
+            "  File \"test_cli.py\", line 261, in assert_damaged\n"
+            "AssertionError: 0 == 0 : expected non-zero exit code\n"
+            "stdout=None\n"
+            "======================================================================\n"
+            "ERROR: test_b (test_cli.WorkflowTest.test_b)\n"
+            "----------------------------------------------------------------------\n"
+            "Traceback (most recent call last):\n"
+            "FileNotFoundError: [Errno 2] No such file\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 67 tests in 15.115s\n"
+            "FAILED (failures=19, errors=42)\n"
+        )
+        parsed = rework.unittest_output(text)
+        self.assertEqual(parsed["failed_case_count"], 2)
+        self.assertEqual([item["name"] for item in parsed["failed_cases"]],
+                         ["test_cli.CorruptLedgerTest.test_a", "test_cli.WorkflowTest.test_b"])
+        self.assertEqual(parsed["failed_cases"][0]["kind"], "FAIL")
+        self.assertEqual(parsed["failed_cases"][0]["subtest"], "(command='add', content='bad')")
+        self.assertIn("AssertionError", parsed["failed_cases"][0]["summary"])
+        self.assertIn("stdout=None", parsed["failed_cases"][0]["summary"])
+        self.assertIn("FileNotFoundError", parsed["failed_cases"][1]["summary"])
+        self.assertIn("Ran 67 tests", parsed["test_summary"])
+        self.assertIn("FAILED (failures=19, errors=42)", parsed["test_summary"])
+
+        checks = [_check("unittest", "FAIL", 1, text[-300:], "")]
+        checks[0].update(parsed)
+        payload = rework.evidence(checks, [], 2)["failures"][0]
+        self.assertEqual(payload["failed_case_count"], 2)
+        self.assertEqual([item["name"] for item in payload["failed_cases"]],
+                         ["test_cli.CorruptLedgerTest.test_a", "test_cli.WorkflowTest.test_b"])
+        self.assertLessEqual(len(payload["stderr_tail"]), rework.MAX_TAIL_CHARS)
+
+
+class FullOutputEvidenceTest(unittest.TestCase):
+    """失败用例摘要必须在宿主截断日志前从完整输出解析，不能只看到尾部。"""
+
+    def test_assembly_verify_keeps_every_failed_case_beyond_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            body = ["from unittest import TestCase", "", "class ManyTest(TestCase):"]
+            for index in range(12):
+                body.extend([f"    def test_case_{index}(self):",
+                             f"        self.assertEqual({index}, -1, 'detail ' + 'x' * 600)"])
+            (root / "test_many.py").write_text("\n".join(body) + "\n", encoding="utf-8")
+            results = assembly_verify.run(root)
+            result = next(item for item in results if item["case_id"] == "unittest")
+            self.assertEqual(result["status"], "FAIL")
+            self.assertLessEqual(len(result["stderr_tail"]), assembly_verify.MAX_TAIL)
+            self.assertEqual(result["failed_case_count"], 12)
+            names = {item["name"] for item in result["failed_cases"]}
+            self.assertEqual(names, {f"test_many.ManyTest.test_case_{index}" for index in range(12)})
+            self.assertIn("Ran 12 tests", result["test_summary"])
+            evidence = rework.evidence([result], [], 2)["failures"][0]
+            self.assertEqual(evidence["failed_case_count"], 12)
+            self.assertEqual(len(evidence["failed_cases"]), 12)
+
+
+class InterfaceContractTest(unittest.TestCase):
+    def test_contract_lines_are_split_from_technical_constraints(self):
+        remaining, contract = split_interface_contract(["普通约束", "接口契约：第一条", "接口契约： 第二条 ", "接口契约："])
+        self.assertEqual(remaining, ["普通约束"])
+        self.assertEqual(contract, ["第一条", "第二条"])
 
 
 class DecideTest(unittest.TestCase):

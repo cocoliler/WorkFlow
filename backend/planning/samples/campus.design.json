@@ -1,0 +1,415 @@
+{
+  "schema_version": "1.0",
+  "design": {
+    "product_name": "跨园区会议室预约与访客协同平台",
+    "positioning": {
+      "id": "pos-1",
+      "text": "面向多园区企业的会议室预约、行政审批与访客协同平台，先在一个园区试点并保留扩展能力。",
+      "status": "confirmed",
+      "source_seqs": [1]
+    },
+    "goals": [
+      { "id": "goal-search", "text": "按园区、时间、容量和设备查找可用会议室并完成预约", "status": "confirmed", "source_seqs": [1] },
+      { "id": "goal-occupancy", "text": "保证同一房间的重叠时段最多只有一笔有效占用", "status": "confirmed", "source_seqs": [1] },
+      { "id": "goal-access", "text": "按角色提供可见信息，并追踪审批、变更与权限下发", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "actors": [
+      { "id": "actor-employee", "text": "发起和管理会议的员工", "status": "confirmed", "source_seqs": [1] },
+      { "id": "actor-admin", "text": "负责特殊房间审批和临时停用的行政人员", "status": "confirmed", "source_seqs": [1] },
+      { "id": "actor-frontdesk", "text": "核验访客名单的前台人员", "status": "confirmed", "source_seqs": [1] },
+      { "id": "actor-ops", "text": "处理同步故障和检查审计记录的运维人员", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "scenarios": [
+      {
+        "id": "scn-search",
+        "text": "员工按条件检索可用会议室",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-employee"],
+        "trigger": "员工选择园区、时间、容量与设备条件发起检索",
+        "outcome": "返回排除停用房间与已占用时段后的可用会议室，且跨时区展示一致"
+      },
+      {
+        "id": "scn-book",
+        "text": "员工创建、改期或取消预约",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-employee"],
+        "trigger": "员工提交预约创建、改期或取消请求",
+        "outcome": "服务端保证同一房间重叠时段最多一笔有效占用，重复提交不产生第二笔预约"
+      },
+      {
+        "id": "scn-recurring",
+        "text": "员工创建周期会议",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-employee"],
+        "trigger": "员工按周重复提交会议并预览冲突",
+        "outcome": "预览列出具体冲突日期，确认后仅创建无冲突场次，可取消单场或整组未来场次"
+      },
+      {
+        "id": "scn-approval",
+        "text": "行政审批特殊房间或外部访客预约",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-admin", "actor-employee"],
+        "trigger": "员工提交大型会议室或带外部访客的预约",
+        "outcome": "待审批请求暂占时段，行政批准或拒绝后留下记录，超时自动释放"
+      },
+      {
+        "id": "scn-visitor",
+        "text": "审批通过后同步访客权限",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-admin", "actor-ops"],
+        "trigger": "预约审批通过、改期或取消",
+        "outcome": "门禁权限按预约有效期更新或撤销，失败自动重试且不重复授权"
+      },
+      {
+        "id": "scn-notify",
+        "text": "向发起人发送预约通知与会前提醒",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-employee"],
+        "trigger": "预约确认、改期、取消或临近开始时间",
+        "outcome": "通知失败可补发，改期后旧版本会前提醒不再发送"
+      },
+      {
+        "id": "scn-audit",
+        "text": "按角色访问数据并查询审计记录",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-employee", "actor-frontdesk", "actor-ops"],
+        "trigger": "不同角色查询预约、访客核验信息或处理记录",
+        "outcome": "越权访问被拒绝，审批、改期、取消与权限下发均记录操作者与时间"
+      },
+      {
+        "id": "scn-disable",
+        "text": "行政临时停用会议室并协调改期",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "actor_ids": ["actor-admin", "actor-employee"],
+        "trigger": "行政人员临时停用某间会议室",
+        "outcome": "立即阻止新预约，列出受影响的未来预约并通知发起人，提供替代房间"
+      }
+    ],
+    "business_flows": [
+      {
+        "id": "flow-search",
+        "text": "会议室检索流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-search-1", "text": "按园区、时间、容量和设备过滤会议室", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-room", "actor_id": "actor-employee", "outcome": "得到排除停用房间的候选列表" },
+          { "id": "step-search-2", "text": "按房间所在园区时区计算可用时段", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-room", "actor_id": "actor-employee", "outcome": "候选会议室带出可用时段与占用信息" }
+        ]
+      },
+      {
+        "id": "flow-book",
+        "text": "预约创建与变更流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-book-1", "text": "提交预约并校验重叠占用与重复提交", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-booking", "actor_id": "actor-employee", "outcome": "服务端生成唯一有效预约" },
+          { "id": "step-book-2", "text": "改期或取消预约", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-booking", "actor_id": "actor-employee", "outcome": "原预约按规则更新或释放时段，改期冲突时保持原预约不变" },
+          { "id": "step-book-3", "text": "追加预约变更审计记录", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-audit", "actor_id": "actor-ops", "outcome": "记录操作者、时间与预约处理轨迹" }
+        ]
+      },
+      {
+        "id": "flow-recurring",
+        "text": "周期会议创建流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-recurring-1", "text": "预览未来场次的占用冲突日期", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-recurring", "actor_id": "actor-employee", "outcome": "逐次列出冲突日期与受影响场次" },
+          { "id": "step-recurring-2", "text": "确认跳过冲突日期并批量创建其余场次", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-recurring", "actor_id": "actor-employee", "outcome": "仅创建无冲突场次并保留组内场次关系" }
+        ]
+      },
+      {
+        "id": "flow-approval",
+        "text": "行政审批流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-approval-1", "text": "提交需审批的预约并暂占时段", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-booking", "actor_id": "actor-employee", "outcome": "生成待审批请求，暂占对应时段" },
+          { "id": "step-approval-2", "text": "行政批准、拒绝或等待超时自动释放", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-approval", "actor_id": "actor-admin", "outcome": "留下处理记录，通过后进入访客同步，拒绝或超时释放时段" }
+        ]
+      },
+      {
+        "id": "flow-visitor",
+        "text": "访客权限同步流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-visitor-1", "text": "审批通过后按预约有效期下发访客权限", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-visitor", "actor_id": "actor-admin", "outcome": "门禁获得有效访客授权" },
+          { "id": "step-visitor-2", "text": "同步失败自动重试并在工作台展示状态", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-visitor", "actor_id": "actor-ops", "outcome": "同一访客不重复授权，运维可查看原因并手动重试" }
+        ]
+      },
+      {
+        "id": "flow-notify",
+        "text": "预约通知流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-notify-1", "text": "发送确认、改期、取消与会前提醒", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-notify", "actor_id": "actor-employee", "outcome": "只发送与当前预约版本匹配的通知" }
+        ]
+      },
+      {
+        "id": "flow-disable",
+        "text": "房间临时停用流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-disable-1", "text": "停用房间并检索受影响的未来预约", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-room", "actor_id": "actor-admin", "outcome": "新预约被阻止，列出重叠的未来预约清单" },
+          { "id": "step-disable-2", "text": "通知受影响发起人并提供候选替代房间", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-notify", "actor_id": "actor-admin", "outcome": "发起人确认后按替代房间重新校验可用性并改期" }
+        ]
+      },
+      {
+        "id": "flow-audit",
+        "text": "权限校验与审计流程",
+        "status": "confirmed",
+        "source_seqs": [1],
+        "steps": [
+          { "id": "step-audit-1", "text": "按角色范围限制数据查询与操作", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-audit", "actor_id": "actor-ops", "outcome": "越权请求被拒绝，前台仅能看到所在园区当天访客核验信息" },
+          { "id": "step-audit-2", "text": "按预约查询完整处理记录", "status": "confirmed", "source_seqs": [1],
+            "module_id": "mod-audit", "actor_id": "actor-ops", "outcome": "管理员可按预约 ID 查看审批、改期、取消与权限下发记录" }
+        ]
+      }
+    ],
+    "scope_in": [
+      { "id": "scope-in-1", "text": "首个试点园区的会议室检索、预约、审批与访客协同", "status": "confirmed", "source_seqs": [1] },
+      { "id": "scope-in-2", "text": "支持扩展到其他园区的数据模型与权限边界", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "scope_out": [
+      { "id": "scope-out-1", "text": "支付与会议室硬件控制", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "boundaries": [
+      { "id": "boundary-server", "text": "预约占用的最终结果由服务端保证，不依赖前端查询结果", "status": "confirmed", "source_seqs": [1] },
+      { "id": "boundary-role", "text": "员工、行政、前台与运维的数据可见范围相互隔离", "status": "confirmed", "source_seqs": [1] },
+      { "id": "boundary-no-real-id", "text": "日志和演示数据不得包含真实证件号码", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "external_dependencies": [
+      { "id": "dep-datacenter", "text": "园区、房间容量、设备清单与员工所属组织的基础数据", "status": "confirmed", "source_seqs": [1] },
+      { "id": "dep-sso", "text": "现有单点登录", "status": "confirmed", "source_seqs": [1] },
+      { "id": "dep-access-control", "text": "访客门禁接口，验收环境须提供可模拟超时与失败的替身", "status": "confirmed", "source_seqs": [1] },
+      { "id": "dep-notify", "text": "预约通知通道", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "constraints": [
+      { "id": "con-server-occupancy", "text": "预约占用的最终结果由服务端保证，不能依赖前端查询结果", "origin": "user", "rule_ref": null, "source_seqs": [1] },
+      { "id": "con-idempotent", "text": "访客同步和通知通过后台任务处理，支持幂等重试", "origin": "user", "rule_ref": null, "source_seqs": [1] },
+      { "id": "con-pilot", "text": "第一阶段在一个园区试点，数据模型必须支持多个园区", "origin": "user", "rule_ref": null, "source_seqs": [1] },
+      { "id": "con-no-real-id", "text": "日志和演示数据禁止使用真实证件号码", "origin": "user", "rule_ref": null, "source_seqs": [1] }
+    ],
+    "suggestions": [],
+    "assumptions": [
+      { "id": "asm-data-source", "text": "园区、房间容量、设备清单和员工所属组织由现有系统提供", "status": "assumed", "source_seqs": [1] },
+      { "id": "asm-approval-hold", "text": "试点园区接受待审批预约暂占时段 30 分钟", "status": "assumed", "source_seqs": [1] },
+      { "id": "asm-weekly", "text": "重复会议首期仅支持按周重复", "status": "assumed", "source_seqs": [1] }
+    ],
+    "risks": [
+      { "id": "risk-timezone", "text": "跨时区换算错误导致同一预约的占用时段展示不一致", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-concurrency", "text": "并发提交重叠时段导致同一房间出现重复占用", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-approval-release", "text": "审批超时未释放时段造成会议室资源浪费", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-visitor-late-retry", "text": "预约取消后延迟返回的授权重试可能恢复过期权限", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-stale-reminder", "text": "改期后旧版本会前提醒仍然发送", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-stale-disable", "text": "已停用房间仍出现在可预约检索结果中", "status": "confirmed", "source_seqs": [1] },
+      { "id": "risk-data-leak", "text": "越权查询泄露其他园区或他人的访客证件信息", "status": "confirmed", "source_seqs": [1] }
+    ],
+    "open_questions": [],
+    "custom_sections": {
+      "project_type": "企业内网 Web 应用",
+      "technical_architecture": "模块化单体服务 + 后台任务队列；统一 UTC 存储、按园区时区展示；门禁与通知通过可替换适配器接入"
+    }
+  },
+  "modules": [
+    {
+      "id": "mod-room", "name": "园区与会议室资源", "text": "维护园区、会议室、容量、设备与停用状态，并按园区时区提供检索过滤。", "status": "confirmed",
+      "parent_id": null, "depends_on": [], "interacts_with": ["mod-booking", "mod-recurring", "mod-approval", "mod-notify"],
+      "objective": "提供统一且可被预约、审批与停用流程依赖的房间资源视图",
+      "non_responsibilities": ["不负责预约占用的最终判定"],
+      "interfaces": ["RoomCatalog", "RoomSearch"],
+      "local_constraints": ["园区时区与设备清单与现有系统保持一致"],
+      "acceptance_criteria": ["停用房间不会出现在可预约结果中", "同一预约在不同时区终端展示为同一实际占用时段"],
+      "scenario_ids": ["scn-search", "scn-disable"], "boundary_ids": ["boundary-server"],
+      "external_dependency_ids": ["dep-datacenter"], "risk_ids": ["risk-timezone", "risk-stale-disable"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R01", "R08"], "flow_ids": ["flow-search", "flow-disable"],
+      "decision_ids": ["dec-timezone", "dec-room-disable"]
+    },
+    {
+      "id": "mod-booking", "name": "预约与占用控制", "text": "负责预约的创建、改期、取消，以及并发抢占与重复提交的占用一致性。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-room"], "interacts_with": ["mod-recurring", "mod-approval", "mod-visitor", "mod-notify", "mod-audit"],
+      "objective": "保证预约写入的一致性与幂等性",
+      "non_responsibilities": ["不负责周期会议的冲突预览与批量场次管理"],
+      "interfaces": ["BookingService"],
+      "local_constraints": ["占用冲突判定必须在服务端事务内完成"],
+      "acceptance_criteria": ["并发提交冲突时段只有一个请求成功", "重复提交不产生第二笔预约", "改期冲突时原预约保持不变"],
+      "scenario_ids": ["scn-book"], "boundary_ids": ["boundary-server"],
+      "external_dependency_ids": [], "risk_ids": ["risk-concurrency"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R02"], "flow_ids": ["flow-book", "flow-approval"],
+      "decision_ids": ["dec-occupancy"]
+    },
+    {
+      "id": "mod-recurring", "name": "周期会议", "text": "按周重复会议的冲突预览、批量创建与单场或整组取消。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-booking"], "interacts_with": ["mod-notify", "mod-audit"],
+      "objective": "在复用预约占用规则的前提下管理周期会议的场次集合",
+      "non_responsibilities": ["不负责非周期预约的创建与改期"],
+      "interfaces": ["RecurringSeriesService"],
+      "local_constraints": ["首期仅支持按周重复"],
+      "acceptance_criteria": ["六周会议中有两次冲突时，预览列出具体日期，确认后只创建四次", "取消单场不会释放同组其他场次的占用"],
+      "scenario_ids": ["scn-recurring"], "boundary_ids": ["boundary-server"],
+      "external_dependency_ids": [], "risk_ids": [],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R03"], "flow_ids": ["flow-recurring"],
+      "decision_ids": ["dec-recurring-series"]
+    },
+    {
+      "id": "mod-approval", "name": "行政审批", "text": "处理大型会议室和带外部访客预约的审批、暂占时段与超时释放。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-booking"], "interacts_with": ["mod-visitor", "mod-notify", "mod-audit"],
+      "objective": "保证审批决定可追踪，且审批通过前不下发访客权限",
+      "non_responsibilities": ["不直接调用门禁接口下发权限"],
+      "interfaces": ["ApprovalWorkflow"],
+      "local_constraints": ["待审批预约暂占时段超过 30 分钟自动释放"],
+      "acceptance_criteria": ["行政可批准或拒绝申请并留下处理记录", "超过 30 分钟未审批的请求自动释放时段", "重复审批不会重复下发访客权限"],
+      "scenario_ids": ["scn-approval"], "boundary_ids": ["boundary-server", "boundary-role"],
+      "external_dependency_ids": ["dep-sso"], "risk_ids": ["risk-approval-release"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R04"], "flow_ids": ["flow-approval"],
+      "decision_ids": ["dec-approval-hold"]
+    },
+    {
+      "id": "mod-visitor", "name": "访客权限同步", "text": "预约通过后同步访客权限，改期更新有效期，取消撤销权限，失败时幂等重试。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-approval"], "interacts_with": ["mod-notify", "mod-audit"],
+      "objective": "让门禁授权与预约的当前有效期保持一致",
+      "non_responsibilities": ["不负责审批决定的生成"],
+      "interfaces": ["VisitorAccessSync"],
+      "local_constraints": ["访客同步通过后台任务执行并支持幂等重试", "不得记录真实证件号码"],
+      "acceptance_criteria": ["外部服务超时后可重试且同一访客不会重复授权", "取消后延迟返回的授权重试不会恢复过期权限", "多次重试失败时运维能看到原因并手动重试"],
+      "scenario_ids": ["scn-visitor"], "boundary_ids": ["boundary-no-real-id"],
+      "external_dependency_ids": ["dep-access-control"], "risk_ids": ["risk-visitor-late-retry"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R05"], "flow_ids": ["flow-visitor"],
+      "decision_ids": ["dec-visitor-idempotent"]
+    },
+    {
+      "id": "mod-notify", "name": "通知与会前提醒", "text": "发送预约确认、改期、取消和会前提醒，通知失败可补发且旧版本提醒失效。", "status": "confirmed",
+      "parent_id": null, "depends_on": ["mod-room"], "interacts_with": ["mod-booking", "mod-recurring", "mod-approval", "mod-visitor"],
+      "objective": "保证通知与当前预约版本一致且失败可补发",
+      "non_responsibilities": ["不负责审批与访客权限判定"],
+      "interfaces": ["NotificationDispatcher"],
+      "local_constraints": ["通知通过后台任务发送并支持幂等重试"],
+      "acceptance_criteria": ["改期后只按新时间发送会前提醒", "通知服务故障期间成功预约仍可在工作台查询"],
+      "scenario_ids": ["scn-notify", "scn-disable"], "boundary_ids": ["boundary-no-real-id"],
+      "external_dependency_ids": ["dep-notify"], "risk_ids": ["risk-stale-reminder"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R06"], "flow_ids": ["flow-notify", "flow-disable"],
+      "decision_ids": ["dec-notify-version", "dec-room-disable"]
+    },
+    {
+      "id": "mod-audit", "name": "角色权限与审计", "text": "按角色限制数据访问范围，并记录审批、改期、取消和权限下发的操作者与时间。", "status": "confirmed",
+      "parent_id": null, "depends_on": [], "interacts_with": ["mod-booking", "mod-recurring", "mod-approval", "mod-visitor"],
+      "objective": "保证各角色只访问授权数据并可追溯关键操作",
+      "non_responsibilities": ["不负责具体预约业务规则"],
+      "interfaces": ["AccessPolicy", "AuditLog"],
+      "local_constraints": ["审计记录追加写入且不可修改"],
+      "acceptance_criteria": ["普通员工直接调用接口也无法读取他人的访客证件信息", "前台无法查询其他园区的访客名单", "管理员可按预约 ID 查询完整处理记录"],
+      "scenario_ids": ["scn-audit"], "boundary_ids": ["boundary-role", "boundary-no-real-id"],
+      "external_dependency_ids": ["dep-sso"], "risk_ids": ["risk-data-leak"],
+      "source_seqs": [1], "child_ids": [], "requirement_ids": ["R07"], "flow_ids": ["flow-book", "flow-audit"],
+      "decision_ids": ["dec-audit-append"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "dec-timezone", "topic": "跨园区时间表示", "conclusion": "预约时间统一按 UTC 存储，按房间所在园区时区展示",
+      "rationale": "避免各终端时区不同导致同一占用时段展示不一致", "alternatives": ["按各园区本地时间分别存储"],
+      "tradeoffs": ["需要在检索与展示层做时区换算"],
+      "module_ids": ["mod-room"], "requirement_ids": ["R01"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-occupancy", "topic": "占用一致性策略", "conclusion": "服务端在事务内校验并锁定同一房间的重叠时段",
+      "rationale": "防止并发提交和前端查询结果不一致造成重复占用", "alternatives": ["仅依赖前端查询后提交"],
+      "tradeoffs": ["预约写接口需要处理锁冲突重试"],
+      "module_ids": ["mod-booking"], "requirement_ids": ["R02"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-recurring-series", "topic": "周期会议管理方式", "conclusion": "按周期组管理场次，每场保留与所属组的关系",
+      "rationale": "支持跳过冲突日期创建以及单场或整组取消", "alternatives": ["把周期会议展开为独立预约"],
+      "tradeoffs": ["取消逻辑需要区分单场与整组"],
+      "module_ids": ["mod-recurring"], "requirement_ids": ["R03"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-approval-hold", "topic": "待审批暂占与释放", "conclusion": "待审批预约暂占时段，拒绝或超过 30 分钟未处理自动释放",
+      "rationale": "既避免重复抢占，也防止审批积压长期占用资源", "alternatives": ["待审批请求不占时段"],
+      "tradeoffs": ["需要定时任务处理超时释放"],
+      "module_ids": ["mod-approval"], "requirement_ids": ["R04"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-visitor-idempotent", "topic": "访客权限同步幂等策略", "conclusion": "以预约 ID 与有效期版本作为幂等键，并拒绝过期版本覆盖当前权限",
+      "rationale": "重复或延迟返回的同步请求不会重复授权或恢复过期权限", "alternatives": ["按访客证件号去重"],
+      "tradeoffs": ["权限同步需要携带预约有效期版本"],
+      "module_ids": ["mod-visitor"], "requirement_ids": ["R05"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-notify-version", "topic": "会前提醒版本控制", "conclusion": "每条会前提醒绑定预约版本，预约改期后旧版本提醒失效",
+      "rationale": "防止改期后仍按旧时间发送提醒", "alternatives": ["改期时删除已排队提醒"],
+      "tradeoffs": ["发送前需要校验预约当前版本"],
+      "module_ids": ["mod-notify"], "requirement_ids": ["R06"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-audit-append", "topic": "审计记录写入方式", "conclusion": "关键操作审计记录追加写入，禁止修改或删除",
+      "rationale": "保证权限与操作轨迹可追溯", "alternatives": ["复用业务日志表"],
+      "tradeoffs": ["审计记录会持续增长，需要归档策略"],
+      "module_ids": ["mod-audit"], "requirement_ids": ["R07"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    },
+    {
+      "id": "dec-room-disable", "topic": "房间停用处理", "conclusion": "停用状态优先于检索并触发受影响预约通知与替代房间推荐",
+      "rationale": "立即阻止新预约并帮助受影响发起人完成改期", "alternatives": ["停用后由行政逐个电话通知"],
+      "tradeoffs": ["停用操作需要查询重叠的未来预约"],
+      "module_ids": ["mod-room", "mod-notify"], "requirement_ids": ["R08"], "source_seqs": [1],
+      "status": "accepted", "reconsiderable": true
+    }
+  ],
+  "review": {
+    "status": "PASS",
+    "verdict": "pass",
+    "source_seqs": [1],
+    "summary": "设计结构完整，8 项需求均有模块承载，关键约束与风险已登记。",
+    "findings": [],
+    "verified_findings": [],
+    "questions": [],
+    "module_reviews": {}
+  },
+  "traceability": {
+    "source_seqs": [1],
+    "requirements": {
+      "R01": { "module_ids": ["mod-room"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R02": { "module_ids": ["mod-booking"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R03": { "module_ids": ["mod-recurring"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R04": { "module_ids": ["mod-approval"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R05": { "module_ids": ["mod-visitor"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R06": { "module_ids": ["mod-notify"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R07": { "module_ids": ["mod-audit"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] },
+      "R08": { "module_ids": ["mod-room", "mod-notify"], "constraint_ids": [], "scope": "modules", "source_seqs": [1], "covers": [] }
+    },
+    "module_changes": {},
+    "module_topics": {}
+  }
+}

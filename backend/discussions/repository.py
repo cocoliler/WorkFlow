@@ -1035,6 +1035,24 @@ class DiscussionRepository(SQLiteStore):
             row = conn.execute("SELECT * FROM spec_handoffs WHERE session_id = ?", (session_id,)).fetchone()
         return dict(row) if row else None
 
+    def write_test_handoff(self, conn, project_id, session_id, draft_id, review_id, confirmed_at, content_hash, record):
+        """Persist the signed-draft evidence for the planning-samples shortcut."""
+        conn.execute(
+            "INSERT OR IGNORE INTO discussion_sessions"
+            " (id, project_id, status, input_version, round_no, last_seq, active_draft_id,"
+            " config_snapshot, session_state, codec_version, state_version, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,1,1,?,?)",
+            (session_id, project_id, "completed", record.get("input_version", 1), 0, 0, draft_id,
+             "{}", "{}", confirmed_at, confirmed_at),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO spec_handoff_versions"
+            " (session_id, draft_id, review_id, input_version, confirmed_at, content_hash, content_json)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (session_id, draft_id, review_id, record.get("input_version", 1), confirmed_at, content_hash,
+             record.get("content_json")),
+        )
+
     def get_signed_draft(self, session_id: str, draft_id: str, *, conn=None) -> dict[str, Any] | None:
         with (nullcontext(conn) if conn is not None else self.connect()) as conn:
             row = conn.execute(

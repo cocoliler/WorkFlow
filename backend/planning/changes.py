@@ -198,7 +198,6 @@ async def request_scoped(provider, model, secret, material, system, contract, *,
             response = await provider.complete_json(messages=messages, model=model,
                                                    max_tokens=cap, timeout_seconds=timeout)
         budget.settle(reserved, response.usage)
-        budget.check_accounted_tokens()
         budget.check_deadline()
         if response.content and _contains_credential(response.content, secret):
             raise ApiError("MODEL_SCHEMA", "提案回复包含模型凭据", status=422)

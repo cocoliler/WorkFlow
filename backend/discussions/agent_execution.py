@@ -28,9 +28,7 @@ from discussion_orchestration.review_validation import (
     answered_blockers, requirement_lineage, review_binding, review_parent,
 )
 from discussion_orchestration.models import SpeakerTask
-from discussion_orchestration.validation import (
-    blocking_issue_ids, competing_write_targets, draft_delivery_problem, issue_fingerprint,
-)
+from discussion_orchestration.validation import blocking_issue_ids, competing_write_targets, issue_fingerprint
 from spec_handoff.draft import DraftSpec
 
 from backend.roles.contracts import CandidateOption, DirectedPrompt, DraftSnapshot, PriorIssue, RoleRequest, SourceMessage, build_draft_content
@@ -709,7 +707,7 @@ class AgentExecution:
                              and issue.input_version == session.input_version and issue.topic_id == task.topic_id
                              and issue.closed_by_seq in visible and issue.issue_id not in known]
                 issues.extend(
-                    self._prior_issue(visible, issue, issue.assignee.value, for_draft=task.kind == TaskKind.DRAFT)
+                    self._prior_issue(visible, issue, issue.assignee.value)
                     for issue in [*(item for item in answered if item.raised_by == Role.USER),
                                   *(item for item in peer_answers if item.severity == Severity.BLOCKING),
                                   *[item for item in peer_answers if item.severity != Severity.BLOCKING][-8:]]
@@ -812,7 +810,7 @@ class AgentExecution:
         return [f"{req.requirement_id} {req.text}" for req in spec.requirements[:12]]
 
     @staticmethod
-    def _prior_issue(visible, issue, owner, *, for_draft=False) -> PriorIssue:
+    def _prior_issue(visible, issue, owner) -> PriorIssue:
         closing = visible.get(issue.closed_by_seq or issue.response_seq)
         response = issue.response if issue.response_seq in visible else None
         refs = list(issue.source_seqs)
@@ -822,8 +820,6 @@ class AgentExecution:
             refs.append(closing.seq)
         return PriorIssue(issue_id=issue.issue_id, severity="blocking" if issue.severity.value == "blocking" else "advisory",
                           draft_refs=list(issue.draft_refs),
-                          closure_source_seqs=([issue.response_seq] if for_draft and response
-                                               and issue.status == IssueStatus.ANSWERED else None),
                           kind=getattr(getattr(issue, "kind", None), "value", "fact"),
                           target_item="background", description=(
                               f"仍待验证：{issue.summary}" if issue.status == IssueStatus.DEFERRED else issue.summary
@@ -937,8 +933,7 @@ class AgentExecution:
                                 and (draft.draft_id not in m.item_refs or f"user-revision-{m.seq}" in session.issues)
                                 for m in messages)):
                 prior = session.review_of(draft.draft_id)
-                # A local edit would freeze the invalid delivery fields into every retry.
-                if prior and not draft_delivery_problem(session, draft):
+                if prior:
                     revision_focus = _revision_focus(prior.findings, snapshot.source_map, issues)
         initial = getattr(session, "initial_draft", None)
         targets_frozen = focus and task and task.focus_draft_id and task.focus_draft_id != task.working_draft_id

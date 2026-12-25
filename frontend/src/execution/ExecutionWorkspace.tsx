@@ -33,6 +33,7 @@ type RunList = {
   real_enabled: boolean;
   delivery_enabled?: boolean;
   git_repositories?: string[];
+  max_model_nodes?: number;
   items: RunSummary[];
 };
 type GitFile = { node_id: string; output_port: string; path: string };
@@ -336,7 +337,8 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
                 onChange={event => { setNames(event.target.value); setAllowOnline(false); }} />
             </label>
             {requiredNames === null && <p role="alert">请填写至多 16 个不同名称，每个名称以字母或下划线开头，最长 64 字符。</p>}
-            <p>每次最多使用 4 个模型节点。{buildProfile
+            <p>产物按 target_path 扩展名自动校验：.py 按 Python 源码，.json 按 JSON 对象，.md/.txt 等文档按非空文本。</p>
+            <p>每次最多使用 {runs.max_model_nodes ?? 100} 个模型节点。{buildProfile
               ? '启动后会在受控工作区运行冻结用例。正式构建还需审批实际源码与测试证据。'
               : '系统按所选规则进行静态校验。'}</p>
             <label className="execution-check">

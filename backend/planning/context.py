@@ -17,6 +17,15 @@ def _confirmed_decisions(package):
     return [_select(item, fields) for item in package["decisions"] if item["status"] == "accepted"]
 
 
+def _interface_contract(package):
+    """设计包里以 custom_sections.interface_contract 登记的接口契约（面向实现与测试的共同约束）。"""
+    custom = (package or {}).get("design", {}).get("custom_sections", {}) or {}
+    value = custom.get("interface_contract")
+    if isinstance(value, str):
+        return [value] if value else []
+    return [item for item in value if isinstance(item, str) and item] if isinstance(value, (list, tuple)) else []
+
+
 @dataclass(frozen=True)
 class PlanningContext:
     handoff: dict = field(repr=False)
@@ -67,7 +76,7 @@ class PlanningContext:
         modules = [_select(item, ("id", "name", "parent_id", "child_ids", "depends_on", "interacts_with",
                                   "status", "objective", "interfaces", "requirement_ids"))
                    for item in self.package["modules"]]
-        return {
+        result = {
             "project_type": custom.get("project_type"),
             "module_index": modules,
             "architecture": {
@@ -82,6 +91,9 @@ class PlanningContext:
                                               if item["kind"] == "nonfunctional"],
             "interface_refs": self.handoff["engineering_context"].get("interface_refs", []),
         }
+        if contract := _interface_contract(self.package):
+            result["interface_contract"] = contract
+        return result
 
     def global_context(self):
         spec = self.revision["content"]
@@ -136,6 +148,8 @@ class PlanningContext:
             ],
             "related_interfaces": neighbors,
         }
+        if contract := _interface_contract(self.package):
+            context["interface_contract"] = contract
         if include_review:
             # 原 HTTP 视图仍展示评审与设计来源；PM 模块切片只返回规划所需资料。
             return {**detail, **context, "source": detail["source"], "planning_context": self.provenance}
