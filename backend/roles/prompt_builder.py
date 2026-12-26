@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v86"
+PROMPT_VERSION = "role-prompt/v88"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -472,7 +472,7 @@ def encode_task(request, *, review_targets=None):
         frozen = data["draft"]
         frozen.pop("analysis", None)
     if request.kind == "draft":
-        from .repair_plan import repair_plan
+        from .repair_plan import repair_plan, retained_criteria
         if request.scribe_contract and not request.draft:
             from discussion_orchestration.candidate_scope import explicit_input_format
             source = explicit_input_format({m.seq: m.text for m in request.messages if m.role == "user"})
@@ -484,6 +484,8 @@ def encode_task(request, *, review_targets=None):
                     constraints["input_acceptance_sources"] = examples[:4]
         if plan := repair_plan(request):
             constraints["repair_plan"] = plan
+        if retain := retained_criteria(request):
+            constraints["retain_criteria"] = retain
     if request.kind == "draft" and request.working_review:
         working = request.working_review
         constraints["allowed_module_ids"] = [e.target_id for e in working.entries if e.section == "modules"]
@@ -590,6 +592,16 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
                 "请从冻结稿和原始需求重新判断，不沿用上次结论。先列有证据的阻断，再按开放项选结论。"
                 "没有开放阻断必须 PASS，不能为维持退修结论而补造缺陷。当前没有代码或实测记录是正常现象。"
             )
+        if "未修改条目的误报复核" in diagnostic:
+            feedback["format_instruction"] += (
+                "复核未修改目标上的旧问题时，若判为误报并关闭，description 必须逐字写出该目标的原验收条文"
+                "（见 issues[].unchanged_criteria），并写“反例：具体输入与核对结果”（不少于四字），引用原始来源；"
+                "只做转述或不写反例时保持 open。保留其余复核项与结论。"
+            )
+        if "仍有关键问题未关闭" in diagnostic:
+            feedback["format_instruction"] += (
+                "仍有阻断问题未关闭时不能 PASS。逐条为已解决的阻断给出关闭依据，未解决的保持 open 并返回 REVISE。"
+            )
         if diagnostic in {"output_truncated", "timeout", "excessive_json_whitespace"}:
             feedback["format_instruction"] += (
                 "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"
@@ -646,11 +658,41 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "在同一需求的 source_map 引用该回应。若与用户要求冲突，在 disagreements 写‘问题编号：具体理由’。"
             "不新增独立需求，返回完整 JSON。"
         )
+    elif (kind == "draft" and messages and "Schema scribe/patch/v2 " in messages[0]["content"]
+          and ("不得删除未被当前阻断" in diagnostic or diagnostic.startswith(("整改漏项 ", "scribe/patch type at <root>"))
+               or "顶层必须是单个 JSON 对象" in diagnostic)):
+        feedback["format_instruction"] = (
+            "仅返回一个含 text、requirements 的 JSON 对象。只需追加时，每项填 id、source_seqs 和 append_issue_ids，"
+            "逐项核对该需求下的 repair_plan 编号及回应来源，由程序逐字保留原条文并追加选中条文。"
+            "若使用完整 acceptance_criteria 则省略 append_issue_ids，逐字保留未被点名条文，不得合并。"
+        )
+    elif "顶层必须是单个 JSON 对象" in diagnostic or (kind == "review" and diagnostic.endswith("model_type")):
+        feedback["format_instruction"] = (
+            "仅返回本次 Schema 定义的单个对象，首字符为 {，末字符为 }。不要套数组、字符串或 CLI 消息外壳。"
+        )
+    elif kind == "draft" and "不得删除未被当前阻断" in diagnostic:
+        feedback["format_instruction"] = (
+            "按诊断恢复被删改的原验收条文，逐字保留并置于原位置，在其后追加 repair_plan 的新条文。"
+            "只有当前阻断以‘当前稿原文「…」’点名的条文才可替换；语义重叠也两条并存，不得合并、拆分或改写。"
+            "保留原来源与其余字段，返回完整 JSON。"
+        )
     elif kind == "draft" and diagnostic.startswith("整改漏项 "):
         feedback["format_instruction"] = (
             "按 _task_constraints.repair_plan 先逐项复制再成稿。顶层验收用已分条的数组；"
             "需求或模块每个问题各用一个完整原文字符串，连同标点、反引号与数值。"
-            "相似但不同的条文不可合并。保留无关条文，删除被替换的错误表述，核对来源后返回完整 JSON。"
+            "相似但不同的条文不可合并。原有验收条文逐字保留并追加新条文，不得删除或改写未被当前阻断点名的原条文。"
+            "核对来源后返回完整 JSON。"
+        )
+    elif kind == "review" and "未修改条目的误报复核" in diagnostic:
+        feedback["format_instruction"] = (
+            "复核未修改目标上的旧问题时，若判为误报并关闭，description 必须逐字写出该目标的原验收条文"
+            "（见 issues[].unchanged_criteria），并写“反例：具体输入与核对结果”（不少于四字），引用原始来源；"
+            "只做转述或不写反例时保持 open。保留其余复核项、证据和结论，返回完整 JSON。"
+        )
+    elif kind == "review" and "仍有关键问题未关闭" in diagnostic:
+        feedback["format_instruction"] = (
+            "仍有阻断问题未关闭时不能 PASS。逐条为已解决的阻断给出关闭依据，未解决的保持 open 并返回 REVISE。"
+            "保留其余复核项、证据和结论，返回完整 JSON。"
         )
     elif kind == "review" and diagnostic in {"REVISE requires an open finding",
                                              "NEEDS_INPUT requires an open blocking finding"}:

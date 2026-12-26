@@ -290,11 +290,17 @@ class AgentExecution:
                     continue
                 applied = False
                 error = result.error
+                submission_diagnostic = None
                 if result.output is not None:
                     try:
                         applied = self._apply(service, job, result.output, owner)
                     except (ApiError, VersionConflict) as exc:
                         error = getattr(exc, "code", "REVISION_CONFLICT")
+                        submission_diagnostic = getattr(exc, "message", None)
+                        if job.kind == "review" and error in {
+                                "VALIDATION_FAILED", "review_pass_with_blocking"}:
+                            # 评审输出已生成但被提交校验拒绝：按可重试的模型输出错误处理并保留原因。
+                            error = "invalid_output"
                 for index, attempt in enumerate(result.attempts):
                     last = index == len(result.attempts) - 1
                     code = error if last else attempt.error
@@ -302,6 +308,8 @@ class AgentExecution:
                     failure = {"code": code} if code else None
                     if code and code == attempt.error and attempt.diagnostic:
                         failure["diagnostic"] = attempt.diagnostic
+                    elif code and last and submission_diagnostic:
+                        failure["diagnostic"] = submission_diagnostic[:500]
                     self._finish(service, job, owner, number + index, status, usage=attempt.usage,
                                  error=failure, elapsed_seconds=attempt.elapsed_seconds,
                                  started_at=attempt.started_at, finished_at=attempt.finished_at,
@@ -853,6 +861,7 @@ class AgentExecution:
             issues[index] = prior.model_copy(update={
                 "target_item": binding.target, "original_target": prior.original_target or prior.target_item,
                 "successor_ids": list(binding.successors), "closure_source_seqs": proofs,
+                "unchanged_criteria": list(binding.original_criteria) or None,
             })
         return issues
 
@@ -911,6 +920,16 @@ class AgentExecution:
                                      {"requirement_scopes": review_context(session, draft)["requirement_scopes"],
                                       "design_decisions": draft.content.get("design_decisions", [])}
                                      if kind == "draft" else None)
+            if kind == "review":
+                # A server-issued product rename approval belongs to the global review.
+                # Never classify user input by matching its text.
+                approvals = {d.draft_id: meta.get("user_approval_seq") for d in session.drafts
+                             if (meta := d.patch_metadata) and meta.get("review_scope") == "targeted"
+                             and meta.get("review_focus") == ["@product_name"]}
+                snapshot.rename_approval_seqs = {
+                    m.seq for m in messages if m.kind == MessageKind.DECISION and m.role == Role.USER
+                    and any(approvals.get(ref) == m.seq for ref in m.item_refs)
+                }
             if kind == "review" and len(snapshot.design_context["design_decisions"]) > 20:
                 # Unapproved alternatives are not a delivery contract. Keep the
                 # decision, status, links and citations. Preserve full text for
@@ -1446,6 +1465,10 @@ class AgentExecution:
             error = previous["error"] or {}
             if error.get("code") == "invalid_output":
                 diagnostic = error.get("diagnostic")
+            elif error.get("code") == "VALIDATION_FAILED" and job.kind == "review":
+                # 旧版本把评审提交校验拒绝记为 VALIDATION_FAILED 且未保留原因，按可重试的输出错误处理。
+                diagnostic = ("评审提交校验未通过：未修改条目的误报复核须逐字引用原验收条文并说明具体反例，"
+                              "请重新核对全部复核项后返回完整评审结果")
             elif error.get("code") == "output_truncated" and (
                 job.request.kind in {"initial_outline", "draft"}
                 or (job.request.kind == "review" and job.request.scribe_contract)

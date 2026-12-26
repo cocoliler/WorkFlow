@@ -207,7 +207,8 @@ class RoleRunner:
                         self.calls_used += 1
                         with observation(number) if observation else nullcontext():
                             if adaptive_draft:
-                                response = await adaptive_draft.complete(request, prompt)
+                                response = await adaptive_draft.complete(
+                                    request, prompt, validation_diagnostic=validation_diagnostic)
                             else:
                                 response = await self.provider.complete(
                                     provider_request.model_copy(update={"messages": visible_request.messages}), prompt)

@@ -388,6 +388,17 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
     return ReviewBinding(ids[0], ids, frozenset(proofs))
 
 
+def false_alarm_problem(summary, criteria):
+    """Unchanged-target false alarms need a verbatim original criterion and a concrete counterexample."""
+    explanation = summary
+    for criterion in criteria:
+        explanation = explanation.replace(criterion.strip(), "")
+    counterexample = re.search(r"(?:反例|反证|counterexample)\s*[:：]?\s*([^。；;\n]+)", explanation, re.I)
+    if explanation == summary or not counterexample or len(normalize_issue_text(counterexample[1])) < 4:
+        return "未修改条目的误报复核须引用原验收条文并说明具体反例"
+    return None
+
+
 def review_problem(session, draft, review):
     mismatch = ReasonCode.CONTRACT_MISMATCH
     if not review.review_id.strip() or any(item.review_id == review.review_id for item in session.reviews):
@@ -481,12 +492,8 @@ def review_problem(session, draft, review):
             if not proofs.intersection(item.source_seqs):
                 return mismatch, "阻断问题的关闭必须引用回应证据及有落实记录的冻结规格条目"
         if binding.original_criteria:
-            explanation = item.summary
-            for criterion in binding.original_criteria:
-                explanation = explanation.replace(criterion.strip(), "")
-            counterexample = re.search(r"(?:反例|反证|counterexample)\s*[:：]?\s*([^。；;\n]+)", explanation, re.I)
-            if explanation == item.summary or not counterexample or len(normalize_issue_text(counterexample[1])) < 4:
-                return mismatch, "未修改条目的误报复核须引用原验收条文并说明具体反例"
+            if problem := false_alarm_problem(item.summary, binding.original_criteria):
+                return mismatch, f"{problem}（问题 {key}）"
         relevant = set(original.source_seqs if original else ()) - superseded
         if issue:
             relevant.update((*issue.source_seqs, *issue.response.source_seqs))

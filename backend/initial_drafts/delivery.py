@@ -452,8 +452,17 @@ _WEB_DELIVERY = re.compile(
     r"(?:单页|静态)?\s*(?:Web\s*应用|网页(?:应用|文件)?)", re.I)
 
 
+# A named app can carry scope and feature requirements. Recognize it as evidence
+# without allowing replace_delivery_lines to drop that text on platform changes.
+_NAMED_WEB_APP = re.compile(
+    r"(?:交付|提供|提交)(?:为)?\s*"
+    r"(?:(?!取消|放弃|改成|而非|并非|不再|无需|或|替代)[\u3400-\u9fffA-Za-z0-9 ·-]){1,64}"
+    r"(?:Web|网页)\s*应用", re.I)
+
+
 def explicit_web_delivery(lines):
-    return any(_WEB_DELIVERY.fullmatch(clause) for clause in positive_delivery_clauses(lines))
+    return any(_WEB_DELIVERY.fullmatch(clause) or _NAMED_WEB_APP.fullmatch(clause)
+               for clause in positive_delivery_clauses(lines))
 
 
 def delivery_conflict(lines):

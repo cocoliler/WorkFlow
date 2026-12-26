@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from hashlib import sha256
 
 from pydantic import ValidationError
@@ -34,7 +35,8 @@ def review_aliases(request):
 
 def expand_review_delta(request, raw):
     """Only an explicit keep-open instruction may reuse the previous finding."""
-    data = _recover_role_json(raw, allow_identical=False)
+    from .contracts import _unwrap_role_object
+    data = _unwrap_role_object(_recover_role_json(raw, allow_identical=False))
     if not isinstance(data, dict) or "findings" in data:
         return raw
     aliases = review_aliases(request)
@@ -57,6 +59,35 @@ def expand_review_delta(request, raw):
     return _json(data)
 
 
+def _affected_units(units, diagnostic):
+    """找出诊断点名的评审单元；无法定位时由调用方回退到全部单元。"""
+    affected = set()
+    for name, value in units.items():
+        if name == "final" or not isinstance(value, dict):
+            continue
+        for item in value.get("findings", ()):
+            issue_id = item.get("issue_id") if isinstance(item, dict) else None
+            if isinstance(issue_id, str) and issue_id and re.search(
+                    r"(?<![A-Za-z0-9_-])" + re.escape(issue_id) + r"(?![A-Za-z0-9_-])", diagnostic):
+                affected.add(name)
+                break
+    return affected
+
+
+def _cached_rejection(request, units):
+    """诊断没有点名问题时，重新校验缓存的合并结果以恢复精确拒绝原因。"""
+    final = units.get("final")
+    if not final:
+        return None
+    try:
+        validate_output(request, _json(final))
+    except (ValueError, TypeError, KeyError) as exc:
+        return str(exc) or None
+    except Exception:
+        return None
+    return None
+
+
 class DesignStages:
     def __init__(self, provider, repository, owner, *, real=True):
         self.provider = provider
@@ -64,7 +95,7 @@ class DesignStages:
         self.repo = repository
         self.owner = owner
 
-    async def complete(self, request, messages):
+    async def complete(self, request, messages, validation_diagnostic=None):
         if request.kind != "review":
             raise ValueError("DesignStages only supports review")
         modules = (request.draft.design_context or {}).get("module_index", ())
@@ -75,6 +106,20 @@ class DesignStages:
             "design_stage": "module_review", "units": {}, "attempts": {}, "status": "running",
         }
         units = state["units"]
+        if validation_diagnostic:
+            # 服务端在提交阶段拒绝了合并结果：丢弃受影响的单元检查点，并把原因交给重试反馈。
+            feedback = state.setdefault("validation_feedback", {})
+            reason = validation_diagnostic
+            affected = _affected_units(units, reason)
+            if not affected and (precise := _cached_rejection(request, units)):
+                # 旧记录或只带单元名的诊断没有点名问题编号：用缓存结果恢复精确原因再定位单元。
+                reason = precise
+                affected = _affected_units(units, reason)
+            if not affected:
+                affected = {name for name in units if name != "final"}
+            for name in affected:
+                units.pop(name, None)
+                feedback[name] = reason
         gate = asyncio.Semaphore(3)
         usage = {}
         state["status"] = "running"
@@ -229,7 +274,8 @@ class DesignStages:
             sub = request.model_copy(update={"draft": draft, "issues": issues, "logical_task_id": f"{request.logical_task_id}:module:{mid}",
                 "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
                 "protected_source_seqs": sorted(seqs),
-                "messages": [m for m in request.messages if m.seq in seqs or m.role == "user"]})
+                "messages": [m for m in request.messages if m.seq in seqs or (
+                    m.role == "user" and m.seq not in draft.rename_approval_seqs)]})
             def validate(raw, *, live=False):
                 output = validate_output(sub, raw, live_review=live)
                 report = output.model_dump(mode="json")

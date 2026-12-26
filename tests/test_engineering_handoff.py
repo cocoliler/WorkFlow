@@ -41,6 +41,12 @@ def test_engineering_criteria_require_an_observable_result():
 
 
 @pytest.mark.parametrize("delivery,accepted", [("交付单页网页，打开即可使用。", True),
+                                               ("交付单人使用的离线习惯打卡Web应用，包含习惯管理、今日打卡。", True),
+                                               ("提供离线记账 Web 应用。", True),
+                                               ("目标平台：Web", False),
+                                               ("不交付离线记账 Web 应用。", False),
+                                               ("交付习惯打卡Web应用的截图。", False),
+                                               ("考虑交付离线记账 Web 应用。", False),
                                                ("交付一个可离线查阅的静态网页。", True),
                                                ("交付可在移动端使用的网页。", True),
                                                ("提交可直接访问的网页文件。", True),
@@ -59,6 +65,19 @@ def test_web_artifact_requires_explicit_delivery(delivery, accepted):
         results[config.rule_id] = value
     _engineering_checks(session, draft, {"delivery_requirements": ["目标平台：Web", delivery]}, {}, present)
     assert results["engineering.artifact"] is accepted
+
+
+def test_delivery_answers_accept_compact_input_without_inventing_an_artifact():
+    from backend.discussions.gap_service import _delivery_answer
+    from backend.initial_drafts.delivery import delivery_values
+
+    def parse(text):
+        return delivery_values(_delivery_answer("engineering.artifact", text))
+
+    assert parse("目标平台：Web交付形式：源代码") == {"platform": "Web", "artifact": "源代码"}
+    assert parse("源代码") == {"artifact": "源代码"}
+    assert parse("目标平台：Web") == {"platform": "Web"}
+    assert not parse("是否交付源码？").get("artifact")
 
 
 def test_acceptance_recommendations_preserve_existing_behavior_and_skip_missing_results():
@@ -525,11 +544,16 @@ def test_shallow_check_cannot_clear_engineering_conflict(delivery_room, monkeypa
     version = {"expected_state_version": state["state_version"]}
     selected = client.post(path + f"/spec-gaps/{current['report_id']}/actions", headers=key(), json={
         **version, "action": "select", "suggestion_ids": [suggestion],
-        "answers": {suggestion: "目标平台：Windows；交付形式：EXE"}})
+        "answers": {suggestion: "目标平台：Windows交付形式：EXE"}})
     assert selected.status_code == 201, selected.text
     change = path + "/changes/" + selected.json()["change_id"]
     impact = client.post(change + "/impact", headers=key(), json=version)
     assert impact.status_code == 200, impact.text
+    assert not impact.json()["requires_confirmation"], impact.text
+    broader = client.post(change + "/impact", headers=key(), json={**version, "requested_scope": "global"})
+    assert broader.status_code == 200 and broader.json()["requires_confirmation"], broader.text
+    impact = client.post(change + "/impact", headers=key(), json={**version, "requested_scope": "local"})
+    assert impact.status_code == 200 and not impact.json()["requires_confirmation"], impact.text
     approved = client.post(change + f"/impact/{impact.json()['report_id']}/actions", headers=key(),
                            json={**version, "action": "confirm"})
     assert approved.status_code == 200, approved.text

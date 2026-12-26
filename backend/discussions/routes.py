@@ -419,7 +419,7 @@ def create_router(
         return service.changes(_uuid(session_id, "session_id"))
 
     @router.get("/discussions/{session_id}/impact-reports")
-    def list_impacts(session_id: str, service: DiscussionService = service_dep) -> dict[str, list[ImpactReport]]:
+    def list_impacts(session_id: str, service: DiscussionService = service_dep) -> Any:
         return read_reports(service, _uuid(session_id, "session_id"))
 
     def analysis_result(service, sid, scope, key):
@@ -440,7 +440,7 @@ def create_router(
 
     @router.get("/discussions/{session_id}/changes/{change_id}/patches")
     def list_patches(session_id: str, change_id: str,
-                     service: DiscussionService = service_dep) -> dict[str, list[SpecPatch]]:
+                     service: DiscussionService = service_dep) -> Any:
         return read_patches(service, _uuid(session_id, "session_id"), _uuid(change_id, "change_id"))
 
     @router.get("/discussions/{session_id}/changes/{change_id}/execution")

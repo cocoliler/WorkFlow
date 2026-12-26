@@ -24,7 +24,7 @@ GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVER
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
 RULESET = VersionRef(id="design-gaps", version=17)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=16)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=17)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 

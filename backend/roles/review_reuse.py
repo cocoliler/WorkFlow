@@ -28,9 +28,10 @@ def review_inputs(request, provider, *, real):
     local = {mid: [] for mid in modules}
     common = {key: value for key, value in draft.content.items() if key not in ("product_name", "requirements")}
     underlying = getattr(provider, "provider", provider)
-    # Module prompts include every user message, even if it is not cited in a module's source map.
+    # Keep this projection aligned with module_review. Explicit citations are hashed separately.
     shared = [common, design["flow_index"], PROMPT_VERSION, SCHEMA_VERSION, request.scribe_contract, policy_version(request),
-              real, [(m.seq, m.text) for m in request.messages if m.role == "user"],
+              real, [(m.seq, m.text) for m in request.messages
+                     if m.role == "user" and m.seq not in draft.rename_approval_seqs],
               type(provider).__module__, type(provider).__qualname__, getattr(provider, "model", None),
               getattr(underlying, "max_tokens", None), request.allowed_roles]
     links = {}

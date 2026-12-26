@@ -291,7 +291,8 @@ class DiscussionBudgetProvider:
         self.owner = owner
         self.model = provider.model
 
-    async def complete(self, request, messages):
+    async def complete(self, request, messages, validation_diagnostic=None):
+        # 草稿路径的重试由 RoleRunner 与自适应检查点各自管理，此处无需额外反馈。
         return await self._complete(request, messages, self.provider.output_budget(request),
                                     lambda: self.provider.complete(request, messages))
 
@@ -331,7 +332,7 @@ class AdaptiveDraftEngine:
         self.lease_seconds = lease_seconds
         self.timeout = timeout
 
-    async def complete(self, request, messages):
+    async def complete(self, request, messages, validation_diagnostic=None):
         def snapshot_key(task_request):
             identity = task_request.model_dump(mode="json")
             for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence"):

@@ -228,6 +228,28 @@ def sign(client, path, state):
     return response.json()
 
 
+def test_review_blocks_generation_and_apply_but_permits_cancellation(live):
+    from discussion_orchestration.enums import SessionStatus, WaitingFor
+
+    client, service, _, path, state, _ = live
+    url = app_plan(client, path, state, "新增管理员审核功能")
+    patch = generate(client, url, state)
+    assert set(client.get(url + "/patches").json()["available_actions"]) == {"apply", "cancel", "generate"}
+    session, meta = service.repo.load_state(state["id"])
+    session.status, session.waiting_for = SessionStatus.REVIEWING, WaitingFor.REVIEW
+    service.repo.save_after_decision(session, meta["state_version"])
+    current = client.get(path).json()
+    view = client.get(url + "/patches").json()
+    assert view["available_actions"] == ["cancel"]
+    assert "评审" in view["publication_block"] == client.get(path + "/impact-reports").json()["publication_block"]
+    result = client.post(url + "/patches/generate", headers=key(),
+                         json={"expected_state_version": current["state_version"]})
+    assert result.status_code == 409 and result.json()["error"]["message"] == view["publication_block"]
+    assert apply(client, url, current, patch).status_code == 409
+    assert apply(client, url, current, patch, action="cancel").status_code == 200
+    assert client.get(url + "/patches").json()["available_actions"] == []
+
+
 def test_admin_review_e2e_preserves_signed_baseline_and_requires_new_review(live):
     client, service, db, path, _, _ = live
     old = client.get(path).json()

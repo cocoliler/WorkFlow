@@ -59,7 +59,12 @@ def _contract(mode, inherited, focus):
     required = ["text", "requirements"]
     if mode == "patch":
         item["properties"] = {key: props[key] for key in ("id", "text", "acceptance_criteria")}
-        item["required"] = ["id", "acceptance_criteria", "source_seqs"]
+        item["properties"]["append_issue_ids"] = {
+            "type": "array", "minItems": 1, "uniqueItems": True,
+            "items": {"type": "string", "minLength": 1},
+        }
+        item["required"] = ["id", "source_seqs"]
+        item["oneOf"] = [{"required": ["acceptance_criteria"]}, {"required": ["append_issue_ids"]}]
         rows = spec["properties"]["requirements"]
         if not rows["minItems"] <= len(focus) <= rows["maxItems"] or len(set(focus)) != len(focus):
             raise RoleRuleError("revision_focus 必须是非空且不重复的可修改需求编号")
@@ -116,23 +121,53 @@ def wire_messages(request, mode, sizes):
             "需求内的同名数组写可验证的结果，不能代替全局摘要。不要将实现选型或配置建议写成验收条件。"
             "每条必需需求至少给一项具体可观察验收，用完整短句写出操作后显示、返回、拒绝或保留什么。并发和失败属于对应动作的验收。"
             "development_constraints 仅填写用户对软件开发的实际限制，不得抄入字段填写规则或写作指令。"
-            "程序已绑定交付形式、运行环境和目标平台。补充条件按用户原话写为普通句子。"
+            "程序只绑定已有的交付标签。结合用户原话和已确认约束，同时识别目标平台、交付物和运行环境。"
+            "若用户明确要制作可使用的 Web 应用且未绑定交付形式，在 delivery_requirements 单列普通句子“交付 Web 应用。”，"
+            "功能和离线要求另写。仅指定 Web 平台、备选方案、截图或设计稿不能推断为交付应用。不得新增标签或承诺部署。"
             "运行环境中列出的语言、版本、存储、浏览器仍属运行环境，逐字保留为普通说明，"
             "不要另造“技术栈：”等标签，不要把同一环境拆成多个“运行环境：”标签，也不引入用户未指定的技术。"
         )
     else:
         detail = (
             "本次唯一允许的需求编号集合为 " + json.dumps(request.revision_focus, ensure_ascii=False) + "。"
-            "每个编号仅交一条完整验收数组和依据。其他需求由程序原样保留，不要回传。"
-            "保留原有验收条文和来源，补充条件直接追加，只有被指出有误的原文才可替换。"
+            "顶层只返回一个含 text 和 requirements 的对象。每个需求仅交一行，必填 id 和 source_seqs。"
+            "只需追加验收时优先用 append_issue_ids，逐个填写该需求在 _task_constraints.repair_plan 中"
+            "经你核实应采纳且有 acceptance_criterion 的问题编号，并引用对应来源。程序保留旧条文并追加完整原文。"
+            "需要替换条文或自写验收时改用完整 acceptance_criteria 数组，两个字段只能选一个。"
+            "其他需求由程序原样保留，不要回传。"
+            "原有 acceptance_criteria 逐字保留并追加补充条文，不得删除、改写、拆分或合并；"
+            "只有当前阻断以‘当前稿原文「…」’逐字点名的条文才可替换，"
+            "_task_constraints.retain_criteria 列出的条文必须原样保留，语义重叠的新旧条文也各保留一条。"
             "逐项落实 _task_constraints.repair_plan 的整改条件，引用对应回应，不能自行关闭问题。"
         )
-    system, parts = stable_system(PROMPT_VERSION, "scribe/" + mode + "/v1", policy_version(request),
+    version = "scribe/patch/v2" if mode == "patch" else "scribe/initial/v1"
+    system, parts = stable_system(PROMPT_VERSION, version, policy_version(request),
                                    request.role, request.kind, (*rules, *input_rules(request, bind_format=mode == "initial")),
                                    (detail, json.dumps(schema, ensure_ascii=False, separators=(",", ":"))))
     if sizes is not None:
         sizes.update(parts)
     return [{"role": "system", "content": system}, {"role": "user", "content": encode_task(request)}]
+
+
+def _append_repairs(request, row, plan):
+    """Expand only the writer's explicit choices against this frozen target."""
+    from discussion_orchestration.review_validation import contains_criterion
+
+    rid = row["id"]
+    before = next((r for r in request.draft.content["requirements"] if r["id"] == rid), None)
+    if not before:
+        raise RoleRuleError("requirements/id 不在基准稿中")
+    clauses = list(before["acceptance_criteria"])
+    for key in row.pop("append_issue_ids"):
+        edit = plan.get(rid, {}).get(key)
+        if not edit or not edit.get("acceptance_criterion"):
+            raise RoleRuleError(f"{rid}/append_issue_ids 只能引用该需求的 repair_plan 中有验收条文的问题编号")
+        if not set(edit["source_seqs"]).intersection(row["source_seqs"]):
+            raise RoleRuleError(f"{rid}/source_seqs 必须引用 {key} 的整改回应来源")
+        clause = edit["acceptance_criterion"]
+        if not contains_criterion(clauses, clause):
+            clauses.append(clause)
+    row["acceptance_criteria"] = clauses
 
 
 def assemble(request, payload, mode):
@@ -143,6 +178,10 @@ def assemble(request, payload, mode):
         if mode == "patch" and error.validator in {"enum", "minItems", "maxItems"} and (
                 path == "requirements" or path.endswith("/id")):
             hint = " 仅返回 revision_focus 的编号，每个一次 " + json.dumps(request.revision_focus, ensure_ascii=False)
+        elif mode == "patch" and error.validator == "oneOf":
+            hint = " acceptance_criteria 与 append_issue_ids 必须且只能填写一个"
+        elif mode == "patch" and path == "<root>" and error.validator == "type":
+            hint = " 顶层必须是含 text 和 requirements 的单个 JSON 对象"
         elif error.validator == "oneOf":
             hint = " scope=global 不得绑定模块，模块需求必须有非空 module_ids"
         elif error.validator == "required":
@@ -151,6 +190,16 @@ def assemble(request, payload, mode):
             hint = " 允许 " + ",".join(error.schema["properties"])
         raise RoleRuleError(f"scribe/{mode} {error.validator} at {path}{hint}")
     data = deepcopy(payload)
+    if mode == "patch" and any("append_issue_ids" in row for row in data["requirements"]):
+        from .repair_plan import repair_plan
+        plan = repair_plan(request)
+        for row in data["requirements"]:
+            if "append_issue_ids" in row:
+                _append_repairs(request, row, plan)
+        # Apply the same size and content limits as a handwritten replacement.
+        if error := next(validator.iter_errors(data), None):
+            path = "/".join(map(str, error.absolute_path))
+            raise RoleRuleError(f"scribe/patch {error.validator} at {path} 追加后超出限制，请核对完整验收数组")
     rows = data.pop("requirements")
     text = data.pop("text")
     base = request.draft

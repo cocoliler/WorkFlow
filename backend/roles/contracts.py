@@ -190,6 +190,8 @@ class PriorIssue(Issue):
     closure_source_seqs: Seqs | None = None
     original_target: Text | None = None
     successor_ids: list[Text] | None = None
+    # 目标条目自上一版起未修改时，关闭误报须逐字引用这些原验收条文并给出反例。
+    unchanged_criteria: list[Text] | None = None
 
 
 class DraftSnapshot(Contract):
@@ -203,6 +205,7 @@ class DraftSnapshot(Contract):
     design_context: dict[str, Any] | None = None
     # Internal provenance, never included in the model prompt.
     review_parent: dict[str, Any] | None = Field(default=None, exclude=True)
+    rename_approval_seqs: set[Positive] = Field(default_factory=set, exclude=True)
 
 
 class CandidateOption(Contract):
@@ -1252,7 +1255,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "整稿的 source_map 键必须与 content.requirements 的 id 逐一对应，不能遗漏或保留旧键。"
             "优先使用任务内结构化判断、验证方法和候选方案立场；把反对和有条件赞同的理由保留在 disagreements。"
             "从现有要求补全普通验收条件，给出触发操作和可观察结果。可逆且低风险的默认值写入 assumptions，说明依据。"
-            "按有效原话分别写明目标平台与交付形式。用户明确要求开发 Web 应用时可写“交付形式：Web 应用”，"
+            "按有效原话共同识别目标平台与交付形式。用户明确要求开发 Web 应用且未绑定交付形式时，"
+            "在 delivery_requirements 单列普通句子“交付 Web 应用。”，不要新增交付标签。"
             "仅指定平台时不能猜测制品，也不要额外承诺部署、安装包或服务。"
             "如收到上次校验诊断，按提示修正并返回完整 JSON；只引用当前任务快照中的消息。"
             "修复引用时保留原有关系并指向有依据的目标 ID，禁止通过移除失效引用绕过校验。"
@@ -1293,9 +1297,13 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         )
     elif request.kind == "draft" and any(issue.severity == "blocking" and issue.treatment for issue in request.issues):
         instructions.append("按 _task_constraints.repair_plan 的目标→问题→整改内容逐项落实，优先修订原 ID。"
-                            "把每条 acceptance_criterion 原样复制为目标 acceptance_criteria 的一个独立数组元素，删除与之冲突的旧条文。"
+                            "把每条 acceptance_criterion 原样复制为目标 acceptance_criteria 的一个独立数组元素。"
+                            "目标原有验收条文逐字保留并追加新条文，不得删除、改写、拆分或合并；"
+                            "只有当前阻断以‘当前稿原文「…」’点名的原条文才可替换，"
+                            "_task_constraints.retain_criteria 列出的条文必须原样保留。"
+                            "新旧条文语义重叠或重复也各保留一条，仅完全相同的字符串只保留一次。"
                             "若目标是顶层 acceptance_criteria，按顺序原样复制整改单中已分好的 acceptance_criteria 数组各项，替换旧条文。"
-                            "其他目标不可改写、拆分或合并；完全相同的条文只保留一次。"
+                            "其他目标不可改写、拆分或合并。"
                             "需求使用 source_map，模块使用 module_updates.source_seqs 引用整改内容的 source_seqs。"
                             "有冲突或越权则在 disagreements 以“问题ID：具体原因”保留未决，禁止为了关闭而伪造依据。")
     if request.kind in {"draft", "review", "response", "integration"}:
@@ -1338,7 +1346,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已迁移，按 original_target 核对全部 successor_ids 的具体改动和验收，缺一项保留 open。"
             "新增阻断以需要修改的实际需求或模块为目标，未采纳的设计建议不能作为落实依据。"
             "提供 closure_source_seqs 时关闭必须引用其中实际支持整改的一条，列表为空时务必保留 open。_task_constraints.must_remain_open 中每项均须为 open，包含阻断则不得 PASS。"
-            "若原文已满足条件且未修改，复核误报时在说明中逐字引用原验收条文，并附“反例：具体输入与核对结果”，引用原始来源。"
+            "若原文已满足条件且目标未修改，复核误报并关闭时，description 必须逐字写出该目标的原验收条文（见 issues[].unchanged_criteria），"
+            "并写“反例：具体输入与核对结果”（反例不少于四字），同时引用原始来源；只做转述或不写反例时保持 open。"
             "有 treatment 的阻断项，只有在冻结条目中找到对应处理及验收内容，且能引用实际回应或新增依据时才关闭。"
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
             "PASS 不可含开放阻断项。若冻结稿已满足已确认的交付条件，剩余问题可以延期，只列为 advisory 并给 PASS。"
@@ -1634,6 +1643,15 @@ def check_review(request, output, visible):
             if (issue.closure_source_seqs is not None
                     and not set(issue.closure_source_seqs).intersection(finding.source_seqs)):
                 raise RoleRuleError(f"findings/{index}/source_seqs must cite closure_source_seqs; keep open without proof")
+            if issue.unchanged_criteria:
+                from discussion_orchestration.review_validation import false_alarm_problem
+                summary = finding.description + (
+                    f" 当前稿原文「{finding.current_quote}」" if finding.current_quote else "")
+                if problem := false_alarm_problem(summary, issue.unchanged_criteria):
+                    raise RoleRuleError(
+                        f"findings/{index}/description（问题 {finding.issue_id}）: {problem}。"
+                        "请逐字引用该目标原验收条文（issues[].unchanged_criteria）并写“反例：具体输入与核对结果”；"
+                        "只做转述或不写反例时保持 open")
             relevant = set(issue.source_seqs) | set(draft.source_map.get(issue.target_item, ()))
             if relevant and not relevant.intersection(finding.source_seqs):
                 raise RoleRuleError(f"findings/{index}/source_seqs must cite evidence for the issue being closed")
@@ -1766,6 +1784,15 @@ def normalize_outline_entries(content):
         for question in questions:
             if isinstance(question, dict) and "id" in question and "question_id" not in question:
                 question["question_id"] = question.pop("id")
+
+
+def _unwrap_role_object(payload):
+    """Remove one transport wrapper only. Never select among multiple results."""
+    if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
+        return payload[0]
+    if isinstance(payload, str) and payload.lstrip().startswith("{"):
+        return json.loads(payload, object_pairs_hook=_json_object)
+    return payload
 
 
 def _recover_role_json(raw: str, *, allow_identical: bool) -> Any:
@@ -2002,6 +2029,11 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         payload = json.loads(raw, object_pairs_hook=_json_object)
     from .scribe_wire import assemble, narrow_mode
     wire_mode = narrow_mode(request)
+    if wire_mode == "patch" or request.kind == "review":
+        payload = _unwrap_role_object(payload)
+        if not isinstance(payload, dict):
+            field = "成稿补丁（含 text 和 requirements）" if wire_mode else "评审结果"
+            raise RoleRuleError(f"{field}顶层必须是单个 JSON 对象，收到 {type(payload).__name__}")
     if wire_mode:
         payload = assemble(request, payload, wire_mode)
     if (request.scribe_contract and request.role == "reviewer" and request.kind == "review"

@@ -53,7 +53,7 @@ def _view(service, session, change, report, *, latest=True):
 
 
 def read_reports(service, session_id, change_id=None):
-    session, _ = service._load(session_id)
+    session, meta = service._load(session_id)
     if change_id:
         change = service.changes(session_id, change_id)
         reports = service.repo.read_impacts(session_id, change_id)
@@ -61,7 +61,9 @@ def read_reports(service, session_id, change_id=None):
                           for index, report in enumerate(reports)]}
     reports = service.repo.read_impacts(session_id)
     changes = {change.change_id: change for change in service.repo.read_changes(session_id)}
-    return {"items": [_view(service, session, changes[report.change_id], report)
+    return {"publication_block": service.engine.patch_publication_problem(session),
+            "state_version": meta["state_version"],
+            "items": [_view(service, session, changes[report.change_id], report)
                       for report in reports if report.change_id in changes]}
 
 

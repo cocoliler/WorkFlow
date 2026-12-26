@@ -216,6 +216,42 @@ def test_failed_real_adapter_retries_and_keeps_report_history(workspace, monkeyp
     assert client.get(path).json() == state
 
 
+def test_single_candidate_edit_keeps_scope_across_supplements(workspace):
+    service, client, _ = workspace
+    path, state = prepare_session(service, client)
+    session, meta = service.repo.load_state(state["id"])
+    session.drafts.append(DraftRevision(
+        draft_id=f"{state['id']}-v1", version=1, input_version=1, source_seqs=(1,),
+        based_on_working_draft_id=session.initial_draft.draft_id,
+        content={"product_name": "图书", "requirements": [
+            {"id": key, "kind": "functional", "priority": "must", "text": text,
+             "acceptance_criteria": [text + "可见"], "source_seqs": [1]}
+            for key, text in (("FR-06", "总体进度"), ("FR-08", "导入结果"))]},
+    ))
+    service.repo.save_after_decision(session, meta["state_version"])
+    state = client.get(path).json()
+    change = propose(client, path, state, "只修订 FR-06 的总体进度：当前页数之和除以总页数之和。空库显示空状态。",
+                     source="candidate_revision").json()
+    service.agent_mode = "real"
+    for answer in ("", "空库时显示横线。例如 1/3 显示 33%。不同步改FR-08。"):
+        report = analyze(client, path, state, change, supplement=answer).json()
+        assert report["analysis_status"] == "ready", report
+        assert [item["object_id"] for item in report["directly_affected"]] == ["FR-06"]
+        assert not report["requires_confirmation"] and not report["clarification_questions"]
+        assert report["usage"]["model_calls"] == 0 and report["supplement"] == answer
+    for answer in ("不修改FR-06，保持原样。", "上一条作废，改为下期实现。", "撤回本次修改"):
+        report = analyze(client, path, state, change, supplement=answer).json()
+        assert report["effective_scope"] == "NO_OP" and not report["directly_affected"]
+        assert command(client, path, state, report, "confirm").status_code == 409
+    for answer in ("是否改为整数还是保留小数？", "同时修改 FR-08 的导入规则", "同时删除登录模块。"):
+        report = analyze(client, path, state, change, supplement=answer).json()
+        assert report["analysis_status"] == "needs_clarification" and report["requires_confirmation"]
+        assert not report["directly_affected"] and report["usage"]["model_calls"] == 0
+        assert command(client, path, state, report, "confirm").status_code == 409
+    service.agent_mode = state["agent_mode"]
+    assert client.get(path).json() == state
+
+
 def test_candidate_requirements_trace_acceptance_conditions(workspace):
     service, client, _ = workspace
     path, state = prepare_session(service, client)
@@ -346,3 +382,9 @@ def test_candidate_index_uses_bound_modules_and_typed_nonfunctional_links(worksp
                     {"module_ids": ["mod-orders", "mod-orders"]}):
         bad = replace(draft, content={"requirements": [{**row, **invalid}]})
         assert any("NFR-01" in error for error in build_index(session, bad, 1).unknown)
+
+def test_impact_model_allows_rich_completion(workspace):
+    import asyncio; from types import SimpleNamespace; from unittest.mock import AsyncMock, Mock; from backend.discussions.impact_service import _model_call
+    service, client, _ = workspace; _, state = prepare_session(service, client)
+    provider = SimpleNamespace(complete=AsyncMock(return_value=SimpleNamespace(content="x" * 6000, usage={"total_tokens": 1500}))); settings = SimpleNamespace(discussion_provider=Mock(return_value=provider)); service.model_settings = settings
+    result = asyncio.run(_model_call(service, state["id"], [], 1)); assert settings.discussion_provider.call_args.kwargs["max_tokens"] >= 4096; assert len(result.content) == 6000

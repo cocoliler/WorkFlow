@@ -774,6 +774,19 @@ def handle_gap_action(service, sid, report_id, body, replay):
     return _save(service, sid, report_id, record, meta["state_version"], replay)
 
 
+def _delivery_answer(rule_id, text):
+    # Only normalize a direct reply to a delivery question, never draft prose.
+    labels = r"(?:目标平台|运行平台|交付平台|交付形式|交付物)"
+    if re.match(rf"{labels}\s*[:：]", text):
+        return re.sub(rf"(?<=[^，,；;。\s])\s*(?={labels}\s*[:：])", "；", text)
+    if rule_id == "engineering.artifact" and re.fullmatch(
+            r"源代码|源码|Web\s*应用|网页应用|APK|AAB|EXE|MSI", text, re.I):
+        return f"交付形式：{text}"
+    if rule_id == "engineering.platform" and re.fullmatch(r"Web|Android|安卓|Windows|Linux|iOS|macOS", text, re.I):
+        return f"目标平台：{text}"
+    return text
+
+
 def _select(service, session, report, saved, selected, ids, body, replay):
     if not ids or any(not item.target_object_refs or item.priority == "OUT_OF_SCOPE" for item in selected):
         raise ApiError("VALIDATION_FAILED", "请选择可编辑且在范围内的建议", status=422)
@@ -803,11 +816,19 @@ def _select(service, session, report, saved, selected, ids, body, replay):
     for gap in gaps:
         if gap.rule_id not in {"engineering.platform", "engineering.artifact", "engineering.compatibility"}:
             continue
-        values = {key: value for key, value in delivery_values(answers[gap.gap_id]["text"]).items()
+        reply = _delivery_answer(gap.rule_id, answers[gap.gap_id]["text"])
+        values = {key: value for key, value in delivery_values(reply).items()
                   if key in {"platform", "artifact"} and value}
         required = {"platform", "artifact"} if gap.rule_id.endswith("compatibility") else {gap.rule_id.split(".")[-1]}
-        if not required <= values.keys() or any(key in delivery and delivery[key] != value for key, value in values.items()):
-            raise ApiError("VALIDATION_FAILED", "请填写一致的交付目标，例如「目标平台：Android；交付形式：APK」", status=422)
+        if not required <= values.keys():
+            hint = {
+                "engineering.platform": "请填写目标平台，例如「目标平台：Web」。",
+                "engineering.artifact": "请填写交付形式，例如「交付形式：Web 应用」。",
+                "engineering.compatibility": "请同时填写匹配的目标平台和交付形式。",
+            }
+            raise ApiError("VALIDATION_FAILED", hint[gap.rule_id], status=422)
+        if any(key in delivery and delivery[key] != value for key, value in values.items()):
+            raise ApiError("VALIDATION_FAILED", "所选回答中的平台或交付形式不一致，请核对后再应用。", status=422)
         delivery.update(values)
     if delivery:
         clauses["delivery_requirements"] = "；".join(f"{DELIVERY_LABELS[key]}：{value}" for key, value in delivery.items())

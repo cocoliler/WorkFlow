@@ -11,6 +11,41 @@ if TYPE_CHECKING:
     from .contracts import PriorIssue, RoleRequest, ScribeOutput
 
 
+def _issue_evidence(request, rid):
+    """Blocking issue descriptions that govern this target (redirected targets included)."""
+    for issue in request.issues:
+        if issue.severity != "blocking":
+            continue
+        targets = issue.successor_ids if issue.successor_ids is not None else [issue.target_item]
+        if rid in targets:
+            yield issue.description
+
+
+def quoted_clauses(request, rid, clauses):
+    """Old clauses a blocking issue explicitly names as 当前稿原文; only these may be replaced."""
+    evidence = list(_issue_evidence(request, rid))
+    return {old for old in clauses
+            if any(text.endswith(f"当前稿原文「{old}」") for text in evidence)}
+
+
+def retained_criteria(request):
+    """Existing acceptance clauses that the writer must keep verbatim for repaired targets."""
+    if request.kind != "draft" or not request.draft or not request.issues:
+        return {}
+    rows = {row["id"]: row for row in request.draft.content.get("requirements", ())}
+    targets = set(request.revision_focus)
+    for issue in request.issues:
+        if issue.severity == "blocking":
+            targets.update(issue.successor_ids if issue.successor_ids is not None else [issue.target_item])
+    keep = {}
+    for rid in sorted(targets & rows.keys()):
+        clauses = list(rows[rid].get("acceptance_criteria", ()))
+        retained = [old for old in clauses if old not in quoted_clauses(request, rid, clauses)]
+        if retained:
+            keep[rid] = retained
+    return keep
+
+
 def check_untouched_clauses(request, row):
     """An omitted clause must itself be the evidenced target, never a sibling."""
     from .contracts import RoleRuleError
@@ -20,13 +55,13 @@ def check_untouched_clauses(request, row):
     if not before:
         raise RoleRuleError("requirements/id 不在基准稿中")
     removed = set(before["acceptance_criteria"]) - set(row["acceptance_criteria"])
-    evidence = [i.description for i in request.issues if i.severity == "blocking"
-                and rid in (i.successor_ids if i.successor_ids is not None else [i.target_item])]
-    for old in removed:
-        if not any(text.endswith(f"当前稿原文「{old}」") for text in evidence):
-            raise RoleRuleError(f"{rid}/acceptance_criteria 不得删除未被当前阻断明确指出的原验收条文")
+    quoted = quoted_clauses(request, rid, before["acceptance_criteria"])
+    for old in sorted(removed - quoted):
+        raise RoleRuleError(
+            f"{rid}/acceptance_criteria 不得删除未被当前阻断点名的原验收条文「{old}」；"
+            "请逐字保留原条文并追加新条文，只有当前阻断以‘当前稿原文「…」’点名的条文才可替换")
     if row.get("text", before["text"]) != before["text"] and not any(
-            text.endswith(f"当前稿原文「{before['text']}」") for text in evidence):
+            text.endswith(f"当前稿原文「{before['text']}」") for text in _issue_evidence(request, rid)):
         raise RoleRuleError(f"{rid}/text 仅允许修改被当前阻断指出的正文")
 
 

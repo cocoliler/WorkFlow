@@ -2,6 +2,15 @@
 
 讨论工作台的 HTTP、SQLite 持久化和 Agent 执行协调层。会话状态由[编排内核](../../discussion_orchestration/README.md)管理，角色契约与模型调用由 [Agent 角色模块](../roles/README.md)负责。
 
+## 局部变更和中断恢复
+
+- [impact.py](impact.py) 的 `scoped_requirement` 识别明确限定单条 FR 的修订。用户补充与原始请求一起参与判断，明确排除的编号不会获得写权限。存在其他目标、歧义或受保护对象时走常规分析。结构关联仍由 `make_report` 核对。
+- [changeFlow.ts](../../frontend/src/changeFlow.ts) 只允许新返回的、无需额外确认的单目标局部报告直接准备预览。涉及关联约束、评审问题或跨模块影响时，用户先核对范围。计划确认和最终应用是两个独立操作。刷新页面只读取已有状态，不能触发自动应用。
+- [execution_service.py](execution_service.py) 通过 `execution_view` 返回 `available_actions` 和 `retryable_task_ids`。前端据此提供恢复入口。所有写请求仍校验基线、授权、执行版本和任务预算。新增状态时要同时检查命令校验、恢复操作和页面提示。
+- [讨论引擎](../../discussion_orchestration/engine.py) 的 `patch_publication_problem` 统一判断普通补丁的发布时机。影响报告列表和预览列表返回 `state_version` 与阻断原因 `publication_block`。预览列表以最新补丁为准返回 `available_actions`。生成、应用和任务恢复时服务端再次检查，评审进行中仍可取消有效预览。合并需求的专用评审替换入口不向普通补丁开放。
+- 生成步骤对 JSON 语法错误以及声明需用户处理却没有提供具体问题或异议的输出自动重试，最多两次且受任务预算限制。超限时保留已完成任务。长上下文优先保留用户输入、直接来源和评审依据，只允许引用实际发送的证据。必要信息仍超限时返回 `context_budget`，请拆分请求。
+- 相关回归用例位于 [影响分析](../../tests/test_change_impact.py)、[执行恢复](../../tests/test_change_execution.py)、[补丁校验](../../tests/test_spec_patch.py) 和 [前端状态](../../frontend/tests/changeFlow.test.mjs)。
+
 依据：`README.md` 分工表、`FLOWSTUDIO_DESIGN_INPUT.md` §5/§6、`architecture/API_SPECIFICATION.md`。
 
 依赖：Python 3.11+、`fastapi`、`pydantic>=2`；签收门禁调用仓库内 `spec_handoff/`（成员 5）；存储用标准库 `sqlite3`，无额外驱动。
