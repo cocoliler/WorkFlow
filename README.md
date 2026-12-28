@@ -6,7 +6,7 @@ FlowStudio 面向需要和 AI 一起设计、开发并验收软件的个人与�
 
 [快速开始](#快速开始) · [项目流程](#项目流程) · [运行模式](#运行模式) · [使用指南](docs/usage.md) · [开发文档](#开发文档)
 
-![FlowStudio 任务规划工作台，展示任务依赖画布与节点详情](docs/integration/r3-screenshots/08-planning-1440.png)
+![器材台账的任务依赖图，从输入校验、借还业务到中文页面与场景验收](docs/assets/flowstudio/workflow.png)
 
 ## 快速开始
 
@@ -47,7 +47,7 @@ $env:DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT = '0'
 
 例如，你可以确认「库存不足时整笔拒绝，原库存保持不变」。这样，后续开发和验证都有了明确依据。签收会固定设计包，工程交接检查通过后，规划器才能读取对应版本。
 
-![需求工作区中的规格条目与验收条件](docs/reports/assets/spec-overview/02-requirements.png)
+![器材台账的需求讨论，展示用户开场、主持人和技术架构师的回应](docs/assets/flowstudio/discussion.png)
 
 ### 2. 审核任务，确认哪些工作可以并行
 
@@ -55,13 +55,15 @@ $env:DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT = '0'
 
 以台账为例，借出操作依赖器材查询和数量校验。你可以在画布上检查这些依赖，查看任务读写的文件和验收条件，修改局部方案后再冻结计划。新规格签收后，旧计划保留供追溯，执行前需要重新确认版本。
 
+![规划工作台选中借出与归还任务，右侧列出关联的需求和验收条件](docs/assets/flowstudio/planning.png)
+
 ### 3. 跟踪执行，核对交付结果
 
 执行器依据冻结计划调度任务，检查上游结果、分支条件和输入文件。运行中可以查看工具调用、审批请求与重试记录。遇到失败时，在「观测」中按事件顺序定位出错的任务和尝试次数。
 
 对于已配置的 Python Web 项目，构建前需审核源码和验证证据。下载交付包后，可以独立启动应用，再用「库存剩两台、尝试借三台」检查页面提示和库存是否符合签收规格。
 
-![开发执行工作区中的运行状态和任务详情](docs/reports/R4-execution-ui/after-execution-1440x900.png)
+![器材台账运行详情，16 个工程任务已完成，活动记录显示构建、验证与用户验收](docs/assets/flowstudio/execution.png)
 
 ## 运行模式
 
