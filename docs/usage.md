@@ -1,0 +1,121 @@
+# FlowStudio 使用指南
+
+[返回项目首页](../README.md) · [离线样例](#离线样例) · [真实模型配置](#真实模型配置) · [软件交付](#软件交付) · [常见问题](#常见问题)
+
+先按[快速开始](../README.md#快速开始)安装依赖并构建前端。以下命令从仓库根目录执行。切换模式前先停止旧服务，在新 PowerShell 窗口中启动，避免环境变量覆盖 `.env`。
+
+## 离线样例
+
+需要体验计划冻结和执行时，使用仓库的[启动脚本](../scripts/start-sample.ps1)。脚本会读取 `.env`，首次使用可从模板创建。模板默认配置真实讨论，所以下面的命令显式切换为模拟讨论。
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+$env:DISCUSSION_AGENT_MODE = 'simulation'
+.\scripts\start-sample.ps1
+```
+
+1. 打开 [工作台](http://127.0.0.1:8000/)，新建一个空项目。在「规划」中打开「发起规划」，点击「导入测试样例（跳过讨论）」。
+2. 选择导入的「离线待办清单」和「真实模型」。脚本将 `FLOWSTUDIO_PLANNING_OFFLINE_FIXTURE` 设为 `e2e-handoff`，这个选项会读取[本地响应](../backend/planning/provider.py)。
+3. 发起规划，点击「打开候选并审核」。检查任务依赖和需求覆盖，处理阻断项并冻结计划。
+4. 在「工程规划交付包」中选择「打开开发执行」，使用「开始验证运行」。脚本通过 `FLOWSTUDIO_ENABLE_EXECUTION_FIXTURE=1` 启用本地执行器。进入「观测」查看本次运行的事件。
+
+这个流程会写入样例规格、设计包和工程交接回执。体验自己的需求时请使用独立项目，并取消离线规划覆盖。
+
+## 真实模型配置
+
+首次配置时创建本机文件，已有配置会保留。
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
+```
+
+按需编辑下列变量，保留模板中的模型名称或改为服务支持的值。请勿提交 `.env`。在线运行会将相关需求、规格或任务上下文发送给模型服务，并可能产生费用。
+
+| 变量 | 用途 |
+| --- | --- |
+| `DEEPSEEK_API_KEY` | 填入本机使用的模型密钥 |
+| `DISCUSSION_AGENT_MODE=real` | 使用真实模型讨论，改为 `simulation` 可单独模拟讨论 |
+| `DISCUSSION_MODEL` / `FLOWSTUDIO_PM_MODEL` | 分别指定讨论和规划模型 |
+| `FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK=1` | 允许在执行工作区选用 DeepSeek |
+| `FLOWSTUDIO_ENABLE_PYTHON_DELIVERY=1` | 启用 Python Web 软件交付，仍需登记交付目标和用例 |
+
+确保 `.env` 中没有设置 `FLOWSTUDIO_PLANNING_OFFLINE_FIXTURE`，然后启动服务。
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port 8000
+```
+
+签收后点击「进入规划」，选择对应规格和「真实模型」。冻结计划后选择 DeepSeek 执行，核对将要发送的任务内容。勾选「允许按需委派」后，主 Agent 可按需要分派独立子任务。运行详情提供父子关系和用量信息。
+
+### 单独验证讨论与交接
+
+[样例脚本](../scripts/run_s1_examples.py)支持 `dice`、`temp`、`counter`、`note` 和 `booking`。可先查看[初始需求](../scripts/s1_examples.json)，再选择一个运行。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/run_s1_examples.py --run dice
+```
+
+每次使用独立数据库和真实模型。评审、抽查与工程检查符合条件时，脚本会自动签收样例并核对规划端读取的正文、版本和摘要，成功后写出 `planning-input.json`。脚本到交接为止。若遇到待澄清问题，可用打印出的数据库路径恢复现场。
+
+```powershell
+$env:DISCUSSION_DB = Read-Host '输入独立数据库的绝对路径'
+$env:DISCUSSION_AGENT_MODE = 'real'
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port 8015
+```
+
+在 [独立工作台](http://127.0.0.1:8015/) 处理问题。在另一个终端使用 `.\.venv\Scripts\python.exe scripts/run_s1_examples.py --port 8015 --verify <项目UUID>` 只读核对交接结果。
+
+## 软件交付
+
+使用 `python-web/v1` 时，将签收的 Web 目标、冻结的验收用例与交付配置关联。通过验证后审核本次源码和测试证据，批准构建，再到「软件交付」下载 ZIP 并核对完整性。
+
+如果需要业务页面，在规划时明确 `frontend.html` 的产出任务和交互验收条件。页面使用内联样式与脚本，包含 `<form id="app">`，通过 `POST /api/action` 调用业务逻辑。构建器会[检查页面结构](../backend/execution/frontend_source.py)，未提供自定义页面时使用通用操作页。结构检查不能代替浏览器中的交互验收。
+
+解压到独立目录，使用 CPython 3.11+ 在该目录执行以下命令。
+
+```powershell
+python app.pyz --check verification-cases.json
+python app.pyz --serve --port 8765
+```
+
+打开 [交付应用](http://127.0.0.1:8765/)，核对页面交互与验收条件。运行状态写入启动目录的 `state.json`。工作台和交付应用使用各自的端口和数据文件。
+
+## 常见问题
+
+| 现象 | 排查方法 |
+| --- | --- |
+| 签收后无法进入规划 | 打开「开发就绪与工程交接」，确认阻断项已处理，且所选版本已交接。 |
+| 计划已生成，执行入口仍不可用 | 核对模式、冻结状态和规格版本。常规 `TEST` 计划只用于预览。 |
+| 在线规划总是返回待办样例 | 检查终端和 `.env` 的离线覆盖变量，停止样例服务后用普通启动命令重启。 |
+| 构建成功后只看到 JSON 表单 | 检查交付源码是否包含 `frontend.html`，确认审批的构建使用了该版本。 |
+| 首页打不开或页面未更新 | 在仓库根目录重新运行 `npm.cmd --prefix frontend run build`，重启服务后访问工作台端口。 |
+
+## 数据备份
+
+默认数据库为 `backend/.data/discussions.sqlite3`，可用 `DISCUSSION_DB` 指定其他文件。升级前停止服务，备份数据库以及相邻的 `<数据库文件名>.execution/` 目录。以下示例使用默认路径，备份目标应为新文件。
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.platform.backup backend/.data/discussions.sqlite3 flowstudio-before-upgrade.sqlite3
+```
+
+上面的命令仅备份数据库。运行目录需单独复制，恢复时与数据库配套放回。启动会应用数据库迁移，回退版本时使用升级前的备份。
+
+## 开发验证
+
+以下命令依次运行后端测试、前端类型检查和构建、前端测试。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest
+.\.venv\Scripts\python.exe -m pytest -q -rs tests backend/tests spec_handoff/tests
+npm.cmd --prefix frontend run build
+Push-Location frontend
+node --experimental-strip-types --test tests/*.test.mjs
+Pop-Location
+```
+
+仅检查交付流程时，可使用[离线交付回归](../tests/test_native_delivery.py)。该用例使用脚本模型，覆盖验证失败后的修复、构建审批和交付签收。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_native_delivery.py::test_web_project_repairs_failed_test_then_builds_and_accepts
+```
