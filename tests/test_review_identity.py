@@ -194,6 +194,7 @@ def test_unchanged_acceptance_requires_original_citation_and_specific_counterexa
     session, (finding,) = scenario([original], [original], [("a", "超时后自动回滚")])
     checked = replace(finding, source_seqs=(1,), summary="误报。验收原文「超时后自动回滚」。反例：断网超时仍写入，违反原文。")
     assert jobs(session)[0].closure_source_seqs == [1]
+    assert jobs(session)[0].unchanged_criteria == ["超时后自动回滚"]
     assert problem(session, [checked]) is None
     assert problem(session, [replace(checked, summary="已复核超时后自动回滚")])
     assert problem(session, [replace(checked, summary="反例：断网时仍写入")])
@@ -201,6 +202,70 @@ def test_unchanged_acceptance_requires_original_citation_and_specific_counterexa
     assert problem(session, [replace(checked, summary="反例：超时后自动回滚")])
     session.current_draft.content["requirements"] = [dict(original, source_seqs=[1, 2])]
     assert problem(session, [finding])
+
+
+def test_review_output_rejects_unquoted_false_alarm_before_submission():
+    from backend.roles.contracts import PriorIssue, RoleRequest, RoleRuleError, SourceMessage, validate_output
+
+    spec = json.loads((Path(__file__).resolve().parents[1] /
+                       "backend/fixtures/meeting-discussion-spec.json").read_text(encoding="utf-8"))
+    target = spec["requirements"][0]["id"]
+    criterion = spec["requirements"][0]["acceptance_criteria"][0]
+    issue = PriorIssue(issue_id="old", target_item=target, severity="blocking", description="超时仍写入",
+                       closure_condition="超时自动回滚", owner_role="product", source_seqs=[1],
+                       unchanged_criteria=[criterion])
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="复核", issues=[issue],
+        messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="需要自动回滚")],
+        draft={"id": "d", "session_id": "room", "input_version": 1, "revision": 1, "content": spec,
+               "source_map": {item["id"]: [1] for item in spec["requirements"]}, "design_context": {}})
+
+    def output(description):
+        return json.dumps({"draft_id": "d", "verdict": "PASS", "text": "复核完成", "source_seqs": [1], "questions": [],
+                           "findings": [{"issue_id": "old", "target_item": target, "severity": "blocking",
+                                         "owner_role": "product", "status": "closed", "description": description,
+                                         "closure_condition": "超时自动回滚", "source_seqs": [1]}]})
+
+    with pytest.raises(RoleRuleError, match="未修改条目的误报复核") as rejected:
+        validate_output(request, output("已同时明确相关要求。"))
+    assert "问题 old" in str(rejected.value)
+    with pytest.raises(RoleRuleError, match="未修改条目的误报复核"):
+        validate_output(request, output("反例：断网时仍写入。"))
+    with pytest.raises(RoleRuleError, match="未修改条目的误报复核"):
+        validate_output(request, output(f"验收原文「{criterion}」反例：失败。"))
+    checked = validate_output(request, output(f"原验收条文「{criterion}」。反例：断网超时仍写入并提示成功。"))
+    assert checked.findings[0].status == "closed"
+
+
+def test_legacy_review_validation_failure_retries_with_output_diagnostic():
+    from backend.discussions.agent_execution import AgentExecution, Job
+    from backend.roles.contracts import RoleRequest, SourceMessage
+
+    spec = json.loads((Path(__file__).resolve().parents[1] /
+                       "backend/fixtures/meeting-discussion-spec.json").read_text(encoding="utf-8"))
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="task", session_id="room",
+                          input_version=1, topic_id="T1", user_input="复核", issues=[],
+                          messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user",
+                                                  text="需要自动回滚")],
+                          draft={"id": "d", "session_id": "room", "input_version": 1, "revision": 1,
+                                 "content": spec, "source_map": {item["id"]: [1] for item in spec["requirements"]},
+                                 "design_context": {}})
+    job = Job(request=request, role="reviewer", kind="review", snapshot_ref="snap")
+    recorded = []
+
+    class Repo:
+        def latest_attempt(self, session_id, task_id):
+            return {"attempt_no": 2, "input_version": 1, "snapshot_ref": "snap",
+                    "error": {"code": "VALIDATION_FAILED"}}
+
+        def record_attempt(self, **fields):
+            recorded.append(fields)
+
+    service = SimpleNamespace(repo=Repo())
+    number, diagnostic = AgentExecution._start(AgentExecution.__new__(AgentExecution), service, job, "owner")
+    assert number == 3
+    assert "未修改条目的误报复核" in diagnostic
+    assert recorded[0]["status"] == "RUNNING"
 
 
 def test_collection_requires_each_named_assertion_and_ignores_other_edits():
@@ -362,3 +427,29 @@ def test_global_review_requires_all_parts_of_exact_repair_in_order():
     assert proofs([first, second]) == proofs([first + second]) == {2}
     for lines in ([first], [second, first], [first, "其他。", second], [first, "再点击两次显示 2。"]):
         assert not proofs(lines)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_provisional_targets_require_their_own_exact_condition_and_citation(reverse):
+    from discussion_orchestration.review_validation import review_binding
+    rows = [row("a", "界面", "初始内容为空。"), row("b", "校验", "不合规输入被拒绝。")]
+    session, _ = scenario([], rows[::-1] if reverse else rows, [])
+    session.reviews.clear()
+    issue = SimpleNamespace(raised_by=Role.ARCHITECT, issue_id="new", draft_refs=[], source_seqs=(1,),
+                            closure_condition="拒绝无效输入", response_seq=2,
+                            response=SimpleNamespace(source_seqs=(1,), treatment="拒绝无效输入",
+                                                     verification="验收条文：不合规输入被拒绝。"))
+
+    def resolve(target="background"):
+        return review_binding(session, session.current_draft, target, issue, issue.closure_condition)
+
+    assert resolve().target == "b" and resolve().proofs == {2}
+    assert not resolve("a").proofs
+    issue.draft_refs = ["a"]
+    assert resolve().target == "a" and not resolve().proofs
+    issue.draft_refs = []
+    rows[1]["source_seqs"] = [1]
+    assert not resolve().proofs
+    rows[1]["source_seqs"] = [1, 2]
+    rows[0]["acceptance_criteria"] = rows[1]["acceptance_criteria"]
+    assert not resolve().proofs

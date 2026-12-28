@@ -126,7 +126,10 @@ def contextual_quote(quote, source):
         return False
     if not delivery_values(quote):
         return True
-    return any(not alternative and quote in sentence and delivery_values(quote).items() <= delivery_values(sentence).items()
+    # The source index includes sentence terminators. scoped_sentences removes them.
+    # Strip only those delimiters, after requiring a verbatim match in the raw source.
+    clause = quote.rstrip("。；;！!\n").strip()
+    return any(not alternative and clause in sentence and delivery_values(quote).items() <= delivery_values(sentence).items()
                for sentence, alternative in scoped_sentences(source))
 
 
@@ -353,7 +356,50 @@ def _cited_delivery_detail(label, detail, source):
     return False
 
 
-def candidate_delivery_fields(content: dict, constraints, messages=()) -> dict:
+def _runtime_details(constraints, sources):
+    """Recover a literal environment list without assigning a new delivery constraint."""
+    entries = [item for item in constraints if item.target_id == "delivery-environment"]
+    if (len(entries) != 1 or len(sources) != 1 or any(c.target_id == "delivery-stack" for c in constraints)):
+        return ()
+    entry = entries[0].content
+    seq, text = next(iter(sources.items()))
+    if set(entry.get("source_seqs", ())) != {seq} or re.search(r"改用|改为|撤销|作废|不再", text):
+        return ()
+    matches = []
+    for sentence, alternative in scoped_sentences(text):
+        if alternative or not explicit_constraint(sentence):
+            continue
+        m = re.fullmatch(rf"运行环境\s*[:：]\s*{re.escape(entry['text'])}\s*[，,](.+)", sentence)
+        if m:
+            terms = [term.strip() for term in re.split("[，,]", m[1])]
+            if all(re.fullmatch(r"[\w .+#()/-]{1,80}", term) and re.search("[A-Za-z]", term)
+                   and not re.search("允许|可选|可用|可使用|可采用|或|不|禁止|无需", term) for term in terms):
+                matches.append(tuple(terms))
+    return matches[0] if len(matches) == 1 else ()
+
+
+def _runtime_restatements(lines, base, terms):
+    """Recognise only a complete, ordered restatement, never a subset or a version change."""
+    def parts(value):
+        return [part.strip() for part in re.split(r"[，,、]|\s+和\s+", value)]
+
+    expected = parts("，".join(terms))
+    if not all(re.search("[a-zA-Z]", part) for part in expected):
+        return set()
+    grouped = {}
+    for line in lines:
+        match = re.fullmatch(r"(技术栈|运行环境)\s*[:：]\s*(.+)", line.strip().removesuffix("。"))
+        if match and match[2] != base:
+            grouped.setdefault(match[1], []).append((line, parts(match[2])))
+    duplicates = set()
+    for group in grouped.values():
+        actual = [part for _, values in group for part in values]
+        if actual in (expected, [base, *expected]):
+            duplicates.update(line for line, _ in group)
+    return duplicates
+
+
+def candidate_delivery_fields(content: dict, constraints, messages=(), *, initial_contract=False) -> dict:
     """Project the scoped working-draft values into the unmodified v1.0 schema."""
     additions = {}
     sources = {m.seq: m.text for m in messages if m.role == "user"}
@@ -378,6 +424,25 @@ def candidate_delivery_fields(content: dict, constraints, messages=()) -> dict:
                 result[other][index] = label + "为" + match[1] + "。"
     for field, values in additions.items():
         result[field] = replace_delivery_lines(result.get(field, ()), values)
+    if initial_contract and (terms := _runtime_details(constraints, sources)):
+        # Only exact, whole terms can be returned to the original environment list.
+        # An unapproved technology, partial version or compound assertion still fails validation.
+        base = additions["technical_constraints"]["运行环境"]
+        suffix = "，".join(terms)
+        detail = "运行环境补充：" + suffix
+        redundant = {base, *terms, suffix, "运行环境为" + base + "，" + suffix}
+
+        def duplicate(line):
+            literal = line.strip().removesuffix("。")
+            stack = re.fullmatch(r"技术栈\s*[:：]\s*(.+)", literal)
+            return literal in redundant or (stack and stack[1] in terms)
+
+        for field in ("delivery_requirements", "technical_constraints"):
+            if field in result:
+                repeated = _runtime_restatements(result[field], base, terms)
+                result[field] = [line for line in result[field] if line not in repeated and not duplicate(line)]
+        if detail not in result["technical_constraints"]:
+            result["technical_constraints"].append(detail)
     return result
 
 
@@ -387,8 +452,17 @@ _WEB_DELIVERY = re.compile(
     r"(?:单页|静态)?\s*(?:Web\s*应用|网页(?:应用|文件)?)", re.I)
 
 
+# A named app can carry scope and feature requirements. Recognize it as evidence
+# without allowing replace_delivery_lines to drop that text on platform changes.
+_NAMED_WEB_APP = re.compile(
+    r"(?:交付|提供|提交)(?:为)?\s*"
+    r"(?:(?!取消|放弃|改成|而非|并非|不再|无需|或|替代)[\u3400-\u9fffA-Za-z0-9 ·-]){1,64}"
+    r"(?:Web|网页)\s*应用", re.I)
+
+
 def explicit_web_delivery(lines):
-    return any(_WEB_DELIVERY.fullmatch(clause) for clause in positive_delivery_clauses(lines))
+    return any(_WEB_DELIVERY.fullmatch(clause) or _NAMED_WEB_APP.fullmatch(clause)
+               for clause in positive_delivery_clauses(lines))
 
 
 def delivery_conflict(lines):

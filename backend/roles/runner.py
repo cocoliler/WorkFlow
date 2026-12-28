@@ -50,6 +50,13 @@ def _validation_diagnostic(request: RoleRequest, error: ValidationError) -> str:
     return first["type"]
 
 
+def _truncation_hint(kind, diagnostic):
+    # Only pass known server codes. Draft and review have their own retry contracts.
+    if kind in {"statement", "challenge", "response", "integration"} and diagnostic == "excessive_json_whitespace":
+        return diagnostic
+    return "output_truncated"
+
+
 class Attempt(BaseModel):
     attempt_no: int
     status: Literal["succeeded", "failed", "cancelled"]
@@ -111,7 +118,12 @@ class RoleRunner:
             raise ValueError("request belongs to a different discussion")
         request = request.model_copy(deep=True)
         snapshot = json.dumps(request.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
-        digest = hashlib.sha256(snapshot.encode()).hexdigest()
+        system_sizes = {}
+        messages = build_messages(request, system_sizes=system_sizes)
+        digest = hashlib.sha256(json.dumps(
+            [snapshot, request.scribe_contract, request.user_roots, messages, validation_diagnostic],
+            sort_keys=True, ensure_ascii=False,
+        ).encode()).hexdigest()
         task_id = request.logical_task_id
         simple_outline = request.kind == "initial_outline"
         if request.kind == "draft":
@@ -119,7 +131,13 @@ class RoleRunner:
             # must never feed a new write or trigger a second retry loop.
             adaptive_draft = None
             max_attempts = min(max_attempts, 1 if validation_diagnostic else self.MAX_ATTEMPTS)
-        retry_truncation = request.kind != "review"
+        s1_review = request.kind == "review" and request.scribe_contract
+        compact_timeout = request.scribe_contract and request.kind in {
+            "statement", "challenge", "response", "integration", "draft", "review",
+        }
+        if s1_review:
+            max_attempts = min(max_attempts, 1 if validation_diagnostic else self.MAX_ATTEMPTS)
+        retry_truncation = request.kind != "review" or s1_review
         result = RoleResult(logical_task_id=task_id, session_id=self.session_id, role=request.role,
                             input_version=request.input_version, snapshot_ref=digest,
                             mode=self.mode, model=getattr(self.provider, "model", None), attempts=[])
@@ -137,10 +155,10 @@ class RoleRunner:
             if previous.attempts and previous.attempts[-1].error == "invalid_output":
                 validation_diagnostic = previous.attempts[-1].diagnostic
             elif previous.attempts and previous.attempts[-1].error == "output_truncated" and retry_truncation:
-                validation_diagnostic = "output_truncated"
+                validation_diagnostic = _truncation_hint(request.kind, previous.attempts[-1].diagnostic)
+            elif previous.attempts and previous.attempts[-1].error == "timeout" and compact_timeout:
+                validation_diagnostic = "timeout"
 
-        system_sizes = {}
-        messages = build_messages(request, system_sizes=system_sizes)
         allow_compaction = not adaptive_draft
         if allow_compaction and validation_diagnostic in CONTEXT_ERRORS:
             messages = compact_integration_messages(request, messages) or messages
@@ -189,7 +207,8 @@ class RoleRunner:
                         self.calls_used += 1
                         with observation(number) if observation else nullcontext():
                             if adaptive_draft:
-                                response = await adaptive_draft.complete(request, prompt)
+                                response = await adaptive_draft.complete(
+                                    request, prompt, validation_diagnostic=validation_diagnostic)
                             else:
                                 response = await self.provider.complete(
                                     provider_request.model_copy(update={"messages": visible_request.messages}), prompt)
@@ -199,6 +218,7 @@ class RoleRunner:
                             raise RoleRuleError("empty_json_output")
                         output = validate_output(
                             visible_request, response.content,
+                            live_review=self.mode == "real" and not adaptive_draft,
                             allow_missing_agenda_outline=request.kind == "agenda" and number == self.MAX_ATTEMPTS,
                             assembled_initial_draft=bool(adaptive_draft and request.initial_task),
                         )
@@ -240,8 +260,10 @@ class RoleRunner:
                 if error == "invalid_output":
                     validation_diagnostic = diagnostic
                     retryable = self.calls_used < self.call_limit
+                elif error == "timeout" and compact_timeout:
+                    validation_diagnostic = "timeout"
                 elif error == "output_truncated" and retry_truncation:
-                    validation_diagnostic = error
+                    validation_diagnostic = _truncation_hint(request.kind, diagnostic)
                     retryable = self.calls_used < self.call_limit
                 elif error in CONTEXT_ERRORS and allow_compaction:
                     compact = compact_integration_messages(request, messages)

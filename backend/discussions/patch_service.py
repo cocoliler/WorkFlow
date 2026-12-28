@@ -60,11 +60,32 @@ def _semantic_issues(session, draft, change, differences):
 
 
 def read_patches(service, session_id, change_id):
-    service.changes(session_id, change_id)
-    return {"items": service.repo.read_patches(session_id, change_id)}
+    session, meta = service._load(session_id)
+    change = service.changes(session_id, change_id)
+    patches = service.repo.read_patches(session_id, change_id)
+    view = {"items": patches, "state_version": meta["state_version"], "available_actions": []}
+    latest = next(iter(service.repo.read_impacts(session_id, change_id)), None)
+    if change.status != "proposed" or not latest or latest.analysis_status != "confirmed":
+        return view
+    try:
+        _baseline(service, session, change)
+    except ApiError as exc:
+        return {**view, "publication_block": exc.message}
+    patch = next(iter(patches), None)
+    active = patch and patch.status == "previewed" and patch.report_id == latest.report_id
+    if active:
+        view["available_actions"].append("cancel")
+    if problem := service.engine.patch_publication_problem(session):
+        return {**view, "publication_block": problem}
+    plan = service.repo.read_execution(session_id, change_id)
+    if not plan or plan.status == "ready":
+        view["available_actions"].append("generate")
+        if active and patch.preview.can_merge and (not patch.generation_usage or not plan or plan.patch_id == patch.patch_id):
+            view["available_actions"].append("apply")
+    return view
 
 
-def patch_context(service, session_id, change_id, version, replay):
+def patch_context(service, session_id, change_id, version, replay, *, cancel=False):
     session, meta = service._load(session_id)
     if recorded := service._check_version(session_id, version, meta, replay=replay):
         return recorded
@@ -72,7 +93,10 @@ def patch_context(service, session_id, change_id, version, replay):
     latest = next(iter(service.repo.read_impacts(session_id, change_id)), None)
     if change.status != "proposed" or latest is None or latest.analysis_status != "confirmed":
         raise ApiError("REVISION_CONFLICT", "需要当前变更的已确认影响报告", status=409)
-    return session, meta, change, latest, _baseline(service, session, change)
+    draft = _baseline(service, session, change)
+    if not cancel and (problem := service.engine.patch_publication_problem(session)):
+        raise ApiError("REVISION_CONFLICT", problem, status=409)
+    return session, meta, change, latest, draft
 
 
 def _preview(session, change, report, draft, operations, challenger_issues=()):
@@ -207,7 +231,8 @@ def preview_patch(service, session_id, change_id, version, operations, replay, *
 def patch_command(service, session_id, change_id, patch_id, command, replay, request_id):
     if recorded := service._replay(*replay):
         return recorded
-    loaded = patch_context(service, session_id, change_id, command.expected_state_version, replay)
+    loaded = patch_context(service, session_id, change_id, command.expected_state_version, replay,
+                           cancel=command.action == "cancel")
     if len(loaded) == 2:
         return loaded
     session, meta, change, report, draft = loaded

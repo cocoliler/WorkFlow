@@ -7,10 +7,12 @@ type Job = {
   result?: { summary: string; questions: string[]; objections: string[] };
 };
 type View = {
+  available_actions?: string[];
+  retryable_task_ids?: string[];
   plan: null | { status: string; strategy: string; reason?: string; tasks: Job[]; calls: number; charged_tokens: number;
     budget: { max_model_calls: number; max_total_tokens: number; max_retries: number }; replan_attempts: number;
     ledger: { event: string; progress: boolean; next_action: string }[] };
-  convergence: null | { converged: boolean; blocking_issue_ids: string[]; independent_review_passed: boolean };
+  convergence: null | { converged: boolean; blocking_issue_ids: string[]; independent_review_passed: boolean; pending_questions?: string[] };
   alternatives?: { operation_id: string; reason: string; value: unknown }[];
 };
 const statuses: Record<string, string> = {
@@ -37,6 +39,8 @@ export function ChangeExecutionPanel({ sessionId, changeId, version, busy, refre
   const [view, setView] = useState<View>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [readError, setReadError] = useState('');
   const [reason, setReason] = useState('');
   const [choice, setChoice] = useState('');
   const [budget, setBudget] = useState('');
@@ -49,15 +53,15 @@ export function ChangeExecutionPanel({ sessionId, changeId, version, busy, refre
     async function read() {
       try {
         const result = await api<View>(path, undefined, undefined, controller.signal);
-        if (active) { setView(result); onStatus(result.plan?.status); }
+        if (active) { setReadError(''); setView(result); onStatus(result.plan?.status); }
       } catch (cause) {
-        if (active) setError(cause instanceof Error ? cause.message : '读取变更进度失败');
+        if (active) { onStatus('unavailable'); setReadError(cause instanceof Error ? cause.message : '读取变更进度失败'); }
       }
     }
     void read();
     const timer = busy || status === 'running' || status === 'queued' ? window.setInterval(() => void read(), 1200) : undefined;
     return () => { active = false; controller.abort(); if (timer !== undefined) window.clearInterval(timer); };
-  }, [path, version, busy, status, onStatus]);
+  }, [path, version, busy, status, onStatus, reload]);
 
   async function act(action: string, fields: object = {}) {
     if (pending) return;
@@ -72,17 +76,21 @@ export function ChangeExecutionPanel({ sessionId, changeId, version, busy, refre
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '执行操作失败');
       refresh();
-    } finally { setPending(false); }
+    } finally { setPending(false); setReload(value => value + 1); }
   }
 
   const plan = view?.plan;
+  if (readError) return <p role="alert">{readError} <button type="button" onClick={() => {
+    setReload(value => value + 1); refresh();
+  }}>重新读取进度</button></p>;
   if (!plan) return error ? <p role="alert">{error}</p> : null;
   const completed = plan.tasks.filter(task => ['succeeded', 'reused'].includes(task.status)).length;
   const reused = plan.tasks.filter(task => task.status === 'reused').length;
-  const questions = [...new Set(plan.tasks.flatMap(task => [...(task.result?.questions ?? []), ...(task.result?.objections ?? [])]))];
-  const canReplan = plan.status === 'waiting_user' && ['competing_patches', 'preview_conflict', 'needs_user',
-    'needs_evidence', 'no_effective_changes', 'missing_coverage'].includes(plan.reason ?? '');
-  const full = plan.status === 'waiting_user' && plan.reason === 'FULL_DISCUSSION';
+  const questions = view.convergence?.pending_questions ??
+    [...new Set(plan.tasks.flatMap(task => [...(task.result?.questions ?? []), ...(task.result?.objections ?? [])]))];
+  const actions = view.available_actions ?? [];
+  const canReplan = actions.includes('replan') || actions.includes('decide');
+  const full = actions.includes('start_full_discussion');
   const needsAttention = ['waiting_user', 'failed', 'paused', 'budget'].includes(plan.status);
   const running = plan.status === 'running';
   const activeRoles = [...new Set(plan.tasks.filter(task => task.status === 'running').map(task => roles[task.role] ?? task.role))];
@@ -91,10 +99,12 @@ export function ChangeExecutionPanel({ sessionId, changeId, version, busy, refre
   return <section aria-label="变更执行进度" className="change-execution">
     {(plan.status !== 'ready' || view.convergence?.converged) &&
       <p className="impact-meta" role="status">{statusText}</p>}
-    {plan.reason && <p>{reasons[plan.reason] ?? plan.reason}</p>}
+    {plan.reason && !(plan.reason === 'task_failed' && !actions.includes('retry')) && <p>{reasons[plan.reason] ?? plan.reason}</p>}
+    {needsAttention && !pending && view.available_actions && !actions.length &&
+      <p className="impact-notice">当前计划无法继续，已保留执行记录。请调整要求后重新提案。</p>}
     {needsAttention && !!questions.length && <ul>{questions.map(question => <li key={question}>{question}</li>)}</ul>}
     {error && <p role="alert">{error}</p>}
-    <details><summary>{plan.status === 'failed' ? '查看失败任务与重试' : '任务、依赖及用量'}</summary>
+    <details open={plan.status === 'failed'}><summary>{plan.status === 'failed' ? '失败任务与重试' : '任务、依赖及用量'}</summary>
       <p>{completed}/{plan.tasks.length} 项完成{reused > 0 && ` · ${reused} 项复用`}</p>
       <p>模型调用 {plan.calls}/{plan.budget.max_model_calls} · 计费或预估 {plan.charged_tokens}/{plan.budget.max_total_tokens} token</p>
       {!!view.convergence?.blocking_issue_ids.length && <p>阻断问题 {view.convergence.blocking_issue_ids.join('、')}</p>}
@@ -106,13 +116,13 @@ export function ChangeExecutionPanel({ sessionId, changeId, version, busy, refre
           const role = plan.tasks.find(item => item.task_id === key)?.role ?? key;
           return roles[role] ?? role;
         }).join('、')}</small>}
-        {task.status === 'failed' && task.execution_attempt <= plan.budget.max_retries && plan.status === 'failed' &&
+        {view.retryable_task_ids?.includes(task.task_id) &&
           <button type="button" disabled={pending || busy}
             onClick={() => void act('retry', { task_id: task.task_id })}>重试该任务</button>}
       </li>)}</ul>
     </details>
     {(canReplan || full) && <div className="impact-edit">
-      {!!view.alternatives?.length && <label>竞争方案<select value={choice} onChange={event => setChoice(event.target.value)}>
+      {actions.includes('decide') && !!view.alternatives?.length && <label>竞争方案<select value={choice} onChange={event => setChoice(event.target.value)}>
         <option value="">选择方案</option>
         {view.alternatives.map(item => <option key={item.operation_id} value={item.operation_id}>{item.reason}</option>)}
       </select></label>}
@@ -126,14 +136,14 @@ export function ChangeExecutionPanel({ sessionId, changeId, version, busy, refre
         value={calls} onChange={event => setCalls(event.target.value)} /></label>
     </div>}
     <div className="action-row">
-      {['queued', 'running'].includes(plan.status) && <button type="button" disabled={pending} onClick={() => void act('pause')}>暂停执行</button>}
-      {(plan.status === 'paused' || plan.status === 'budget') && plan.reason !== 'no_effective_changes' &&
+      {actions.includes('pause') && <button type="button" disabled={pending} onClick={() => void act('pause')}>暂停执行</button>}
+      {actions.includes('resume') &&
         <button type="button" disabled={pending || busy} onClick={() => void act('resume', {
           ...(budget ? { max_total_tokens: Number(budget) } : {}), ...(calls ? { max_model_calls: Number(calls) } : {}),
         })}>继续执行</button>}
-      {canReplan && <button type="button" disabled={pending || busy || !reason.trim()}
+      {canReplan && <button type="button" disabled={pending || busy || !reason.trim() || (!choice && !actions.includes('replan'))}
         onClick={() => void act(choice ? 'decide' : 'replan', { reason, ...(choice ? { operation_id: choice } : {}) })}>
-        {choice ? '确认方案' : '定向重规划'}</button>}
+        {choice ? '确认方案' : '提交补充并继续'}</button>}
       {full && <button type="button" disabled={pending || busy || !reason.trim()}
         onClick={() => void act('start_full_discussion', { reason })}>进入完整讨论</button>}
     </div>

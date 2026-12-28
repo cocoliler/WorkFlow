@@ -639,15 +639,23 @@ class DiscussionEngine:
         self._append(session, Role.HOST, MessageKind.DECISION, "提交候选稿送审")
         return self._enter_phase(session, Phase.DRAFTING)
 
+    @staticmethod
+    def patch_publication_problem(session: DiscussionSession, *, replacing_review: bool = False) -> str | None:
+        if session.tasks:
+            return "当前仍有讨论任务。请先完成或恢复任务，再继续变更。"
+        if session.status == SessionStatus.REVIEWING:
+            return None if replacing_review else "当前规格正在评审。请先完成评审，若评审失败请重试评审，再继续变更。"
+        if session.status not in {SessionStatus.DISCUSSING, SessionStatus.AWAITING_CONFIRMATION, SessionStatus.COMPLETED}:
+            return "当前讨论阶段不能发布补丁版本，请先处理会话中的待办事项。"
+        return None
+
     def publish_validated_patch(self, session: DiscussionSession, draft: DraftRevision, *, working: bool,
                                 description: str, decision_id: str | None = None) -> Decision:
         """Application service supplies a validated, server-versioned artifact."""
         replacing_review = (not working and session.status == SessionStatus.REVIEWING
                             and (draft.patch_metadata or {}).get("consolidation"))
-        if session.tasks or not replacing_review and session.status not in {
-            SessionStatus.DISCUSSING, SessionStatus.AWAITING_CONFIRMATION, SessionStatus.COMPLETED,
-        }:
-            return self._reject(session, ReasonCode.INVALID_STATUS, "当前讨论阶段不能发布补丁版本")
+        if problem := self.patch_publication_problem(session, replacing_review=bool(replacing_review)):
+            return self._reject(session, ReasonCode.INVALID_STATUS, problem)
         approval = self._append(session, Role.USER, MessageKind.DECISION, f"确认应用规格补丁：{description}",
                                 item_refs=(draft.draft_id, decision_id) if decision_id else (draft.draft_id,),
                                 source_seqs=tuple(seq for seq in draft.source_seqs if seq <= session.last_seq))
@@ -1924,11 +1932,25 @@ class DiscussionEngine:
                 issue.status = IssueStatus.CLOSED
                 issue.closed_by_seq = decision.seq
                 issue.assignee = Role.HOST
+        # A non-selected implementation option is not a new user decision. Defer only
+        # explicitly reversible work with evidence, never a formal objection or a blocker.
+        if chosen:
+            for issue in self._open_tradeoffs(session):
+                if (issue.severity == Severity.MINOR and not issue.needs_user and not issue.user_question
+                        and not issue.user_decision_scope and not issue.draft_refs and issue.source_seqs
+                        and (issue.proposed_resolution or "").strip() and (issue.reopen_if or "").strip()
+                        and set(issue.source_seqs) <= {m.seq for m in session.messages}
+                        and not any(m.replaces_answer_seq in issue.source_seqs for m in session.messages)):
+                    self._append(session, Role.HOST, MessageKind.DECISION,
+                                 f"暂缓未覆盖的可逆实现建议「{issue.proposed_resolution}」。"
+                                 f"当前方案未采纳。重开条件为{issue.reopen_if}",
+                                 issue_ids=(issue.issue_id,), source_seqs=issue.source_seqs)
+                    issue.status = IssueStatus.DEFERRED
         remaining = self._open_tradeoffs(session)
         if remaining:
             return self.ask_user(
                 session,
-                tuple(f"关于「{issue.summary}」"
+                tuple(issue.user_question or f"关于「{issue.summary}」"
                       + (f"是否采纳以下建议？{issue.proposed_resolution} 如不采纳，请说明限制。"
                          if issue.proposed_resolution else "请选择处理方式或说明限制。")
                       for issue in remaining),

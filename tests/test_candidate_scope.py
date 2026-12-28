@@ -203,3 +203,89 @@ def test_relaxed_requirement_is_not_a_ban_or_an_obligation(claim):
     assert not candidate_scope_problem({"requirements": [req]}, users={1: rule + claim + "。"})
     req["text"] = "本人取消后释放时段，不要求保留取消历史。"
     assert not candidate_scope_problem({"requirements": [req]}, users={1: rule})
+
+
+@pytest.mark.parametrize("statement,conflict", [
+    ("写入成功则自动刷新页面并恢复内容", True),
+    ("保存成功，系统自动刷新当前页面", True),
+    ("用户刷新页面后恢复内容", False),
+    ("成功后不要自动刷新页面", False),
+    ("成功后自动刷新列表", False),
+    ("成功后自动刷新页面上的数据", False),
+])
+def test_later_refresh_does_not_authorize_automatic_page_reload(statement, conflict):
+    from discussion_orchestration.candidate_scope import missing_explicit_rule
+    rows = [{"text": "保存草稿", "acceptance_criteria": [statement]}]
+    assert bool(missing_explicit_rule(rows, {1: "保存成功后刷新恢复原文。"})) is conflict
+    assert not missing_explicit_rule(rows, {1: "保存成功后刷新恢复原文。允许自动刷新页面。"})
+
+
+def test_triggering_a_reload_is_distinct_from_observing_a_later_reload():
+    from discussion_orchestration.candidate_scope import implementation_conflict
+
+    user = {1: "保存成功后刷新原样恢复。"}
+    for text in ("若写入成功则提示成功并刷新页面显示新内容。", "保存成功则刷新页面以重新加载。"):
+        assert implementation_conflict({"technical_constraints": [text]}, user)
+    for text in ("若写入成功，用户刷新页面后显示新内容。", "保存成功后刷新页面时显示上次结果。",
+                 "保存成功后刷新页面显示新内容。"):
+        assert not implementation_conflict({"technical_constraints": [text]}, user)
+
+
+def test_negative_addition_neither_requests_nor_authorizes_a_feature():
+    from discussion_orchestration.candidate_scope import candidate_scope_problem
+
+    source = "查看指定会议室的固定时段，会议室和固定时段由现有系统提供。"
+
+    def check(criterion, extra=""):
+        row = dict(id="A", text="查看固定时段", source_seqs=[1], acceptance_criteria=[criterion])
+        return candidate_scope_problem({"requirements": [row]}, users={1: source + extra})
+
+    assert not check("数据来源为现有系统提供的固定时段信息，无新增修改。")
+    assert not check("无新增记录。")
+    assert check("无新增修改但允许购买积分。")
+    assert check("无新增修改，允许购买积分。")
+    assert check("新增修改入口。")
+    assert check("新增积分兑换。", "无新增积分兑换。")
+    assert not check("新增积分兑换。", "新增积分兑换。")
+
+
+def test_a_later_reload_cannot_retain_an_edit_when_the_user_specifies_saved_content():
+    from discussion_orchestration.candidate_scope import implementation_conflict, UNSAVED_HINT
+
+    source = "输入未保存内容后刷新仍显示上次成功保存的内容。"
+    changed = "输入新内容后刷新，页面仍显示新输入内容。"
+    sample = "场景一：用户已保存“草稿”，输入“改动”后直接刷新页面，文本框仍显示“改动”。"
+    for line in (changed, sample, "输入未保存内容后刷新，文本框保留当前编辑内容。"):
+        for body in ({"acceptance_criteria": [line]}, {"goals": [line]},
+                     {"requirements": [{"text": "编辑", "acceptance_criteria": [line]}]}):
+            assert implementation_conflict(body, {1: source}) == UNSAVED_HINT
+            assert not implementation_conflict(body, {1: "允许恢复未保存内容。"})
+            assert not implementation_conflict(body, {1: source, 2: "改为自动保存。"})
+    for line in (source, "写入被拒绝时保留当前编辑，随后刷新恢复上次成功保存的内容。",
+                 "输入新内容后刷新，页面不再显示新输入内容。", "输入新内容并点保存后刷新，页面仍显示新输入内容。",
+                 sample.replace("显示“改动”", "显示“草稿”"), sample.replace("改动", "草稿"), "反例：" + changed):
+        assert not implementation_conflict({"acceptance_criteria": [line]}, {1: source}), line
+
+
+def test_page_as_subject_does_not_turn_a_reload_into_a_save_side_effect():
+    from discussion_orchestration.candidate_scope import implementation_conflict, RELOAD_HINT
+
+    for line in ("页面自动刷新后，文本框显示刚保存的内容。", "点击保存按钮且写入成功后，页面执行刷新操作。",
+                 "系统成功写入并刷新页面。"):
+        assert implementation_conflict({"goals": [line]}, {1: "保存成功后刷新恢复原文。"}) == RELOAD_HINT
+        assert not implementation_conflict({"goals": [line]}, {1: "保存成功后自动刷新页面。"})
+    for line in ("保存成功后页面自动刷新列表。", "写入成功后，用户主动刷新页面。", "页面不自动刷新。"):
+        assert not implementation_conflict({"goals": [line]}, {1: "保存成功后刷新恢复原文。"})
+
+
+def test_passing_a_range_check_does_not_make_a_padded_literal_valid():
+    from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, implementation_conflict
+
+    users = {1: "只接受半角数字，允许前导零，不去空格。"}
+    wrong = "输入含空格（如' 0'）或前导零（如'007'）时，若数值在[-100, 100]且为整数则有效，否则无效。"
+    assert implementation_conflict({"goals": [wrong]}, users) == RAW_INPUT_HINT
+    for line in ("输入不含空格时，若数值在范围内则有效，否则无效。", "输入含空格时无效，否则有效。", "输入含空格时不匹配。输入前导零时，若数值在范围内则有效，否则无效。",
+                 "输入含空格时无效，输入仅有前导零时则有效，否则无效。",
+                 "输入含空格或前导零时，若原串完全匹配格式则有效，否则无效。"):
+        assert not implementation_conflict({"goals": [line]}, users), line
+    assert not implementation_conflict({"goals": [wrong]}, {1: "可自动去空格。"})

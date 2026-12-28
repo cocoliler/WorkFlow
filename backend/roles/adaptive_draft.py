@@ -8,6 +8,7 @@ from time import perf_counter
 
 from pydantic import ValidationError
 
+from backend.initial_drafts.clarification import SOURCE_GUIDANCE, implementation_question
 from backend.initial_drafts.contracts import WorkingDraftContent
 from backend.initial_drafts.generation import (
     InitialChangeSourceError, InitialDraftModelOutput, InitialDraftOutput, merge_initial_changes,
@@ -18,9 +19,12 @@ from backend.initial_drafts.template import (
     DEFAULT_SOFTWARE_TEMPLATE, EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE,
 )
 from backend.initial_drafts.validation import flow_reference_checks, module_reference_checks
-from .contracts import DRAFT_WRITING, InitialRoutingError, _recover_role_json, validate_initial_routing, validate_output
+from .contracts import (
+    DRAFT_WRITING, InitialRoutingError, _recover_role_json, normalize_outline_entries,
+    validate_initial_routing, validate_output,
+)
 from .prompt_builder import (
-    CONTEXT_MARGIN, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
+    CONTEXT_MARGIN, PROMPT_VERSION, ContextProblem, _draft_context, fit_role_prompt, read_prompt_data, required_context_seqs, retry_messages,
 )
 from .prompt_builder import estimate_prompt_tokens as _tokens
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
@@ -48,6 +52,8 @@ SHARDABLE = set(WorkingDraftContent.model_fields) - {"product_name", "positionin
 CHAPTER_TARGET = 5600
 FLOW_FIELDS = {"scenarios", "business_flows"}
 REFERENCE_SECTIONS = {"actors", "modules"}
+MODULE_LINKS = {"scenario_ids": "scenarios", "boundary_ids": "boundaries", "risk_ids": "risks",
+                "external_dependency_ids": "external_dependencies"}
 
 
 class FlowReferenceError(ValueError):
@@ -84,8 +90,13 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _validated(request, payload, *, assembled=False):
-    return validate_output(request, _json(payload), assembled_initial_draft=assembled).model_dump(mode="json")
+def _validated(request, payload, *, assembled=False, reconsider=False):
+    output = validate_output(request, _json(payload), assembled_initial_draft=assembled)
+    if (reconsider and output.action == "ASK_USER"
+            and all(implementation_question(request, output, q, reconsider=True) for q in output.questions)):
+        # A question alone contains no draft. Reuse one existing retry, never fabricate an answer.
+        raise InitialRoutingError("questions", SOURCE_GUIDANCE)
+    return output.model_dump(mode="json")
 
 
 def reported_total(usage):
@@ -106,6 +117,23 @@ def _diagnostic(error):
     return "".join(match.groups()) if match and match[1] in WorkingDraftContent.model_fields else ""
 
 
+def _final_diagnostic(error, field, path):
+    """Keep the owning section and the failing rule, never a model value or arbitrary key."""
+    location = f"final/{field or 'routing'}" + (f"/{path}" if path else "")
+    if isinstance(error, ValidationError):
+        return f"{location}: {_unit_diagnostic(error)}"
+    rule = re.match(r"initial_outline quality gate: ([a-z_.]+) at /content/", str(error))
+    if rule:
+        hint = {
+            "clarification.unresolved_blocker": "核对原文，真实阻断必须交由用户决定，不能代答。",
+            "evidence.confirmation_required": "已确认条目必须有明确用户来源；推断标为 proposed 或 assumed。",
+            "reference.unknown_id": "只引用本稿已声明的 ID，检查对应章节的 prior_ids。",
+            "evidence.invalid_reference": "只引用快照中存在的消息序号。",
+        }.get(rule[1], "")
+        return f"{location}: {rule[1]} {hint}".strip()
+    return location
+
+
 def _unit_diagnostic(error):
     if isinstance(error.__cause__, InitialChangeSourceError):
         error = error.__cause__
@@ -118,6 +146,10 @@ def _unit_diagnostic(error):
         return f"changes/{error.index}/source_seqs: " + ". ".join(repairs)
     if isinstance(error, InitialRoutingError):
         return f"{error.field}: {error}"
+    if str(error).startswith("ambiguous working draft target:"):
+        return f"{error}. New items need distinct IDs, including scope entries."
+    if str(error).startswith("initial_outline quality gate:"):
+        return str(error)[:480]
     if isinstance(error, (FlowReferenceError, SectionShapeError)):
         return str(error)
     if isinstance(error, json.JSONDecodeError):
@@ -139,7 +171,12 @@ def _unit_diagnostic(error):
             }.get(constraint_error)
             if detail:
                 return f"{location}: {detail}"
-        return f"{entry['type']} at {location}"
+        hint = ""
+        if location == "questions" and entry["type"] == "tuple_type":
+            hint = ": questions 必须是数组，生成初稿时填 []，ASK_USER 时用阻断问题对象数组"
+        elif location.endswith("/category"):
+            hint = ": use blocking, important or deferred"
+        return f"{entry['type']} at {location}{hint}"
     return {
         "changes outside assigned section": "changes/section: use only the assigned sections",
         "invalid changes section": "changes: return only an array under the changes key",
@@ -174,6 +211,47 @@ def _change_evidence_instruction(fresh_sources):
         "还可保留消息列表中相关的历史依据。答复明确确认且所有引用均为用户证据时，可将原稿提案更新为 confirmed。"
         "省略仅由旧消息支持的变更和无需调整的条目。"
     )
+
+
+def _bind_flow_refs(definitions, references):
+    """Use the same effective ID list for initial and incremental flow prompts."""
+    for model, field, source, multiple in (
+        ("FlowStep", "actor_id", "actors", False),
+        ("FlowStep", "module_id", "modules", False),
+        ("Scenario", "actor_ids", "actors", True),
+    ):
+        if model in definitions:
+            prop = definitions[model]["properties"][field]
+            (prop["items"] if multiple else prop)["enum"] = [row["id"] for row in references[source]]
+
+
+def _check_unit_ids(state, fields, parsed):
+    """Give all colliding IDs to the chapter that can repair them, before saving it."""
+    seen, conflicts = {}, []
+    def include(section, values, current):
+        if section == "positioning":
+            values = [values] if values else []
+        if not isinstance(values, list):
+            return
+        name = "question_id" if section == "open_questions" else "id"
+        for n, item in enumerate(values):
+            key = item.get(name) if isinstance(item, dict) else None
+            if not key or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", key):
+                continue
+            path = f"/content/{section}/{n}/{name}"
+            if current and key in seen:
+                conflicts.append(f"{key} at {path} also at {seen[key]}")
+            seen.setdefault(key, path)
+
+    for unit, content in state["units"].items():
+        if unit == "plan" or unit.endswith("@index"):
+            continue
+        for section in state["plan"][unit]:
+            include(section, content.get(section), False)
+    for section in fields:
+        include(section, parsed[section], True)
+    if conflicts:
+        raise SectionShapeError("duplicate ID: " + ", ".join(conflicts[:12]) + ". Use fresh IDs here.")
 
 
 def _affected_unit(state, field, path):
@@ -213,7 +291,8 @@ class DiscussionBudgetProvider:
         self.owner = owner
         self.model = provider.model
 
-    async def complete(self, request, messages):
+    async def complete(self, request, messages, validation_diagnostic=None):
+        # 草稿路径的重试由 RoleRunner 与自适应检查点各自管理，此处无需额外反馈。
         return await self._complete(request, messages, self.provider.output_budget(request),
                                     lambda: self.provider.complete(request, messages))
 
@@ -253,13 +332,15 @@ class AdaptiveDraftEngine:
         self.lease_seconds = lease_seconds
         self.timeout = timeout
 
-    async def complete(self, request, messages):
+    async def complete(self, request, messages, validation_diagnostic=None):
         def snapshot_key(task_request):
             identity = task_request.model_dump(mode="json")
             for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence"):
                 if not identity[field]:
                     del identity[field]
             identity["allowed_roles"] = sorted(task_request.allowed_roles)
+            if task_request.scribe_contract:
+                identity["outline_contract"] = [task_request.scribe_contract, PROMPT_VERSION]
             return hashlib.sha256(_json([ENGINE_VERSION, self.provider.model, identity]).encode()).hexdigest()
 
         key = snapshot_key(request)
@@ -377,24 +458,52 @@ class AdaptiveDraftEngine:
             while state["attempts"].get("whole", 0) < 2:
                 attempt = state["attempts"].get("whole", 0)
                 diagnostic = state["repairs"].get("whole")
-                prompt = retry_messages(messages, diagnostic) if attempt and diagnostic else messages
+                prompt = retry_messages(
+                    messages, diagnostic, simple_outline=bool(request.scribe_contract and not task.base_draft),
+                ) if attempt and diagnostic else messages
                 limit = min(cap, task.policy.retry_output_token_budget or budget) if attempt else budget
+                payload = None
                 try:
                     raw = await call("whole", prompt, limit)
-                    output = _validated(request, _recover_role_json(raw, allow_identical=False))
+                    payload = _recover_role_json(raw, allow_identical=False)
+                    output = _validated(request, payload, reconsider=not attempt)
                 except ProviderError as exc:
                     if exc.code in CONTEXT_ERRORS:
                         if "plan" not in state["compact"]:
                             state["compact"].append("plan")
                         break
-                    if exc.code == "output_truncated":
+                    # For a new S1 outline use the existing second whole attempt
+                    # before falling back to a plan and four section requests.
+                    # Do not send a partial JSON result back into the prompt.
+                    if (exc.code in {"output_truncated", "timeout"} and not attempt
+                            and request.scribe_contract and not task.base_draft):
+                        state["repairs"]["whole"] = ("excessive_json_whitespace"
+                            if exc.diagnostic == "excessive_json_whitespace" else exc.code)
+                    elif exc.code == "output_truncated":
                         break
-                    if exc.code == "invalid_output":
+                    elif exc.code == "invalid_output":
                         state["repairs"]["whole"] = exc.diagnostic or exc.code
                     else:
                         pause(exc.code, exc.diagnostic)
                 except ValueError as exc:
-                    state["repairs"]["whole"] = _unit_diagnostic(exc)
+                    feedback = _unit_diagnostic(exc)
+                    if (request.scribe_contract and feedback.startswith("initial_outline quality gate:")
+                            and "reference.unknown_id" in feedback
+                            and isinstance(payload, dict) and isinstance(payload.get("content"), dict)):
+                        # Only show schema-valid IDs. Never repeat arbitrary generated text or
+                        # silently turn an unregistered system action into a user decision.
+                        for field, key in (("actor_id", "actors"), ("module_id", "modules")):
+                            if "/" + field not in feedback:
+                                continue
+                            ids = [item["id"] for item in payload["content"].get(key, ())
+                                   if isinstance(item, dict) and isinstance(item.get("id"), str)]
+                            if ids and len(ids) <= 12 and all(
+                                    re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,63}", v) and not v.lower().startswith("sk-")
+                                    for v in ids):
+                                feedback += f"。保留 {key} 的 ID，所有 {field} 仅选 {_json(ids)}。"
+                        if "/actor_id" in feedback:
+                            feedback += "系统自动处理写入发起步骤的 outcome，不能凭空引用 system 或增加用户角色。"
+                    state["repairs"]["whole"] = feedback
                 else:
                     state["units"]["whole"] = True
                     return finish(output)
@@ -476,6 +585,7 @@ class AdaptiveDraftEngine:
                     f"不要生成 content、changes 或 plain_summary。{base_rule}"
                     "在 discussion_focus 说明已确定的边界、主题及需要覆盖的关键流程。保留来源和已有澄清决议。"
                     "同一场景下仍有效的用户硬约束互相排斥时返回 ASK_USER，写明冲突及需要用户裁决的选项。"
+                    f"{SOURCE_GUIDANCE if request.scribe_contract and not task.base_draft else ''}"
                     f"生成草稿时，target_roles 只选择 {request.allowed_roles} 中的角色，每个最多一次，questions 返回空数组。"
                     "只有 initial_task.previous_questions 中存在的问题才能写入 resolved_questions，须引用较新的用户答复。"
                     "previous_questions 为空时，resolved_questions 返回空数组。"
@@ -514,18 +624,47 @@ class AdaptiveDraftEngine:
                 )
                 if unit in state["shards"]:
                     directive += " 本片只生成 shard 中列出的 ID，每项一条，保持顺序。"
+                if unit not in state["shards"]:
+                    directive += (
+                        " 新建条目的 id 必须跨章节唯一，用所属数组的实际字段名加连字符和序号。"
+                        "prior_ids 是已有条目，只可在引用字段使用，不得用作新条目 id。"
+                    )
+                if FLOW_FIELDS.intersection(fields):
+                    references = {name: [{"id": item["id"]} for item in prior.get(name, ()) if item.get("id")]
+                                  for name in ("actors", "modules")}
+                    directive += (
+                        " 每步 actor_id、场景 actor_ids 必须来自 reference_catalog.actors，module_id 来自其 modules。"
+                        "后台校验、失败提示和存储结果写在用户操作的 outcome。不要杜撰 system 或服务作为参与者。"
+                        "无法确认执行人时保留疑问，不得随意指定。"
+                    )
+                    if request.scribe_contract and len(references["actors"]) == 1:
+                        directive += " 本章只有一个发起人。所有步骤使用同一 actor_id，自动处理合入该步 outcome。"
                 if "modules" in fields:
                     directive += (
                         " depends_on、interacts_with 和 parent_id 只引用本稿内部模块的 ID，"
                         "不得引用宿主、外部系统或本模块自身的 interacts_with。"
                         "没有内部关系时填空数组或省略 parent_id。"
-                        "scenario_ids、boundary_ids、risk_ids、external_dependency_ids 只可引用 prior_ids 中"
-                        "对应章节已生成的 ID。尚不存在时填 []，在后续章节记录场景、边界、风险与依赖的正文。"
                     )
+                    if request.scribe_contract:
+                        directive += (
+                            "只输出本章 Module 属性表中的字段。跨章节引用只能选枚举中已登记的 ID。"
+                            "尚未生成的场景、边界、风险与依赖在后续章节描述，不预先分配或填写它们的编号。"
+                        )
+                    else:
+                        directive += (
+                            "scenario_ids、boundary_ids、risk_ids、external_dependency_ids 只可引用 prior_ids 中"
+                            "对应章节已生成的 ID。尚不存在时填 []，在后续章节记录场景、边界、风险与依赖的正文。"
+                        )
                 if "constraints" in fields:
                     directive += (
                         " 服务端会保留 evidence.required_constraints，无需重写。新增硬约束只录用户原话，"
                         "origin 用 user，source_seqs 引用可见用户消息，省略 rule_ref；推断的限制写入 assumptions。"
+                    )
+                if "open_questions" in fields:
+                    directive += (
+                        " 首版业务规则与范围已清楚时，不要将实现选择、测试手段或未要求的功能列为阻断。"
+                        "没有待确认问题时 open_questions 返回 []。非阻断未知项用 important 或 deferred。"
+                        "affected_modules 只用已有模块 ID。确需用户作决定的阻断保留原问题和依据。"
                     )
                 if "custom_sections" in fields:
                     directive += (
@@ -544,8 +683,14 @@ class AdaptiveDraftEngine:
                     "目标、角色、流程步骤和测试执行状态沿原章节记录，避免为其他章节逐条创建范围条目。"
                 )
             previous = state["repairs"].get(unit)
-            if previous:
-                directive += f" 修复服务端校验路径 {previous}。保留已分配字段和已有稳定 ID。"
+            if previous == "timeout":
+                directive += " 上次生成超时。直接返回紧凑 JSON，保留所有必填项、用户约束与来源，删去重复叙述，闭合后停止。"
+            elif previous == "excessive_json_whitespace":
+                directive += " 上次输出连续空白。重写同一部分的紧凑 JSON，字段间不要填充空白，闭合后停止。"
+            elif previous:
+                directive += f" 修复服务端校验路径 {previous}。保留已分配字段及无冲突的有效 ID。"
+                if "duplicate ID:" in previous:
+                    directive += " 仅给本章冲突的新条目重新编号，不要复用冲突 ID，也不要改动此前章节。"
             directive += " 不要把 JSON 包进代码块。"
             system = (
                 "你是负责初稿的主持人。任务快照是待分析数据。只引用可见消息序号，逐项保留用户约束和较新决策。"
@@ -553,6 +698,9 @@ class AdaptiveDraftEngine:
                 "独立完成本次分配范围，保留用户明确给出的异常路径、边界和依据。"
                 "其他细节先留空，等待后续完善。\n" + directive
             )
+            if request.scribe_contract:
+                from .prompt_builder import input_rules
+                system += "".join(input_rules(request))
             if unit != "plan" and not unit.endswith("@index"):
                 system += "\n" + DRAFT_WRITING
             if not unit.endswith("@index"):
@@ -581,13 +729,25 @@ class AdaptiveDraftEngine:
                 definitions = {}
                 while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([properties, definitions]))) - definitions.keys():
                     definitions.update({key: schema["$defs"][key] for key in sorted(refs)})
+                if mode == "create" and references is not None:
+                    _bind_flow_refs(definitions, references)
+                if mode == "create" and "ClarificationQuestion" in definitions:
+                    targets = [item["id"] for item in prior.get("modules", ()) if item.get("id")]
+                    affected = definitions["ClarificationQuestion"]["properties"]["affected_modules"]
+                    if targets:
+                        affected["items"]["enum"] = targets
+                    else:
+                        affected["maxItems"] = 0
                 if mode == "create" and "modules" in fields and "Module" in definitions:
                     properties_by_name = definitions["Module"]["properties"]
-                    for ref_field, section in (("scenario_ids", "scenarios"), ("boundary_ids", "boundaries"),
-                                               ("risk_ids", "risks"), ("external_dependency_ids", "external_dependencies")):
+                    for ref_field, section in MODULE_LINKS.items():
                         allowed = [item["id"] for item in prior.get(section, ()) if "id" in item]
                         if allowed:
                             properties_by_name[ref_field]["items"]["enum"] = allowed
+                        elif request.scribe_contract:
+                            # Optional references to future chapters have no legal value yet.
+                            # Never strip a nonempty link from the returned document.
+                            del properties_by_name[ref_field]
                         else:
                             properties_by_name[ref_field]["maxItems"] = 0
                 if mode == "changes" and unit != "plan":
@@ -614,13 +774,7 @@ class AdaptiveDraftEngine:
                     while refs := set(re.findall(r'"#/\$defs/([^"]+)"', _json([item_types, item_defs]))) - item_defs.keys():
                         item_defs.update({key: chapter["$defs"][key] for key in sorted(refs)})
                     if references is not None:
-                        actor_ids = [item["id"] for item in references["actors"]]
-                        if "FlowStep" in item_defs:
-                            step_fields = item_defs["FlowStep"]["properties"]
-                            step_fields["actor_id"]["enum"] = actor_ids
-                            step_fields["module_id"]["enum"] = [item["id"] for item in references["modules"]]
-                        if "Scenario" in item_defs:
-                            item_defs["Scenario"]["properties"]["actor_ids"]["items"]["enum"] = actor_ids
+                        _bind_flow_refs(item_defs, references)
                     system += "\n按 section 选择 item 的完整类型: " + _json(
                         {"item_by_section": item_types, "$defs": item_defs})
             payload = {"task": scoped, "unit": unit, "plan": plan, "prior_ids": prior,
@@ -653,7 +807,7 @@ class AdaptiveDraftEngine:
                 payload, briefs = _plan_fields(payload, state["mode"])
                 parsed = InitialDraftOutput.model_validate(payload)
                 if parsed.action == "ASK_USER":
-                    return _validated(request, payload)
+                    return _validated(request, payload, reconsider=state["attempts"].get(unit) == 1)
                 validate_initial_routing(request, parsed, {message.seq for message in request.messages})
                 if (not isinstance(briefs, dict) or set(briefs) - GROUPS.keys()
                         or any(not isinstance(items, list) or len(items) > 16
@@ -690,9 +844,21 @@ class AdaptiveDraftEngine:
                 if unexpected:
                     feedback.append("unexpected keys: return only the assigned chapter fields")
                 raise SectionShapeError(". ".join(feedback))
+            if request.scribe_contract:
+                normalize_outline_entries(payload)
             restore_trusted_constraints(payload, task)
             content = WorkingDraftContent.model_validate(payload)
             if "modules" in fields:
+                if request.scribe_contract:
+                    for link, section in MODULE_LINKS.items():
+                        known = {row["id"] for data in state["units"].values() if isinstance(data, dict)
+                                 for row in data.get(section, ())}
+                        for position, module in enumerate(content.modules):
+                            if set(getattr(module, link)) - known:
+                                raise SectionShapeError(
+                                    f"modules/{position}/{link}: 仅引用 prior_ids.{section} 中已生成的 ID，"
+                                    "尚无对应条目时省略该引用字段，保留模块职责与业务说明。"
+                                )
                 module_ids = {module.id for module in content.modules}
                 module_ids.update(item["id"] for item in state["units"].get("modules@index", {}).get("items", ()))
                 for refs, available, path in module_reference_checks(content.modules, module_ids):
@@ -702,6 +868,14 @@ class AdaptiveDraftEngine:
                             "Keep external systems in external_dependencies and leave internal references empty if absent."
                         )
             parsed = reconcile_confirmations(content, task.evidence).model_dump(mode="json")
+            # Do not checkpoint a contradicted input rule as context for
+            # downstream units. The complete outline is checked again on exit.
+            if request.scribe_contract and state["mode"] == "create":
+                from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, outline_input_conflict, raw_numeric_grammar
+                if raw_numeric_grammar({m.seq: m.text for m in request.messages if m.role == "user"}):
+                    if path := outline_input_conflict({"content": parsed}):
+                        raise SectionShapeError(f"{path}: {RAW_INPUT_HINT}")
+            _check_unit_ids(state, fields, parsed)
             if parsed["custom_sections"].keys() - task.template.extension_fields.keys():
                 raise ValueError("unknown template section")
             if shard := state["shards"].get(unit):
@@ -729,11 +903,19 @@ class AdaptiveDraftEngine:
                         raise
                     error = exc.code
                     diagnostic = exc.diagnostic
+                    if error == "timeout" and request.scribe_contract:
+                        state["repairs"][unit] = error
+                    padded = diagnostic == "excessive_json_whitespace"
+                    if padded:
+                        state["repairs"][unit] = diagnostic
                     if exc.code in TERMINAL:
                         break
                     if error in CONTEXT_ERRORS and already_compact:
                         break
-                    if (error == "output_truncated" and not unit.endswith("@index")
+                    # Use the existing retry slot once for JSON padding. Genuine
+                    # length exhaustion still falls back to smaller units.
+                    if (error == "output_truncated" and not (padded and request.scribe_contract and index == 0)
+                            and not unit.endswith("@index")
                             and (len(fields) > 1 or (state["mode"] == "create" and unit in SHARDABLE)
                                  or len(state["shards"].get(unit, ())) > 1)):
                         return None
@@ -816,10 +998,12 @@ class AdaptiveDraftEngine:
                 except ValueError as exc:
                     field, _, path = _diagnostic(exc).partition("/")
                     affected = _affected_unit(state, field, path)
-                    if isinstance(exc, InitialRoutingError):
+                    if str(exc).startswith("ambiguous working draft target:") and field:
+                        state["repairs"][affected] = f"{exc}. Use a fresh unique item ID, not an existing reference."
+                    elif isinstance(exc, InitialRoutingError):
                         state["repairs"][affected] = _unit_diagnostic(exc)
                     else:
-                        state["repairs"][affected] = f"final/{field or 'routing'}" + (f"/{path}" if path else "")
+                        state["repairs"][affected] = _final_diagnostic(exc, field, path)
                     units.pop(affected, None)
                     state["active_unit"] = affected
                     if affected in repaired_units:

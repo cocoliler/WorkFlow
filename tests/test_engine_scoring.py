@@ -211,6 +211,22 @@ class TradeoffScoringFlowTest(unittest.TestCase):
         self.assertEqual(session.issues["I-T"].status.value, "closed")
         self.assertEqual(other.status.value, "open")
 
+    def test_scoring_only_defers_reversible_uncovered_choice_with_evidence(self):
+        session = self.session
+        reversible = replace(session.issues["I-T"], issue_id="impl", severity=Severity.MINOR,
+                             summary="内部缓存实现", proposed_resolution="先使用现有缓存", reopen_if="性能不达标",
+                             source_seqs=(1,), draft_refs=())
+        session.issues["impl"] = reversible
+        for name in ("other", "second"):
+            session.issues[name] = replace(reversible, issue_id=name, user_question="保存多久？")
+        session.scorecards.append(replace(scorecard(), topic_id=session.topic_id))
+        self.assertTrue(self.engine._complete_scoring(session).ok)
+        self.assertEqual(reversible.status.value, "deferred")
+        self.assertEqual(session.messages[-1].clarification_questions, ("保存多久？",))
+        self.assertEqual(set(session.messages[-1].issue_ids), {"other", "second"})
+        self.assertIn("性能不达标", session.messages[-2].text)
+        self.assertIsNone(reversible.closed_by_seq)
+
     def test_uncovered_tradeoff_asks_about_the_complete_decision(self):
         issue = self.session.issues["I-T"]
         issue.summary = "生成引用时需要验证租户与可见性。" * 12 + "旧引用被删除后能否跳到新版？"

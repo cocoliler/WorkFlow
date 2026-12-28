@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import re
 from hashlib import sha256
 
 from pydantic import ValidationError
 
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
-from .contracts import _recover_role_json, ReviewOutput, RoleRuleError, build_messages, finding_identity, validate_output
+from .contracts import _recover_role_json, ReviewOutput, RoleRuleError, build_messages, finding_identity, review_target_ids, validate_output
 from .prompt_builder import ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .review_reuse import digest, seed_reviews
@@ -34,7 +35,8 @@ def review_aliases(request):
 
 def expand_review_delta(request, raw):
     """Only an explicit keep-open instruction may reuse the previous finding."""
-    data = _recover_role_json(raw, allow_identical=False)
+    from .contracts import _unwrap_role_object
+    data = _unwrap_role_object(_recover_role_json(raw, allow_identical=False))
     if not isinstance(data, dict) or "findings" in data:
         return raw
     aliases = review_aliases(request)
@@ -57,22 +59,67 @@ def expand_review_delta(request, raw):
     return _json(data)
 
 
+def _affected_units(units, diagnostic):
+    """找出诊断点名的评审单元；无法定位时由调用方回退到全部单元。"""
+    affected = set()
+    for name, value in units.items():
+        if name == "final" or not isinstance(value, dict):
+            continue
+        for item in value.get("findings", ()):
+            issue_id = item.get("issue_id") if isinstance(item, dict) else None
+            if isinstance(issue_id, str) and issue_id and re.search(
+                    r"(?<![A-Za-z0-9_-])" + re.escape(issue_id) + r"(?![A-Za-z0-9_-])", diagnostic):
+                affected.add(name)
+                break
+    return affected
+
+
+def _cached_rejection(request, units):
+    """诊断没有点名问题时，重新校验缓存的合并结果以恢复精确拒绝原因。"""
+    final = units.get("final")
+    if not final:
+        return None
+    try:
+        validate_output(request, _json(final))
+    except (ValueError, TypeError, KeyError) as exc:
+        return str(exc) or None
+    except Exception:
+        return None
+    return None
+
+
 class DesignStages:
-    def __init__(self, provider, repository, owner):
+    def __init__(self, provider, repository, owner, *, real=True):
         self.provider = provider
+        self.real = real
         self.repo = repository
         self.owner = owner
 
-    async def complete(self, request, messages):
+    async def complete(self, request, messages, validation_diagnostic=None):
         if request.kind != "review":
             raise ValueError("DesignStages only supports review")
         modules = (request.draft.design_context or {}).get("module_index", ())
-        key = sha256(_json(["design/v1", getattr(self.provider, "model", None), messages, modules]).encode()).hexdigest()
+        key = sha256(_json(["design/v2", self.real, getattr(self.provider, "model", None),
+                            messages, modules]).encode()).hexdigest()
         sid, task = request.session_id, request.logical_task_id
         state = self.repo.read_adaptive_draft(sid, task, key) or {
             "design_stage": "module_review", "units": {}, "attempts": {}, "status": "running",
         }
         units = state["units"]
+        if validation_diagnostic:
+            # 服务端在提交阶段拒绝了合并结果：丢弃受影响的单元检查点，并把原因交给重试反馈。
+            feedback = state.setdefault("validation_feedback", {})
+            reason = validation_diagnostic
+            affected = _affected_units(units, reason)
+            if not affected and (precise := _cached_rejection(request, units)):
+                # 旧记录或只带单元名的诊断没有点名问题编号：用缓存结果恢复精确原因再定位单元。
+                reason = precise
+                affected = _affected_units(units, reason)
+            if not affected:
+                affected = {name for name in units if name != "final"}
+            for name in affected:
+                units.pop(name, None)
+                feedback[name] = reason
         gate = asyncio.Semaphore(3)
         usage = {}
         state["status"] = "running"
@@ -107,9 +154,9 @@ class DesignStages:
                         async with asyncio.timeout(50):
                             response = await call(retry_diagnostic)
                         charge(response)
-                        result = validate(response.content)
+                        result = validate(response.content, live=self.real)
                     except TimeoutError:
-                        code, retry_diagnostic = "timeout", "上一请求超时，简明完成本段"
+                        code, retry_diagnostic = "timeout", "timeout" if request.scribe_contract else "上一请求超时，简明完成本段"
                     except ProviderError as exc:
                         for field, amount in (exc.usage or {}).items():
                             if isinstance(amount, int):
@@ -127,7 +174,10 @@ class DesignStages:
                         units[name] = result
                         save()
                         return result
-                    expensive = name == "review:global" and len(request.issues) >= 12
+                    if request.scribe_contract and code in {"timeout", "output_truncated"}:
+                        retry_diagnostic = code
+                    expensive = (name == "review:global" and len(request.issues) >= 12
+                                 and not (request.scribe_contract and code in {"timeout", "output_truncated"}))
                     if expensive and code == "invalid_output":
                         state.setdefault("validation_feedback", {})[name] = retry_diagnostic[:500]
                     if retry or code not in RECOVERABLE or expensive:
@@ -160,7 +210,7 @@ class DesignStages:
             return Completion(_json(value), usage or None)
 
         try:
-            seed_reviews(request, self.provider, self.repo, state)
+            seed_reviews(request, self.provider, self.repo, state, real=self.real)
             result = await self._review(request, messages, modules, run_unit, parallel, send_role)
             state["review_hashes"] = {m["id"]: digest(units["review:" + m["id"]]) for m in modules}
             return complete_result(result)
@@ -210,7 +260,11 @@ class DesignStages:
             seqs = {seq for group in source_map.values() for seq in group}
             seqs.update(seq for field in ("module_details", "design_decisions", "flow_index")
                         for item in context[field] for seq in draft_entry_source_seqs(item))
+            # Keep project-wide clauses as context. Only expose selectable evidence that
+            # both the frozen review and this unit can actually validate.
             allowed = {mid, *source_map, *(item["id"] for item in context["design_decisions"])}
+            allowed.intersection_update(review_target_ids(request.draft))
+            context["review_target_ids"] = sorted(allowed)
             local_targets = allowed - (source_map.keys() - local_ids)
             issues = [issue for issue in request.issues if issue.target_item in local_targets
                       or local_ids.intersection(issue.successor_ids or ())]
@@ -220,9 +274,10 @@ class DesignStages:
             sub = request.model_copy(update={"draft": draft, "issues": issues, "logical_task_id": f"{request.logical_task_id}:module:{mid}",
                 "topic": f"独立评审模块 {module['name']}，发现只引用此模块、其需求和决策", "user_input": "依据冻结规格和给定来源。",
                 "protected_source_seqs": sorted(seqs),
-                "messages": [m for m in request.messages if m.seq in seqs or m.role == "user"]})
-            def validate(raw):
-                output = validate_output(sub, raw)
+                "messages": [m for m in request.messages if m.seq in seqs or (
+                    m.role == "user" and m.seq not in draft.rename_approval_seqs)]})
+            def validate(raw, *, live=False):
+                output = validate_output(sub, raw, live_review=live)
                 report = output.model_dump(mode="json")
                 for item in report["findings"]:
                     if item["target_item"] not in allowed:
@@ -230,13 +285,13 @@ class DesignStages:
                 return report
             prompt = build_messages(sub)
             return mid, await run_unit(f"review:{mid}", lambda feedback: send_role(
-                sub, retry_messages(prompt, feedback) if feedback else prompt), validate)
+                sub, retry_messages(prompt, feedback, kind="review") if feedback else prompt), validate)
 
         local = await parallel(module_review(module) for module in modules)
-        def global_review(raw):
-            if len(request.issues) >= 12:
+        def global_review(raw, *, live=False):
+            if len(request.issues) >= 12 and not request.scribe_contract:
                 raw = expand_review_delta(request, raw)
-            return validate_output(request, raw).model_dump(mode="json")
+            return validate_output(request, raw, live_review=live).model_dump(mode="json")
         prior = {issue.issue_id for issue in request.issues}
 
         overview = [{"module_id": mid, "verdict": review["verdict"], "source_seqs": review["source_seqs"],
@@ -245,7 +300,7 @@ class DesignStages:
                     for mid, review in local]
         async def send_global(feedback):
             summary = {"独立模块评审摘要": overview}
-            if len(request.issues) >= 12:
+            if len(request.issues) >= 12 and not request.scribe_contract:
                 summary["复核简写"] = (
                     "历史问题可使用下方短编号，逐项复核后，未改变且仍待整改的编号可统一放在顶层 "
                     "unchanged_open 数组，不要在 reassessments 重复。关闭或有新证据的仍逐条填写 "
@@ -254,7 +309,7 @@ class DesignStages:
                 summary["历史编号"] = review_aliases(request)
             prompt = [*messages, {"role": "user", "content": _json(summary)}]
             if feedback:
-                prompt = retry_messages(prompt, feedback)
+                prompt = retry_messages(prompt, feedback, kind="review")
             read_prompt_data(prompt, expected=summary, index=len(messages))
             return await send_role(request, prompt)
 

@@ -13,6 +13,11 @@ const analyses = new Map<string, Promise<unknown>>();
 const uncertain = new Map<string, string>();
 
 export async function api<T>(path: string, body?: object, key?: string, signal?: AbortSignal, method?: 'DELETE' | 'PATCH', timeoutMs?: number): Promise<T> {
+  // Generation and recovery can wait for several sequential specialist calls.
+  // Progress reads and pause commands must stay responsive.
+  const executing = body && path.includes('/changes/') && (path.endsWith('/patches/generate')
+    || (path.endsWith('/execution/actions') && 'action' in body && body.action !== 'pause'));
+  if (executing && timeoutMs === undefined) timeoutMs = 120_000;
   if (path.endsWith('/spec-gaps') && body && 'automatic' in body && body.automatic &&
       'depth' in body && body.depth === 'handoff_ready' && 'semantic' in body && body.semantic === false) {
     const id = JSON.stringify([path, body]);

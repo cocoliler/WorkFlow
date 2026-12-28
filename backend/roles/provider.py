@@ -151,6 +151,26 @@ class DeepSeekProvider:
         budget = self.max_tokens
         if getattr(request, "kind", None) == "draft" and self.candidate_max_tokens > budget:
             budget = min(self.candidate_max_tokens, max(budget, candidate_output_estimate(request)))
+        kind = getattr(request, "kind", None)
+        if not directed and getattr(request, "scribe_contract", False):
+            # Small turns should finish within the call deadline, even with
+            # providers that generate padding until they reach max_tokens.
+            if kind in {"statement", "challenge", "response"}:
+                budget = min(budget, 2048 + 384 * len(request.issues))
+            elif (kind == "draft" and not request.draft and request.working_review
+                  and not request.previous_requirement_ids and not request.revision_focus):
+                # The short first-write contract has no ID maps or patches.
+                # Keep the full envelope for repairs, large briefs and rewrites.
+                from .scribe_wire import narrow_mode
+                if narrow_mode(request) == "initial":
+                    user_bytes = sum(len(m.text.encode()) for m in request.messages if m.role == "user")
+                    budget = min(budget, max(4096, candidate_output_estimate(request),
+                                             2 * user_bytes, 192 * len(request.working_review.entries)))
+        if kind == "review" and getattr(request, "scribe_contract", False):
+            # Budget a short ballot, with room for each independent issue and large drafts.
+            # Bound runaway JSON output below the whole-spec allowance for small reviews.
+            requirements = len(request.draft.source_map)
+            budget = min(budget, 2048 + 192 * len(request.issues) + 128 * max(0, requirements - 6))
         if initial_task:
             budget = min(budget, initial_task.policy.output_token_budget)
         if getattr(request, "kind", None) == "host_decision":
@@ -315,8 +335,18 @@ class DeepSeekProvider:
         if (adaptive and finish in {"length", "stop"} and isinstance(message, dict)
                 and message.get("reasoning_content") and not (isinstance(content, str) and content.strip())):
             raise ProviderError("reasoning_exhausted", usage=usage)
+        padding = len(content) - len(content.rstrip()) if isinstance(content, str) else 0
+        # A long run of whitespace can consume the output window even for
+        # a small chapter. Keep length as a hard failure, without replaying it.
+        if adaptive and finish == "length" and padding >= 512:
+            raise ProviderError("output_truncated", usage=usage, diagnostic="excessive_json_whitespace")
+        if finish in ("length", "stop") and padding >= 8000:
+            raise ProviderError("invalid_output", usage=usage, diagnostic="excessive_json_whitespace")
         if finish == "length":
-            raise ProviderError("output_truncated", usage=usage)
+            # Short roles can use up the entire window before the legacy
+            # invalid-output threshold above. Preserve both code and reason.
+            reason = "excessive_json_whitespace" if padding >= 512 else None
+            raise ProviderError("output_truncated", usage=usage, diagnostic=reason)
         if finish == "content_filter":
             raise ProviderError("content_filter", usage=usage)
         if finish != "stop" or not isinstance(content, str) or _echoes_key(content, self._api_key):

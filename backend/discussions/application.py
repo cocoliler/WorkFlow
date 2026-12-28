@@ -123,6 +123,8 @@ class DiscussionService:
         session.max_revision_rounds = _configured_limit(
             "DISCUSSION_MAX_REVISION_ROUNDS", getattr(session, "max_revision_rounds", None)
         )
+        if self.agent_mode == "real" and os.getenv("DISCUSSION_S1_CONTRACT", "1") == "1":
+            session.scribe_contract = 1
         session.focused_collaboration = os.getenv("DISCUSSION_FOCUSED_COLLABORATION") == "1"
         session.adaptive_convergence = os.getenv("DISCUSSION_ADAPTIVE_CONVERGENCE") == "1"
         body = self._render(session, {"state_version": 1})
@@ -1117,21 +1119,29 @@ class DiscussionService:
             )
         return 200, envelope
 
-    def _semantic_conflicts(self, session):
+    def _semantic_conflicts(self, session, report=None):
         from .gap_service import GapReport, is_current
+        from .spec_gaps import incomplete_semantic_check
         from spec_handoff.codes import Code, Finding
 
-        saved = self.repo.latest_gap_report(session.session_id, "candidate")
-        if not saved:
-            return ()
-        report = GapReport.model_validate(saved["report"])
+        if report is None:
+            saved = self.repo.latest_gap_report(session.session_id, "candidate")
+            if not saved:
+                return ()
+            report = GapReport.model_validate(saved["report"])
         if not is_current(session, report):
             return ()
+        if incomplete_semantic_check(report):
+            if report.semantic_error == "semantic_unverified_conflict":
+                return (Finding(Code.INVALID_VALUE, "/requirements",
+                                "本次复核未能核实冲突双方的原文、条件或结果，请重新运行 AI 风险复核后签收。"),)
+            return (Finding(Code.INVALID_VALUE, "/requirements",
+                            "本版语义检查尚未完成，请重新运行 AI 风险复核后签收。"),)
         return tuple(Finding(Code.INVALID_VALUE, "/requirements", gap.description)
                      for gap in report.gaps if gap.rule_id == "semantic.conflict"
                      and gap.severity == "blocking" and gap.status in {"open", "reopened", "deferred"})
 
-    def _sign_off(self, session: Any, *, draft_id: str, input_version: int) -> Any:
+    def _sign_off(self, session: Any, *, draft_id: str, input_version: int, candidate_report=None) -> Any:
         """调用成员 5 的签收门禁。纯读：只回答"能不能签"，不推进状态。"""
         try:
             from spec_handoff import sign_off
@@ -1142,7 +1152,7 @@ class DiscussionService:
                 status=500,
             ) from exc
         result = sign_off(session, draft_id=draft_id, input_version=input_version)
-        conflicts = self._semantic_conflicts(session) if result.ok else ()
+        conflicts = self._semantic_conflicts(session, candidate_report) if result.ok else ()
         return replace(result, ok=False, findings=conflicts, handoff=None) if conflicts else result
 
     def _signoff_rejected(self, session: Any, meta: Mapping[str, Any], result: Any) -> dict[str, Any]:

@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal, get_args
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, model_validator
 
+from backend.initial_drafts.clarification import SOURCE_GUIDANCE, implementation_question
 from backend.initial_drafts.template import EXTERNAL_DEPENDENCY_GUIDANCE, MODULE_GUIDANCE, STATUS_GUIDANCE
 
 from .prompt_builder import (
@@ -21,7 +22,7 @@ from backend.initial_drafts.generation import (
     InitialDraftModelOutput, InitialDraftOutput, InitialDraftTask, prepare_working_draft, restore_trusted_constraints,
 )
 from backend.initial_drafts.delivery import candidate_delivery_fields, delivery_kind
-from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, target_index
+from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion, WorkingDraftReview, joint_writes, target_index
 from backend.initial_drafts.contracts import DesignDecision, RequirementScope
 from backend.discussions.project_design import validate_design
 from discussion_orchestration.delivery_constraints import validate_candidate_delivery
@@ -177,6 +178,9 @@ class Issue(Contract):
 
 
 class PriorIssue(Issue):
+    # A round-tripped finding can contain the old quotation. Never project it
+    # as evidence for the next revision. Each blocking review must quote anew.
+    current_quote: Text | None = Field(default=None, exclude=True)
     # 交由评审复核的上轮整改说明与依据。原问题 ID 随版本保留。
     owner_role: Specialist | Literal["scribe"] | None
     proposed_resolution: Text | None = None
@@ -186,6 +190,8 @@ class PriorIssue(Issue):
     closure_source_seqs: Seqs | None = None
     original_target: Text | None = None
     successor_ids: list[Text] | None = None
+    # 目标条目自上一版起未修改时，关闭误报须逐字引用这些原验收条文并给出反例。
+    unchanged_criteria: list[Text] | None = None
 
 
 class DraftSnapshot(Contract):
@@ -199,6 +205,7 @@ class DraftSnapshot(Contract):
     design_context: dict[str, Any] | None = None
     # Internal provenance, never included in the model prompt.
     review_parent: dict[str, Any] | None = Field(default=None, exclude=True)
+    rename_approval_seqs: set[Positive] = Field(default_factory=set, exclude=True)
 
 
 class CandidateOption(Contract):
@@ -268,6 +275,7 @@ class RoleRequest(Contract):
     previous_requirement_ids: list[Text] = Field(default_factory=list)
     user_roots: dict[int, list[int]] = Field(default_factory=dict, exclude=True)
     revision_focus: list[Text] = Field(default_factory=list)
+    scribe_contract: Literal[0, 1] = Field(default=0, exclude=True)
     issues: list[PriorIssue] = Field(default_factory=list)
     allowed_roles: list[Specialist] = Field(default_factory=lambda: ["product", "architect", "designer"])
     draft: DraftSnapshot | None = None
@@ -755,6 +763,7 @@ HISTORICAL_FINDING_FIELDS = {"target_item", "severity", "closure_condition", "ow
 
 
 class NewFinding(Issue):
+    current_quote: Text | None = None
     source_seqs: Annotated[Seqs, Field(min_length=1)]
 
 
@@ -793,6 +802,7 @@ class ReviewOutput(ReviewSummary):
 
 
 class Reassessment(Contract):
+    current_quote: Text | None = None
     issue_id: Text
     status: Literal["open", "closed"]
     description: Text
@@ -876,7 +886,13 @@ DRAFT_WRITING = (
 
 def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None = None) -> list[dict[str, str]]:
     """服务端设定角色；用户和 Agent 原文只出现在 JSON 数据消息中。"""
+    from .scribe_wire import narrow_mode, wire_messages
+    if mode := narrow_mode(request):
+        return wire_messages(request, mode, system_sizes)
     role = request.role
+    if request.scribe_contract and request.kind == "review" and role == "reviewer":
+        from .review_wire import messages
+        return messages(request, system_sizes)
     if request.kind == "host_decision":
         schema, _ = _serialized_schema(HostDecisionOutput, SCHEMA_VERSION)
         system, sizes = stable_system(PROMPT_VERSION, SCHEMA_VERSION, policy_version(request), role, request.kind, (
@@ -1006,7 +1022,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "覆盖模板必填内容。text 只需一句发布或澄清说明，省略 plain_summary。"
             "默认只写一个主流程及理解目标所需的最少条目，开题内容以约 700–1500 token 为目标。"
             "可选视图没有明确依据时留空，用户明确给出的约束和业务规则仍须完整记录。"
-            "discussion_focus 写成能引出不同方案的具体问题，并按议题选择专业角色。"
+            "discussion_focus 对未决取舍提出具体问题，按议题选择专业角色。"
+            "用户已明确范围、规则和验收时，聚焦如何用操作与预期结果核对边界。"
+            "不要重议已定条件，不为制造备选方案而询问代码写法、正则表达式或用户未要求的功能。"
             "议题简单时可只邀请一位专业角色；只有能提供不同决策依据的角色才加入首轮。"
             "复杂项目优先讨论会影响用户价值、系统边界或多个模块的取舍。"
             "用户明确给出的业务规则、设计细节和验收条件以有来源的条目记录，没有给出的详细设计留空。",
@@ -1014,6 +1032,21 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "交付方向未定且可以继续时，用非阻断问题或留待讨论。",
             "同时遵循 _task_constraints.initial_requirements。",
         ]
+        if request.scribe_contract and not request.initial_task.base_draft:
+            instructions.append(SOURCE_GUIDANCE)
+            instructions.append(
+                f"本轮没有旧稿。CREATE_OUTLINE 先填写非空 target_roles（从 {request.allowed_roles} 逐字选取）"
+                "和 discussion_focus，再写 content。不要返回更新操作。所有条目 ID 跨字段唯一，可按字段名加序号。"
+                "流程步骤的 actor_id 和 module_id 只能引用已列出的 actors 和 modules。系统反馈写在步骤 outcome。"
+                "模块依赖写 depends_on。boundary_ids、risk_ids、scenario_ids 只能引用对应数组已定义的 ID，没有则省略。"
+                "没有内置 system 角色。每一步从用户动作出发，actor_id 指向发起人；自动处理及异常属于该步结果。"
+                "business_flows 中的每条流程和每个步骤都独立填 source_seqs，流程与步骤不能相互继承依据。推断的条目用 proposed。"
+                "生成初稿时 questions 返回 []，无需确认时 open_questions 也返回 []。"
+                "同一对象的一组操作共享模块，在流程步骤和验收条件中区分动作和异常。"
+                "先列 actors、modules 再写 steps。至少一条 scope_in 划定范围。问题标识字段用 question_id。"
+                "按业务对象划分模块，同一对象的录入、校验、状态、展示和存储属于该对象的流程，不拆成技术模块。"
+                "用一个主流程串起用户动作，异常结果写在对应步骤；避免在不同视图中重复，不因实现尚未选型而追问。"
+            )
         if request.initial_task.strategy == "staged":
             instructions.append(
                 "这是复杂项目的骨架阶段。必填视图只保留主路径所需条目，提供明确的角色、模块和流程引用。"
@@ -1049,7 +1082,10 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             instructions.append(
                 "先整合本议题已收敛的决定、理由和需要验证的事项。若存在 working_review，"
                 "仅对已达成结论的建议给出 draft_decisions，引用 suggestion_id，说明 accept、reject 或 defer 的理由。"
-                "仅采纳有实际内容变化、符合约束且没有冲突的局部补充。"
+                "同目标的不同 update 只有在前提和结果可同时满足时才可全部 accept，逐项说明理由。"
+                "在其中一项用 merged_text 写完整合并内容，各条原文以中文分号连接，重复项只列一次。"
+                "不确定时 defer 并登记对应异议。不得合并删除、权限、否定和不同数值边界。"
+                "只在影响交付且查无依据时要求用户补充事实。"
                 "未解决的风险、事实和价值分歧保留在现有问题流程中。"
             )
         if request.kind == "draft":
@@ -1181,7 +1217,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             if not request.working_review.suggestions:
                 instructions.append("本版没有待裁决建议，draft_decisions 必须为 []。评审问题和需求 ID 不能当作建议 ID。")
             instructions.append("draft_decisions 只引用 _task_constraints.suggestion_ids 中的 ID，"
-                                "每项仅写 suggestion_id、decision 和 reason。无可裁决建议就填 []。"
+                                "每项写 suggestion_id、decision 和 reason，互补合并可附 merged_text。无可裁决建议就填 []。"
                                 "不输出 action、topic_id、总结对象或评分字段。")
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
                             "引用支持本轮结论的消息，并省略规格正文、来源映射和需求变更记录。")
@@ -1219,7 +1255,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "整稿的 source_map 键必须与 content.requirements 的 id 逐一对应，不能遗漏或保留旧键。"
             "优先使用任务内结构化判断、验证方法和候选方案立场；把反对和有条件赞同的理由保留在 disagreements。"
             "从现有要求补全普通验收条件，给出触发操作和可观察结果。可逆且低风险的默认值写入 assumptions，说明依据。"
-            "按有效原话分别写明目标平台与交付形式。用户明确要求开发 Web 应用时可写“交付形式：Web 应用”，"
+            "按有效原话共同识别目标平台与交付形式。用户明确要求开发 Web 应用且未绑定交付形式时，"
+            "在 delivery_requirements 单列普通句子“交付 Web 应用。”，不要新增交付标签。"
             "仅指定平台时不能猜测制品，也不要额外承诺部署、安装包或服务。"
             "如收到上次校验诊断，按提示修正并返回完整 JSON；只引用当前任务快照中的消息。"
             "修复引用时保留原有关系并指向有依据的目标 ID，禁止通过移除失效引用绕过校验。"
@@ -1250,11 +1287,23 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "本轮只修改列出的 revision_focus 需求。content 只需返回 requirements，逐条给出 ID 和变更字段。"
             "仅在证据变化时补充对应的 source_map；系统会保留其他需求、原有范围与设计决策。"
         )
-    if request.kind == "draft" and any(issue.severity == "blocking" and issue.treatment for issue in request.issues):
+    if request.kind == "draft" and request.scribe_contract and not request.draft and any(
+            issue.severity == "blocking" and issue.treatment and issue.closure_source_seqs for issue in request.issues):
+        instructions.append(
+            "首次成稿前已有人回应阻断。逐项核对 issues 的 verification 与用户原文。以‘验收条文：’开头且有依据时，"
+            "将冒号后的完整条文逐字纳入对应需求的 acceptance_criteria，同时在该需求的 source_map 引用用户和"
+            "本项 closure_source_seqs 中支持它的回应。只纳入有依据的验收行为，勿把回应中的实现建议变成约束。"
+            "每项只在一条需求中保留完整验收原句。若不成立，在 disagreements 写‘问题编号：具体理由’，交独立评审。"
+        )
+    elif request.kind == "draft" and any(issue.severity == "blocking" and issue.treatment for issue in request.issues):
         instructions.append("按 _task_constraints.repair_plan 的目标→问题→整改内容逐项落实，优先修订原 ID。"
-                            "把每条 acceptance_criterion 原样复制为目标 acceptance_criteria 的一个独立数组元素，删除与之冲突的旧条文。"
+                            "把每条 acceptance_criterion 原样复制为目标 acceptance_criteria 的一个独立数组元素。"
+                            "目标原有验收条文逐字保留并追加新条文，不得删除、改写、拆分或合并；"
+                            "只有当前阻断以‘当前稿原文「…」’点名的原条文才可替换，"
+                            "_task_constraints.retain_criteria 列出的条文必须原样保留。"
+                            "新旧条文语义重叠或重复也各保留一条，仅完全相同的字符串只保留一次。"
                             "若目标是顶层 acceptance_criteria，按顺序原样复制整改单中已分好的 acceptance_criteria 数组各项，替换旧条文。"
-                            "其他目标不可改写、拆分或合并；完全相同的条文只保留一次。"
+                            "其他目标不可改写、拆分或合并。"
                             "需求使用 source_map，模块使用 module_updates.source_seqs 引用整改内容的 source_seqs。"
                             "有冲突或越权则在 disagreements 以“问题ID：具体原因”保留未决，禁止为了关闭而伪造依据。")
     if request.kind in {"draft", "review", "response", "integration"}:
@@ -1263,10 +1312,22 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                             "保留每项原关闭条件和证据，逐条复核，不因分组推定已解决。不得换编号重提同一缺陷。"
                             "整理补丁回执中的需求条数只是该版本统计，不是用户规定的最终数量，不能作为新增需求或阻断依据。")
     if role == "reviewer":
+        if request.scribe_contract:
+            instructions.append(
+                "只返回紧凑 JSON，不复述原稿或引用表。无需报告逐项通过记录，复审项必须逐个返回。"
+                "首评如需退修，必须在 new_findings 写出问题，不能只在 text 或 module_reviews 描述。"
+                "每个 blocking 新发现及未关闭的阻断复审项必须填 current_quote。"
+                "从 _task_constraints.quote_refs[target_item] 选择确有问题的具体字段，复制其 Q- 开头的完整编号，"
+                "优先用编号，服务端会还原原文。验收下标从 0 开始。也可逐字复制本版目标的一整条原文。"
+                "不要拼接条文、复用旧编号或引用用户发言。缺失字段请引用本版对应父条目并说明触发条件与具体反例。"
+                "顶层和每项分别填写 source_seqs，均只用支持该判断的消息序号。"
+                "同一验收分散在多条时逐项核实，严格区分正文、摘要和示例。已修正的旧错误不得仅凭旧记录再次退回。"
+            )
         instructions.append(
             "在 plain_summary 用连贯段落告诉用户草稿能否继续推进、最需要改什么、这些改动为什么重要。"
             "可以把相关发现合在一个段落里。若需要用户决定，最后直接问他需要确认的具体事项。"
             "draft_id 原样复制 draft.id。每条记录的 source_seqs 至少填一个当前 messages 中的整数 seq。"
+            "先将用户原始规则逐项对照当前正文、验收和有效变更。只有正确示例而丢失通用规则、例外或输入策略必须退修。"
             "对公式、数值范围、单位或取整规则，逐一独立复算验收示例，包括新增的边界输入和前导零。"
             "不要沿用成稿给出的结果。若不符，按原公式列出输入、计算过程、正确值和稿中值，登记 blocking 并退修。"
             "先逐项复核历史问题。与旧问题或模块摘要同一根因的现象只能补充原问题证据，禁止换 ID 新增。"
@@ -1285,7 +1346,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "至少引用其中一个序号，再补充能证明本次修订的证据。若目标已迁移，按 original_target 核对全部 successor_ids 的具体改动和验收，缺一项保留 open。"
             "新增阻断以需要修改的实际需求或模块为目标，未采纳的设计建议不能作为落实依据。"
             "提供 closure_source_seqs 时关闭必须引用其中实际支持整改的一条，列表为空时务必保留 open。_task_constraints.must_remain_open 中每项均须为 open，包含阻断则不得 PASS。"
-            "若原文已满足条件且未修改，复核误报时在说明中逐字引用原验收条文，并附“反例：具体输入与核对结果”，引用原始来源。"
+            "若原文已满足条件且目标未修改，复核误报并关闭时，description 必须逐字写出该目标的原验收条文（见 issues[].unchanged_criteria），"
+            "并写“反例：具体输入与核对结果”（反例不少于四字），同时引用原始来源；只做转述或不写反例时保持 open。"
             "有 treatment 的阻断项，只有在冻结条目中找到对应处理及验收内容，且能引用实际回应或新增依据时才关闭。"
             "只有已登记的问题可以关闭。issues 为空时填 reassessments: []。"
             "PASS 不可含开放阻断项。若冻结稿已满足已确认的交付条件，剩余问题可以延期，只列为 advisory 并给 PASS。"
@@ -1302,12 +1364,21 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             "把推荐答案放在首位。勿把未经用户选择的建议写成已确认事实，也勿加入自由填写选项。没有问题时用空对象。"
         )
     schema_model = output_model(request)
+    create = request.scribe_contract and request.initial_task and not request.initial_task.base_draft
     schema, output_fields = _serialized_schema(schema_model, SCHEMA_VERSION, request.adaptive_convergence,
-                                                focused=bool(request.revision_focus))
+                                                focused=bool(request.revision_focus),
+                                                s1_review=bool(request.scribe_contract and role == "reviewer"),
+                                                create_roles=tuple(request.allowed_roles) if create else None)
     if schema_model is CriticOutput:
         # The shared schema still documents legacy decoder compatibility.
         output_fields = tuple(field for field in output_fields
                               if field not in {"target_roles", "verification", "divergence", "user_question"})
+    if request.scribe_contract and request.kind in {"statement", "response", "challenge"} and not request.directed:
+        instructions.append(
+            "本轮核对需求。先服从用户已有规则，议题中与之冲突的假设应直接纠正。"
+            "规则已清晰时用一个边界操作和明确结果说明依据，文字描述即可，不写表达式或代码。"
+            "没有新缺陷就给出核对结论。返回紧凑 JSON，闭合后立即停止，不填充空白。"
+        )
     instructions.extend((
         "输出顶层键只允许使用：" + "、".join(output_fields) + "。把补充说明写进 text 或 plain_summary。",
         "点名角色和新增问题的负责人限于 allowed_roles。"
@@ -1316,8 +1387,9 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
         "重试末尾的 previous_validation_error 是服务端校验反馈，仅用于重新生成符合原契约的完整 JSON。",
         schema,
     ))
+    from .prompt_builder import input_rules
     system, sizes = stable_system(PROMPT_VERSION, SCHEMA_VERSION, policy_version(request), role, request.kind,
-                                  tuple(global_rules), tuple(instructions))
+                                  (*global_rules, *input_rules(request)), tuple(instructions))
     if system_sizes is not None:
         system_sizes.update(sizes)
     targets = None
@@ -1328,8 +1400,36 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
 
 
 @lru_cache(maxsize=32)
-def _serialized_schema(model, version, compact=False, *, focused=False):
+def _serialized_schema(model, version, compact=False, *, focused=False, create_roles=None, s1_review=False):
     schema = model.model_json_schema()
+    if s1_review and model in (InitialReviewReport, ReviewReport):
+        # Match check_review. Advisory notes and closed historical issues need no new citation.
+        finding = schema["$defs"]["NewFinding"]
+        finding["if"] = {"properties": {"severity": {"const": "blocking"}}}
+        finding["then"] = {"required": ["current_quote"], "properties": {
+            "current_quote": {"type": "string", "minLength": 1, "description": "quote_refs[target_item] 中该字段的 Q- 编号或本版完整原句"},
+        }}
+        if model is InitialReviewReport:
+            schema["if"] = {"properties": {"verdict": {"enum": ["REVISE", "NEEDS_INPUT"]}}}
+            schema["then"] = {"properties": {"new_findings": {"minItems": 1}}}
+    if model is InitialDraftModelOutput and create_roles is not None:
+        props = schema["properties"]
+        # New outlines ask for a single publication sentence. Older responses
+        # with a summary still undergo full validation.
+        for key in ("changes", "base_draft_id", "plain_summary"):
+            del props[key]
+        schema["$defs"].pop("InitialDraftChange", None)
+        step = schema["$defs"]["FlowStep"]["properties"]
+        step["actor_id"]["description"] = "逐字复制 actors 中发起人的 id。只有一个角色时所有步骤同一个 actor_id。"
+        step["outcome"]["description"] = "该动作的系统反馈、自动处理和异常分支，不拆为额外的用户步骤。"
+        props["action"]["enum"] = ["CREATE_OUTLINE", "ASK_USER"]
+        props["target_roles"].update(items={"enum": list(create_roles)}, uniqueItems=True)
+        schema["if"] = {"properties": {"action": {"const": "CREATE_OUTLINE"}}}
+        schema["then"] = {
+            "required": ["target_roles", "discussion_focus", "content"],
+            "properties": {"target_roles": {"minItems": 1}, "discussion_focus": {"type": "string"},
+                           "content": {"type": "object"}, "questions": {"maxItems": 0}},
+        }
     if model is ScribeOutput:
         # One wire contract. Merge local definitions so the spec's root $refs still resolve.
         content = deepcopy(SPEC_SCHEMA)
@@ -1516,6 +1616,15 @@ def check_review(request, output, visible):
         raise RoleRuleError("review must account for all previous issues")
     for index, finding in enumerate(output.findings):
         check_sources(finding.source_seqs, visible, f"findings/{index}/source_seqs")
+        if request.scribe_contract and finding.status == "open" and finding.severity == "blocking":
+            from .repair_plan import quote_entries, resolve_quote
+            entries = list(quote_entries(draft, finding.target_item))
+            resolved = resolve_quote(entries, finding.current_quote)
+            if not resolved:
+                choices = "，".join(f"{path}={code}" for path, code, _ in entries[:5])
+                hint = f"本目标可用编号包括 {choices}" if choices else "请选择 quote_refs 中有本版条文的有效目标"
+                raise RoleRuleError(f"findings/{index}/current_quote 缺少或无法唯一定位引文。{hint}")
+            finding.current_quote = resolved
         historical_closure = finding.issue_id in previous and finding.status == "closed"
         unresolved = finding.issue_id in previous and previous[finding.issue_id].successor_ids == []
         if finding.target_item not in targets and not historical_closure and not unresolved:
@@ -1534,6 +1643,15 @@ def check_review(request, output, visible):
             if (issue.closure_source_seqs is not None
                     and not set(issue.closure_source_seqs).intersection(finding.source_seqs)):
                 raise RoleRuleError(f"findings/{index}/source_seqs must cite closure_source_seqs; keep open without proof")
+            if issue.unchanged_criteria:
+                from discussion_orchestration.review_validation import false_alarm_problem
+                summary = finding.description + (
+                    f" 当前稿原文「{finding.current_quote}」" if finding.current_quote else "")
+                if problem := false_alarm_problem(summary, issue.unchanged_criteria):
+                    raise RoleRuleError(
+                        f"findings/{index}/description（问题 {finding.issue_id}）: {problem}。"
+                        "请逐字引用该目标原验收条文（issues[].unchanged_criteria）并写“反例：具体输入与核对结果”；"
+                        "只做转述或不写反例时保持 open")
             relevant = set(issue.source_seqs) | set(draft.source_map.get(issue.target_item, ()))
             if relevant and not relevant.intersection(finding.source_seqs):
                 raise RoleRuleError(f"findings/{index}/source_seqs must cite evidence for the issue being closed")
@@ -1614,7 +1732,7 @@ def merge_review_report(report: ReviewReport, issues: list[PriorIssue]) -> Revie
                 raise RoleRuleError(f"new_findings/{index}/issue_id is already tracked; use reassessments")
             metadata = prior.model_dump(include=HISTORICAL_FINDING_FIELDS)
             findings.append(Finding(issue_id=finding.issue_id, status="open", description=finding.description,
-                                    source_seqs=finding.source_seqs, **metadata))
+                                    source_seqs=finding.source_seqs, current_quote=finding.current_quote, **metadata))
         else:
             findings.append(Finding(**finding.model_dump(), status="open"))
     for index, entry in enumerate(report.reassessments):
@@ -1647,6 +1765,34 @@ def _json_object(pairs, *, allow_identical=False):
             raise DuplicateJSONKey("output contains a duplicate JSON key")
         result[key] = value
     return result
+
+
+def normalize_outline_entries(content):
+    # A one-entry map is just redundant nesting when both IDs are identical.
+    # Mismatches, extra fields and duplicates still go through normal validation.
+    assumptions = content.get("assumptions")
+    if isinstance(assumptions, list):
+        for pos, entry in enumerate(assumptions):
+            if isinstance(entry, dict) and len(entry) == 1:
+                key, value = next(iter(entry.items()))
+                if isinstance(value, dict) and value.get("id") == key:
+                    assumptions[pos] = value
+    # The model sometimes uses the common draft-entry key for questions.
+    # Only accept an unambiguous rename; validate all fields and IDs as usual.
+    questions = content.get("open_questions")
+    if isinstance(questions, list):
+        for question in questions:
+            if isinstance(question, dict) and "id" in question and "question_id" not in question:
+                question["question_id"] = question.pop("id")
+
+
+def _unwrap_role_object(payload):
+    """Remove one transport wrapper only. Never select among multiple results."""
+    if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
+        return payload[0]
+    if isinstance(payload, str) and payload.lstrip().startswith("{"):
+        return json.loads(payload, object_pairs_hook=_json_object)
+    return payload
 
 
 def _recover_role_json(raw: str, *, allow_identical: bool) -> Any:
@@ -1777,6 +1923,13 @@ def check_objections(request: RoleRequest, objections: list[ObjectionInput], vis
             raise RoleRuleError("objection owner_role outside the topic's allowed_roles")
         if item.divergence == "value" and not item.user_question:
             raise RoleRuleError("a value objection needs a user_question")
+        if (request.scribe_contract and request.kind == "challenge" and item.divergence == "value"
+                and item.user_question and "前导零" in item.user_question):
+            from backend.discussions.semantic_evidence import settled_integer_choice
+            from discussion_orchestration.candidate_scope import RAW_INPUT_HINT
+
+            if settled_integer_choice({m.seq: m.text for m in request.messages if m.role == "user"}, item.user_question):
+                raise RoleRuleError(RAW_INPUT_HINT)
         if request.adaptive_convergence and item.divergence == "value" and item.severity != "blocking":
             prior = answered.get(question_key(item.user_question))
             if prior and not any(seq > prior for seq in item.source_seqs):
@@ -1854,11 +2007,17 @@ def validate_initial_routing(request: RoleRequest, output: InitialDraftOutput, v
         raise InitialRoutingError("discussion_focus", "initial_outline requires discussion_focus")
     if output.action == "UPDATE_OUTLINE" and (not task.base_draft or output.base_draft_id != task.base_draft.draft_id):
         raise InitialRoutingError("base_draft_id", "UPDATE_OUTLINE must reference the assigned base_draft_id")
+    if output.action == "CREATE_OUTLINE" and output.content and output.content.open_questions:
+        questions = tuple(
+            q.model_copy(update={"category": "deferred"}) if implementation_question(request, output, q) else q
+            for q in output.content.open_questions
+        )
+        output = output.model_copy(update={"content": output.content.model_copy(update={"open_questions": questions})})
     return output
 
 
 def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outline: bool = False,
-                    assembled_initial_draft: bool = False) -> RoleOutput:
+                    assembled_initial_draft: bool = False, live_review: bool = False) -> RoleOutput:
     """按固定角色解码，再核对可见消息、调度建议、草稿或冻结评审的引用。"""
     context = None
     if request.role == "reviewer":
@@ -1868,6 +2027,19 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         payload = _recover_role_json(raw, allow_identical=request.kind in {"challenge", "draft"})
     else:
         payload = json.loads(raw, object_pairs_hook=_json_object)
+    from .scribe_wire import assemble, narrow_mode
+    wire_mode = narrow_mode(request)
+    if wire_mode == "patch" or request.kind == "review":
+        payload = _unwrap_role_object(payload)
+        if not isinstance(payload, dict):
+            field = "成稿补丁（含 text 和 requirements）" if wire_mode else "评审结果"
+            raise RoleRuleError(f"{field}顶层必须是单个 JSON 对象，收到 {type(payload).__name__}")
+    if wire_mode:
+        payload = assemble(request, payload, wire_mode)
+    if (request.scribe_contract and request.role == "reviewer" and request.kind == "review"
+            and (live_review or isinstance(payload, dict) and "checks" in payload)):
+        from .review_wire import expand
+        payload = expand(request, payload)
     visible = {message.seq for message in request.messages}
     model = InitialDraftOutput if assembled_initial_draft and request.initial_task else output_model(request)
     if request.directed:
@@ -1876,6 +2048,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         return output
     if isinstance(payload, dict):
         if request.initial_task and isinstance(initial_content := payload.get("content"), dict):
+            if request.scribe_contract and payload.get("action") == "CREATE_OUTLINE":
+                normalize_outline_entries(initial_content)
             restore_trusted_constraints(initial_content, request.initial_task)
         if request.kind == "agenda" and (payload.get("action") == "ASK_USER" or request.agenda_only):
             payload.pop("initial_outline", None)
@@ -1888,7 +2062,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             for field in ("content", "source_map", "requirement_changes"):
                 payload.pop(field, None)
         if request.kind == "draft":
-            _normalize_candidate(payload, request)
+            if not wire_mode:
+                _normalize_candidate(payload, request)
             _expand_focused_revision(payload, request)
             normalize_scribe(payload)
         if request.kind == "scoring":
@@ -1932,8 +2107,24 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                 key for key in dict.fromkeys(output.discussion_targets) if key in targets
             )})
             if not report.can_publish:
-                blocking = [f"{finding.rule_id} at {finding.path}" for finding in report.findings if finding.blocks_publication]
+                blockers = [item for item in report.findings if item.blocks_publication]
+                # A chapter may surface a real user choice after the initial route was set.
+                # Preserve it verbatim and run the normal clarification gate, never publish.
+                if (request.scribe_contract and output.action == "CREATE_OUTLINE" and blockers
+                        and all(item.rule_id == "clarification.unresolved_blocker" for item in blockers)):
+                    questions = tuple(q for q in output.content.open_questions if q.category == "blocking")
+                    if questions and len(questions) == len(blockers):
+                        return validate_initial_routing(request, InitialDraftOutput(
+                            action="ASK_USER", text="需要确认以下阻断问题。", questions=questions,
+                            source_seqs=output.source_seqs, resolved_questions=output.resolved_questions,
+                        ), visible)
+                blocking = [f"{finding.rule_id} at {finding.path}" for finding in blockers]
                 raise RoleRuleError("initial_outline quality gate: " + "; ".join(blocking[:5]))
+            if request.scribe_contract and output.action == "CREATE_OUTLINE":
+                from discussion_orchestration.candidate_scope import RAW_INPUT_HINT, outline_input_conflict, raw_numeric_grammar
+                if raw_numeric_grammar({m.seq: m.text for m in request.messages if m.role == "user"}):
+                    if path := outline_input_conflict(output.model_dump(mode="json")):
+                        raise InitialRoutingError(path, RAW_INPUT_HINT)
         return output
     check_sources(output.source_seqs, visible)
     if isinstance(output, HostDecisionOutput):
@@ -1962,6 +2153,20 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     elif isinstance(output, HostOutput):
         check_host(request, output, allow_missing_agenda_outline=allow_missing_agenda_outline)
     elif isinstance(output, OpinionOutput):
+        if request.scribe_contract and request.kind in {"statement", "response"} and not request.directed:
+            from discussion_orchestration.candidate_scope import implementation_conflict
+            # Check affirmative recommendations at their source, including
+            # concrete remedies. A critic can still cite a defective proposal.
+            proposals = [output.text, output.verification]
+            if isinstance(output, ResponseOutput):
+                for item in output.responses:
+                    proposals.extend((item.treatment, item.verification))
+            problem = implementation_conflict(
+                {"technical_constraints": proposals},
+                {m.seq: m.text for m in request.messages if m.role == "user"},
+            )
+            if problem:
+                raise RoleRuleError(problem)
         if output.basis == "not_applicable" and request.role != "market":
             raise RoleRuleError("only market may mark its assessment not_applicable")
         if output.basis == "evidence" and not output.source_seqs:
@@ -2047,7 +2252,9 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
     elif isinstance(output, ScribeOutput):
         if request.working_review:
             constraints = request.working_review.constraints
-            output.content = candidate_delivery_fields(output.content, constraints, request.messages)
+            output.content = candidate_delivery_fields(
+                output.content, constraints, request.messages, initial_contract=wire_mode == "initial",
+            )
             output.source_seqs = list(dict.fromkeys([
                 *output.source_seqs,
                 *(seq for entry in constraints if delivery_kind(entry.target_id)
@@ -2063,6 +2270,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         gaps = missing_repairs(request, output, visible)
         if gaps:
             sample = ", ".join(f"{key}→{rid}" for key, rid in gaps[:8])
+            if not request.draft:
+                raise RoleRuleError(f"首稿缺少对应验收或引用：{sample}。核对 issues 的 verification、closure_source_seqs。")
             raise RoleRuleError(f"整改漏项 {len(gaps)} 处：{sample}。按 repair_plan 补齐对应验收条文和回应来源，"
                                 "确有冲突请在 disagreements 逐项注明编号和理由，交独立复核。")
         working = request.working_review
@@ -2087,7 +2296,9 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
         if not report.ok:
             first = report.errors[0]
             hint = " (limit 1 MiB)" if first.code.value == "EXPORT_TOO_LARGE" else ""
-            if first.code.value == "INVALID_VALUE" and "/acceptance_criteria/" in first.path:
+            if first.message.startswith("JSON 返回示例"):
+                hint = " 返回的 JSON 示例未闭合，核对括号，保留输入、规则和期望值。"
+            elif first.code.value == "INVALID_VALUE" and "/acceptance_criteria/" in first.path:
                 hint = " 请按公式逐个重算带符号的十进制输入，同步更正验收明细和摘要。"
             raise RoleRuleError(f"delivery preflight: {first.code.value} at {first.path}{hint}")
         if not request.revision_focus:
@@ -2109,7 +2320,33 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             users={m.seq: m.text for m in request.messages if m.role == "user"}, roots=request.user_roots,
         ):
             raise RoleRuleError(problem)
+        if (request.scribe_contract and not request.directed and request.working_review
+                and not request.draft and not request.previous_requirement_ids):
+            from discussion_orchestration.candidate_scope import missing_input_format
+            if missing_input_format(candidate["requirements"],
+                                    {m.seq: m.text for m in request.messages if m.role == "user"}):
+                raise RoleRuleError("输入格式限定丢失。请在对应需求保留 input_format_source 的完整格式，样例不能代替规则。")
+            # Give the writer the same test oracle before freezing. The later
+            # engineering check still re-evaluates the actual signed document.
+            missing = [str(i) for i, row in enumerate(candidate["requirements"])
+                       if row.get("priority") == "must" and not any(map(
+                           engineering_acceptance, row.get("acceptance_criteria", ())))]
+            if missing:
+                raise RoleRuleError(
+                    f"requirements 数组下标 {','.join(missing[:8])} 缺少可观察验收。"
+                    "依据原文保留触发条件，用具体结果说明显示、返回、拒绝或保留什么。不要只写操作或泛称符合预期。"
+                )
     elif isinstance(output, IntegrationOutput):
+        if request.scribe_contract:
+            from discussion_orchestration.candidate_scope import implementation_conflict
+            # Only the published conclusion and agreements are commitments.
+            # Alternatives and disputes may quote a rejected implementation.
+            problem = implementation_conflict(
+                {"technical_constraints": [output.text, output.plain_summary, *output.agreements]},
+                {m.seq: m.text for m in request.messages if m.role == "user"},
+            )
+            if problem:
+                raise RoleRuleError(problem)
         if not output.source_seqs:
             raise RoleRuleError("integration source_seqs must cite at least one snapshot message")
         if output.objections:
@@ -2120,6 +2357,14 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             available = {item.suggestion_id for item in request.working_review.suggestions}
             if set(ids) - available:
                 raise RoleRuleError("draft decision must reference an available suggestion from the current revision")
+            decisions = {item.suggestion_id: item for item in output.draft_decisions}
+            joint = joint_writes(request.working_review.suggestions, decisions)
+            for item in request.working_review.suggestions:
+                choice = decisions.get(item.suggestion_id)
+                if choice and choice.merged_text and (item.target_id not in joint or item.operation != "update"):
+                    raise RoleRuleError("draft_decisions/merged_text 须逐项采纳互补更新并保留全部原文，不得改写或扩展")
+                if choice and choice.decision == "accept":
+                    check_sources(item.source_seqs, visible, "draft_decisions/source_seqs")
     elif isinstance(output, ReviewReport):
         output = merge_review_report(output, request.issues)
         check_review(request, output, visible)

@@ -7,6 +7,22 @@ const json = (body, status = 200) => new Response(body, {
   headers: { 'content-type': 'application/json' },
 });
 
+test('变更生成与恢复使用独立超时，不影响进度查询、暂停和显式超时', async t => {
+  const delays = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    delays.push(ms);
+    return new AbortController().signal;
+  });
+  t.mock.method(globalThis, 'fetch', async () => json('{}'));
+  const base = '/discussions/session/changes/item';
+  await api(base + '/patches/generate', {}, 'key');
+  await api(base + '/execution/actions', { action: 'replan' }, 'key');
+  await api(base + '/execution/actions', { action: 'pause' }, 'key');
+  await api(base + '/execution');
+  await api(base + '/patches/generate', {}, 'key', undefined, undefined, 500);
+  assert.deepEqual(delays, [120000, 120000, 10000, 10000, 500]);
+});
+
 test('公共请求保留 HTTP 错误，并区分无效响应、断网、取消和超时', async t => {
   await t.test('业务错误保留状态、业务代码和校验详情', async t => {
     t.mock.method(globalThis, 'fetch', async () => json(JSON.stringify({

@@ -58,6 +58,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       ? {session: session.id, draft: draftId} : null;
   }, [selection, answer, guidance, session.id, draftId, dirtyReview]);
   const [error, setError] = useState('');
+  const [submitted, setSubmitted] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const automatic = useRef('');
   const [showHistory, setShowHistory] = useState(false);
@@ -93,7 +94,8 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     automatic.current = signature;
     const prior = history.items[0];
     if (needsAutomaticCheck(prior, draftId)) {
-      void submit(path, { kind, depth: automaticDepth(kind), automatic: true, semantic: false });
+      const recheck = kind === 'candidate' && prior?.draft_id === draftId && prior.depth === 'handoff_ready';
+      void submit(path, { kind, depth: recheck ? 'handoff_ready' : automaticDepth(kind), automatic: true, semantic: false });
     }
   });
 
@@ -123,6 +125,7 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   async function submit(endpoint: string, body: object, select = false) {
     if (disabled || writing.current) return;
     writing.current = true;
+    setSubmitted(false);
     setOperation(select ? '正在创建修订建议' : 'semantic' in body && body.semantic ? 'AI 风险复核中'
       : endpoint === path ? '正在检查规则' : '正在更新建议状态');
     setError('');
@@ -130,7 +133,9 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
       if (select) {
         const proposal = await api<ImpactProposal>(endpoint, { ...body, expected_state_version: session.state_version }, crypto.randomUUID());
         setSelection([]); setAnswer({}); setGuidance('');
+        setOperation('正在分析修订影响');
         await onSelected(proposal);
+        setSubmitted(true);
       } else {
         const result = await api<Report>(endpoint, { ...body, expected_state_version: session.state_version }, crypto.randomUUID());
         if (endpoint === path) setDepth('auto');
@@ -212,15 +217,21 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     const label = engineering && gap.gap_id === conflict?.gap_id ? conflictText! : presentation?.title || presentation?.prompt || group.label;
     const isBlocking = group.items.some(item => item.gap?.severity === 'blocking' || item.finding?.severity === 'blocking');
     const hasLinkedRepair = group.items.some(item => item.gap && isLinked(item.gap.gap_id));
+    const placeholder = gap?.rule_id === 'engineering.artifact' ? '填写交付形式，如源代码或 Web 应用'
+      : gap?.rule_id === 'engineering.platform' ? '填写目标平台，如 Web'
+      : gap?.rule_id === 'engineering.compatibility' ? '例如 目标平台：Web；交付形式：Web 应用' : '填写回答';
+    const input = selectable && group.category === 'confirm' && <input aria-label={label} placeholder={placeholder}
+      disabled={disabled || (selected.length >= 12 && !selected.includes(id!))}
+      value={answer[id!] ?? history?.answers[gap!.gap_id]?.text ?? ''} maxLength={650}
+      onChange={event => chooseAnswer(item, event.target.value)} />;
     return <li key={group.key}>
       <div className="gap-title">
         {selectable && selectionControl(item, label)}
         <span>{label}</span>
-        {isBlocking && <small className="gap-blocking">{engineering ? '影响交接' : group.items.some(entry => entry.finding) ? '影响签收' : '必须处理'}</small>}
+        {isBlocking && !engineering && <small className="gap-blocking">{group.items.some(entry => entry.finding) ? '影响签收' : '必须处理'}</small>}
         {hasLinkedRepair && <small className="room-meta">已关联修复</small>}
         {group.items.length > 1 && <small className="room-meta">{group.items.length} 处</small>}
       </div>
-      {!!gap?.evidence_refs.length && <button type="button" className="quiet-control" onClick={() => locate(gap.evidence_refs[0])}>定位来源</button>}
       {!engineering && presentation?.title && presentation.prompt && <p className="review-question">{presentation.prompt}</p>}
       {!engineering && context && <p className="review-context">{context}</p>}
       {selectable && group.category === 'confirm' && item && <div className="gap-answer">
@@ -228,14 +239,10 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
           checked={currentAnswer(item) === choice && selected.includes(id!)}
           onChange={() => chooseAnswer(item, choice)} /> {reviewOption(choice) || `选项 ${index + 1}（见原文）`}
           {choice === recommended && <small>推荐</small>}</label>)}
-        <details open={engineering && !choices.length || undefined}><summary>自定义回答</summary>
-          <input aria-label={question?.question ?? group.label} disabled={disabled}
-            value={answer[id!] ?? history?.answers[gap!.gap_id]?.text ?? ''} maxLength={650}
-            onChange={event => chooseAnswer(item, event.target.value)} />
-        </details>
+        {choices.length ? <details><summary>自定义回答</summary>{input}</details> : input}
       </div>}
       {presentation?.impact && <p className="review-context">{presentation.impact}</p>}
-      <details className="review-original"><summary>审查依据与关联需求</summary>
+      <details className="review-original"><summary>依据与来源</summary>
         {question && <p>{question.question}</p>}
         {question?.reason && question.reason !== gap?.description && <p>{question.reason}</p>}
         {choices.some(choice => reviewOption(choice) !== choice) && <ol>{choices.map(choice => <li key={choice}>{choice}</li>)}</ol>}
@@ -263,6 +270,8 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
   }
 
   function chooseAnswer(item: Suggestion, text: string) {
+    setError('');
+    setSubmitted(false);
     setAnswer(old => ({ ...old, [item.suggestion_id]: text }));
     setSelection(previous => answerSelection(previous, item.suggestion_id, text));
   }
@@ -295,11 +304,9 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     </header>
     <div className="gap-counts room-meta">
       {repairs.length > 0 && <span>必须修复 {repairs.length}</span>}
-      {confirmationTotal + missing.length > 0 && <span>需要确认 {confirmationTotal + missing.length}</span>}
-      {advice.length > 0 && <span>一般建议 {advice.length}</span>}
+      {confirmationTotal + missing.length > visible.length && <span>需要确认 {confirmationTotal + missing.length}</span>}
       {current?.paused && <span>已暂停应用建议 {!readOnly && <button disabled={disabled} onClick={() => action('resume')}>恢复应用</button>}</span>}
     </div>
-    {error && <p role="alert">{error}</p>}
     {(versionNotice || detached) && <p role="status">版本或检查范围已变更，请重新核对未提交的回答和选择。</p>}
     {gate?.recovery === 'revise' && <p className="room-meta">请补齐交接要求或创建修订，重新评审并签收新版本。原签收稿保留。</p>}
     {confirmation}
@@ -315,25 +322,25 @@ export function SpecGapCard({ session, kind, draftId, busy, roleLabels, onSelect
     </details>}
     {expanded && !!others.length && <ul className="gap-items">{others.map(renderGroup)}</ul>}
     {current && current.semantic_status !== 'disabled' && <p className="room-meta" role="status">{semanticSummary(current)}</p>}
+    {error && <p className="gap-blocking" role="alert">{error}</p>}
+    {submitted && <p className="room-meta" role="status">已创建修订建议，请在下方查看分析结果并确认修订。</p>}
     <footer className="gap-footer">
       <div className="gap-actions">
         {selected.length > 0 ? <button type="button" className="primary" disabled={disabled || missingAnswer || detached}
           onClick={() => action('select', selected, Object.fromEntries(needsAnswer.map(item =>
-            [item.suggestion_id, currentAnswer(item)])))}>应用所选 {selected.length} 项</button>
+            [item.suggestion_id, currentAnswer(item)])))}>生成修订建议{selected.length > 1 && `（${selected.length}）`}</button>
           : gate?.recovery === 'check' ? <button className="primary" disabled={disabled}
             onClick={() => void submit(path, { kind, depth: 'handoff_ready', automatic: true, semantic: false })}>检查工程交接</button>
           : gate?.failed && session.status === 'completed' ? <button disabled={disabled} onClick={retryCheck}>重试读取交接状态</button>
           : gate?.failed && onConfirm ? <button className="primary" disabled={disabled} onClick={retryCheck}>重试工程预检</button>
           : revise ? <button className="primary" disabled={disabled} onClick={onRevise}>{readOnly ? '创建修订' : '退回修订'}</button>
           : onConfirm && <button className="primary" disabled={disabled} onClick={onConfirm}>{gate?.label}</button>}
-        {onConfirm && gate?.only && !selected.length
-          ? <button disabled={disabled} onClick={onConfirm}>仅签收规格</button>
-          : !!others.length && <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起建议' : '查看建议'}</button>}
+        {onConfirm && gate?.only && !selected.length && <button disabled={disabled} onClick={onConfirm}>仅签收规格</button>}
+        {!!others.length && <button className="gap-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? '收起建议' : `查看建议（${others.length}）`}</button>}
       </div>
       <details className="gap-more"><summary>更多</summary>
         <div className="gap-settings">
-          {onConfirm && gate?.only && !!others.length && <button aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}>{expanded ? '收起建议' : '查看建议'}</button>}
           {onRevise && !revise && <button disabled={disabled} onClick={onRevise}>{readOnly ? '创建修订' : '退回修订'}</button>}
           <p>当前范围 · {current ? depths[current.depth] : '待检查'}</p>
           <label>本次检查范围 <select value={depth} disabled={disabled} onChange={event => setDepth(event.target.value as Depth | 'auto')}>

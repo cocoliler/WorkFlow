@@ -23,8 +23,8 @@ Kind = Literal["working_draft", "candidate"]
 GapType = Literal["MISSING", "AMBIGUOUS", "UNDERSPECIFIED", "CONFLICT", "UNCOVERED_SCENARIO",
                   "UNTESTABLE", "UNTRACED", "INVALID_REFERENCE", "SCOPE_DRIFT", "FEASIBILITY_RISK", "HANDOFF_GAP"]
 DEPTHS = ("outline", "structured", "detailed", "handoff_ready")
-RULESET = VersionRef(id="design-gaps", version=14)
-ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=6)
+RULESET = VersionRef(id="design-gaps", version=17)
+ENGINEERING_RULESET = VersionRef(id="engineering-readiness", version=17)
 DIMENSIONS = ("goals", "requirements", "scenarios", "flows", "relations", "constraints",
               "acceptance", "traceability", "risks", "handoff")
 
@@ -132,6 +132,11 @@ class GapReport(DraftModel):
     created_at: str
 
 
+def incomplete_semantic_check(report: GapReport) -> bool:
+    """A requested semantic pass cannot be downgraded to a rule-only success."""
+    return report.semantic_status not in {"disabled", "complete"}
+
+
 def current_engineering_check(report: GapReport) -> bool:
     return report.engineering_checked and report.engineering_ruleset == ENGINEERING_RULESET
 
@@ -148,6 +153,82 @@ VAGUE = re.compile(r"尽快|适当|便捷|快速(?!再?(?:连续|点击|输入|�
 EXCEPTION = re.compile(r"失败|异常|取消|重试|重复|冲突|超时|断开|无效|拒绝|库存不足|error|fail|retry|reject|conflict|invalid", re.I)
 _GENERIC_ACCEPTANCE = re.compile(r"^(?:完成目标|满足需求|符合预期|测试通过|功能正常|正常运行)\s*[:：。\s]", re.I)
 _UI_INVENTORY = re.compile(r"(?:页面|界面)中?(?:仅|只)?提供[^。；，]{0,40}(?:输入框|文本框|按钮|复选框|下拉框)$")
+_COUNTED_CONTROL = re.compile(
+    r"^(?:(?:界面|页面|窗口)中?)?不(?:新增|增加|出现)(?:状态栏|图标|输入框|文本框|按钮|复选框|下拉框)(?=$|[、和或，,])|"
+    r"(?:页面|界面|窗口)(?:加载后|打开后|中|上)?[，,\s]*(?:仅|只)?(?:渲染|包含|有|提供)"
+    r"\s*(?:[零一二两三四五六七八九十百]+|\d+)\s*个?\s*(?:多行|单行)?"
+    r"(?:输入框|文本框|按钮|复选框|下拉框|<?(?:textarea|button|select|input)\b>?)", re.I)
+_FILE_OUTCOME = re.compile(
+    r"(?:离线|断网|无网络)(?:环境)?(?:下|时|后)?[，,\s]*(?:双击|打开)"
+    r"(?:\s*(?:[\w.-]+\.\w+|文件))?\s*(?:后)?(?:仍|也)?(?:可|可以|能够|能)(?:直接|本地)?(?:打开|运行|启动)|"
+    r"(?:代码|脚本|样式|资源)(?:均|都)?(?:位于|内联于|包含在|整合在)同一(?:个|份)?\s*[\w.-]+\.\w+", re.I)
+# Zero is a measurable outcome even when written as an empty state or
+# absence of a request. Require an observation target, not just an action.
+_ZERO_OUTCOME = re.compile(
+    r"(?:初始(?:状态|时)?)?(?:多行|单行)?(?:文本框|输入框|列表|结果区|结果|表格|记录集)"
+    r"(?:中|内)?(?:的)?(?:内容|值|数据)?(?:应|仍|必须)?"
+    r"(?:(?:为|是|保持为?)空(?:白|字符串|列表)?|(?:无|没有|不含)(?:任何)?(?:字符|(?:预设)?内容|条目|记录)"
+    r"(?:（(?:含|包括)[^（）？?。]{1,24}）)?)$|"
+    r"(?:(?:浏览器|开发者工具)(?:的)?)?(?:网络面板|网络日志|请求日志|Network\s*面板)(?:中|内|上)?"
+    r"(?:应|必须)?(?:无|没有|未出现|未记录|不存在|未发起|未产生|显示\s*0\s*(?:条|个|次)?)"
+    r"(?:任何)?(?:外部|外网|网络|跨域|远程|HTTP[S]?)?(?:资源)?请求(?:记录)?$", re.I)
+_STORED_OUTCOME = re.compile(
+    r"(?:内容|记录|数据|文本|文件)(?:已|已经|成功)(?:存入|保存至|保存到|写至)(?:本地存储|数据库|文件|磁盘|缓存)$")
+
+# A failed mutation has a testable outcome when the affected record is
+# named and the criterion asserts that its prior state survives.
+_REJECTED_CHANGE = re.compile(
+    r"[\w-]{0,12}(?:取消|删除|修改|更新|撤销)(?:[\w-]{0,24}请求)?失败(?:且|并且?|[，,])"
+    r"(?:不改变|不修改|不更新)(?:原有|已有|原|该)?(?:预约|订单|申请|条目|记录)(?:记录|状态)?$")
+
+
+def _measured_state(line):
+    # Vary the setup and actor independently of the result. Require a full
+    # assertion on a named target. Do not pick a state out of a conditional.
+    if re.search(r"检查|询问|如果|假设|若|确认是否|有无|能否|期待|期望|查看是否|不确定|[?？]", line):
+        return False
+    if _REJECTED_CHANGE.fullmatch(line) and not re.search(
+            r"不|未必|也许|或许|可能|能否|或|并非|尝试|确认|假如|只要", line.partition("失败")[0]):
+        return True
+    outcome = re.split(r"[，,；;]|(?:时|后)(?=(?:多行|单行)?(?:输入框|文本框|列表|结果区|表格|网络面板))", line)[-1]
+    return bool(_ZERO_OUTCOME.fullmatch(outcome) or _STORED_OUTCOME.fullmatch(outcome.rsplit("且", 1)[-1]))
+
+
+_OFFLINE_START = re.compile(
+    r"(?:离线|断网|无网络)(?:环境)?(?:下|时|后)?[，,\s]*(?:直接)?(?:双击|打开)"
+    r"\s*(?:[\w.-]+\.\w+|(?:该|此)?文件)\s*(?:后)?(?:仍|也)?(?:可以|可|能够|能)(?:正常|直接)?"
+    r"(?:打开|启动|运行|(?:显示|展示|进入)(?:应用|操作|主|初始|登录)?(?:界面|页面))$", re.I)
+# A bounded listing and a quantified concurrency invariant both have
+# reproducible outcomes. Generic listing/success descriptions do not.
+_LISTED_SET = re.compile(
+    r"(?:页面|界面|列表|表格)(?:中|上)?(?:正确|完整)?列出[^，。；？?]{0,28}?(?:所有|全部|每个|每条)"
+    r"(?!内容|信息|数据|结果|功能|需求|项目|详情|字段|项$)[\w-]{2,30}$")
+_PERSISTED = re.compile(
+    r"(?:服务|系统|应用|服务器|设备)?(?:重启|重新启动|重新打开|刷新)后[，,]?"
+    r"(?![^。；;]*(?:如果|未必|或许|能否|也许|假如|只要|不再|不应|怀疑|若|反之))"
+    r"(?:已(?:成功|保存|提交|创建|完成)(?:提交|保存|创建)?的?[\w-]{1,20}|[\w-]{0,20}(?:数据|记录|内容|条目|文件))"
+    r"(?:仍然?|依然)(?:在|存在|可见|可用|可查|可被?查询)"
+    r"(?:(?:并且?|且|同时)(?:仍然?)?可(?:以)?(?:被)?(?:查询|查到|读取|检索|访问|查看))?$")
+_RETAINED_SET = re.compile(
+    r"(?:服务|系统|应用|服务器|设备)?(?:重启|重新启动|重新打开|刷新)后[，,]?"
+    r"(?:[A-Za-z][A-Za-z0-9_.-]{0,31} *)?(?:(?:数据库|文件|存储)中)?"
+    r"(?:已有|原有|此前保存|已保存|已提交|已成功提交|已成功)的?"
+    r"(?![^。；;]*(?:如果|未必|或许|能否|也许|假如|只要|不再|不应|怀疑|若|反之|检查|应当|尝试|没有|不完整))"
+    r"[\w-]{0,20}(?:数据|记录|内容|条目|文件)(?:(?:均|仍|全部)?完整保留|"
+    r"(?:仍然?|依然)存在(?:且|并且?)未被?丢失)$")
+
+_CONCURRENT_WINNERS = re.compile(
+    r"(?:两人|多人|双方|(?:[两二三四五六七八九十百]+|[2-9]|[1-9]\d+)(?:个)?(?:人|用户|请求|客户端))"
+    r"(?:同时|并发)[^。；？?]{1,36}?(?:(?:只有|仅有|仅|恰有|恰好)(?:一|1)(?:名用户|人|个请求|个客户端)"
+    r"(?:[\u4e00-\u9fff]{1,6})?成功|(?:只|仅)(?:生成|产生|创建)(?:一|1)(?:条|个|份)[\w-]{2,16}"
+    r"[，,](?:另一人|其他人|其余请求)(?:收到|得到)[^。；？?]{1,20}提示)$")
+# A validation test has a measurable binary outcome when the input is a
+# literal, not a placeholder such as "valid data". Keep spaces inside quotes.
+_LITERAL = r"""(?:'[^'\n]{0,70}'|"[^"\n]{0,70}"|“[^”\n]{0,70}”|‘[^’\n]{0,70}’|[-+]?[0-9]+(?:\.[0-9]+)?)"""
+_VALIDATION_OUTCOME = re.compile(
+    rf"输入 *{_LITERAL}(?: *、 *{_LITERAL})* *(?:时)?(?:均|应)?"
+    r"(?:通过校验|校验(?:通过|失败)|(?:判定|判|视)为(?:有效|无效|合法|非法))$")
+
 _RESULT = re.compile(
     r"(?:增加|减少|递增|递减|加上|减去)\s*[-+]?\d|"
     r"(?:标记|标注|设置|更新)为(?:已|未)[\u4e00-\u9fff]{1,8}|"
@@ -169,12 +250,19 @@ _ACTION_ONLY = re.compile(r"(?:点击|按下|选择|单击|双击|click|press)\s
 def engineering_acceptance(line):
     """A concrete outcome, measured property or observable invariant supplies the test oracle."""
     line = line.strip().rstrip("。.!！")
-    if not line or VAGUE.search(line) or _GENERIC_ACCEPTANCE.match(line + " "):
+    if not line or line.endswith(("?", "？")) or VAGUE.search(line) or _GENERIC_ACCEPTANCE.match(line + " "):
         return False
-    if _UI_INVENTORY.fullmatch(line):
+    if (_UI_INVENTORY.fullmatch(line) or _COUNTED_CONTROL.search(line) or _FILE_OUTCOME.search(line)
+            or (not re.search("是否|可能|不确定|希望|不一定|建议", line)
+                and (_LISTED_SET.fullmatch(line) or _CONCURRENT_WINNERS.fullmatch(line) or _PERSISTED.fullmatch(line)
+                     or _RETAINED_SET.fullmatch(line) or _VALIDATION_OUTCOME.fullmatch(line)
+                     or _measured_state(line) or _OFFLINE_START.fullmatch(line)))):
         return True
     if _ACTION_ONLY.search(line) and not re.search(r"后|时|，|,|逐次|依次|每次|\bthen\b", line, re.I):
-        return False
+        # "点击显示按钮" is an action; "输入 0 点击显示 32" contains
+        # an explicit post-action result even when the connective is absent.
+        return bool(re.search(r"""(?:点击|按下|选择|单击|双击)(?:显示|返回|输出)\s*['"‘“]?[-+]?\d""", line)
+                    and not line.endswith(("按钮", "按键", "控件", "选项")))
     for match in _RESULT.finditer(line):
         after = line[match.end():].strip()
         if match[0] in {"返回", "显示", "展示", "提示", "进入", "写入", "变为", "阻止", "保留", "保持"} and not after:

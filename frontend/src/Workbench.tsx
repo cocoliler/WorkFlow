@@ -26,6 +26,7 @@ import type { EngineeringStatus } from './EngineeringHandoff';
 import { reviewGate, revisionProposal } from './designReview';
 import { SpecGapCard } from './SpecGapCard';
 import { ChangeImpactCard, type ImpactProposal, type ImpactReport } from './ChangeImpactCard';
+import { canPreparePreview, groupChanges } from './changeFlow';
 import { ExecutionFeedback } from './ExecutionFeedback';
 import { SpecPatchCard } from './SpecPatchCard';
 import { DiscussionActivity } from './DiscussionActivity';
@@ -153,6 +154,20 @@ function describeAgentDiagnostic(role: string, diagnostic: string) {
   return `输出校验失败：${diagnostic}`;
 }
 
+function ChangeGroups({ groups, render }: {
+  groups: ReturnType<typeof groupChanges>;
+  render: (item: ReturnType<typeof groupChanges>['active'][number]) => React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return <>
+    {groups.active.map(render)}
+    {!!groups.history.length && <details className="change-impact" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary>变更历史（{groups.history.length}）</summary>
+      {open && groups.history.map(render)}
+    </details>}
+  </>;
+}
+
 function isAtThreadBottom(list: HTMLDivElement) {
   // scrollTop can be fractional, while scrollHeight and clientHeight are rounded.
   return list.scrollHeight - list.scrollTop - list.clientHeight < 2;
@@ -218,8 +233,14 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const [gapStatus, setGapStatus] = useState('');
   const [engineeringCheck, setEngineeringCheck] = useState(0);
   const [impactRefresh, setImpactRefresh] = useState(0);
-  const [impactData, setImpactData] = useState<{ id: string; proposals: ImpactProposal[]; reports: ImpactReport[] }>();
+  const [impactData, setImpactData] = useState<{ id: string; version: number; block?: string | null;
+    proposals: ImpactProposal[]; reports: ImpactReport[] }>();
+  const publicationBlock = impactData && impactData.id === session?.id && impactData.version === session.state_version
+    ? impactData.block : '正在核对当前版本的变更权限…';
+  const changes = useMemo(() => impactData && impactData.id === session?.id
+    ? groupChanges(impactData.proposals, impactData.reports) : undefined, [impactData, session?.id]);
   const [analyzingChange, setAnalyzingChange] = useState<string>();
+  const [previewingChange, setPreviewingChange] = useState<string>();
   const canceledAnalyses = useRef(new Set<string>());
   const [showProgress, setShowProgress] = useState(false);
   const [highlight, setHighlight] = useState<number | null>(null);
@@ -330,9 +351,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     const path = discussionPath(id);
     void Promise.all([
       api<{ items: ImpactProposal[] }>(path + '/changes', undefined, undefined, controller.signal),
-      api<{ items: ImpactReport[] }>(path + '/impact-reports', undefined, undefined, controller.signal),
+      api<{ items: ImpactReport[]; state_version: number; publication_block: string | null }>(
+        path + '/impact-reports', undefined, undefined, controller.signal),
     ]).then(([proposals, reports]) => {
-      if (!controller.signal.aborted) setImpactData({ id, proposals: proposals.items, reports: reports.items });
+      if (!controller.signal.aborted) setImpactData({ id, version: reports.state_version, block: reports.publication_block,
+        proposals: proposals.items, reports: reports.items });
     }).catch(cause => {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '读取影响报告失败');
     });
@@ -724,13 +747,44 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   async function runImpact(changeId: string, scope: ChangeScope, supplement = '') {
     if (!session || writing.current) return;
     setAnalyzingChange(changeId);
+    let next: ImpactReport | undefined;
     try {
       await write<ImpactReport>(discussionPath(session.id) + `/changes/${changeId}/impact`, {
         expected_state_version: session.state_version, requested_scope: scope, supplement,
-      }, () => setImpactRefresh(value => value + 1), () => canceledAnalyses.current.has(changeId));
+      }, report => {
+        if (!publicationBlock && canPreparePreview(report)) next = report;
+      }, () => canceledAnalyses.current.has(changeId));
+      if (canceledAnalyses.current.has(changeId)) next = undefined;
     } finally {
       setAnalyzingChange(current => current === changeId ? undefined : current);
       canceledAnalyses.current.delete(changeId);
+      setImpactRefresh(value => value + 1);
+    }
+    if (next) await preparePreview(next);
+  }
+
+  // Chain only fresh responses to a user action. A reload must never replay generation or apply edits.
+  async function preparePreview(report: ImpactReport, constraintIds?: string[]) {
+    if (!session || writing.current || publicationBlock || report.session_id !== session.id) return;
+    const path = discussionPath(session.id) + `/changes/${report.change_id}`;
+    const version = { expected_state_version: session.state_version };
+    let confirmed = false;
+    setPreviewingChange(report.change_id);
+    try {
+      await write<ImpactReport>(path + `/impact/${report.report_id}/actions`, {
+        ...version, action: 'confirm', ...(constraintIds ? { approve_constraint_ids: constraintIds } : {}),
+      }, result => {
+        confirmed = result.analysis_status === 'confirmed' && result.report_id === report.report_id;
+        setImpactRefresh(value => value + 1);
+      });
+      if (confirmed) {
+        await write(path + '/patches/generate', version, () => {}, cause =>
+          cause instanceof ApiError && cause.status === 409 &&
+          /^(task_failed|needs_user|needs_evidence|no_effective_changes|budget_exhausted|competing_patches|FULL_DISCUSSION)$/.test(cause.message));
+      }
+    } finally {
+      setPreviewingChange(current => current === report.change_id ? undefined : current);
+      setImpactRefresh(value => value + 1);
     }
   }
 
@@ -759,6 +813,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
     if (!session) return;
     const path = discussionPath(session.id) + `/changes/${proposal.change_id}`;
     const refreshImpact = () => setImpactRefresh(value => value + 1);
+    if (action === 'confirm' && report) {
+      void preparePreview(report, constraintIds);
+      return;
+    }
     if (action === 'cancel' && analyzingChange === proposal.change_id) {
       if (canceledAnalyses.current.has(proposal.change_id)) return;
       canceledAnalyses.current.add(proposal.change_id);
@@ -1685,13 +1743,14 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
             {session && artifact && <ArtifactCard event={artifact} open={() => showReference(null, artifact.draft.draft_id)}
               plan={artifact.signed && (artifact.draft.draft_id !== activeDraft?.draft_id || engineering?.handoff_ready)
                 ? () => void handSignedSpec(artifact.draft.draft_id) : undefined} />}
-            {session && impactData?.id === session.id && impactData.proposals.map(proposal => {
-              const report = impactData.reports.find(item => item.change_id === proposal.change_id);
-              if (!report && (!proposal.analysis_required || proposal.status !== 'proposed')) return null;
+            {session && changes && <ChangeGroups groups={changes} render={({ proposal, report }) => {
               return <ChangeImpactCard key={report?.report_id ?? proposal.change_id} proposal={proposal}
                 report={report} busy={busy} analyzing={analyzingChange === proposal.change_id}
-                canRebase={!proposal.enrichment && proposal.source !== 'execution_feedback'
-                  && (proposal.source === 'requirement_change' ? !!impactDraft : !!activeDraft)}
+                previewing={previewingChange === proposal.change_id}
+                publicationBlock={publicationBlock} reload={() => { void refresh.current(); setImpactRefresh(v => v + 1); }}
+                canRebase={!proposal.enrichment && proposal.source !== 'execution_feedback' && session.status !== 'canceled'
+                  && (proposal.target.kind === 'candidate' ? activeDraft?.input_version === session.input_version
+                    : activeWork?.input_version === session.input_version)}
                 roleLabels={roleLabels} locate={locate}
                 objectAction={(objectId, kind) => {
                   if (!report) return undefined;
@@ -1702,11 +1761,9 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   return undefined;
                 }}
                 analyze={(scope, supplement) => {
-                  if (report?.analysis_status === 'stale') {
+                  if (proposal.status === 'withdrawn' || report?.analysis_status === 'stale' || report?.analysis_status === 'confirmed') {
                     if (proposal.source === 'execution_feedback') return;
-                    const kind = proposal.source === 'requirement_change'
-                      ? proposal.target.item_id && proposal.target.kind !== 'input' ? proposal.target.kind : impactDraft
-                      : 'candidate';
+                    const kind = proposal.target.kind === 'input' ? impactDraft : proposal.target.kind;
                     if (!kind) return;
                     if (proposal.source === 'review_remediation') {
                       setError('整改基线已变化，请核对当前稿的评审和原提案，再提交修订意见。');
@@ -1724,7 +1781,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   sessionId={session.id} changeId={proposal.change_id} version={session.state_version}
                   confirmed={report.analysis_status === 'confirmed'} busy={busy} locate={locate}
                   refresh={() => { void refresh.current(); setImpactRefresh(value => value + 1); }} />} />;
-            })}
+            }} />}
             {session && activeDraft && !agentRunning && activeDraft.input_version === session.input_version &&
               (session.status === 'awaiting_confirmation' || readiness?.next_action === 'retry_review') &&
               <RequirementConsolidation key={activeDraft.draft_id} draft={activeDraft} busy={busy}
@@ -1813,7 +1870,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
             }
             if (terminal || staleContext || !text.trim() || !sendAllowed) return;
             if (changingRequirements && impactDraft) {
-              void prepareImpact(text.trim(), changeScope, impactDraft, 'requirement_change', reply === null ? [] : [reply], '', () => {
+              void prepareImpact(text.trim(), 'local', impactDraft, 'requirement_change', reply === null ? [] : [reply], '', () => {
                 setText(''); setReply(null); setOptionText(''); setDirectedContext(emptyContext);
                 setInteractionMode('question'); setAnalysisRole('');
               });
@@ -1877,7 +1934,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
               }} locate={locate}
               canSend={sendAllowed && !staleContext} busy={busy} analyzingChange={changingRequirements && !!impactDraft}
               describedBy={changingRequirements ? 'composer-change-impact' : undefined}
-              modeOptions={changingRequirements && <ComposerMenu label="需求变更范围" disabled={busy}
+              modeOptions={changingRequirements && !impactDraft && <ComposerMenu label="需求变更范围" disabled={busy}
                 trigger={<>{changeScope === 'local' ? '局部修改' : '全局变更'}<ComposerIcon kind="chevron" /></>}
                 commands={[
                   { id: 'global', label: '全局变更', selected: changeScope === 'global', run: () => setChangeScope('global') },
@@ -1932,11 +1989,11 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
           {revision && !paused && <p className="composer-change-impact revision-impact" id="revision-impact" role="status">
             {staleRevision ? '目标规格或会话状态已变更。请保留需要的意见，退出后重新选择候选规格。' : canUseReviewReasons
               ? '留空将按本版评审意见修订。提交后直接启动修订和复核，通过后由你签收。'
-              : '先查看修订范围和影响，再确认计划。'}
+              : '写明修改对象和预期结果。局部修改先生成预览，涉及关联风险时先确认范围。'}
           </p>}
           {changingRequirements && !paused && !revision && <details className="composer-change-impact">
-            <summary id="composer-change-impact"><SidebarIcon kind="alert" />{impactDraft ? '先分析变更影响' : '提交将更新需求版本'}</summary>
-            <p>{impactDraft ? '明确的局部修改可由补丁预览确认。影响报告将标明相关对象、风险和待确认问题。'
+            <summary id="composer-change-impact"><SidebarIcon kind="alert" />{impactDraft ? '先预览，确认后应用' : '提交将更新需求版本'}</summary>
+            <p>{impactDraft ? '写明需求编号和修改内容。涉及关联风险、跨模块或全局调整时，会先请你确认范围。'
               : '当前没有草稿基线，提交会重建讨论快照。'}</p>
           </details>}
         </footer>}

@@ -7,7 +7,7 @@ import re
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 
 
-PROMPT_VERSION = "role-prompt/v40"
+PROMPT_VERSION = "role-prompt/v88"
 SCHEMA_VERSION = "role-output/v3"
 CONTEXT_MARGIN = 128
 
@@ -41,7 +41,9 @@ CANDIDATE_EVIDENCE_RULES = (
     "角色提案、主持人的暂定默认及待验证事项在 supplemental_text 标注状态和验证条件，"
     "不要写成已经确认的事实或强制验收口径。用户不要求某行为时，不能自行改成禁止该行为。"
     "同一操作在不同前置状态下有不同结果时，分别写明触发条件和可观察结果，"
-    "避免在全局与模块间定义互斥的行为。"
+    "避免在全局与模块间定义互斥的行为。输入语法、是否预处理、触发时机与错误时的状态分别保留。"
+    "保留公式、异常与例外条件。区分操作当下与用户后续操作。"
+    "development_constraints 和 technical_constraints 只列有项目来源的约束。不要抄写本指令。"
 )
 
 class ContextProblem(ValueError):
@@ -210,6 +212,13 @@ def fit_role_prompt(request, messages, limit=None, reserved_output=0):
 
         if constraints.get("review_target_ids") != sorted(key for key in review_target_ids(request.draft) if not key.startswith("@")):
             raise ContextProblem("context_evidence_missing", "请求缺少冻结稿评审目标")
+        if request.scribe_contract:
+            from .repair_plan import quote_catalog
+            from .review_evidence import user_catalog
+            if constraints.get("user_refs") != user_catalog(request.messages):
+                raise ContextProblem("context_evidence_missing", "评审用户原文编号与任务快照不一致")
+            if constraints.get("quote_refs") != quote_catalog(request.draft, constraints["review_target_ids"]):
+                raise ContextProblem("context_evidence_missing", "评审引用与本版条文不一致")
     if request.working_review and constraints.get("draft_target_ids") != sorted(request.working_review.target_ids):
         raise ContextProblem("context_evidence_missing", "请求缺少工作稿目标")
     if request.initial_task:
@@ -344,6 +353,88 @@ def _draft_context(base, new_text, *, sections=None, limit=8, max_item_bytes=Non
     }
 
 
+def input_rules(request, *, bind_format=False):
+    """Only fixed, server-owned instructions may be added to the system prefix."""
+    if request.scribe_contract:
+        from discussion_orchestration.candidate_scope import (
+            RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, raw_numeric_grammar,
+            separate_reload, specified_reload, sqlite_only, unchanged_storage, upstream_inputs, UPSTREAM_HINT,
+            saved_on_reload, UNSAVED_HINT,
+        )
+        users = {m.seq: m.text for m in request.messages if m.role == "user"}
+        rules = []
+        if raw_numeric_grammar(users):
+            if request.kind == "draft" and not request.draft:
+                binding = (
+                    '如有 _task_constraints.input_format_source，在对应输入需求中写 "text":"@input_format"。'
+                    "这个标识只使用一次，只能单独作为需求 text。程序将按本条用户来源还原原句，不必改写。"
+                    if bind_format else "如有 _task_constraints.input_format_source，将该用户原句直接写在输入操作的需求 text，"
+                )
+                rules.append(
+                    binding +
+                    "保留范围、符号、位数、前导零和空格处理。不要单独拆一条需求。"
+                    "前导零是数字，计入位数；空格保留在原串中就无法匹配数字格式，二者绝不能并列为合法。"
+                    "以 input_acceptance_sources 的原文为验收依据，禁止添加讨论中假设的额外输入值。"
+                    "不写正则和控件实现建议。已回应的阻断仍须按条文复核。"
+                )
+            else:
+                rules.append(RAW_INPUT_HINT)
+                if request.kind == "challenge":
+                    rules.append("用户明确允许前导零时，前导零占一位半角数字。若位数和数值范围都满足，"
+                                 "按十进制整数处理。不得以惯例推翻明文约定或要求用户再确认已给出的规则。")
+                if request.kind == "integration":
+                    rules.append("只汇总新增决定。不要把前导零与空格并列为可接受字符。"
+                                 "已明确的输入规则在共识中引用用户原句，不自行改写。")
+                if request.kind == "initial_outline":
+                    rules.append(
+                        "数字规则只在一个业务模块中按 _task_constraints.input_format_source 原句写一次（如有）。"
+                        "其余位置引用该模块，不重述格式。验收只用用户给出的例子。前导零计入位数。"
+                        "格式已由用户确定，不再询问是否去空格。按原始字符进行校验，匹配失败沿用用户的异常处理。"
+                        "不生成 plain_summary，不为解释规则而增加段落。输出单行紧凑 JSON。"
+                    )
+        if separate_reload(users):
+            rules.append(RELOAD_HINT)
+            if request.kind in {"initial_outline", "integration", "draft"}:
+                rules.append("分开写成功时的结果和用户随后刷新时的结果。初稿或讨论如把刷新写成成功触发的动作，"
+                             "以用户原话为准，不能纳入共识和验收。")
+        if saved_on_reload(users) and request.kind in {"initial_outline", "integration", "draft", "review"}:
+            rules.append(UNSAVED_HINT)
+            if request.kind == "draft":
+                rules.append("未保存就刷新的验收直接沿用用户原句。拒写时的提示、所见编辑和恢复读取后的结果另列验收。")
+        if unchanged_storage(users):
+            rules.append(STORED_VALUE_HINT)
+            if specified_reload(users):
+                rules.append("按用户给出的顺序解读验收。恢复读取是测试环境重新可读的前提，刷新是随后触发的操作。"
+                             "观察刷新后的显示结果。不得把恢复读取设计为自动动作或要求用户再保存，不就此追问。")
+                if request.kind in {"initial_outline", "draft"}:
+                    rules.append("涉及刷新时，目标和验收使用相同的主语和时点。保留当前编辑只描述写入失败当下，"
+                                 "刷新后只按原文说明显示哪个版本，勿承诺仍保留未保存的编辑。"
+                                 "一次失败操作与后续恢复步骤放在同一需求内，保留完整验收示例；不要把恢复步骤移到另一种异常下。")
+            if request.kind in {"initial_outline", "integration", "draft"}:
+                rules.append("直接按用户给出的验收顺序推演。已保存值和后来编辑的内容可以不同。"
+                             "写入被拒绝当下保留编辑，原存储值未变时重新读取仍得到之前保存的内容。"
+                             "不要开设两者是否相等的议题。")
+            if request.kind == "initial_outline":
+                rules.append("已给出异常提示及存储保护时，据此建立失败流程。留待讨论的页面呈现细节不构成用户阻断。")
+        if request.kind in {"initial_outline", "draft", "integration"} and any(
+                re.search(r"重启后|重新启动后", text) for text in users.values()):
+            rules.append("用户已写明重启后可观察结果时，在对应验收中沿用原句，保留记录对象、状态与时间范围。"
+                         "有效数据仍在不表示保留所有历史记录。仅在用户要求时才约定历史、轮询或自动推送。")
+        if upstream_inputs(users):
+            rules.append(UPSTREAM_HINT)
+        if sqlite_only(users):
+            if request.kind in {"statement", "response"} and request.role == "architect":
+                rules.append(SQLITE_HINT)
+            elif request.kind in {"statement", "response"}:
+                rules.append("只核对本角色相关的用户可见结果。并发要求按参与人、成功或失败、操作后状态描述。"
+                             "不设计数据库的事务、锁和隔离级别。不得补设用户没有要求的资格或期限。"
+                             "使用单行紧凑 JSON，闭合后立即停止。")
+            else:
+                rules.append("遵循用户的 SQLite 环境。保留验收中的并发结果，勿自行引入锁语法、数据库隔离级别或刷新机制。")
+        return tuple(rules)
+    return ()
+
+
 def encode_task(request, *, review_targets=None):
     data = request.model_dump(mode="json", exclude_none=True)
     for field in ("protected_source_seqs", "peer_review_refs", "adaptive_convergence", "focused_collaboration"):
@@ -368,6 +459,11 @@ def encode_task(request, *, review_targets=None):
             constraints["related_obligations"] = related
     if review_targets is not None:
         constraints["review_target_ids"] = review_targets
+        if request.scribe_contract:
+            from .repair_plan import quote_catalog
+            from .review_evidence import user_catalog
+            constraints["quote_refs"] = quote_catalog(request.draft, review_targets)
+            constraints["user_refs"] = user_catalog(request.messages)
         if request.issues:
             constraints["reassessment_ids"] = [issue.issue_id for issue in request.issues]
         unproven = [issue.issue_id for issue in request.issues if issue.closure_source_seqs == []]
@@ -376,9 +472,20 @@ def encode_task(request, *, review_targets=None):
         frozen = data["draft"]
         frozen.pop("analysis", None)
     if request.kind == "draft":
-        from .repair_plan import repair_plan
+        from .repair_plan import repair_plan, retained_criteria
+        if request.scribe_contract and not request.draft:
+            from discussion_orchestration.candidate_scope import explicit_input_format
+            source = explicit_input_format({m.seq: m.text for m in request.messages if m.role == "user"})
+            if source:
+                constraints["input_format_source"] = source
+                examples = [line.strip() for msg in request.messages if msg.role == "user"
+                            for line in re.findall(r"(?:^|[。；;\n])验收[：:]([^。；;\n]{1,180})(?=[。；;\n]|$)", msg.text)]
+                if examples:
+                    constraints["input_acceptance_sources"] = examples[:4]
         if plan := repair_plan(request):
             constraints["repair_plan"] = plan
+        if retain := retained_criteria(request):
+            constraints["retain_criteria"] = retain
     if request.kind == "draft" and request.working_review:
         working = request.working_review
         constraints["allowed_module_ids"] = [e.target_id for e in working.entries if e.section == "modules"]
@@ -396,6 +503,10 @@ def encode_task(request, *, review_targets=None):
     if request.initial_task:
         task = request.initial_task
         constraints["initial_requirements"] = task.policy.plan(template=task.template).requirements
+        if request.scribe_contract and not task.base_draft:
+            from discussion_orchestration.candidate_scope import explicit_input_format
+            if source := explicit_input_format({m.seq: m.text for m in request.messages if m.role == "user"}):
+                constraints["input_format_source"] = source
         initial = data["initial_task"]
         if base := initial.get("base_draft"):
             new_seqs = set(task.new_source_seqs)
@@ -452,6 +563,10 @@ def compact_integration_messages(request, messages):
 
 
 def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
+    from discussion_orchestration.candidate_scope import (
+        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UNSAVED_HINT, UPSTREAM_HINT,
+    )
+
     # Caller owns the immutable-by-convention base messages for this task.
     feedback = {"previous_validation_error": diagnostic}
     duplicate_key = diagnostic == "output contains a duplicate JSON key"
@@ -462,7 +577,72 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
     stance_conflict = diagnostic == "a supported option cannot declare a hard constraint conflict"
     scoring_coverage = diagnostic == "covered_issue_ids outside the scored tradeoffs"
     scoring_dimensions = diagnostic.startswith("missing at scorecard/options/")
-    if diagnostic == "review must account for all previous issues":
+    if messages and "Schema review/decision-v1 " in messages[0]["content"]:
+        feedback["format_instruction"] = (
+            "仅重交完整决定 JSON，省略重复说明。checks 只列新缺陷，current_quote 用本目标的 Q- 编号，"
+            "阻断用 user_quote 的 U 编号、description 对象（scenario、expected、actual）和 closure_condition。旧问题逐条写 reassessments，保留证据，不续写、不补空白。"
+        )
+        if "closure_source_seqs" in diagnostic or "reassessments/" in diagnostic:
+            feedback["format_instruction"] += (
+                "复核项只含 issue_id、status、description、source_seqs，开放阻断另填本目标 current_quote。"
+                "must_remain_open 与 closure_source_seqs 是只读输入，不得作为输出字段。"
+            )
+        if diagnostic.startswith(("REVISE requires", "NEEDS_INPUT requires", "PASS cannot")):
+            feedback["format_instruction"] += (
+                "请从冻结稿和原始需求重新判断，不沿用上次结论。先列有证据的阻断，再按开放项选结论。"
+                "没有开放阻断必须 PASS，不能为维持退修结论而补造缺陷。当前没有代码或实测记录是正常现象。"
+            )
+        if "未修改条目的误报复核" in diagnostic:
+            feedback["format_instruction"] += (
+                "复核未修改目标上的旧问题时，若判为误报并关闭，description 必须逐字写出该目标的原验收条文"
+                "（见 issues[].unchanged_criteria），并写“反例：具体输入与核对结果”（不少于四字），引用原始来源；"
+                "只做转述或不写反例时保持 open。保留其余复核项与结论。"
+            )
+        if "仍有关键问题未关闭" in diagnostic:
+            feedback["format_instruction"] += (
+                "仍有阻断问题未关闭时不能 PASS。逐条为已解决的阻断给出关闭依据，未解决的保持 open 并返回 REVISE。"
+            )
+        if diagnostic in {"output_truncated", "timeout", "excessive_json_whitespace"}:
+            feedback["format_instruction"] += (
+                "本次不写可选建议。每个新阻断只写一个最短可复现反例和一句关闭条件，同因不展开。"
+                "不省略独立阻断或历史复核；没有新增缺陷直接写 checks=[]。"
+            )
+    elif kind == "challenge" and diagnostic == RAW_INPUT_HINT:
+        feedback["format_instruction"] = (
+            "按用户明文规则核算原串的字符数和十进制值。前导零计入位数，不能仅因前导零就判无效。"
+            "重查异议和验证结果，勿重复询问已确定的规则。保留其他有依据的问题。返回完整单行 JSON。"
+        )
+    elif kind in {"statement", "response", "integration"} and diagnostic in {
+        RAW_INPUT_HINT, RELOAD_HINT, SQLITE_HINT, STORED_VALUE_HINT, UNSAVED_HINT, UPSTREAM_HINT,
+    }:
+        feedback["format_instruction"] = (
+            "按用户原话重新核对。只返回一个简短的 JSON 对象，text 直接给纠正后的纯文字方案和可验证结果。"
+            "保留引用和必要回应，不重复错误做法，不写代码，不补空白。"
+        )
+        if diagnostic == RELOAD_HINT and kind == "integration":
+            feedback["format_instruction"] += (
+                "逐项核对 text、agreements、plain_summary。在原处改正触发关系，保留用户随后刷新时看到的结果。"
+                "不能保留错误的共识条目再补一句相反的说明。"
+            )
+        if diagnostic == SQLITE_HINT:
+            feedback["format_instruction"] += (
+                "优先用一句话描述用户可见结果与验证步骤。省略具体锁和隔离级别。单行 JSON，闭合即停止。"
+            )
+    elif diagnostic.startswith("initial_outline quality gate:"):
+        feedback["format_instruction"] = (
+            "按诊断修正完整初稿，保留用户原有范围。核对每一步的 actor_id、module_id 是否已在对应数组声明，"
+            "每个 confirmed 条目均需单独引用用户消息序号；推断用 proposed 或 assumed。"
+            "用户未决的实质阻断走 ASK_USER，其余问题放 content.open_questions。"
+        )
+    elif diagnostic == "excessive_json_whitespace" and kind in {"statement", "challenge", "response", "integration"}:
+        feedback["format_instruction"] = (
+            "上次输出被空白耗尽。按原任务重新生成单行 JSON。先写 text 和 source_seqs，随后补齐原契约要求的字段。"
+            "每个结论和验证各用一个短句，保留必要异议、回应和依据。字段之间用逗号紧接下一个键，不填充空白。"
+            "省略可选摘要。闭合最外层花括号即停止。"
+        )
+    elif diagnostic == "excessive_json_whitespace":
+        feedback["format_instruction"] = "只生成紧凑的 JSON 对象，闭合最外层花括号后立即停止，不要填充空白。"
+    elif diagnostic == "review must account for all previous issues":
         feedback["format_instruction"] = (
             "核对 _task_constraints.reassessment_ids，包括建议项。每个编号都要在 reassessments 逐项复核，"
             "不可遗漏或移入 new_findings。缺乏实证保留 open；开放阻断不得 PASS。"
@@ -472,11 +652,82 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "只保留 working_review.constraints 确认的交付标签和原值。对照用户依据，"
             "把补充细节另写为普通句子，不得改变主值、增加交付目标或遗漏限制。返回完整候选稿。"
         )
+    elif kind == "draft" and diagnostic.startswith("首稿缺少对应验收"):
+        feedback["format_instruction"] = (
+            "逐条核对 issues。对成立的阻断，在一项需求的 acceptance_criteria 逐字写入‘验收条文：’后的完整字符串，"
+            "在同一需求的 source_map 引用该回应。若与用户要求冲突，在 disagreements 写‘问题编号：具体理由’。"
+            "不新增独立需求，返回完整 JSON。"
+        )
+    elif (kind == "draft" and messages and "Schema scribe/patch/v2 " in messages[0]["content"]
+          and ("不得删除未被当前阻断" in diagnostic or diagnostic.startswith(("整改漏项 ", "scribe/patch type at <root>"))
+               or "顶层必须是单个 JSON 对象" in diagnostic)):
+        feedback["format_instruction"] = (
+            "仅返回一个含 text、requirements 的 JSON 对象。只需追加时，每项填 id、source_seqs 和 append_issue_ids，"
+            "逐项核对该需求下的 repair_plan 编号及回应来源，由程序逐字保留原条文并追加选中条文。"
+            "若使用完整 acceptance_criteria 则省略 append_issue_ids，逐字保留未被点名条文，不得合并。"
+        )
+    elif "顶层必须是单个 JSON 对象" in diagnostic or (kind == "review" and diagnostic.endswith("model_type")):
+        feedback["format_instruction"] = (
+            "仅返回本次 Schema 定义的单个对象，首字符为 {，末字符为 }。不要套数组、字符串或 CLI 消息外壳。"
+        )
+    elif kind == "draft" and "不得删除未被当前阻断" in diagnostic:
+        feedback["format_instruction"] = (
+            "按诊断恢复被删改的原验收条文，逐字保留并置于原位置，在其后追加 repair_plan 的新条文。"
+            "只有当前阻断以‘当前稿原文「…」’点名的条文才可替换；语义重叠也两条并存，不得合并、拆分或改写。"
+            "保留原来源与其余字段，返回完整 JSON。"
+        )
     elif kind == "draft" and diagnostic.startswith("整改漏项 "):
         feedback["format_instruction"] = (
             "按 _task_constraints.repair_plan 先逐项复制再成稿。顶层验收用已分条的数组；"
             "需求或模块每个问题各用一个完整原文字符串，连同标点、反引号与数值。"
-            "相似但不同的条文不可合并。保留无关条文，删除被替换的错误表述，核对来源后返回完整 JSON。"
+            "相似但不同的条文不可合并。原有验收条文逐字保留并追加新条文，不得删除或改写未被当前阻断点名的原条文。"
+            "核对来源后返回完整 JSON。"
+        )
+    elif kind == "review" and "未修改条目的误报复核" in diagnostic:
+        feedback["format_instruction"] = (
+            "复核未修改目标上的旧问题时，若判为误报并关闭，description 必须逐字写出该目标的原验收条文"
+            "（见 issues[].unchanged_criteria），并写“反例：具体输入与核对结果”（不少于四字），引用原始来源；"
+            "只做转述或不写反例时保持 open。保留其余复核项、证据和结论，返回完整 JSON。"
+        )
+    elif kind == "review" and "仍有关键问题未关闭" in diagnostic:
+        feedback["format_instruction"] = (
+            "仍有阻断问题未关闭时不能 PASS。逐条为已解决的阻断给出关闭依据，未解决的保持 open 并返回 REVISE。"
+            "保留其余复核项、证据和结论，返回完整 JSON。"
+        )
+    elif kind == "review" and diagnostic in {"REVISE requires an open finding",
+                                             "NEEDS_INPUT requires an open blocking finding"}:
+        feedback["format_instruction"] = (
+            "重新核对整份评审。退修不能只有摘要。具体缺陷写进 new_findings，历史项写入 reassessments。"
+            "新增阻断同时写 target_item 和 current_quote。复审仍开放的阻断沿用原 issue_id，填写 current_quote。"
+            "current_quote 复制 quote_refs 中该目标的完整 Q- 编号。"
+            "没有可证实的阻断时按实际评审结论填写，不得为匹配结论编造问题。"
+        )
+    elif kind == "draft" and RAW_INPUT_HINT in diagnostic:
+        feedback["format_instruction"] = (
+            "同时核对正文、背景、补充说明和共识。删除讨论中引入的无依据样例。前导零占一位数字，空格与数字不同，保留后格式校验失败。"
+            "直接使用 input_format_source 及用户验收原文，不要补写正则、实现或自创测试值。"
+            "保留 module_ids、source_seqs 和其余规则，按原结构返回完整 JSON。"
+        )
+    elif kind == "draft" and diagnostic.startswith("输入格式限定丢失"):
+        feedback["format_instruction"] = (
+            "把 _task_constraints.input_format_source 的用户原句写入已有输入需求的 text，"
+            "保留 module_ids、source_seqs、原有验收与异常结果。不要编造额外输入样例。返回完整 JSON。"
+        )
+    elif kind == "draft" and diagnostic in {RELOAD_HINT, UNSAVED_HINT}:
+        feedback["format_instruction"] = (
+            "重新生成完整候选稿，逐处纠正错误结果。全局和明细验收均按用户原句写明每一步操作和结果。"
+            "不将保存成功改写为系统执行刷新。不要在原有矛盾后追加相反结论。其余依据与结构保留。"
+        )
+    elif kind == "draft" and ("缺少可观察验收" in diagnostic or diagnostic.startswith("scribe/initial oneOf")):
+        feedback["format_instruction"] = (
+            "保留原来的需求与引用，仅修正指出的字段。验收写明具体对象、触发动作与可直接观察的结果。"
+            "逐条保留 module_ids 和 source_seqs，模块需求用非空 module_ids，只有全局需求使用 scope=global。"
+            "顶层 acceptance_criteria 必填，逐条需求内的同名数组不能代替它。按首稿原有结构返回完整 JSON。"
+        )
+    elif kind == "draft" and "delivery-stack" in diagnostic:
+        feedback["format_instruction"] = (
+            "重新返回完整 JSON。技术栈标签只能来自已确认的 delivery-stack 约束。"
+            "运行环境中列出的技术与版本按原文写在普通说明中，不要使用技术栈标签或推断新选型。"
         )
     elif kind == "draft" and diagnostic.startswith("仅有一个独立操作 "):
         feedback["format_instruction"] = (
@@ -496,15 +747,29 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "每项包含 depends_on、interacts_with、acceptance_criteria 和 source_seqs。"
             "依赖和协作只能引用其他已知模块，没有则填 []。保留整改验收原文及来源。"
         )
-    elif diagnostic == "output_truncated" and kind == "draft":
+    elif diagnostic == "output_truncated" and kind == "review":
         feedback["format_instruction"] = (
-            "上次输出截断。按原任务重新返回单个完整 JSON 对象，不续写或分页。"
+            "上次评审被截断。只返回一份紧凑完整的 JSON 评审结果，不续写、不复述全文、不复制字段表。"
+            "逐一复核既有问题，保留每项依据及必要的新发现。阻断项 current_quote 优先填写对应目标的 Q- 编号。"
+            "同一原因只报告一次，闭合对象后立即停止。"
+        )
+    elif diagnostic in {"output_truncated", "timeout"} and kind == "draft":
+        reason = "超时" if diagnostic == "timeout" else "截断"
+        feedback["format_instruction"] = (
+            f"上次输出{reason}。按原任务重新返回单个完整 JSON 对象，不续写或分页。"
+            "text 只写一句摘要。不使用 Markdown，最后一个花括号闭合后停止，不填充空白。"
             "只压缩重复说明，不得遗漏需求 ID、否定约束、决定、来源、优先级与验收。"
             "有 revision_focus 时仅返回指定条目的修订。"
         )
-    elif diagnostic == "output_truncated" and simple_outline:
+    elif diagnostic == "timeout" and kind in {"statement", "response", "challenge", "integration"}:
         feedback["format_instruction"] = (
-            "前一次初稿超过输出上限。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
+            "上次超时。按原任务仅返回一个完整 JSON 对象，不填充空白。用短句说明结论、证据和可验证的处理，"
+            "保留逐项回应、必要字段和来源，不重复输入。"
+        )
+    elif diagnostic in {"output_truncated", "timeout"} and simple_outline:
+        reason = "超时" if diagnostic == "timeout" else "超过输出上限"
+        feedback["format_instruction"] = (
+            f"前一次初稿{reason}。重新生成一个完整且可解析的 JSON 对象，用简短字段值覆盖必填视图。"
             "优先保留用户明确要求、硬约束、核心模块、主流程和来源引用。"
             "省略重复摘要、可选的 discussion_targets 和缺少依据的扩展内容，确保写完对象的闭合符号。"
         )

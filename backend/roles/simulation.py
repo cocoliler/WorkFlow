@@ -453,6 +453,17 @@ def _review(req):
                                  description="草稿中的使用者仍待确认。", owner_role="designer",
                                  closure_condition="由用户明确首版使用者并写入 target_users。",
                                  source_seqs=refs, status="open"))
+    # Simulate the reviewer's evidence, including when used as a mock HTTP model.
+    for finding in findings:
+        if finding["status"] != "open" or finding["severity"] != "blocking":
+            continue
+        target = finding["target_item"]
+        if target in items:
+            row = items[target]
+            criteria = row["acceptance_criteria"]
+            finding["current_quote"] = criteria[0] if finding["issue_id"] == f"AC-{target}" and criteria else row["text"]
+        elif target == "target_users" and draft.content["target_users"]:
+            finding["current_quote"] = draft.content["target_users"][0]
     blocking = any(f["status"] == "open" and f["severity"] == "blocking" for f in findings)
     verdict = "NEEDS_INPUT" if questions else "REVISE" if blocking else "PASS"
     return dict(text=f"已核查候选稿 v{draft.revision}，结论为 {verdict}。", source_seqs=refs,

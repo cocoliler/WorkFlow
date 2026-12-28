@@ -41,6 +41,12 @@ def test_engineering_criteria_require_an_observable_result():
 
 
 @pytest.mark.parametrize("delivery,accepted", [("交付单页网页，打开即可使用。", True),
+                                               ("交付单人使用的离线习惯打卡Web应用，包含习惯管理、今日打卡。", True),
+                                               ("提供离线记账 Web 应用。", True),
+                                               ("目标平台：Web", False),
+                                               ("不交付离线记账 Web 应用。", False),
+                                               ("交付习惯打卡Web应用的截图。", False),
+                                               ("考虑交付离线记账 Web 应用。", False),
                                                ("交付一个可离线查阅的静态网页。", True),
                                                ("交付可在移动端使用的网页。", True),
                                                ("提交可直接访问的网页文件。", True),
@@ -59,6 +65,19 @@ def test_web_artifact_requires_explicit_delivery(delivery, accepted):
         results[config.rule_id] = value
     _engineering_checks(session, draft, {"delivery_requirements": ["目标平台：Web", delivery]}, {}, present)
     assert results["engineering.artifact"] is accepted
+
+
+def test_delivery_answers_accept_compact_input_without_inventing_an_artifact():
+    from backend.discussions.gap_service import _delivery_answer
+    from backend.initial_drafts.delivery import delivery_values
+
+    def parse(text):
+        return delivery_values(_delivery_answer("engineering.artifact", text))
+
+    assert parse("目标平台：Web交付形式：源代码") == {"platform": "Web", "artifact": "源代码"}
+    assert parse("源代码") == {"artifact": "源代码"}
+    assert parse("目标平台：Web") == {"platform": "Web"}
+    assert not parse("是否交付源码？").get("artifact")
 
 
 def test_acceptance_recommendations_preserve_existing_behavior_and_skip_missing_results():
@@ -525,11 +544,16 @@ def test_shallow_check_cannot_clear_engineering_conflict(delivery_room, monkeypa
     version = {"expected_state_version": state["state_version"]}
     selected = client.post(path + f"/spec-gaps/{current['report_id']}/actions", headers=key(), json={
         **version, "action": "select", "suggestion_ids": [suggestion],
-        "answers": {suggestion: "目标平台：Windows；交付形式：EXE"}})
+        "answers": {suggestion: "目标平台：Windows交付形式：EXE"}})
     assert selected.status_code == 201, selected.text
     change = path + "/changes/" + selected.json()["change_id"]
     impact = client.post(change + "/impact", headers=key(), json=version)
     assert impact.status_code == 200, impact.text
+    assert not impact.json()["requires_confirmation"], impact.text
+    broader = client.post(change + "/impact", headers=key(), json={**version, "requested_scope": "global"})
+    assert broader.status_code == 200 and broader.json()["requires_confirmation"], broader.text
+    impact = client.post(change + "/impact", headers=key(), json={**version, "requested_scope": "local"})
+    assert impact.status_code == 200 and not impact.json()["requires_confirmation"], impact.text
     approved = client.post(change + f"/impact/{impact.json()['report_id']}/actions", headers=key(),
                            json={**version, "action": "confirm"})
     assert approved.status_code == 200, approved.text
@@ -622,3 +646,99 @@ def test_repair_omission_is_corrected_before_review_and_optional_work_keeps_hand
         assert data["spec_content"] == signed
         assert data["signoff"]["content_hash"] == receipt["content_hash"] == content_hash(signed)
         assert criterion in data["spec_content"]["requirements"][0]["acceptance_criteria"]
+
+
+def test_observable_listing_and_exact_concurrency_outcome_require_a_specific_result():
+    for text in ("页面正确列出指定会议室的所有固定时段", "界面列出全部课程记录",
+                 "两人同时抢同一时段只有一人成功", "两个用户同时提交订单，仅一人提交成功。"):
+        assert engineering_acceptance(text), text
+    for text in ("页面正确列出", "列出所有时段", "页面列出全部内容", "页面列出所有信息", "界面列出所有",
+                 "两人同时抢同一时段", "两人同时抢同一时段成功", "只有一人成功",
+                 "两人同时抢同一时段只有一人成功？", "多人同时提交订单，仅一人操作是否成功"):
+        assert not engineering_acceptance(text), text
+
+
+def test_restart_acceptance_requires_a_durable_object_and_an_outcome():
+    for line in ("服务重启后已成功的预约仍在。", "重新打开后，原有记录仍然存在。", "系统重启后已提交的数据仍可查询"):
+        assert engineering_acceptance(line)
+    for line in ("重启服务", "服务重启后数据", "服务重启后仍在", "服务重启后记录是否仍在", "服务重启后记录可能仍在"):
+        assert not engineering_acceptance(line)
+
+
+def test_number_after_result_verb_is_not_just_a_button_label():
+    assert engineering_acceptance("输入 100 点击显示 212.0 °F。")
+    assert engineering_acceptance("输入 -40 点击返回 -40.0 °F。")
+    assert not engineering_acceptance("点击显示按钮")
+    assert not engineering_acceptance("点击显示 10 个选项按钮")
+
+
+def test_empty_state_and_zero_network_requests_are_measurable_outcomes():
+    for text in ("首次打开页面，多行文本框内容为空。", "初始结果为空", "列表保持为空",
+                 "网络面板无外部请求记录", "浏览器网络面板中没有任何网络请求。",
+                 "浏览器网络面板无任何外部资源请求记录。",
+                 "请求日志显示 0 条外网请求", "断网直接双击该文件可正常显示操作界面。",
+                 "离线双击 index.html 能进入主界面"):
+        assert engineering_acceptance(text), text
+    for text in ("为空", "点击空白按钮", "文本框可能为空", "文本框内容为空？", "列表是否为空",
+                 "网络面板", "网络面板可能无任何外部资源请求记录。", "网络面板没有异常", "查看网络面板有无外部请求记录", "网络面板无外部请求记录？",
+                 "断网直接双击该文件", "双击显示界面按钮", "断网双击该文件可正常显示按钮"):
+        assert not engineering_acceptance(text), text
+
+
+def test_measured_postcondition_may_follow_a_separate_scenario_or_actor():
+    for text in ("服务重启后，已成功的预约记录依然存在。", "用户首次打开页面，文本框内容为空字符串。",
+                 "用户首次打开应用时，多行文本框内无任何字符（包括空格和换行）。",
+                 "新访客进入页面后文本框为空", "启动无历史记录的新项目，列表中没有任何条目",
+                 "用户输入内容后点击保存，系统无报错且内容已存入本地存储。",
+                 "完成导入，记录已保存至数据库", "使用离线模式进入页面，网络面板中无外部请求"):
+        assert engineering_acceptance(text), text
+    for text in ("用户首次打开页面，检查文本框是否为空", "如果输入失败，文本框为空？",
+                 "若文本框为空", "点击输入框", "希望文本框为空", "用户检查，文本框为空",
+                 "用户点击保存，系统无报错", "点击保存，内容已存入", "提交，数据或许已写至缓存"):
+        assert not engineering_acceptance(text), text
+
+
+def test_persistence_can_be_verified_by_a_second_observation():
+    for line in ("服务重启后，数据库中已成功的预约记录依然存在且可被查询。",
+                 "服务重启后，已成功的预约记录依然存在并可被查询。",
+                 "系统重启后记录仍存在并且可读取。", "刷新后原有数据仍可查询。"):
+        assert engineering_acceptance(line), line
+    for line in ("服务重启后，记录依然存在并可被查询吗？", "重启后记录也许依然存在",
+                 "重启后记录依然存在并", "刷新后记录仍存在或消失", "重启后如果记录仍存在"):
+        assert not engineering_acceptance(line), line
+
+
+def test_a_preexisting_set_survives_a_restart_only_with_a_definite_result():
+    for criterion in ("服务重启后，数据库中已提交的预约记录依然存在且未被丢失。",
+                      "重启后已保存的记录仍存在且未丢失。",
+                      "服务重启后，SQLite 数据库中已有的预约记录完整保留。",
+                      "应用重新启动后原有文档内容仍完整保留。", "刷新后已保存的项目数据全部完整保留。"):
+        assert engineering_acceptance(criterion)
+    for criterion in ("服务重启后，数据库中已提交的预约记录依然存在或丢失。",
+                      "重启后已提交的预约记录依然存在且未被丢失吗？",
+                      "重启后检查已提交的预约记录依然存在且未被丢失。",
+                      "重启后已提交的预约记录可能依然存在且未被丢失。",
+                      "重启后完整保留。", "服务重启后可能完整保留。", "重启后已有的预约记录能否完整保留",
+                      "重启后已有的预约记录不完整保留", "重启后已有的预约记录完整保留吗？",
+                      "重启后，已有的预约记录是否完整保留。", "重启后检查已有的预约记录完整保留"):
+        assert not engineering_acceptance(criterion), criterion
+
+
+def test_specific_validation_results_are_observable_without_inventing_a_message():
+    for line in ("输入 '0' 通过校验", "输入 'abc' 判定为无效。", "输入 '-40'、'5'、'007' 通过校验。",
+                 "输入 '' 视为无效", "输入 0 点击显示 '32.0 °F'。", "输入 “ 5 ” 判定为无效。"):
+        assert engineering_acceptance(line), line
+    for line in ("输入内容通过校验", "输入后进行校验", "输入 'abc' 校验", "输入 '1' 是否通过校验",
+                 "输入 '55' 可能通过校验", "输入 1 通过校验或失败", "点击显示 '1' 按钮"):
+        assert not engineering_acceptance(line), line
+
+
+def test_failed_mutation_requires_an_explicit_unchanged_object():
+    for line in ("其他员工取消失败且不改变预约。", "其他员工取消本人以外的预约请求失败且不改变预约记录。",
+                 "访客删除失败，不修改该记录。", "页面加载后，多行文本框内无预设内容。"):
+        assert engineering_acceptance(line), line
+    for line in ("其他员工取消失败", "取消失败且不改变", "其他员工取消失败且不改变体验",
+                 "检查其他员工取消失败且不改变预约", "如果取消失败且不改变预约",
+                 "也许取消失败且不改变预约", "其他员工取消失败且不改变预约吗？",
+                 "是否取消失败且不改变预约", "页面加载后，无预设内容。"):
+        assert not engineering_acceptance(line), line

@@ -28,6 +28,11 @@ from .spec_patch import base_content, content_hash, explicit_replacement, explic
 
 LEASE_SECONDS = 90
 PARALLEL_LIMIT = 3
+FORMAT_RETRIES = {
+    "invalid_patch_json": "上次 JSON 语法错误。只返回完整 JSON 对象，不要代码围栏、说明或截断内容。",
+    "missing_patch_question": "上次声明等待用户却没有说明问题。缺少业务决定时请在 questions 明确提问，"
+                              "若已能按要求修改则返回 PROPOSED 和完整 operations，预览确认由系统处理。",
+}
 CONTRACT_VERSION = "change-execution/v1"
 
 
@@ -305,7 +310,13 @@ async def _perform(service, plan, task, session, change, report, draft, messages
         raw = json.loads(output.content)
         if not isinstance(raw, dict):
             raise ValueError("invalid task result")
-        return _validated_result(task, raw, base_content(draft), change, visible), output.usage or {}
+        result = _validated_result(task, raw, base_content(draft), change, visible)
+        if result.task_status in {"NEEDS_USER", "NEEDS_EVIDENCE", "BLOCKED"} and not any(
+                item.strip() for item in (*result.questions, *result.objections)):
+            raise ProviderError("missing_patch_question", usage=output.usage)
+        return result, output.usage or {}
+    except json.JSONDecodeError as exc:
+        raise ProviderError("invalid_patch_json", usage=output.usage) from exc
     except (ValidationError, ValueError, TypeError, KeyError) as exc:
         raise ProviderError("invalid_patch_task_output", usage=output.usage) from exc
 
@@ -314,11 +325,18 @@ def _dependencies_messages(plan, task, messages):
     local_plan = [note for note in plan.resolution_notes if task.task_id in note.get("task_ids", ())]
     if local_plan:
         messages.append({"role": "user", "content": json.dumps(local_plan, ensure_ascii=False)})
+    if task.error in FORMAT_RETRIES:
+        messages.append({"role": "user", "content": FORMAT_RETRIES[task.error]})
     if task.task_type not in {"challenge", "deliberation"}:
         messages[0]["content"] += (
             ' Optional fields: summary, findings, objections, questions, evidence_refs, next_actions, task_status. '
+            'Use PROPOSED when returning edits. Preview approval is handled separately. '
             'Use NO_NEW_FINDINGS when there are no edits, NEEDS_USER for a business choice, '
-            'NEEDS_EVIDENCE for missing facts. Only emit operations in the task write scope.'
+            'and state the unresolved question in questions for any blocking status. Use '
+            'NEEDS_EVIDENCE for missing facts. Only emit operations in the task write scope. '
+            'Keep existing formatting and unrelated rules. Do not ask about templates or out-of-scope behavior. '
+            'Read the supplement and decisions before asking at most three unresolved business questions. '
+            'For requirement updates preserve existing acceptance_criteria and append requested examples.'
         )
         return messages
     tasks = {item.task_id: item for item in plan.tasks}
@@ -333,6 +351,44 @@ def _dependencies_messages(plan, task, messages):
         ], 'questions': list(tasks[key].result.questions)} for key in task.dependency_task_ids],
         ensure_ascii=False, separators=(",", ":"))})
     return messages
+
+
+TASK_PROMPT_BYTES = 20_000
+
+
+def _task_context(plan, task, session, change, report, draft):
+    """Use the same input projection for scheduling and post-call validation."""
+    messages, evidence = _projection(session, change, report, draft, task)
+    payload = messages[-1]
+    messages = _dependencies_messages(plan, task, messages)
+    size = sum(len(item["content"].encode()) for item in messages)
+    visible = {seq for seq, _, _ in evidence}
+    if plan.mode != "real" or task.task_type == "rules" or size <= TASK_PROMPT_BYTES:
+        return messages, evidence, visible, size
+
+    # Only drop whole, indirectly linked discussions. Preserve all user decisions,
+    # direct sources, review evidence and constraints. Never shorten an actual quote.
+    data = json.loads(payload["content"])
+    required = set(report.source_seqs)
+    for item in report.directly_affected:
+        required.update(item.source_seqs)
+    for item in data.get("remediation", {}).get("findings", ()):
+        required.update(item["source_seqs"])
+    for item in data["issues"]:
+        required.update(item["sources"])
+    required.update(seq for seq, role, _ in evidence if role in {"user", "reviewer"})
+    overhead = size - len(payload["content"].encode())
+    for seq, _, _ in sorted(evidence, key=lambda row: len(row[2].encode()), reverse=True):
+        if seq in required:
+            continue
+        visible.remove(seq)
+        data["verified_evidence"] = [row for row in evidence if row[0] in visible]
+        payload["content"] = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        size = overhead + len(payload["content"].encode())
+        if size <= TASK_PROMPT_BYTES:
+            break
+    # Fingerprint all original sources, but accept citations only for those actually sent.
+    return messages, evidence, visible, size
 
 
 def _require_current(service, plan):
@@ -408,18 +464,16 @@ async def run_plan(service, session_id, change_id, replay=None):
             for task in runnable[:PARALLEL_LIMIT]:
                 uses_model = plan.mode == "real" and task.task_type != "rules"
                 try:
-                    messages, evidence = _projection(session, change, report, draft, task)
+                    messages, evidence, sent, size = _task_context(plan, task, session, change, report, draft)
                 except (ProviderError, ValueError, KeyError) as exc:
                     plan = _with_event(_set_task(plan, task.model_copy(update={"status": "failed",
                                             "error": getattr(exc, "code", "invalid_task_context")})), "context_failed")
                     continue
-                messages = _dependencies_messages(plan, task, messages)
-                size = sum(len(item["content"].encode()) for item in messages)
-                if uses_model and size > 20000:
+                if uses_model and size > TASK_PROMPT_BYTES:
                     plan = _with_event(_set_task(plan, task.model_copy(update={"status": "failed", "error": "context_budget"})),
                                        "context_budget")
                     continue
-                permitted_evidence = visible & {seq for seq, _, _ in evidence}
+                permitted_evidence = visible & sent
                 fingerprint = _fingerprint(plan, task, session, change, report, draft, messages, evidence)
                 if task.result is not None and task.input_fingerprint == fingerprint and not task.error:
                     verified = _validated_result(task, task.result.model_dump(mode="json"), base_content(draft), change,
@@ -459,13 +513,16 @@ async def run_plan(service, session_id, change_id, replay=None):
                     for future in asyncio.as_completed(futures):
                         task, result, usage, error = await future
                         current, current_meta, current_change, current_report, current_draft = _require_current(service, plan)
-                        current_messages, current_evidence = _projection(
-                            current, current_change, current_report, current_draft, task)
-                        current_messages = _dependencies_messages(plan, task, current_messages)
+                        current_messages, current_evidence, _, _ = _task_context(
+                            plan, task, current, current_change, current_report, current_draft)
                         if _fingerprint(plan, task, current, current_change, current_report, current_draft,
                                         current_messages, current_evidence) != task.input_fingerprint:
                             raise ApiError("REVISION_CONFLICT", "任务读取的证据或设计对象已变化", status=409)
                         plan = _settle(plan, task, result, usage, error, reserves[task.task_id])
+                        # Re-enter the normal scheduler so budgets, leases and successful siblings are preserved.
+                        if error in FORMAT_RETRIES and task.execution_attempt <= min(2, plan.budget.max_retries):
+                            failed = next(item for item in plan.tasks if item.task_id == task.task_id)
+                            plan = _set_task(plan, failed.model_copy(update={"status": "pending"}))
                         repo.save_execution(plan, owner, LEASE_SECONDS, expected_version=current_meta["state_version"])
                         budget_block |= error in BUDGET_ERRORS
                 finally:
@@ -500,7 +557,7 @@ def _finish(service, plan, owner, replay):
     if unresolved:
         reason = "competing_patches" if plan.patch_id and all(task.task_type == "deliberation" for task in unresolved) else (
             "needs_evidence" if any(task.result.task_status == "NEEDS_EVIDENCE" for task in unresolved) else "needs_user")
-        service.repo.save_execution(_with_event(plan, "human_gate", strategy="HUMAN_DECISION", status="waiting_user",
+        service.repo.save_execution(_with_event(plan, "human_gate", status="waiting_user",
                                                 reason=reason), owner)
         return None
     proposals = [(task.role, op) for task in tasks for op in task.result.operations]
@@ -590,6 +647,35 @@ async def generate(service, session_id, change_id, version, replay):
     raise ApiError("REVISION_CONFLICT", (plan.reason or plan.status) if plan else "执行计划不可用", status=409)
 
 
+def retryable_tasks(plan):
+    return [task["task_id"] for task in plan["tasks"] if task["status"] == "failed"
+            and task["execution_attempt"] <= plan["budget"]["max_retries"]
+            and task.get("error") not in {"context_budget", "patch_context_budget", "retry_limit"}]
+
+
+def recovery_actions(plan):
+    """Expose achievable next steps without changing the command authorization checks."""
+    status, reason = plan["status"], plan.get("reason")
+    budget = plan["budget"]
+    if status in {"running", "queued"}:
+        return ["pause"]
+    if status == "failed":
+        return ["retry"] if retryable_tasks(plan) else []
+    if status in {"paused", "budget"}:
+        return [] if reason == "no_effective_changes" else ["resume"]
+    if status != "waiting_user":
+        return []
+    if plan["strategy"] == "FULL_DISCUSSION":
+        return ["start_full_discussion"]
+    if plan["revision_rounds"] >= budget["max_revision_rounds"]:
+        return []
+    actions = ["decide"] if reason == "competing_patches" else []
+    if (plan["replan_attempts"] < budget["max_replan_attempts"]
+            and any(t["task_type"] == "specialist" for t in plan["tasks"])):
+        actions.append("replan")
+    return actions
+
+
 def execution_view(service, session_id, change_id):
     session, _ = service._load(session_id)
     service.changes(session_id, change_id)
@@ -619,7 +705,11 @@ def execution_view(service, session_id, change_id):
         affected = {op.target_id for op in patch.operations if op.operation_id in competing}
         alternatives = [{"operation_id": op.operation_id, "target_id": op.target_id, "reason": op.reason, "value": op.value}
                         for op in patch.operations if op.target_id in affected]
-    return {"plan": data, "convergence": convergence(plan, session, patch), "alternatives": alternatives}
+    actions = recovery_actions(data) if change.status == "proposed" else []
+    if service.engine.patch_publication_problem(session):
+        actions = [action for action in actions if action == "pause"]
+    return {"plan": data, "convergence": convergence(plan, session, patch), "alternatives": alternatives,
+            "available_actions": actions, "retryable_task_ids": retryable_tasks(data) if "retry" in actions else []}
 
 
 def _reset(plan, selected):
@@ -640,6 +730,8 @@ async def control(service, session_id, change_id, body, request_id="", replay=No
     if not old:
         service.changes(session_id, change_id)
         raise ApiError("NOT_FOUND", "找不到变更执行计划", status=404)
+    if body.action != "pause" and (problem := service.engine.patch_publication_problem(session)):
+        raise ApiError("REVISION_CONFLICT", problem, status=409)
     if body.action == "start_full_discussion":
         if old.strategy != "FULL_DISCUSSION" or old.status != "waiting_user" or not body.reason:
             raise ApiError("REVISION_CONFLICT", "当前计划需要明确确认后才能进入整轮讨论", status=409)
@@ -696,7 +788,14 @@ async def control(service, session_id, change_id, body, request_id="", replay=No
         rounds += 1
     if body.action == "resume" and old.status == "waiting_user":
         raise ApiError("REVISION_CONFLICT", "请先提供决定或重新规划", status=409)
-    updated = _with_event(old, body.action, status="queued", reason=None, budget=budget,
+    # Older records used HUMAN_DECISION for both the initial gate and a specialist's question.
+    # Restore the executable strategy only after an explicit answer to the latter.
+    strategy = old.strategy
+    if (strategy == "HUMAN_DECISION" and body.action in {"replan", "decide"}
+            and old.reason in {"needs_user", "needs_evidence", "competing_patches"}):
+        strategy = "DELIBERATION" if any(t.task_type in {"challenge", "deliberation"} for t in old.tasks) else (
+            "PARALLEL" if len(old.tasks) > 1 else "SPECIALIST")
+    updated = _with_event(old, body.action, status="queued", reason=None, budget=budget, strategy=strategy,
                           resolution_notes=notes, replan_attempts=replans, revision_rounds=rounds,
                           preview_replay=None, tasks=_reset(old, selected))
     receipt = _control_receipt(service, old, updated, replay)

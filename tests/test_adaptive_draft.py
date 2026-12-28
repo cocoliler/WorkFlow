@@ -226,6 +226,78 @@ def test_timeouts_and_json_truncation_resume_unfinished_sections_after_restart(d
     assert progress(restarted, request)["calls"] == sum(first.count.values()) + sum(next_model.count.values())
 
 
+SUPPLIED = "现有登录系统已提供可信员工 ID，会议室和固定时段由现有系统提供。无须开发登录或时段管理。"
+SYNC = {
+    "question_id": "q_fixed_schedule_source", "category": "blocking",
+    "question": "“指定会议室已发布的固定时段”的来源与更新机制是什么？",
+    "reason": "需要确定数据获取模块的依赖关系。", "suggested_options": ["推送", "实时调用已有接口", "轮询"],
+    "source_seqs": [],
+}
+
+
+def test_existing_source_keeps_sync_question_without_blocking_or_answering(draft_setup):
+    service, job, owner, _, _ = draft_setup(idea=IDEA + SUPPLIED)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+
+    def add_question(unit, count, prefix, thinking, seed, data):
+        if unit == "whole":
+            seed["content"]["open_questions"] = [SYNC]
+            return Completion(json.dumps(seed))
+
+    model = DraftModel(request, add_question)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert result.action == "CREATE_OUTLINE"
+    question, = result.content.open_questions
+    assert question.model_dump(mode="json") == {**SYNC, "affected_modules": [], "category": "deferred"}
+    assert model.count == {"whole": 1}
+
+
+@pytest.mark.parametrize("supply,question,contract,tries", [
+    (SUPPLIED, SYNC["question"], 1, 2),
+    (SUPPLIED, SYNC["question"], 0, 1),
+    ("固定时段的数据源尚不确定。", SYNC["question"], 1, 1),
+    ("会议室由现有系统提供。", SYNC["question"], 1, 1),
+    ("固定时段由现有系统提供吗？", SYNC["question"], 1, 1),
+    (SUPPLIED + "固定时段改由人工登记。", SYNC["question"], 1, 1),
+    (SUPPLIED, "固定时段的更新机制以及取消权限如何确定？", 1, 1),
+    (SUPPLIED, "固定时段的更新机制是否必须实时同步？", 1, 1),
+    (SUPPLIED, "固定时段由哪个部门审批？", 1, 1),
+])
+def test_sync_clarification_reconsidered_only_once_on_explicit_evidence(
+    draft_setup, supply, question, contract, tries,
+):
+    service, job, owner, _, _ = draft_setup(idea=IDEA + supply)
+    request = job.request.model_copy(update={"scribe_contract": contract})
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        return Completion(json.dumps({
+            "action": "ASK_USER", "text": "请确认。", "questions": [{**SYNC, "question": question}],
+            "source_seqs": [1],
+        }))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert result.action == "ASK_USER" and result.questions[0].question == question
+    assert model.count == {"whole": tries}
+
+
+def test_mixed_clarification_not_rewritten_or_retried(draft_setup):
+    service, job, owner, _, _ = draft_setup(idea=IDEA + SUPPLIED)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    permission = {**SYNC, "question_id": "cancel", "question": "管理员是否可取消他人预约？"}
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        return Completion(json.dumps({
+            "action": "ASK_USER", "text": "请确认。", "questions": [SYNC, permission], "source_seqs": [1],
+        }))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert result.action == "ASK_USER"
+    assert [q.question_id for q in result.questions] == [SYNC["question_id"], "cancel"]
+    assert model.count == {"whole": 1}
+
+
 def test_malformed_whole_gets_one_diagnostic_retry(draft_setup):
     service, job, owner, _, _ = draft_setup()
 
@@ -351,7 +423,20 @@ def test_consistency_failure_recomputes_only_offending_chapter(draft_setup):
             seed["content"]["business_flows"][0]["steps"][0]["actor_id"] = "nonexistent"
             return Completion(json.dumps({field: seed["content"][field] for field in adaptive.GROUPS[unit]}))
 
-    model = DraftModel(request, faults)
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            context = json.loads(messages[1]["content"])
+            if context.get("unit") == "flows":
+                refs = context["reference_catalog"]
+                defs = json.loads(messages[0]["content"].split("JSON Schema: ")[-1])["$defs"]
+                step = defs["FlowStep"]["properties"]
+                assert step["actor_id"]["enum"] == [r["id"] for r in refs["actors"]]
+                assert step["module_id"]["enum"] == [r["id"] for r in refs["modules"]]
+                assert "nonexistent" not in step["actor_id"]["enum"]
+                assert defs["Scenario"]["properties"]["actor_ids"]["items"]["enum"] == step["actor_id"]["enum"]
+            return await super().complete_draft(messages, budget, **options)
+
+    model = Capture(request, faults)
     validate_output(request, run(model, service, request, owner).content)
     assert model.count["flows"] == 2
     assert model.count["foundation"] == 1
@@ -1051,8 +1136,10 @@ def test_parallel_roles_settle_independently_without_refunding_unknown_usage(dra
     assert charged == (reported or 36_216) * successes
 
 
-def test_foundation_repair_constrains_module_references_to_completed_chapters(draft_setup):
+@pytest.mark.parametrize("version", [0, 1])
+def test_foundation_repair_constrains_module_references_to_completed_chapters(draft_setup, version):
     service, job, owner, _, _ = draft_setup(long=True)
+    job.request.scribe_contract = version
 
     class MissingBoundary(DraftModel):
         async def complete_draft(self, messages, budget, **options):
@@ -1066,11 +1153,15 @@ def test_foundation_repair_constrains_module_references_to_completed_chapters(dr
             data = json.loads(messages[1]["content"])
             schema = json.loads(messages[0]["content"].split("JSON Schema: ")[1].splitlines()[0])
             fields = schema["$defs"]["Module"]["properties"]
+            if version:
+                assert "modules/0/boundary_ids" in messages[0]["content"] and not self.count["flows"]
             for key, section in (("boundary_ids", "boundaries"), ("risk_ids", "risks"),
                                  ("scenario_ids", "scenarios"), ("external_dependency_ids", "external_dependencies")):
                 allowed = [item["id"] for item in data["prior_ids"].get(section, [])]
                 if allowed:
                     assert fields[key]["items"]["enum"] == allowed
+                elif version:
+                    assert key not in fields
                 else:
                     assert fields[key]["maxItems"] == 0
             return response
@@ -1148,3 +1239,504 @@ def test_plan_rejects_conflicting_fields_and_resumes(draft_setup, extra, expecte
     output = validate_output(request, run(model, service, request, owner).content)
     assert output.action == "CREATE_OUTLINE"
     assert model.count["plan"] == adaptive.UNIT_TRIES + 1
+
+
+def test_duplicate_scope_id_repairs_scope_only_and_identifies_both_paths(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+    request = job.request
+    def faults(unit, attempt, prefix, thinking, seed, data):
+        if unit != "scope":
+            return
+        content = seed["content"]
+        if attempt == 1:
+            content["scope_in"] = [{**content["goals"][0]}]
+            return Completion(json.dumps({field: content.get(field, []) for field in adaptive.GROUPS[unit]}))
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            unit = json.loads(messages[1]["content"]).get("unit")
+            if unit == "flows":
+                assert "scope_in-1" not in messages[0]["content"]
+            if unit == "scope" and self.count["scope"]:
+                prompt = messages[0]["content"]
+                assert "/content/scope_in/0/id" in prompt and "/content/goals/0/id" in prompt
+                assert "仅给本章冲突的新条目重新编号" in prompt and "duplicate ID:" in prompt
+            return await super().complete_draft(messages, budget, **options)
+
+    model = Capture(request, faults)
+    validate_output(request, run(model, service, request, owner).content)
+    assert model.count["scope"] == 2 and model.count["plan"] == model.count["foundation"] == 1
+
+
+def test_new_outline_schema_only_advertises_possible_actions_and_eligible_roles(draft_setup):
+    from jsonschema import Draft202012Validator
+    _, job, *_ = draft_setup()
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    schema = json.loads(build_messages(request)[0]["content"].splitlines()[-1])
+    validator = Draft202012Validator(schema)
+    payload = json.loads(asyncio.run(SimulationProvider().complete(request, build_messages(request))).content)
+    payload.pop("changes", None)
+    payload.pop("base_draft_id", None)
+    assert validator.is_valid(payload)
+    assert "changes" not in schema["properties"] and "UPDATE_OUTLINE" not in schema["properties"]["action"]["enum"]
+    assert schema["properties"]["target_roles"]["items"]["enum"] == list(request.allowed_roles)
+    assert not validator.is_valid({**payload, "target_roles": []})
+    assert not validator.is_valid({**payload, "target_roles": ["invented"]})
+    legacy = request.model_copy(update={"scribe_contract": 0})
+    assert "changes" in json.loads(build_messages(legacy)[0]["content"].splitlines()[-1])["properties"]
+    assert "/content/scope_in/0/id" in adaptive._unit_diagnostic(
+        ValueError("ambiguous working draft target: g at /content/scope_in/0/id also at /content/goals/0/id"))
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_real_business_blocker_in_draft_routes_to_clarification_not_a_retry(draft_setup, staged):
+    service, job, owner, _, _ = draft_setup(long=staged)
+    req = job.request.model_copy(update={"scribe_contract": 1})
+    actual = dict(SYNC, question_id="approval", question="申请由谁批准？", reason="审批权未定", source_seqs=[1],
+                  suggested_options=["行政人员", "部门负责人"])
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        if unit in {"whole", "verification"}:
+            seed["content"]["open_questions"] = [actual]
+
+    model = DraftModel(req, ask)
+    result = validate_output(req, run(model, service, req, owner).content)
+    assert result.action == "ASK_USER" and not result.content
+    assert [q.question for q in result.questions] == [actual["question"]]
+    assert model.count["verification" if staged else "whole"] == 1
+    assert service._load(req.session_id)[0].current_draft is None
+
+
+def test_final_draft_feedback_keeps_rule_and_field_without_untrusted_values():
+    from backend.roles.contracts import RoleRuleError
+
+    error = RoleRuleError("initial_outline quality gate: reference.unknown_id at /content/open_questions/0/affected_modules/0")
+    diagnostic = adaptive._final_diagnostic(error, "open_questions", "0/affected_modules/0")
+    assert "reference.unknown_id" in diagnostic and "open_questions/0/affected_modules/0" in diagnostic
+    with pytest.raises(ValidationError) as caught:
+        adaptive.InitialDraftOutput.model_validate({"action": "CREATE_OUTLINE", "text": "test", "source_seqs": [1],
+            "content": {"open_questions": [{**SYNC, "category": "untrusted-label"}]}})
+    diagnostic = adaptive._final_diagnostic(caught.value, "open_questions", "0")
+    assert "category" in diagnostic and "literal_error" in diagnostic
+    assert "untrusted-label" not in diagnostic
+
+
+def test_recovery_localizes_invalid_open_question_and_keeps_sibling_units(draft_setup):
+    service, job, owner, _, _ = draft_setup(long=True)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+
+    def broken(unit, count, prefix, thinking, seed, data):
+        if unit == "verification":
+            seed["content"]["open_questions"] = [{**SYNC, "category": "important", "source_seqs": [999]}]
+
+    model = DraftModel(request, broken)
+    with pytest.raises(ProviderError, match="draft_consistency") as caught:
+        run(model, service, request, owner)
+    assert "evidence.invalid_reference" in caught.value.diagnostic
+    assert "open_questions/0/source_seqs" in caught.value.diagnostic
+    assert model.count["verification"] == 2 and model.count["foundation"] == 1
+    assert "verification" not in progress(service, request)["completed"]
+
+
+def test_whole_retry_points_to_declared_actor_instead_of_inventing_a_role(draft_setup):
+    service, job, owner, _, _ = draft_setup()
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    expected = []
+
+    def fault(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole" and attempt == 1:
+            expected.extend(item["id"] for item in seed["content"]["actors"])
+            seed["content"]["business_flows"][0]["steps"][0]["actor_id"] = "untrusted-actor"
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget, **options):
+            if self.count["whole"]:
+                feedback = json.loads(messages[-1]["content"])["previous_validation_error"]
+                assert all(actor in feedback for actor in expected)
+                assert "actor_id" in feedback and "untrusted-actor" not in feedback
+            return await super().complete_draft(messages, budget, **options)
+
+    model = Capture(request, fault)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": 2}
+    assert output.content.business_flows[0].steps[0].actor_id in expected
+
+
+def test_outline_question_alias_does_not_replace_an_explicit_id_or_relax_validation():
+    from backend.initial_drafts.contracts import WorkingDraftContent
+    from backend.roles.contracts import normalize_outline_entries
+
+    question = {"id": "q1", "category": "important", "reason": "影响独立查询", "question": "是否提供查询？"}
+    data = {"open_questions": [question]}
+    normalize_outline_entries(data)
+    assert WorkingDraftContent.model_validate(data).open_questions[0].question_id == "q1"
+    question["id"] = "q2"
+    normalize_outline_entries(data)
+    assert question["question_id"] == "q1"
+    with pytest.raises(ValueError):
+        WorkingDraftContent.model_validate(data)
+
+
+def test_raw_numeric_brief_blocks_a_conflicting_assumption_before_specialists(draft_setup):
+    idea = "离线换算。格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    service, job, owner, _, _ = draft_setup(idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompt = build_messages(request)
+    assert "含空格无效" in prompt[0]["content"] and idea not in prompt[0]["content"]
+    assert json.loads(prompt[1]["content"])["_task_constraints"]["input_format_source"] == idea.split("。")[1]
+    assert "只有一个角色时所有步骤同一个 actor_id" in prompt[0]["content"]
+
+    def fault(unit, attempt, prefix, thinking, seed, data):
+        if unit == "whole" and attempt == 1:
+            seed["content"]["assumptions"] = [
+                {"id": "guess", "status": "assumed", "text": "应自动忽略这些空格后再判断数值有效性。"}
+            ]
+
+    model = DraftModel(request, fault)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": 2}
+    assert all(x.id != "guess" for x in output.content.assumptions)
+
+
+def test_outline_nested_assumption_requires_matching_identifier_and_full_validation():
+    from backend.initial_drafts.contracts import WorkingDraftContent
+    from backend.roles.contracts import normalize_outline_entries
+
+    item = {"id": "a", "status": "assumed", "text": "实现方案待确认"}
+    data = {"assumptions": [{"a": item}]}
+    normalize_outline_entries(data)
+    assert WorkingDraftContent.model_validate(data).assumptions[0].text == item["text"]
+    for wrapper in ({"b": item}, {"a": item, "extra": 3}, {"a": {"id": "a"}}):
+        data = {"assumptions": [wrapper]}
+        normalize_outline_entries(data)
+        with pytest.raises(ValueError):
+            WorkingDraftContent.model_validate(data)
+
+
+@pytest.mark.parametrize("kind", ["statement", "response"])
+@pytest.mark.parametrize("contract", [0, 1])
+def test_specialists_receive_the_session_contract_and_grounded_input_rules(draft_setup, kind, contract):
+    idea = "用户输入整数。格式为半角数字，不去空格。"
+    service, job, *_ = draft_setup(idea=idea)
+    session, _ = service._load(job.request.session_id)
+    session.scribe_contract = contract
+    from backend.roles.contracts import PriorIssue
+    assigned = [PriorIssue(issue_id="i1", severity="blocking", target_item="background", description="需核对字符",
+                           closure_condition="明确输入范围", owner_role="architect", source_seqs=[1])]
+    work = AgentExecution._job(session, session.messages, idea, "architect", kind, "T1",
+                               issues=assigned if kind == "response" else [])
+    assert work.request.scribe_contract == contract
+    assert ("含空格无效" in build_messages(work.request)[0]["content"]) == bool(contract)
+    bad = r"输入校验使用正则 ^\s*-?0*\d{1,3}\s*$"
+    args = dict(basis="user_statement", text=bad, source_seqs=[1])
+    if kind == "response":
+        args.update(text="确认校验规则", responses=[
+            dict(issue_id="i1", treatment=bad, verification="输入空串后显示错误", source_seqs=[1])])
+    if contract:
+        with pytest.raises(ValueError, match="含空格无效"):
+            validate_output(work.request, json.dumps(args))
+        args["text"] = "按输入格式校验。"
+        target = args if kind == "statement" else args["responses"][0]
+        if kind == "response":
+            target["treatment"] = "按半角数字规则校验。"
+        target["verification"] = "输入 ' 5 ' 解析为 5 并显示 41.0 °F。"
+        with pytest.raises(ValueError, match="含空格无效"):
+            validate_output(work.request, json.dumps(args))
+        target["verification"] = "输入 ' 5 ' 提示无效；输入 '05' 解析为 5 并显示 41.0 °F。"
+        assert validate_output(work.request, json.dumps(args))
+    else:
+        assert validate_output(work.request, json.dumps(args))
+
+
+@pytest.mark.parametrize("error", ["output_truncated", "timeout"])
+def test_s1_small_outline_uses_existing_whole_retry_before_section_fallback(draft_setup, error):
+    service, job, owner, *_ = draft_setup()
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompts = []
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget):
+            prompts.append(messages)
+            return await super().complete_draft(messages, budget)
+
+    def fail_once(unit, attempt, *_):
+        if unit == "whole" and attempt == 1:
+            raise ProviderError(error, partial='{"unsafe":')
+
+    model = Capture(request, fail_once)
+    assert validate_output(request, run(model, service, request, owner).content).action == "CREATE_OUTLINE"
+    assert model.count == {"whole": 2}
+    assert prompts[1][:-1] == prompts[0]
+    hint = json.loads(prompts[1][-1]["content"])
+    assert hint["previous_validation_error"] == error and "完整" in hint["format_instruction"]
+    assert "unsafe" not in prompts[1][-1]["content"]
+    assert progress(service, request)["recoveries"] == 1
+
+
+def test_s1_timeout_on_section_keeps_evidence_and_requests_shorter_output(draft_setup):
+    service, job, owner, *_ = draft_setup(long=True)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompts = []
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget):
+            if json.loads(messages[1]["content"]).get("unit") == "foundation":
+                prompts.append(messages)
+                if len(prompts) == 1:
+                    raise TimeoutError
+            return await super().complete_draft(messages, budget)
+
+    assert validate_output(request, run(Capture(request), service, request, owner).content).action == "CREATE_OUTLINE"
+    assert len(prompts) == 2 and prompts[1][1:] == prompts[0][1:]
+    assert "上次生成超时" in prompts[1][0]["content"]
+
+
+def test_s1_scope_is_not_reopened_as_a_coding_question(draft_setup):
+    from backend.roles.prompt_builder import retry_messages
+
+    idea = "用户点击提交。写入被拒绝时保留编辑，若原值未变，刷新恢复原文。"
+    service, job, *_ = draft_setup(idea=idea)
+    session, _ = service._load(job.request.session_id)
+    session.scribe_contract = 1
+    assert "不要重议已定条件" in build_messages(job.request.model_copy(update={"scribe_contract": 1}))[0]["content"]
+    work = AgentExecution._job(session, session.messages, idea, "architect", "statement", "T1")
+    original = build_messages(work.request)
+    assert "同一存储值" in original[0]["content"]
+    answer = dict(basis="user_statement", source_seqs=[1], text="若编辑内容与存储一致则恢复原文。")
+    with pytest.raises(ValueError, match="同一存储值") as error:
+        validate_output(work.request, json.dumps(answer))
+    retry = retry_messages(original, str(error.value), kind="statement")
+    assert retry[:-1] == original and "纯文字" in retry[-1]["content"]
+    answer["text"] = "原值未变判断逻辑定义为：比较编辑框当前值与存储值，若相等则视为未变。"
+    with pytest.raises(ValueError, match="同一存储值"):
+        validate_output(work.request, json.dumps(answer))
+    answer["text"] = "无须比较编辑框当前值与存储值，若原值未变则恢复原文。"
+    assert validate_output(work.request, json.dumps(answer))
+    answer["text"] = "即使编辑内容与存储不同，只要原值未变，刷新仍恢复原文。"
+    assert validate_output(work.request, json.dumps(answer))
+
+
+@pytest.mark.parametrize("extra,tries", [("", 2), ("必须实时同步。", 1), ("必须明确授权边界。", 1)])
+@pytest.mark.parametrize("prompt", [
+    "现有系统如何提供会议室和固定时段数据？通过 API、文件还是数据库视图？",
+    "现有系统如何向本系统提供‘会议室和固定时段’数据？是直接暴露 API 供本系统调用，还是本系统需直接连接其数据库？",
+], ids=["transport", "transport-with-recipient"])
+def test_source_interface_options_can_be_reconsidered_once_but_never_auto_answered(draft_setup, extra, tries, prompt):
+    service, job, owner, *_ = draft_setup(idea=IDEA + SUPPLIED + extra)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    question = {**SYNC, "question": prompt, "reason": "决定数据同步架构与模块依赖关系。"}
+
+    def repeat(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [question]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, repeat)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
+    assert result.questions[0].category == "blocking"
+
+
+@pytest.mark.parametrize("extra,tries", [("", 2), ("界面涉及敏感信息。", 1)])
+def test_read_failure_presentation_recheck_never_answers_or_discards_a_question(draft_setup, extra, tries):
+    idea = "读取异常时提示“读取失败”，不覆盖存储值。" + extra
+    service, job, owner, *_ = draft_setup(idea=IDEA + idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    question = {**SYNC, "question": "读取失败时，UI 应显示什么内容？是显示占位符还是留空？",
+                "reason": "未定义剩余 UI 表现。"}
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [question]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
+    assert result.questions[0].category == "blocking"
+
+
+@pytest.mark.parametrize("supply,reason,tries", [
+    (SUPPLIED, "决定后端数据获取层的实现方式及是否需要中间件。", 2),
+    (SUPPLIED, "需要确认授权边界。", 1),
+    (SUPPLIED + "历史数据由外部系统提供。", "选择方式。", 1),
+    ("历史数据来源不明。", "选择方式。", 1),
+])
+def test_anonymous_objects_need_one_named_provider_before_reconsideration(draft_setup, supply, reason, tries):
+    service, job, owner, *_ = draft_setup(idea=IDEA + supply)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompt = "现有系统提供数据的具体接口形式是什么？（例如：REST API、GraphQL、共享数据库视图、文件导出等）"
+
+    def repeat(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [{**SYNC, "question": prompt, "reason": reason}]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, repeat)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == prompt
+
+
+@pytest.mark.parametrize("field,wrong", [
+    ("plain_summary", "输入允许前导零和空格。"),
+    ("module", "整数允许前导零、半角负号、1-3 位数字及空格。"),
+    ("acceptance", "输入 ' 05 ' (含空格) -> 有效"),
+    ("flow", "输入 ' 05 ' 应显示 41.0 °F。"),
+])
+def test_outline_rejects_contradictions_in_shared_role_context(draft_setup, field, wrong):
+    idea = "输入整数。格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    service, job, owner, *_ = draft_setup(idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+
+    def inject(unit, count, prefix, thinking, seed, data):
+        if unit != "whole" or count != 1:
+            return
+        content = seed["content"]
+        if field == "plain_summary":
+            seed["plain_summary"] = wrong
+        elif field == "module":
+            content["modules"][0]["text"] = wrong
+        elif field == "acceptance":
+            content["modules"][0]["acceptance_criteria"] = [wrong]
+        else:
+            content["business_flows"][0]["steps"][0]["outcome"] = wrong
+
+    model = DraftModel(request, inject)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": 2}
+    assert wrong not in output.model_dump_json()
+
+
+def test_recovered_outline_corrects_invalid_examples_before_other_units_see_them(draft_setup):
+    idea = "用户输入整数。格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    service, job, owner, *_ = draft_setup(long=True, idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    wrong = "输入 ' 10' (含前导空格) 通过校验（不去空格）。"
+
+    def inject(unit, count, prefix, thinking, seed, data):
+        if unit == "foundation" and count == 1:
+            seed["content"]["modules"][0]["acceptance_criteria"] = [wrong]
+        if unit == "flows":
+            assert model.count["foundation"] == 2
+            assert wrong not in json.dumps(data, ensure_ascii=False)
+
+    model = DraftModel(request, inject)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert model.count["foundation"] == 2 and model.count["flows"] == 1
+    assert wrong not in output.model_dump_json()
+
+
+@pytest.mark.parametrize("spaces,padded", [(4, False), (511, False), (512, True), (7136, True), (8192, True)])
+def test_interrupted_adaptive_json_preserves_usage_and_marks_padding(spaces, padded):
+    provider = DeepSeekProvider(model="deepseek-flash", api_key="local-test-key")
+    envelope = {"usage": {"total_tokens": 8046}, "choices": [
+        {"message": {"content": '{"never_replay":' + " " * spaces}, "finish_reason": "length"}]}
+    with pytest.raises(ProviderError) as error:
+        provider._parse_response(bytearray(json.dumps(envelope).encode()), adaptive=True)
+    assert error.value.code == "output_truncated"
+    assert (error.value.diagnostic == "excessive_json_whitespace") is padded
+    assert error.value.usage["total_tokens"] == 8046 and not error.value.partial
+
+
+def test_padding_retries_same_unit_once_instead_of_fanning_out(draft_setup):
+    service, job, owner, *_ = draft_setup(long=True)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompts = []
+
+    class Capture(DraftModel):
+        async def complete_draft(self, messages, budget):
+            prompts.append(str(messages))
+            return await super().complete_draft(messages, budget)
+
+    def fault(unit, count, *_):
+        if unit == "scope" and count == 1:
+            raise ProviderError("output_truncated", diagnostic="excessive_json_whitespace",
+                                partial="never_replay", usage={"total_tokens": 8046})
+
+    model = Capture(request, fault)
+    output = validate_output(request, run(model, service, request, owner).content)
+    assert output.action == "CREATE_OUTLINE"
+    assert model.count == {"plan": 1, "foundation": 1, "flows": 1, "scope": 2, "verification": 1}
+    assert "never_replay" not in str(prompts) and "紧凑 JSON" in prompts[4]
+
+
+
+@pytest.mark.parametrize("changed", ["none", "format", "message", "scope", "module", "decision"])
+def test_only_already_witnessed_trim_choice_is_deferred(draft_setup, changed):
+    grammar = "格式为可选半角负号和1至3位半角数字，允许前导零，不去空格。"
+    idea = ("输入整数。" + grammar + "验收：空、abc、1.5 均清空结果并显示“格式错误”。")
+    if changed == "format":
+        idea = idea.replace("不去空格", "允许空格")
+    if changed == "decision":
+        idea += "发布前必须确认空格策略。"
+    service, job, owner, *_ = draft_setup(idea=idea)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    q = "当用户输入包含空格（如 ' 10' 或 '10 '）时，是严格判定为“格式错误”直接清空，还是尝试去除空格后校验？"
+    if changed == "scope":
+        q += "需要同步清空云端历史吗？"
+
+    def inject(unit, count, prefix, thinking, seed, data):
+        mod = seed["content"]["modules"][0]
+        mod.update(text="用户提交整数，按原格式进行校验。", source_seqs=[1])
+        mod["acceptance_criteria"] = [grammar, "输入含空格、非整数或空值时，清空结果并显示“格式错误”。"]
+        if changed == "message":
+            mod["acceptance_criteria"][1] = mod["acceptance_criteria"][1].replace("格式错误", "已清空")
+        seed["content"]["open_questions"] = [
+            dict(question_id="q_space", question=q, category="blocking", source_seqs=[1],
+                 reason="需核对交互提示。", affected_modules=[] if changed == "module" else [mod["id"]])]
+
+    model = DraftModel(request, inject)
+    result = validate_output(request, run(model, service, request, owner).content)
+    if changed == "none":
+        assert result.action == "CREATE_OUTLINE"
+        pending, = result.content.open_questions
+        assert pending.question == q and pending.category == "deferred"
+        assert not result.resolved_questions
+    else:
+        assert result.action == "ASK_USER" and result.questions[0].question == q
+
+
+@pytest.mark.parametrize("extra,tries", [("", 2), ("必须确认后才能重新读取。", 1), ("必须得到授权。", 1)])
+def test_recheck_distinguishes_recovery_precondition_from_an_extra_action(draft_setup, extra, tries):
+    idea = ("写入被拒绝时提示“失败”，保留当前编辑，若原值未变，刷新恢复原文。"
+            "验收：保存旧文后输入新文，模拟写入被拒绝，仍显示新文与错误，恢复读取后刷新显示旧文。")
+    service, job, owner, *_ = draft_setup(idea=IDEA + idea + extra)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    from backend.roles.prompt_builder import input_rules
+    hints = "".join(input_rules(request))
+    assert ("重新可读的前提" in hints) == (tries == 2)
+    assert ("目标和验收使用相同的主语和时点" in hints) == (tries == 2)
+    question = {**SYNC, "question": "刷新页面时系统应自动执行“恢复读取”动作吗？还是必须再次保存？",
+                "reason": "验收中描述“恢复读取后刷新显示旧文”，触发读取的时机需要确认。"}
+
+    def ask(unit, count, prefix, thinking, seed, data):
+        seed["content"]["open_questions"] = [question]
+        return Completion(json.dumps(seed))
+
+    model = DraftModel(request, ask)
+    result = validate_output(request, run(model, service, request, owner).content)
+    assert model.count == {"whole": tries}
+    assert result.action == "ASK_USER" and result.questions[0].question == question["question"]
+    assert result.questions[0].category == "blocking"
+
+
+@pytest.mark.parametrize("objects,extra,retry", [
+    ("会议室和时段", "", True),
+    ("会议室和时段", "必须明确授权边界。", False),
+    ("会议室和时段", "其他时段由外部系统提供。", False),
+    ("会议室和时段", "仍需实时同步。", False),
+    ("会议室和支付", "", False),
+    ("会议室和时段及订单", "", False),
+    ("会议室和固定时段及订单", "", False),
+])
+def test_recheck_abbreviated_data_names_only_for_a_unique_provider(draft_setup, objects, extra, retry):
+    from types import SimpleNamespace
+    from backend.initial_drafts.clarification import implementation_question
+    from backend.initial_drafts.contracts import ClarificationQuestion
+
+    _, job, *_ = draft_setup(idea=IDEA + SUPPLIED + extra)
+    request = job.request.model_copy(update={"scribe_contract": 1})
+    prompt = f"现有系统提供{objects}数据的具体接口形式是什么？是否需要我方开发适配层？"
+    question = ClarificationQuestion.model_validate({**SYNC, "source_seqs": [1], "question": prompt})
+    output = SimpleNamespace(content=None)
+    assert implementation_question(request, output, question, reconsider=True) is retry
+    assert not implementation_question(request, output, question)

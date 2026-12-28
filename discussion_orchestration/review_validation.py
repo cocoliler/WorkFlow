@@ -31,8 +31,37 @@ def answered_blockers(session):
     }
 
 
+def matched_criteria(entries, clause):
+    """Require full clauses within one target. Ignore only sentence-boundary punctuation."""
+    if clause in entries:
+        return (clause,)
+    if not clause or any(not isinstance(entry, str) for entry in entries):
+        return ()
+    # Do not split quoted values or decimal punctuation inside a test.
+    pieces, quoted, escaped, start = [], False, False, 0
+    for i, ch in enumerate(clause):
+        if ch == '"' and not escaped:
+            quoted = not quoted
+        if not quoted and ch in "。；！？":
+            pieces.append(clause[start:i])
+            start = i + 1
+        escaped = not escaped and ch == "\\"
+    pieces.append(clause[start:])
+    parts = [p.strip() for p in pieces if p.strip()]
+    if len(parts) > 1:
+        # A later step can depend on its predecessor. Never sort steps, skip intervening
+        # conditions, erase negation or use loose substring matches to prove a repair.
+        normalized = [entry.strip().removesuffix("。").removesuffix("；") for entry in entries]
+        for start in range(len(entries) - len(parts) + 1):
+            if normalized[start:start + len(parts)] == parts:
+                return tuple(entries[start:start + len(parts)])
+    return ()
+
+
 def contains_criterion(entries, clause):
-    """A split global criterion must match complete consecutive entries, including punctuation."""
+    """Preserve the original contiguous split and allow fully witnessed separate clauses."""
+    if matched_criteria(entries, clause):
+        return True
     for start, first in enumerate(entries):
         if not isinstance(first, str) or not first or not clause.startswith(first):
             continue
@@ -263,17 +292,24 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
     if not isinstance(changes, (list, tuple)):
         changes = ()
     implemented = implemented_blocker_targets(draft, issue) if issue else {}
+    criterion = requested_criterion(issue.response.verification) if issue and issue.response else None
     if issue and provisional_blocker_target(issue, target):
         refs = [ref for ref in issue.draft_refs if ref in implemented]
+        if criterion and not issue.draft_refs:
+            # One response can cover several independent issues. A shared
+            # source number is not an assignment to the first requirement.
+            refs = [key for key, row in current.items() if key in implemented
+                    and matched_criteria(row.get("acceptance_criteria", ()), criterion)]
+            if len(refs) > 1:
+                return ReviewBinding(target, (target,), frozenset())
         target = next(iter(refs or implemented), target)
-    criterion = requested_criterion(issue.response.verification) if issue and issue.response else None
     if criterion and target not in current and target != "requirements":
         updates = draft.content.get("module_updates", {})
         if target in updates or any(module["id"] == target for module in bound_design(session, draft).get("modules", ())):
             # A requirement citing the same batched response cannot prove a module change.
             update = updates.get(target, {})
             evidence = implemented.get(target, set()).intersection(update.get("source_seqs", ()))
-            if criterion not in update.get("acceptance_criteria", ()):
+            if not contains_criterion(update.get("acceptance_criteria", ()), criterion):
                 evidence.clear()
             if evidence and parent:
                 prior = next((m for m in bound_design(session, parent).get("modules", ()) if m["id"] == target), {})
@@ -332,7 +368,8 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
         if criterion:
             # A batch of issues can share one response seq. Only this issue's
             # observable result is evidence for this item.
-            matching = {normalize_issue_text(criterion)} if criterion in row.get("acceptance_criteria", ()) else set()
+            matching = {normalize_issue_text(text) for text in matched_criteria(
+                row.get("acceptance_criteria", ()), criterion)}
         else:
             matching = {text for text in assertions if _matches_check(text, checks)}
         if not row.get("acceptance_criteria") or not matching:
@@ -349,6 +386,17 @@ def review_binding(session, draft, target, issue, condition, *, issue_id=None):
             return ReviewBinding(ids[0], ids, frozenset())
         proofs.update(evidence)
     return ReviewBinding(ids[0], ids, frozenset(proofs))
+
+
+def false_alarm_problem(summary, criteria):
+    """Unchanged-target false alarms need a verbatim original criterion and a concrete counterexample."""
+    explanation = summary
+    for criterion in criteria:
+        explanation = explanation.replace(criterion.strip(), "")
+    counterexample = re.search(r"(?:反例|反证|counterexample)\s*[:：]?\s*([^。；;\n]+)", explanation, re.I)
+    if explanation == summary or not counterexample or len(normalize_issue_text(counterexample[1])) < 4:
+        return "未修改条目的误报复核须引用原验收条文并说明具体反例"
+    return None
 
 
 def review_problem(session, draft, review):
@@ -444,12 +492,8 @@ def review_problem(session, draft, review):
             if not proofs.intersection(item.source_seqs):
                 return mismatch, "阻断问题的关闭必须引用回应证据及有落实记录的冻结规格条目"
         if binding.original_criteria:
-            explanation = item.summary
-            for criterion in binding.original_criteria:
-                explanation = explanation.replace(criterion.strip(), "")
-            counterexample = re.search(r"(?:反例|反证|counterexample)\s*[:：]?\s*([^。；;\n]+)", explanation, re.I)
-            if explanation == item.summary or not counterexample or len(normalize_issue_text(counterexample[1])) < 4:
-                return mismatch, "未修改条目的误报复核须引用原验收条文并说明具体反例"
+            if problem := false_alarm_problem(item.summary, binding.original_criteria):
+                return mismatch, f"{problem}（问题 {key}）"
         relevant = set(original.source_seqs if original else ()) - superseded
         if issue:
             relevant.update((*issue.source_seqs, *issue.response.source_seqs))

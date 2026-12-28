@@ -89,7 +89,7 @@ class PromptMeter:
         return {
             "estimator": "json-utf8-bytes-div-4/v1",
             "prompt_version": PROMPT_VERSION,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": prompt[0]["content"].partition(" | Schema ")[2].partition(" | ")[0] or SCHEMA_VERSION,
             "policy_version": policy_version(request),
             "prefix_hash": sha256(prompt[0]["content"].encode("utf-8")).hexdigest(),
             "message_bytes": len(wire),

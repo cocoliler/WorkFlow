@@ -8,6 +8,8 @@
 .change-impact .impact-notice { color: var(--room-attention); }
 .change-impact .impact-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
 .change-impact .impact-description { overflow-wrap: anywhere; }
+.change-impact .impact-heading .impact-snippet { flex: 1 1 14rem; font-size: var(--room-meta-size); }
+.change-impact .spec-changes p[data-diff] { overflow-wrap: anywhere; padding: 6px 10px; border-inline-start: 2px solid currentColor; }
 .change-impact .impact-targets { font-size: var(--room-meta-size); }
 .change-impact summary { color: var(--muted); }
 .change-impact.impact-history {

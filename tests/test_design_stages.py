@@ -464,6 +464,9 @@ def test_review_delta_only_carries_explicitly_open_issues_and_requires_closure_p
     def check(data):
         return validate_output(request, expand_review_delta(request, json.dumps(data)))
     assert {item.issue_id: item.status for item in check(result).findings} == {"old-0": "open", "old-1": "closed"}
+    assert check([result]) == check(json.dumps(result)) == check(result)
+    with pytest.raises(RoleRuleError, match="顶层"):
+        check([result, result])
     with pytest.raises(RoleRuleError):
         check(dict(result, unchanged_open=[]))
     with pytest.raises(RoleRuleError):
@@ -523,6 +526,134 @@ def test_large_review_waits_for_retry_and_preserves_validation_feedback():
     assert len(provider.prompts) == 2
     assert len(json.loads(response.content)["findings"]) == 12
     assert not repo.completed_review("room", "review")["validation_feedback"]
+
+
+def test_review_unit_retries_false_alarm_with_feedback_before_checkpointing():
+    from backend.roles.contracts import PriorIssue
+
+    spec = Fixture().spec
+    target = spec["requirements"][0]["id"]
+    criterion = spec["requirements"][0]["acceptance_criteria"][0]
+    issue = PriorIssue(issue_id="old", target_item=target, severity="blocking", description="超时仍写入",
+                       closure_condition="超时自动回滚", owner_role="product", source_seqs=[1],
+                       unchanged_criteria=[criterion])
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="复核", issues=[issue],
+        messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="需要自动回滚")],
+        draft={"id": "d", "session_id": "room", "input_version": 1, "revision": 1, "content": spec,
+               "source_map": {item["id"]: [1] for item in spec["requirements"]}, "design_context": {}})
+    prompts = []
+
+    class Provider:
+        model = "fixture"
+
+        async def complete(self, scoped, messages):
+            prompts.append(messages)
+            description = ("已同时明确相关要求。" if len(prompts) == 1
+                           else f"原验收条文「{criterion}」。反例：断网超时仍写入。")
+            return Completion(json.dumps({
+                "draft_id": "d", "verdict": "PASS", "text": "复核完成", "source_seqs": [1], "questions": [],
+                "findings": [{"issue_id": "old", "target_item": target, "severity": "blocking",
+                              "owner_role": "product", "status": "closed", "description": description,
+                              "closure_condition": "超时自动回滚", "source_seqs": [1]}],
+            }))
+
+    stages = DesignStages(Provider(), Checkpoints(), "lease")
+    response = asyncio.run(stages.complete(request, build_messages(request)))
+    assert validate_output(request, response.content).findings[0].status == "closed"
+    assert len(prompts) == 2
+    assert "未修改条目的误报复核" in json.dumps(prompts[1], ensure_ascii=False)
+
+
+def test_outer_review_rejection_invalidates_named_unit_and_replays_feedback():
+    from backend.roles.contracts import PriorIssue
+
+    spec = Fixture().spec
+    target = spec["requirements"][0]["id"]
+    criterion = spec["requirements"][0]["acceptance_criteria"][0]
+    issue = PriorIssue(issue_id="old", target_item=target, severity="blocking", description="超时仍写入",
+                       closure_condition="超时自动回滚", owner_role="product", source_seqs=[1],
+                       unchanged_criteria=[criterion])
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="复核", issues=[issue],
+        messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="需要自动回滚")],
+        draft={"id": "d", "session_id": "room", "input_version": 1, "revision": 1, "content": spec,
+               "source_map": {item["id"]: [1] for item in spec["requirements"]}, "design_context": {}})
+    prompts = []
+
+    class Provider:
+        model = "fixture"
+
+        async def complete(self, scoped, messages):
+            prompts.append(messages)
+            return Completion(json.dumps({
+                "draft_id": "d", "verdict": "PASS", "text": "复核完成", "source_seqs": [1], "questions": [],
+                "findings": [{"issue_id": "old", "target_item": target, "severity": "blocking",
+                              "owner_role": "product", "status": "closed",
+                              "description": f"原验收条文「{criterion}」。反例：断网超时仍写入。",
+                              "closure_condition": "超时自动回滚", "source_seqs": [1]}],
+            }))
+
+    repo = Checkpoints()
+    stages = DesignStages(Provider(), repo, "lease")
+    messages = build_messages(request)
+    asyncio.run(stages.complete(request, messages))
+    assert len(prompts) == 1
+    diagnostic = "未修改条目的误报复核须引用原验收条文并说明具体反例（问题 old）"
+    asyncio.run(stages.complete(request, messages, validation_diagnostic=diagnostic))
+    assert len(prompts) == 2
+    assert diagnostic in json.dumps(prompts[1], ensure_ascii=False)
+
+
+def test_vague_review_rejection_rechecks_cached_final_to_invalidate_only_named_unit():
+    from hashlib import sha256
+    from backend.roles.contracts import PriorIssue
+
+    spec = Fixture().spec
+    target = spec["requirements"][0]["id"]
+    criterion = spec["requirements"][0]["acceptance_criteria"][0]
+    issue = PriorIssue(issue_id="old", target_item=target, severity="blocking", description="超时仍写入",
+                       closure_condition="超时自动回滚", owner_role="product", source_seqs=[1],
+                       unchanged_criteria=[criterion])
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="复核", issues=[issue],
+        messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="需要自动回滚")],
+        draft={"id": "d", "session_id": "room", "input_version": 1, "revision": 1, "content": spec,
+               "source_map": {item["id"]: [1] for item in spec["requirements"]}, "design_context": {}})
+    prompts = []
+
+    class Provider:
+        model = "fixture"
+
+        async def complete(self, scoped, messages):
+            prompts.append(messages)
+            return Completion(json.dumps({
+                "draft_id": "d", "verdict": "PASS", "text": "复核完成", "source_seqs": [1], "questions": [],
+                "findings": [{"issue_id": "old", "target_item": target, "severity": "blocking",
+                              "owner_role": "product", "status": "closed",
+                              "description": f"原验收条文「{criterion}」。反例：断网超时仍写入。",
+                              "closure_condition": "超时自动回滚", "source_seqs": [1]}],
+            }))
+
+    repo = Checkpoints()
+    messages = build_messages(request)
+    bad = {"draft_id": "d", "verdict": "PASS", "text": "复核完成", "source_seqs": [1], "questions": [],
+           "findings": [{"issue_id": "old", "target_item": target, "severity": "blocking",
+                         "owner_role": "product", "status": "closed", "description": "已同时明确相关要求。",
+                         "closure_condition": "超时自动回滚", "source_seqs": [1]}],
+           "module_reviews": {}, "question_options": {}}
+    key = sha256(json.dumps(["design/v2", True, "fixture", messages, ()],
+                            ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    repo.records["room", "review", key] = {
+        "design_stage": "module_review", "units": {"review:global": deepcopy(bad), "final": deepcopy(bad)},
+        "attempts": {}, "status": "complete",
+    }
+    stages = DesignStages(Provider(), repo, "lease")
+    response = asyncio.run(stages.complete(request, messages, validation_diagnostic="评审提交校验未通过"))
+    assert len(prompts) == 1
+    feedback = json.dumps(prompts[0], ensure_ascii=False)
+    assert "未修改条目的误报复核" in feedback and "问题 old" in feedback
+    assert validate_output(request, response.content).findings[0].status == "closed"
 
 
 def test_missing_module_repair_requires_its_own_evidence_or_explicit_dispute():
@@ -710,3 +841,387 @@ def test_scribe_prompt_schema_matches_accepted_content_and_resolves_refs(focused
     output["content"]["source_map"] = {}
     assert not validator.is_valid(output)
     assert "text" in SPEC_SCHEMA["$defs"]["Requirement"]["required"]
+
+
+def _inline_candidate():
+    task, old = _candidate(2)
+    content = deepcopy(old["content"])
+    content.pop("schema_version")
+    old["content"]["product_name"] = task.working_review.product_name
+    content.pop("product_name")
+    old["requirement_scopes"] = {}
+    for row in content["requirements"]:
+        key = row.pop("id")
+        row.update(module_ids=["M0", "M1"], source_seqs=[1])
+        old["requirement_scopes"][key] = dict(module_ids=row["module_ids"], scope="modules")
+    return task, old, dict(text=old["text"], **content)
+
+
+def test_s1_inline_projects_identically_and_contract_is_pinned():
+    from backend.roles.contracts import validate_output, build_draft_content
+    task, old, inline = _inline_candidate()
+    legacy = validate_output(task, json.dumps(old))
+    assert "source_map" in build_messages(task)[0]["content"]
+    task.scribe_contract = 1
+    schema = json.loads(build_messages(task)[0]["content"].splitlines()[-1])
+    assert not {"source_map", "requirement_scopes", "content", "product_name"} & schema["properties"].keys()
+    provider = WholeProvider(json.dumps(inline))
+    runner = RoleRunner("s", provider, mode="real")
+    result = asyncio.run(runner.run(task))
+    assert not result.error, result.attempts
+    assert result.output["source_map"] == legacy.source_map
+    assert asyncio.run(runner.run(task.model_copy(update={"scribe_contract": 0}))).error == "task_snapshot_conflict"
+    output = validate_output(task, json.dumps(inline))
+    assert build_draft_content(output.model_dump()) == build_draft_content(legacy.model_dump())
+    assert output.source_map == legacy.source_map
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(old))
+    duplicate = '{"text":"changed",' + json.dumps(inline)[1:]
+    with pytest.raises(ValueError):
+        validate_output(task, duplicate)
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "FR-01"}, {"module_ids": ["M0", "M0"]}, {"scope": "global"},
+    {"module_ids": ["unknown"]}, {"module_ids": []}, {"source_seqs": [True]},
+    {"source_seqs": [2]}, {"source_seqs": [1, 1]}, {"status": "accepted"},
+])
+def test_s1_invalid_claim_never_falls_back(change):
+    from backend.roles.contracts import validate_output
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    wire["requirements"][0].update(change)
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(wire))
+
+
+def test_ambiguous_module_scope_fails_the_advertised_schema():
+    from backend.roles.scribe_wire import contract
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    schema = contract(task, "initial")
+    assert schema.is_valid(wire)
+    wire["requirements"][0]["scope"] = "global"
+    assert not schema.is_valid(wire)
+
+
+def test_s1_local_delta_inherits_provenance_and_notes():
+    from backend.roles.contracts import validate_output
+    task, old = _candidate(count=2, focused=True)
+    task.scribe_contract = 1
+    task.draft.analysis = {"risks": ["未决风险"], "disagreements": ["保留异议"]}
+    row = old["content"]["requirements"][0]
+    patch = dict(text="补充验收", requirements=[dict(id=row["id"], source_seqs=[1],
+                 acceptance_criteria=row["acceptance_criteria"] + ["预约成功后显示确认记录。"])])
+    actual = validate_output(task, json.dumps(patch))
+    assert actual.content["requirements"][1] == old["content"]["requirements"][1]
+    assert actual.risks == ["未决风险"] and actual.disagreements == ["保留异议"]
+    assert actual.source_map == old["source_map"]
+    for key in ("module_updates", "design_decisions", "source_map"):
+        with pytest.raises(ValueError):
+            validate_output(task, json.dumps({**patch, key: {}}))
+    patch["requirements"][0]["id"] = "FR-1"
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(patch))
+
+
+def test_patch_schema_follows_frozen_targets_across_calls():
+    from backend.roles.scribe_wire import contract, wire_messages
+
+    task, _ = _candidate(count=2, focused=True)
+    task.scribe_contract = 1
+    first = contract(task, "patch")
+    row = dict(id="FR-0", source_seqs=[1], acceptance_criteria=["预约成功后显示确认记录。"])
+    delta = dict(text="补充验收", requirements=[row])
+    assert first.is_valid(delta)
+    task.revision_focus = ["FR-1"]
+    second = contract(task, "patch")
+    assert not second.is_valid(delta)
+    assert first.is_valid(delta)
+    prompt = wire_messages(task, "patch", None)[0]["content"]
+    assert '["FR-1"]' in prompt
+    other = {**row, "id": "FR-1"}
+    assert second.is_valid({**delta, "requirements": [other]})
+    assert not second.is_valid({**delta, "requirements": [other, other]})
+    task.revision_focus = ["FR-0", "FR-1"]
+    both = contract(task, "patch")
+    assert not both.is_valid(delta)
+    assert both.is_valid({**delta, "requirements": [row, other]})
+
+
+def test_patch_explicit_append_is_bound_to_target_and_source():
+    from backend.roles.contracts import PriorIssue
+    from backend.roles.prompt_builder import retry_messages
+
+    task, _ = _candidate(count=2, focused=True)
+    task.scribe_contract = 1
+    before = deepcopy(task.draft.content)
+    clause = "预约成功后显示确认记录。"
+    task.issues = [PriorIssue(
+        issue_id="RV-1", severity="blocking", target_item="FR-0",
+        description="缺少预约确认", closure_condition="确认记录可见", owner_role="product",
+        treatment="补充确认", verification="验收条文：" + clause,
+        source_seqs=[1], closure_source_seqs=[1])]
+    row = dict(id="FR-0", source_seqs=[1], append_issue_ids=["RV-1"])
+    patch = dict(text="补充验收", requirements=[row])
+    prompt = build_messages(task)
+    feedback = retry_messages(prompt, "scribe/patch type at <root>", kind="draft")
+    assert "append_issue_ids" in json.loads(feedback[-1]["content"])["format_instruction"]
+    for wrapped in (patch, [patch], json.dumps(patch)):
+        result = validate_output(task, json.dumps(wrapped))
+        expected = before["requirements"][0]["acceptance_criteria"] + [clause]
+        assert result.content["requirements"][0]["acceptance_criteria"] == expected
+        assert result.content["requirements"][1] == before["requirements"][1]
+    assert task.draft.content == before
+    for bad in ([patch, patch], [[patch]], [row], "invalid"):
+        with pytest.raises(ValueError):
+            validate_output(task, json.dumps(bad))
+    for change in (dict(source_seqs=[2]), dict(append_issue_ids=["RV-2"]),
+                   dict(append_issue_ids=["RV-1", "RV-1"]), dict(acceptance_criteria=[clause])):
+        with pytest.raises(ValueError):
+            validate_output(task, json.dumps(dict(patch, requirements=[dict(row, **change)])))
+    task.issues[0].target_item = "FR-1"
+    with pytest.raises(ValueError, match="repair_plan"):
+        validate_output(task, json.dumps(patch))
+    task.issues[0].target_item = "FR-0"
+    task.draft.content["requirements"][0]["acceptance_criteria"] = [f"验收{i}" for i in range(20)]
+    with pytest.raises(ValueError, match="maxItems"):
+        validate_output(task, json.dumps(patch))
+
+
+def test_s1_no_sibling_clause_loss_even_within_one_edited_array():
+    from backend.roles.contracts import validate_output
+    task, _ = _candidate(count=2, focused=True)
+    task.scribe_contract = 1
+    before = deepcopy(task.draft.content)
+    patch = dict(text="新增验收", requirements=[dict(id="FR-0", source_seqs=[1], acceptance_criteria=["额外验收"])])
+    with pytest.raises(ValueError, match="不得删除"):
+        validate_output(task, json.dumps(patch))
+    assert task.draft.content == before
+
+
+def test_repair_keeps_unquoted_clauses_and_names_the_dropped_clause():
+    from backend.roles.contracts import PriorIssue
+    from backend.roles.prompt_builder import retry_messages
+
+    task, _ = _candidate(count=1, focused=True)
+    task.scribe_contract = 1
+    row = task.draft.content["requirements"][0]
+    old = ["写入后读回无法确认时，页面不显示保存成功，并提示状态不确定。",
+           "进入状态不确定后，后续改变持久化数据的操作不发起新写入，页面给出文本反馈。",
+           "通过恢复入口重新读取并确认后，原挂起变更不自动重提，用户可选择重试或放弃。"]
+    row["acceptance_criteria"] = list(old)
+    clause = "预约成功后显示确认记录。"
+    task.issues = [PriorIssue(
+        issue_id="RV-1", severity="blocking", target_item=row["id"],
+        description=f"读回结果未区分。 当前稿原文「{row['text']}」", closure_condition="明确读回分支",
+        owner_role="product", treatment="补充四路分支", verification="验收条文：" + clause,
+        source_seqs=[1], closure_source_seqs=[1])]
+    prompt = build_messages(task)
+    constraints = json.loads(prompt[-1]["content"])["_task_constraints"]
+    assert constraints["retain_criteria"] == {row["id"]: old}
+    assert "删除与之冲突的旧条文" not in prompt[0]["content"]
+    assert "retain_criteria" in prompt[0]["content"]
+    task.revision_focus = []
+    full = build_messages(task)
+    assert "删除与之冲突的旧条文" not in full[0]["content"]
+    assert "retain_criteria" in full[0]["content"]
+    task.revision_focus = [row["id"]]
+
+    kept = dict(text="补充验收", requirements=[dict(id=row["id"], source_seqs=[1],
+                 acceptance_criteria=old + [clause])])
+    assert validate_output(task, json.dumps(kept)).content["requirements"][0]["acceptance_criteria"] == old + [clause]
+    dropped = dict(text="补充验收", requirements=[dict(id=row["id"], source_seqs=[1],
+                   acceptance_criteria=old[:2] + [clause])])
+    with pytest.raises(ValueError, match="当前稿原文") as error:
+        validate_output(task, json.dumps(dropped))
+    assert old[2] in str(error.value)
+    feedback = json.loads(retry_messages(prompt, str(error.value), kind="draft")[-1]["content"])
+    assert "逐字保留" in feedback["format_instruction"] and "不得合并" in feedback["format_instruction"]
+
+    task.issues[0].description = f"该条需改写。 当前稿原文「{old[0]}」"
+    constraints = json.loads(build_messages(task)[-1]["content"])["_task_constraints"]
+    assert constraints["retain_criteria"] == {row["id"]: old[1:]}
+    replaced = dict(text="补充验收", requirements=[dict(id=row["id"], source_seqs=[1],
+                   acceptance_criteria=[clause] + old[1:])])
+    assert validate_output(task, json.dumps(replaced)).content["requirements"][0]["acceptance_criteria"] == [clause] + old[1:]
+
+
+def test_s1_unobservable_must_criterion_is_caught_before_freeze():
+    from backend.roles.contracts import validate_output
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    row = wire["requirements"][0]
+    from backend.roles.scribe_wire import wire_messages
+    prompt = wire_messages(task, "initial", None)[0]["content"]
+    assert "development_constraints 仅填写用户" in prompt
+    assert "交付 Web 应用。" in prompt and "仅指定 Web 平台" in prompt
+    row.update(priority="must", acceptance_criteria=["用户点击按钮。"])
+    with pytest.raises(ValueError, match="缺少可观察验收"):
+        validate_output(task, json.dumps(wire))
+    row["acceptance_criteria"] = ["服务重启后已成功的预约仍在。"]
+    validate_output(task, json.dumps(wire))
+    row["acceptance_criteria"] = ["服务重启后，数据库中已提交的预约记录依然存在且未被丢失。"]
+    validate_output(task, json.dumps(wire))
+    del wire["acceptance_criteria"]
+    with pytest.raises(ValueError, match="缺少 acceptance_criteria"):
+        validate_output(task, json.dumps(wire))
+
+
+def test_initial_discussion_blocker_prompt_does_not_refer_to_unassigned_revision_targets():
+    from backend.roles.contracts import PriorIssue
+    task, _, _ = _inline_candidate()
+    task.scribe_contract = 1
+    task.issues = [PriorIssue(issue_id="i1", severity="blocking", target_item="background",
+                              description="时段冲突", closure_condition="同一时段不可重复预约", owner_role="architect",
+                              treatment="拒绝第二个请求", verification="验收条文：冲突返回占用提示。",
+                              source_seqs=[1], closure_source_seqs=[1])]
+    prompt = build_messages(task)
+    assert "首次成稿前" in prompt[0]["content"] and "_task_constraints.repair_plan" not in prompt[0]["content"]
+    assert json.loads(prompt[1]["content"])["issues"][0]["closure_source_seqs"] == [1]
+
+
+def test_answered_advice_keeps_initial_wire_and_evidence_without_becoming_a_mandatory_patch():
+    from backend.roles.contracts import PriorIssue, validate_output
+    from backend.roles.scribe_wire import narrow_mode
+
+    task, full, inline = _inline_candidate()
+    task.scribe_contract = 1
+    advice = PriorIssue(issue_id="I-1", severity="advisory", target_item="background", description="操作提示",
+                        closure_condition="明确反馈", owner_role="designer", treatment="给出反馈",
+                        source_seqs=[1], closure_source_seqs=[1])
+    task.issues = [advice]
+    assert narrow_mode(task) == "initial"
+    prompt = json.loads(build_messages(task)[1]["content"])
+    assert prompt["issues"][0]["treatment"] == advice.treatment
+    assert validate_output(task, json.dumps(inline)).source_map
+    task.issues = [advice.model_copy(update={"severity": "blocking"})]
+    assert narrow_mode(task) is None
+    full["content"]["requirements"][0].update(priority="must", acceptance_criteria=["点击按钮。"])
+    with pytest.raises(ValueError, match="缺少可观察验收"):
+        validate_output(task, json.dumps(full))
+
+
+def test_short_s1_budget_scales_with_real_work_and_retries_timeout_with_original_evidence():
+    from backend.roles.contracts import PriorIssue
+
+    task, _, inline = _inline_candidate()
+    provider = DeepSeekProvider(api_key="fixture", model="deepseek-flash", max_tokens=8192)
+    assert provider.output_budget(task) == 8192
+    task.scribe_contract = 1
+    assert provider.output_budget(task) == 4096
+    large = _candidate(7)[0].model_copy(update={"scribe_contract": 1})
+    assert provider.output_budget(large) == 8192
+    blocked = task.model_copy(update={"issues": [PriorIssue(
+        issue_id="i", target_item="background", owner_role="architect", severity="blocking",
+        description="冲突", closure_condition="仅一人成功", treatment="互斥写入", source_seqs=[1])]})
+    assert provider.output_budget(blocked) == 8192
+    fake = WholeProvider(ProviderError("timeout", True), json.dumps(inline))
+    result = asyncio.run(RoleRunner("s", fake, mode="real").run(task))
+    assert result.output and [item.error for item in result.attempts] == ["timeout", None]
+    assert fake.prompts[1][:-1] == fake.prompts[0]
+    assert "超时" in json.loads(fake.prompts[1][-1]["content"])["format_instruction"]
+
+
+@pytest.mark.parametrize("kind", ["statement", "challenge", "response"])
+def test_short_s1_turn_cannot_spend_whole_candidate_budget_on_a_single_opinion(kind):
+    task = _candidate()[0].model_copy(update={"scribe_contract": 1, "kind": kind})
+    provider = DeepSeekProvider(api_key="fixture", model="deepseek-flash", max_tokens=8192)
+    assert provider.output_budget(task) == 2048
+    assert provider.output_budget(task.model_copy(update={"scribe_contract": 0})) == 8192
+    assert DeepSeekProvider(api_key="test", model="deepseek-flash", max_tokens=768).output_budget(task) == 768
+
+
+def test_first_draft_requires_one_joint_witness_per_answered_blocker_or_an_explicit_dispute():
+    from backend.roles.contracts import PriorIssue
+    task, full, _ = _inline_candidate()
+    task.scribe_contract = 1
+    clause = "冲突时拒绝第二个请求。"
+    task.messages.append(SourceMessage(session_id="s", seq=2, input_version=1, role="architect", text=clause))
+    task.issues = [PriorIssue(issue_id="check", severity="blocking", target_item="background", description="时段冲突",
+        closure_condition="不可重复预约", owner_role="architect", treatment="第二人被拒绝",
+        verification="验收条文：" + clause, source_seqs=[1, 2], closure_source_seqs=[2])]
+    full["source_seqs"] = [1, 2]
+    first = full["content"]["requirements"][0]
+    first["acceptance_criteria"].append(clause)
+    with pytest.raises(ValueError, match="check→首稿验收"):
+        validate_output(task, json.dumps(full))
+    full["source_map"][first["id"]].append(2)
+    assert validate_output(task, json.dumps(full))
+    first["acceptance_criteria"].pop()
+    with pytest.raises(ValueError, match="check→首稿验收"):
+        validate_output(task, json.dumps(full))
+    full["disagreements"].append("check：现有规则冲突，需要确认。")
+    assert validate_output(task, json.dumps(full))
+
+
+@pytest.mark.parametrize("diagnostic", ["requirements 数组下标 2 缺少可观察验收。", "scribe/initial oneOf at requirements/0"])
+def test_initial_criterion_repair_retains_module_and_source_instructions(diagnostic):
+    from backend.roles.prompt_builder import retry_messages
+    feedback = json.loads(retry_messages([], diagnostic, kind="draft")[-1]["content"])
+    assert all(label in feedback["format_instruction"] for label in ("module_ids", "scope=global", "source_seqs"))
+    assert "顶层 acceptance_criteria" in feedback["format_instruction"]
+
+
+def test_initial_format_rule_is_cited_as_data_and_examples_cannot_replace_it():
+    from backend.roles.prompt_builder import retry_messages
+    from discussion_orchestration.candidate_scope import explicit_input_format
+
+    source = "只接受 -60 至 40 的整数，格式为可选半角负号和1至2位半角数字，允许前导零，不去空格"
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    text = task.user_input + source + "。验收：输入 03 显示 3。验收：断网可用。"
+    task.messages = [SourceMessage(session_id="s", seq=1, input_version=1, role="user", text=text)]
+    msg = build_messages(task)
+    assert source not in msg[0]["content"]
+    assert json.loads(msg[1]["content"])["_task_constraints"]["input_format_source"] == source
+    assert json.loads(msg[1]["content"])["_task_constraints"]["input_acceptance_sources"] == ["输入 03 显示 3", "断网可用"]
+    row = wire["requirements"][0]
+    row.update(text="校验数字范围和格式。", acceptance_criteria=["输入 03 显示 3。"])
+    wire["background"] = text
+    with pytest.raises(ValueError, match="输入格式限定丢失") as error:
+        validate_output(task, json.dumps(wire))
+    retry = retry_messages(msg, str(error.value), kind="draft")
+    assert "input_format_source" in retry[-1]["content"] and retry[:-1] == msg
+    for changed in ("12至2位", "1至20位", "1至3位"):
+        row["text"] = source.replace("1至2位", changed)
+        with pytest.raises(ValueError, match="输入格式限定丢失"):
+            validate_output(task, json.dumps(wire))
+    row["text"] = source.replace("1至2位", "1 至 2 位")
+    assert validate_output(task, json.dumps(wire))
+    assert not explicit_input_format({1: text, 2: "改为任意字符串。"})
+    assert not explicit_input_format({1: text + "改为允许前导空格。"})
+    assert not explicit_input_format({1: "保留输入中的全部空格。"})
+
+
+def test_verbatim_format_reference_is_scoped_and_does_not_replace_untrusted_prose():
+    task, _, wire = _inline_candidate()
+    task.scribe_contract = 1
+    row = wire["requirements"][0]
+    row["text"] = "@input_format"
+    with pytest.raises(ValueError, match="@input_format"):
+        validate_output(task, json.dumps(wire))
+    source = "点击时只接受整数，格式为可选半角负号和1至4位半角数字，允许前导零，不去空格。"
+    task.messages[0] = task.messages[0].model_copy(update={"text": task.user_input + source})
+    prompt = build_messages(task)
+    assert "@input_format" in prompt[0]["content"] and source not in prompt[0]["content"]
+    result = validate_output(task, json.dumps(wire))
+    assert result.content["requirements"][0]["text"] == source
+    assert row["text"] == "@input_format"
+    assert result.source_map[result.content["requirements"][0]["id"]] == [1]
+    for bad in ("允许空格 @input_format", "@input_format 允许空格"):
+        row["text"] = bad
+        with pytest.raises(ValueError, match="@input_format"):
+            validate_output(task, json.dumps(wire))
+    row["text"] = "@input_format"
+    row["acceptance_criteria"].append("@input_format")
+    with pytest.raises(ValueError, match="@input_format"):
+        validate_output(task, json.dumps(wire))
+    row["acceptance_criteria"].pop()
+    row["source_seqs"] = [77]
+    with pytest.raises(ValueError):
+        validate_output(task, json.dumps(wire))
+    row["source_seqs"] = [1]
+    row["acceptance_criteria"].append("输入 ' 6' 校验通过。")
+    with pytest.raises(ValueError, match="含空格无效"):
+        validate_output(task, json.dumps(wire))

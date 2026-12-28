@@ -257,6 +257,43 @@ def test_conflicting_labels_are_not_silently_resolved():
     assert delivery_values("目标平台：Android。现在改为 Web 应用。") == {"platform": "Web"}
 
 
+def test_failure_and_reload_use_distinct_observations_with_cited_evidence():
+    from backend.discussions.gap_service import _event_comparisons
+
+    source = "成功后刷新显示已保存内容。写入被完全拒绝时提示保存失败，保留当前编辑，若原值未变，刷新恢复原文。"
+    rows = [{"seq": 1, "text": source}, {"seq": 2, "text": "写入失败时清空输入；刷新后仍为空。"}]
+    obj = {"id": "R", "evidence": [1], "acceptance_criteria": [
+        "错误发生时，文本框内保留用户输入的未保存内容（乙）。",
+        "用户刷新页面后，系统重新读取存储，若上一步保存失败且原值未变，显示原值（甲）。",
+    ]}
+    result = _event_comparisons([obj], rows)
+    assert len(result) == 2
+    for i, pair in enumerate(result):
+        assert pair["source_seq"] == 1 and pair["source_clause"] in source
+        assert pair["object_id"] == "R" and pair["criterion"] == obj["acceptance_criteria"][i]
+    assert result[0]["when"] != result[1]["when"]
+    assert "若原值未变" in result[1]["source_clause"]
+    scenario = "验收：先保存旧内容，再输入新内容，模拟写入被拒绝，保留编辑，恢复读取后刷新显示旧内容"
+    full = _event_comparisons([obj], [{"seq": 1, "text": source + scenario + "。"}])
+    assert full[1]["source_scenario"] == scenario
+    assert full[1]["shared_precondition"] == "原值未变"
+    assert full[1]["before_failure"] == "先保存旧内容，再输入新内容"
+    assert full[1]["failed_step"] == "模拟写入被拒绝"
+    assert full[1]["after_failure"] == "保留编辑，恢复读取后刷新显示旧内容"
+    ambiguous = scenario.replace("保留编辑", "再次保存失败")
+    two_failures = _event_comparisons([obj], [{"seq": 1, "text": source + ambiguous + "。"}])
+    assert "failed_step" not in two_failures[1]
+    mismatch = {**obj, "acceptance_criteria": [obj["acceptance_criteria"][0], "刷新后无论原值是否改变均显示上次内容。"]}
+    incompatible = _event_comparisons([mismatch], rows)
+    assert "shared_precondition" not in incompatible[1]
+    assert "source_scenario" not in result[1]
+    assert not _event_comparisons([{**obj, "evidence": [7]}], rows)
+    assert not _event_comparisons([{**obj, "acceptance_criteria": ["写入失败时，刷新后恢复旧值。"]}], rows)
+    # A real conflict at a single point in time must remain visible, including negation.
+    obj["acceptance_criteria"][0] = "写入失败时，不保留当前编辑，清空内容。"
+    assert "不保留" in _event_comparisons([obj], rows)[0]["criterion"]
+
+
 def test_candidate_conflict_blocks_handoff(live, monkeypatch):
     import json
     from backend.discussions.engineering_handoff import _blocking
@@ -295,6 +332,8 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
     async def model(_, sid, messages, size, **kwargs):
         data = json.loads(messages[1]["content"])
         assert "json" in messages[0]["content"].lower()
+        assert "1–650 characters" in messages[0]["content"]
+        assert "Chinese sources" in messages[0]["content"]
         assert any(item.get("acceptance_criteria") for item in data["objects"])
         obj = data["objects"][0]
         assert data["sources"] and data["sources"][0]["seq"] in obj["evidence"]
@@ -306,6 +345,70 @@ def test_model_cannot_invent_evidence(live, monkeypatch):
     body = GapAnalysisRequest(kind="candidate", semantic=True, expected_state_version=state["state_version"])
     _, report = asyncio.run(analyze_gaps(service, state["id"], body, (path, "bad-source", "hash")))
     assert report["semantic_status"] == "failed"
+    assert report["semantic_error"] == "semantic_unverified_quote"
+    session, meta = service._load(state["id"])
+    draft = session.current_draft
+    assert not service._render(session, meta)["signoff_readiness"]["can_sign"]
+    unchecked = body.model_copy(update={"semantic": False, "depth": "handoff_ready"})
+    _, again = asyncio.run(analyze_gaps(service, state["id"], unchecked, (path, "unchecked", "hash")))
+    assert again["semantic_status"] == "failed"
+    from backend.discussions.engineering_handoff import engineering_view
+    assert engineering_view(service, state["id"], draft.draft_id)["report_id"] is None
+    assert not service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version).ok
+
+    async def valid(*args, **kwargs):
+        return Completion('{"findings":[]}')
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", valid)
+    _, fixed = asyncio.run(analyze_gaps(service, state["id"], body, (path, "retry-valid", "hash")))
+    assert fixed["semantic_status"] == "complete"
+    assert service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version).ok
+
+
+def test_s1_unverified_conflict_survives_refresh_and_requires_fresh_evidence(live, monkeypatch):
+    import json
+    from backend.discussions.engineering_handoff import engineering_view
+
+    _, service, _, path, state, _ = live
+    sid = state["id"]
+    service.agent_mode = "real"
+    original = service._load
+
+    def load(*args, **kwargs):
+        session, meta = original(*args, **kwargs)
+        session.scribe_contract = 1
+        return session, meta
+
+    monkeypatch.setattr(service, "_load", load)
+    calls = []
+
+    async def model(_, sid, messages, size, **kwargs):
+        calls.append(messages)
+        if len(calls) == 2:
+            return Completion('{"findings":[]}')
+        obj = json.loads(messages[1]["content"])["objects"][0]
+        row = dict(object_id=obj["id"], kind="CONFLICT", description="可能冲突", action="核实")
+        return Completion(json.dumps({"findings": [row]}))
+
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    body = GapAnalysisRequest(kind="candidate", depth="handoff_ready", semantic=True,
+                              expected_state_version=state["state_version"])
+    _, bad = asyncio.run(analyze_gaps(service, sid, body, (path, "s1-bad", "hash")))
+    assert bad["semantic_error"] == "semantic_unverified_conflict" and bad["semantic_status"] == "failed"
+    assert not any(gap["rule_id"] == "semantic.conflict" for gap in bad["gaps"])
+    refresh = body.model_copy(update={"semantic": False})
+    _, again = asyncio.run(analyze_gaps(service, sid, refresh, (path, "s1-refresh", "hash")))
+    assert again["semantic_status"] == "failed"
+    session, meta = load(sid)
+    draft = session.current_draft
+    assert not service._render(session, meta)["signoff_readiness"]["can_sign"]
+    assert engineering_view(service, sid, draft.draft_id)["report_id"] is None
+    fail = service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version)
+    assert not fail.ok and any("未能核实冲突" in f.message for f in fail.findings)
+    _, fixed = asyncio.run(analyze_gaps(service, sid, body, (path, "s1-retry", "hash")))
+    assert fixed["semantic_status"] == "complete"
+    assert service._sign_off(session, draft_id=draft.draft_id, input_version=session.input_version).ok
+    _, cached = asyncio.run(analyze_gaps(service, sid, body, (path, "s1-cache", "hash")))
+    assert cached["semantic_reused"] and len(calls) == 2
 
 
 def test_analysis_ignores_legacy_session_ceiling_and_settles_usage(workspace, monkeypatch):
@@ -406,3 +509,31 @@ def test_partial_coverage_never_closes_unsampled_issue(live, monkeypatch):
     targets = next(item["targets"] for item in revised["observations"] if item["scope"] == "@semantic")
     assert len(targets) == 10 and calls[0] not in targets
     assert next(g for g in revised["gaps"] if g["gap_id"] == gap["gap_id"])["status"] != "closed"
+
+
+@pytest.mark.parametrize(("raw", "code"), [
+    ('{"findings":[],"findings":[]}', "semantic_duplicate_key"),
+    ('{"findings":[', "semantic_invalid_json"),
+    ('{"findings":[],"private field":"not allowed"}', "semantic_invalid_structure"),
+    ('{"findings":[{"object_id":"x","kind":"typo","description":"a","action":"b"}]}', "semantic_invalid_kind"),
+    ('{"findings":[{"object_id":"x","kind":"CONFLICT","description":"' + '证' * 651 + '","action":"a"}]}',
+     "semantic_invalid_description_too_long"),
+    ('{"findings":[{"object_id":"x","kind":"CONFLICT","description":"证据","action":"' + 'a' * 686 + '"}]}',
+     "semantic_invalid_action_too_long"),
+    ('{"findings":[{"object_id":"x","kind":"CONFLICT","description":"证据","action":"a","quote":"' + '证' * 880 + '"}]}',
+     "semantic_invalid_quote_too_long"),
+])
+def test_semantic_output_fails_closed_with_safe_field_codes(live, monkeypatch, raw, code):
+    _, service, _, path, state, _ = live
+    service.agent_mode = "real"
+
+    async def model(*args, **kwargs):
+        return Completion(raw)
+
+    monkeypatch.setattr("backend.discussions.gap_service._model_call", model)
+    request = GapAnalysisRequest(kind="candidate", semantic=True, expected_state_version=state["state_version"])
+    _, report = asyncio.run(analyze_gaps(service, state["id"], request, (path, "bad-json", "hash")))
+    assert report["semantic_status"] == "failed"
+    assert report["semantic_error"] == code
+    session, meta = service._load(state["id"])
+    assert not service._render(session, meta)["signoff_readiness"]["can_sign"]

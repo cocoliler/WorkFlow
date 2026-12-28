@@ -329,9 +329,38 @@ def test_global_change_requires_explicit_handoff_to_existing_engine(live):
     assert client.get(path).json()["input_version"] == state["input_version"] + 1
 
 
-def test_duplicate_business_questions_gate_preview_and_convergence(live, monkeypatch):
+@pytest.mark.parametrize("malformed,output", [(1, '{"operations":'), (9, '{"operations":'),
+                                            (1, '{"task_status":"NEEDS_USER","questions":[]}')])
+def test_invalid_patch_json_retries_only_failed_task_with_budget(live, monkeypatch, malformed, output):
     _, service, _, _, state, _ = live
-    url, _ = stage_url(live)
+    url, target = stage_url(live)
+    service.agent_mode = "real"
+    roles = []
+
+    async def provider(_service, _sid, messages, _size, **_options):
+        role = find_role(messages)
+        roles.append(role)
+        if role == "product" and roles.count(role) <= malformed:
+            return Completion(output, {"total_tokens": 15})
+        return proposal(role, target)
+
+    monkeypatch.setattr(execution, "_model_call", provider)
+    if malformed == 1:
+        call(service, state, url)
+    else:
+        with pytest.raises(ApiError, match="task_failed"):
+            call(service, state, url)
+    view = execution.execution_view(service, state["id"], url.rsplit("/", 1)[-1])
+    assert view["plan"]["status"] == ("ready" if malformed == 1 else "failed")
+    assert roles.count("architect") == 1 and roles.count("product") == min(malformed + 1, 3)
+    assert view["plan"]["calls"] == len(roles)
+    assert not view["available_actions"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_duplicate_business_questions_gate_preview_and_convergence(live, monkeypatch, legacy):
+    _, service, _, _, state, _ = live
+    url, target = stage_url(live)
     service.agent_mode = "real"
 
     async def provider(_service, _sid, messages, _size, **_options):
@@ -348,6 +377,39 @@ def test_duplicate_business_questions_gate_preview_and_convergence(live, monkeyp
     assert len(data["convergence"]["pending_questions"]) == 1
     assert not data["convergence"]["converged"]
     assert not service.repo.read_patches(state["id"], cid)
+    assert data["available_actions"] == ["replan"]
+    if legacy:
+        previous = service.repo.read_execution(state["id"], cid)
+        service.repo.control_execution(previous, previous.model_copy(update={"strategy": "HUMAN_DECISION"}))
+
+    async def answered(_service, _sid, messages, _size, **_options):
+        assert "允许异地审批" in str(messages)
+        return proposal(find_role(messages), target)
+
+    monkeypatch.setattr(execution, "_model_call", answered)
+    asyncio.run(execution.control(service, state["id"], cid, ExecutionCommand(
+        action="replan", reason="允许异地审批", expected_state_version=state["state_version"])))
+    assert service.repo.read_execution(state["id"], cid).status == "ready"
+    assert service.repo.read_patches(state["id"], cid)[0].preview.can_merge
+
+
+def test_large_context_keeps_direct_sources_and_limits_citations(monkeypatch):
+    from types import SimpleNamespace
+    evidence = [(1, "user", "用户原话"), (2, "product", "直接依据"), (3, "host", "历史讨论" * 6000),
+                (4, "reviewer", "待修问题")]
+    def projection(*_):
+        payload = json.dumps({"verified_evidence": evidence, "issues": []}, ensure_ascii=False)
+        return [{"content": "system"}, {"content": payload}], evidence
+    monkeypatch.setattr(execution, "_projection", projection)
+    plan = SimpleNamespace(mode="real", resolution_notes=[])
+    task = SimpleNamespace(task_type="specialist", error=None)
+    report = SimpleNamespace(source_seqs=(1,), directly_affected=[SimpleNamespace(source_seqs=(2,))])
+    messages, original, sent, size = execution._task_context(plan, task, None, None, report, None)
+    assert size <= execution.TASK_PROMPT_BYTES and original == evidence and sent == {1, 2, 4}
+    assert [row[0] for row in json.loads(messages[1]["content"])["verified_evidence"]] == [1, 2, 4]
+    report.source_seqs = (1, 3)
+    _, _, sent, size = execution._task_context(plan, task, None, None, report, None)
+    assert size > execution.TASK_PROMPT_BYTES and 3 in sent
 
 @pytest.mark.parametrize("case", ["rename", "feature", "cross_module", "competing"])
 def test_simulation_benchmark(case, live, monkeypatch):

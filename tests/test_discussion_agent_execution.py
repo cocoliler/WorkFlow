@@ -1296,6 +1296,12 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(state["active_draft"]["version"], 2)
 
     def test_real_provider_runs_revision_until_user_signoff(self):
+        self._provider_revision_until_signoff(s1=True)
+
+    def test_legacy_provider_runs_revision_until_user_signoff(self):
+        self._provider_revision_until_signoff(s1=False)
+
+    def _provider_revision_until_signoff(self, *, s1):
         calls = []
 
         async def model(request):
@@ -1304,11 +1310,30 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             body = json.loads(request.content)
             self.assertEqual(body["model"], "deepseek-flash")
             task = json.loads(body["messages"][1]["content"])
-            task.pop("_task_constraints", None)
+            constraints = task.pop("_task_constraints", {})
             role_request = RoleRequest.model_validate_json(json.dumps(task))
             calls.append(role_request.role)
             output = await SimulationProvider().complete(role_request, body["messages"])
             content = output.content
+            if s1 and role_request.kind == "review":
+                # The mock transport must speak the same compact contract as the live model.
+                self.assertIn("Schema review/decision-v1", body["messages"][0]["content"])
+                reply = json.loads(content)
+                rows = reply.pop("findings")
+                reply.pop("text")
+                reply.update(checks=[], reassessments=[])
+                for row in rows:
+                    if any(i.issue_id == row["issue_id"] for i in role_request.issues):
+                        reply["reassessments"].append({k: row[k] for k in (
+                            "issue_id", "description", "status", "source_seqs")})
+                    else:
+                        target = row["target_item"]
+                        ref = constraints["quote_refs"][target]["text"]
+                        reply["checks"].append(dict(current_quote=ref, user_quote="目标：预约会议室。",
+                            source_seqs=[1], owner_role=row["owner_role"], severity=row["severity"],
+                            delivery_impact="acceptance", description=row["description"],
+                            closure_condition=row["closure_condition"]))
+                content = json.dumps(reply)
             if role_request.directed:
                 self.assertEqual(role_request.directed.kind, "ask_agent")
                 self.assertEqual(body["max_tokens"], 768)
@@ -1327,7 +1352,11 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertIn("review must identify the frozen draft", str(body["messages"]))
             elif role_request.role == "reviewer" and role_request.issues:
                 revised = json.loads(content)
-                revised["findings"][0].update(target_item="unknown", severity="advisory", closure_condition="Rewritten by the model")
+                if not s1 or calls.count("reviewer") == 3:
+                    row = revised["reassessments" if s1 else "findings"][0]
+                    row.update(target_item="unknown", severity="advisory", closure_condition="Rewritten by the model")
+                else:
+                    self.assertIn("reassessments", body["messages"][-1]["content"])
                 content = json.dumps(revised)
             return httpx.Response(200, json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}],
                                             "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10,
@@ -1337,6 +1366,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             return DeepSeekProvider(**kwargs, transport=httpx.MockTransport(model))
 
         env = {"DISCUSSION_AGENT_MODE": "real", "DEEPSEEK_API_KEY": "test-key", "DISCUSSION_MODEL": "deepseek-flash",
+               "DISCUSSION_S1_CONTRACT": "1" if s1 else "0",
                "DISCUSSION_PRICE_BOOK_JSON": json.dumps({"version": "test-price",
                    "models": {"deepseek-flash": {"cache_hit": 1, "cache_miss": 2, "output": 3}}})}
         with TemporaryDirectory() as directory, patch.dict(os.environ, env), \
@@ -1381,7 +1411,7 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 state = self.advance_reviewed_revisions(client, path)
                 self.assertEqual(state["status"], "awaiting_confirmation", state)
                 self.assertEqual([review["verdict"] for review in state["reviews"]], ["revise", "pass"])
-                self.assertEqual(calls.count("reviewer"), 3)
+                self.assertEqual(calls.count("reviewer"), 4 if s1 else 3)
                 self.assertEqual(calls.count("critic"), 1)
                 self.assertTrue(all(attempt["usage"]["total_tokens"] == 10 for attempt in service.repo.list_attempts(state["id"])))
                 metrics = client.get(f"{path}/draft-metrics").json()
@@ -1389,9 +1419,10 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 self.assertEqual(total["real_calls"], len(calls))
                 self.assertEqual(total["priced_calls"], len(calls))
                 self.assertEqual(metrics["cost_usage"]["by_task"]["ask_agent"]["real_calls"], 1)
-                self.assertEqual(total["invalid_output_calls"], 1)
-                self.assertEqual(total["estimated_failed_cost_usd"], "0.000021")
-                self.assertEqual(total["estimated_retry_cost_usd"], "0.000021")
+                # S1 also rejects the attempted rewrite of a historical review before retrying.
+                self.assertEqual(total["invalid_output_calls"], 2 if s1 else 1)
+                self.assertEqual(total["estimated_failed_cost_usd"], "0.000042" if s1 else "0.000021")
+                self.assertEqual(total["estimated_retry_cost_usd"], "0.000042" if s1 else "0.000021")
                 self.assertTrue(all(item["price_version"] == "test-price" for item in metrics["attempts"]))
                 self.assertNotIn("test-key", json.dumps(metrics))
                 confirmation = client.post(f"{path}/confirm", headers=headers(), json={

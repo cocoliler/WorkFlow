@@ -29,7 +29,7 @@ from discussion_orchestration.review_validation import (
 )
 from discussion_orchestration.models import SpeakerTask
 from discussion_orchestration.validation import (
-    blocking_issue_ids, competing_write_targets, draft_delivery_problem, issue_fingerprint,
+    blocking_issue_ids, draft_delivery_problem, issue_fingerprint,
 )
 from spec_handoff.draft import DraftSpec
 
@@ -39,7 +39,7 @@ from backend.initial_drafts.delivery import (
     DELIVERY_CLARIFICATION, NETWORK_CLARIFICATION, conflicting_delivery_formats, merge_delivery_constraints, network_requirements,
 )
 from backend.initial_drafts.collaboration import (
-    agenda_refs, bind_suggestion, build_review, conflicting_targets, draft_entry_source_seqs, pending_suggestions, plan_working_topics,
+    agenda_refs, bind_suggestion, build_review, business_conflicts, draft_entry_source_seqs, pending_suggestions, plan_working_topics,
 )
 from backend.initial_drafts.generation import InitialDraftOutput, InitialDraftTask, explicit_user_constraints, initial_strategy, prepare_working_draft
 from backend.initial_drafts.policy import MINIMAL_DRAFT_POLICY
@@ -83,6 +83,8 @@ def _revision_focus(findings, source_map, issues=()):
         return []
     for item in blockers:
         text = f"{item.summary}\n{item.close_condition}"
+        if re.search(r"全局验收|交付约束|模块依赖|范围映射|摘要|全局约束|顶层|跨模块", text):
+            return []
         scope = scopes.get(item.issue_id or item.finding_id, (item.target_item,))
         for rid in source_map:
             if rid not in scope and rid in text and re.search(
@@ -239,7 +241,7 @@ class AgentExecution:
                     if self.mode == "real" and hasattr(provider, "complete_draft") else None)
         if adaptive:
             provider = DiscussionBudgetProvider(provider, service.repo, owner)
-        design_stages = DesignStages(provider, service.repo, owner)
+        design_stages = DesignStages(provider, service.repo, owner, real=self.mode == "real")
         runner = RoleRunner(session_id, provider, mode=self.mode, prompt_meter=meter)
         while jobs:
             service.repo.renew_run(session_id, owner, self.LEASE_SECONDS)
@@ -288,11 +290,17 @@ class AgentExecution:
                     continue
                 applied = False
                 error = result.error
+                submission_diagnostic = None
                 if result.output is not None:
                     try:
                         applied = self._apply(service, job, result.output, owner)
                     except (ApiError, VersionConflict) as exc:
                         error = getattr(exc, "code", "REVISION_CONFLICT")
+                        submission_diagnostic = getattr(exc, "message", None)
+                        if job.kind == "review" and error in {
+                                "VALIDATION_FAILED", "review_pass_with_blocking"}:
+                            # 评审输出已生成但被提交校验拒绝：按可重试的模型输出错误处理并保留原因。
+                            error = "invalid_output"
                 for index, attempt in enumerate(result.attempts):
                     last = index == len(result.attempts) - 1
                     code = error if last else attempt.error
@@ -300,6 +308,8 @@ class AgentExecution:
                     failure = {"code": code} if code else None
                     if code and code == attempt.error and attempt.diagnostic:
                         failure["diagnostic"] = attempt.diagnostic
+                    elif code and last and submission_diagnostic:
+                        failure["diagnostic"] = submission_diagnostic[:500]
                     self._finish(service, job, owner, number + index, status, usage=attempt.usage,
                                  error=failure, elapsed_seconds=attempt.elapsed_seconds,
                                  started_at=attempt.started_at, finished_at=attempt.finished_at,
@@ -851,6 +861,7 @@ class AgentExecution:
             issues[index] = prior.model_copy(update={
                 "target_item": binding.target, "original_target": prior.original_target or prior.target_item,
                 "successor_ids": list(binding.successors), "closure_source_seqs": proofs,
+                "unchanged_criteria": list(binding.original_criteria) or None,
             })
         return issues
 
@@ -909,6 +920,16 @@ class AgentExecution:
                                      {"requirement_scopes": review_context(session, draft)["requirement_scopes"],
                                       "design_decisions": draft.content.get("design_decisions", [])}
                                      if kind == "draft" else None)
+            if kind == "review":
+                # A server-issued product rename approval belongs to the global review.
+                # Never classify user input by matching its text.
+                approvals = {d.draft_id: meta.get("user_approval_seq") for d in session.drafts
+                             if (meta := d.patch_metadata) and meta.get("review_scope") == "targeted"
+                             and meta.get("review_focus") == ["@product_name"]}
+                snapshot.rename_approval_seqs = {
+                    m.seq for m in messages if m.kind == MessageKind.DECISION and m.role == Role.USER
+                    and any(approvals.get(ref) == m.seq for ref in m.item_refs)
+                }
             if kind == "review" and len(snapshot.design_context["design_decisions"]) > 20:
                 # Unapproved alternatives are not a delivery contract. Keep the
                 # decision, status, links and citations. Preserve full text for
@@ -1029,6 +1050,11 @@ class AgentExecution:
             previous_requirement_ids=list(previous_ids),
             user_roots={k: sorted(v) for k, v in user_roots(messages).items()} if kind == "draft" else {},
             revision_focus=revision_focus,
+            # The specialists who propose and revise rules need the same
+            # evidence policy as the challenger, host, writer and reviewer.
+            scribe_contract=session.scribe_contract if kind in {
+                "initial_outline", "statement", "response", "draft", "review", "challenge", "integration"
+            } else 0,
             candidate_options=[CandidateOption(option_id=option.option_id, title=option.title) for option in candidates],
             consensus=list(dict.fromkeys(agreement for message in messages for agreement in message.agreements
                                          if len(agreement) <= 600))[-12:],
@@ -1196,7 +1222,9 @@ class AgentExecution:
                     "finding_id": finding["issue_id"], "issue_id": finding["issue_id"],
                     "source_seqs": finding["source_seqs"],
                     "severity": "blocking" if finding["severity"] == "blocking" else "major",
-                    "target_item": finding["target_item"], "summary": finding["description"],
+                    "target_item": finding["target_item"],
+                    "summary": finding["description"] + (
+                        f" 当前稿原文「{finding['current_quote']}」" if finding.get("current_quote") else ""),
                     "close_condition": finding["closure_condition"],
                     "responsible_role": ENGINE_ROLES.get(role, role),
                 })
@@ -1383,10 +1411,9 @@ class AgentExecution:
                    for ref in issue.draft_refs}
         covered.update(ref for issue in objections if issue["divergence"] != "routine" for ref in issue.get("draft_refs", ()))
         result = []
-        conflicts = (competing_write_targets((item.target_id, item.operation, item.agent_role) for item in suggestions)
-                     if request.focused_collaboration else conflicting_targets(suggestions))
+        conflicts = business_conflicts(suggestions)
         for target in sorted(conflicts - covered):
-            competing = [item for item in suggestions if item.target_id == target and item.operation in {"update", "delete"}]
+            competing = [item for item in suggestions if item.target_id == target and item.operation in {"update", "delete", "retain"}]
             refs = sorted({seq for item in competing
                            for seq in (*item.source_seqs, request.working_review.suggestion_message_seqs[item.suggestion_id])})
             changes = "；".join(dict.fromkeys(item.proposed_change for item in competing))
@@ -1399,6 +1426,10 @@ class AgentExecution:
                 "verification": "在评分卡中比较各修改方案，并说明其对用户价值、成本与风险的影响。",
                 "source_seqs": refs, "user_question": None, "draft_refs": [target],
             })
+            if request.scribe_contract:
+                result[-1].update(divergence="value", user_decision_scope="business_policy",
+                                  user_question=f"关于 {target}，请选择可同时执行的业务规则或说明限制：{changes[:145]}",
+                                  verification="按用户选择核对约束和验收，不以评分覆盖业务冲突。")
         return result
 
     @staticmethod
@@ -1434,7 +1465,14 @@ class AgentExecution:
             error = previous["error"] or {}
             if error.get("code") == "invalid_output":
                 diagnostic = error.get("diagnostic")
-            elif error.get("code") == "output_truncated" and job.request.kind in {"initial_outline", "draft"}:
+            elif error.get("code") == "VALIDATION_FAILED" and job.kind == "review":
+                # 旧版本把评审提交校验拒绝记为 VALIDATION_FAILED 且未保留原因，按可重试的输出错误处理。
+                diagnostic = ("评审提交校验未通过：未修改条目的误报复核须逐字引用原验收条文并说明具体反例，"
+                              "请重新核对全部复核项后返回完整评审结果")
+            elif error.get("code") == "output_truncated" and (
+                job.request.kind in {"initial_outline", "draft"}
+                or (job.request.kind == "review" and job.request.scribe_contract)
+            ):
                 diagnostic = "output_truncated"
             elif error.get("code") in CONTEXT_ERRORS and job.request.kind == "integration":
                 diagnostic = error["code"]
