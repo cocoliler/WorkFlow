@@ -12,7 +12,7 @@ from typing import Callable, Literal, Protocol
 from pydantic import BaseModel, ValidationError
 
 from .contracts import ReviewOutput, RoleRequest, RoleRuleError, build_messages, output_model, validate_output
-from .prompt_builder import ContextProblem, candidate_output_estimate, compact_integration_messages, fit_role_prompt, retry_messages
+from .prompt_builder import ContextProblem, candidate_output_estimate, compact_integration_messages, fit_role_prompt, retry_messages, review_evidence_prompt
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .telemetry import PromptMeter
 
@@ -189,6 +189,8 @@ class RoleRunner:
                             prompt = retry_messages(
                                 messages, validation_diagnostic, simple_outline=simple_outline, kind=request.kind,
                             )
+                        if not adaptive_draft:
+                            prompt = review_evidence_prompt(request, prompt)
                         provider_request = request
                         task = request.initial_task
                         if validation_diagnostic == "output_truncated" and task and task.policy.retry_output_token_budget:
@@ -218,6 +220,7 @@ class RoleRunner:
                             raise RoleRuleError("empty_json_output")
                         output = validate_output(
                             visible_request, response.content,
+                            last_review_attempt=number == max_attempts and not adaptive_draft,
                             live_review=self.mode == "real" and not adaptive_draft,
                             allow_missing_agenda_outline=request.kind == "agenda" and number == self.MAX_ATTEMPTS,
                             assembled_initial_draft=bool(adaptive_draft and request.initial_task),

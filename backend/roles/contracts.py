@@ -26,6 +26,7 @@ from backend.initial_drafts.collaboration import DraftDecision, DraftSuggestion,
 from backend.initial_drafts.contracts import DesignDecision, RequirementScope
 from backend.discussions.project_design import validate_design
 from discussion_orchestration.delivery_constraints import validate_candidate_delivery
+from discussion_orchestration.review_validation import split_current_quote
 from backend.discussions import consolidation
 from backend.discussions.spec_gaps import engineering_acceptance
 from spec_handoff.draft import DraftSpec
@@ -574,6 +575,7 @@ class ScribeDecision(DesignDecision):
 
 
 class ScribeOutput(IntegrationOutput):
+    repair_criterion_ids: dict[Text, list[Text]] = Field(default_factory=dict, exclude=True)
     module_updates: dict[Text, ModuleRevision] = Field(default_factory=dict)
     content: dict[str, Any]
     source_map: dict[Text, Seqs]
@@ -1083,7 +1085,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "先整合本议题已收敛的决定、理由和需要验证的事项。若存在 working_review，"
                 "仅对已达成结论的建议给出 draft_decisions，引用 suggestion_id，说明 accept、reject 或 defer 的理由。"
                 "同目标的不同 update 只有在前提和结果可同时满足时才可全部 accept，逐项说明理由。"
-                "在其中一项用 merged_text 写完整合并内容，各条原文以中文分号连接，重复项只列一次。"
+                "仅在同目标至少两条 update 全部 accept 且确实互补时，在其中一项写 merge_originals=true，系统保留原文并合并。"
                 "不确定时 defer 并登记对应异议。不得合并删除、权限、否定和不同数值边界。"
                 "只在影响交付且查无依据时要求用户补充事实。"
                 "未解决的风险、事实和价值分歧保留在现有问题流程中。"
@@ -1093,6 +1095,8 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                 "若有工作草稿，基于它和已有决策形成候选规格。沿用既有正式需求 ID，保留工作草稿中的有效约束、"
                 "假设、风险和未决问题。已采纳的设计补充仍需独立评审；逐项引用 messages 中的依据。"
                 "在 delivery_requirements 保留已确认的平台和交付物，在 technical_constraints 保留已确认的运行条件。备选栈仍写作备选。"
+                "为每项必需需求写出具体触发条件和可观察的返回值、界面变化或持久化结果。"
+                "验收如含结构化接口数据，逐一写明字段和值，或正确转义字符串内的双引号。"
                 + CANDIDATE_EVIDENCE_RULES
             )
     if request.kind in {"agenda", "initial_outline", "statement"}:
@@ -1217,7 +1221,7 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
             if not request.working_review.suggestions:
                 instructions.append("本版没有待裁决建议，draft_decisions 必须为 []。评审问题和需求 ID 不能当作建议 ID。")
             instructions.append("draft_decisions 只引用 _task_constraints.suggestion_ids 中的 ID，"
-                                "每项写 suggestion_id、decision 和 reason，互补合并可附 merged_text。无可裁决建议就填 []。"
+                                "每项写 suggestion_id、decision 和 reason，互补合并使用 merge_originals。无可裁决建议就填 []。"
                                 "不输出 action、topic_id、总结对象或评分字段。")
         instructions.append("只填写与本轮决定相关的共识、备选方向、分歧和待验证条件。结构化数组没有新增内容时填空数组。"
                             "引用支持本轮结论的消息，并省略规格正文、来源映射和需求变更记录。")
@@ -1300,11 +1304,15 @@ def build_messages(request: RoleRequest, *, system_sizes: dict[str, int] | None 
                             "把每条 acceptance_criterion 原样复制为目标 acceptance_criteria 的一个独立数组元素。"
                             "目标原有验收条文逐字保留并追加新条文，不得删除、改写、拆分或合并；"
                             "只有当前阻断以‘当前稿原文「…」’点名的原条文才可替换，"
+                            "repair_plan 中 reviewed_criteria 是被点名的原文。若它与整改条文冲突，直接修改该句，不能只在后面追加。"
                             "_task_constraints.retain_criteria 列出的条文必须原样保留。"
                             "新旧条文语义重叠或重复也各保留一条，仅完全相同的字符串只保留一次。"
                             "若目标是顶层 acceptance_criteria，按顺序原样复制整改单中已分好的 acceptance_criteria 数组各项，替换旧条文。"
                             "其他目标不可改写、拆分或合并。"
                             "需求使用 source_map，模块使用 module_updates.source_seqs 引用整改内容的 source_seqs。"
+                            "修订既有需求时可在顶层 repair_criterion_ids 填需求 ID 到问题 ID 数组的映射。"
+                            "只从 repair_plan 对应需求下选择编号；讨论历史中的问题编号不能作为选择项。"
+                            "程序只为明确选中的条文补入原文和来源。仍须在 content 中修改冲突的旧句并保留其他字段。"
                             "有冲突或越权则在 disagreements 以“问题ID：具体原因”保留未决，禁止为了关闭而伪造依据。")
     if request.kind in {"draft", "review", "response", "integration"}:
         instructions.append("_task_constraints.related_obligations 提供可能相关的阻断编号分组。"
@@ -1594,7 +1602,39 @@ def apply_delivery_impact(output, issues):
             report.verdict = "PASS"
 
 
-def check_review(request, output, visible):
+def _closure_problem(draft, issue, finding, index):
+    """Resolve references only within this historical issue's frozen criteria."""
+    from discussion_orchestration.review_validation import false_alarm_problem
+    from .repair_plan import quote_entries, resolve_quote
+
+    source_path = f"findings/{index}/source_seqs"
+    if issue.closure_source_seqs == []:
+        return f"{source_path}: closure_source_seqs 为空，无可用关闭证据。must_remain_open 中的问题必须保持 open"
+    if issue.closure_source_seqs and not set(issue.closure_source_seqs).intersection(finding.source_seqs):
+        return f"{source_path} must cite closure_source_seqs; keep open without proof"
+    relevant = set(issue.source_seqs) | set(draft.source_map.get(issue.target_item, ()))
+    if relevant and not relevant.intersection(finding.source_seqs):
+        return f"{source_path} must cite evidence for the issue being closed"
+    criteria = issue.unchanged_criteria
+    if not criteria:
+        return None
+    if finding.current_quote:
+        line = resolve_quote(list(quote_entries(draft, issue.target_item)), finding.current_quote)
+        if line:
+            finding.current_quote = line
+    proof = re.fullmatch(r"原验收\[(\d{1,4})\]\s*输入[：:]\s*(.+?)\s*核对结果[：:]\s*(.+)",
+                         finding.description, re.S)
+    if proof and 1 <= int(proof[1]) <= len(criteria) and proof[2].strip() and proof[3].strip():
+        criterion = criteria[int(proof[1]) - 1]
+        finding.description = f"原验收「{criterion}」。反例：{proof[2].strip()}，核对结果：{proof[3].strip()}"
+    summary = finding.description + (f" 当前稿原文「{finding.current_quote}」" if finding.current_quote else "")
+    if problem := false_alarm_problem(summary, criteria):
+        return (f"findings/{index}/description（问题 {finding.issue_id}）: {problem}。"
+                "请逐字引用原验收条文并写“反例：具体输入与核对结果”；依据不足时保持 open")
+    return None
+
+
+def check_review(request, output, visible, *, last_attempt=False):
     draft = request.draft
     if output.draft_id != draft.id:
         raise RoleRuleError("review must identify the frozen draft")
@@ -1616,15 +1656,38 @@ def check_review(request, output, visible):
         raise RoleRuleError("review must account for all previous issues")
     for index, finding in enumerate(output.findings):
         check_sources(finding.source_seqs, visible, f"findings/{index}/source_seqs")
-        if request.scribe_contract and finding.status == "open" and finding.severity == "blocking":
+        prior = previous.get(finding.issue_id)
+        if prior and finding.status == "closed" and (problem := _closure_problem(draft, prior, finding, index)):
+            if prior.severity == "blocking" and not last_attempt:
+                raise RoleRuleError(problem)
+            # Preserve the original obligation and run normal open-item checks below.
+            finding.status = "open"
+            finding.description = split_current_quote(prior.description)[0]
+            original_sources = [seq for seq in prior.source_seqs if seq in visible]
+            if original_sources:
+                finding.source_seqs = original_sources
+            if prior.severity == "advisory":
+                finding.current_quote = None
+            elif output.verdict == "PASS":
+                output.verdict = "REVISE"
+                output.text = "历史阻断的关闭依据不足，需继续复核。"
+                output.plain_summary = None
+        if finding.status == "open" and finding.severity == "blocking":
             from .repair_plan import quote_entries, resolve_quote
-            entries = list(quote_entries(draft, finding.target_item))
-            resolved = resolve_quote(entries, finding.current_quote)
-            if not resolved:
-                choices = "，".join(f"{path}={code}" for path, code, _ in entries[:5])
-                hint = f"本目标可用编号包括 {choices}" if choices else "请选择 quote_refs 中有本版条文的有效目标"
-                raise RoleRuleError(f"findings/{index}/current_quote 缺少或无法唯一定位引文。{hint}")
-            finding.current_quote = resolved
+            description, inline_quote = split_current_quote(finding.description)
+            prior_quote = split_current_quote(prior.description)[1] if prior else None
+            if request.scribe_contract or finding.current_quote or inline_quote is not None or prior_quote is not None:
+                entries = list(quote_entries(draft, finding.target_item))
+                quote = finding.current_quote or inline_quote
+                resolved = resolve_quote(entries, quote)
+                if not resolved or inline_quote is not None and resolve_quote(entries, inline_quote) != resolved:
+                    choices = "，".join(f"{path}={code}" for path, code, _ in entries[:5])
+                    hint = f"本版该目标可用引文 {choices}" if choices else "该目标没有可引用的本版条文"
+                    raise RoleRuleError(
+                        f"findings/{index}/current_quote（问题 {finding.issue_id}，目标 {finding.target_item}）"
+                        f" 引文不属于当前冻结稿或无法唯一定位。{hint}")
+                finding.description = description
+                finding.current_quote = resolved
         historical_closure = finding.issue_id in previous and finding.status == "closed"
         unresolved = finding.issue_id in previous and previous[finding.issue_id].successor_ids == []
         if finding.target_item not in targets and not historical_closure and not unresolved:
@@ -1634,27 +1697,6 @@ def check_review(request, output, visible):
                 raise RoleRuleError(f"findings/{index}/owner_role outside allowed_roles")
             if finding.status == "closed":
                 raise RoleRuleError(f"findings/{index}/issue_id: closed findings must identify a previously tracked issue in issues")
-        elif finding.status == "closed":
-            issue = previous[finding.issue_id]
-            if issue.closure_source_seqs == []:
-                raise RoleRuleError(f"findings/{index}/closure_source_seqs 为空，无可用关闭证据。_task_constraints.must_remain_open 中的编号"
-                                    "必须在 reassessments 填 status=open，说明目标条目缺失的验收条文或引用。"
-                                    "若有阻断项，返回 REVISE，不能用其他条目的来源代替。")
-            if (issue.closure_source_seqs is not None
-                    and not set(issue.closure_source_seqs).intersection(finding.source_seqs)):
-                raise RoleRuleError(f"findings/{index}/source_seqs must cite closure_source_seqs; keep open without proof")
-            if issue.unchanged_criteria:
-                from discussion_orchestration.review_validation import false_alarm_problem
-                summary = finding.description + (
-                    f" 当前稿原文「{finding.current_quote}」" if finding.current_quote else "")
-                if problem := false_alarm_problem(summary, issue.unchanged_criteria):
-                    raise RoleRuleError(
-                        f"findings/{index}/description（问题 {finding.issue_id}）: {problem}。"
-                        "请逐字引用该目标原验收条文（issues[].unchanged_criteria）并写“反例：具体输入与核对结果”；"
-                        "只做转述或不写反例时保持 open")
-            relevant = set(issue.source_seqs) | set(draft.source_map.get(issue.target_item, ()))
-            if relevant and not relevant.intersection(finding.source_seqs):
-                raise RoleRuleError(f"findings/{index}/source_seqs must cite evidence for the issue being closed")
     open_findings = [finding for finding in output.findings if finding.status == "open"]
     blocked = any(finding.severity == "blocking" for finding in open_findings)
     if output.verdict == "PASS" and blocked:
@@ -1687,11 +1729,17 @@ def related_obligations(issues):
     return [ids for _, ids in groups if len(ids) > 1]
 
 
-def finding_identity(target, condition, description):
+def finding_identity(target, condition, description, current_quote=None):
     # Keep operator signs, case, numbers and negation. A different
     # counterexample can share both the same target and the same condition.
     def canonical(text):
         return " ".join(text.split()).removesuffix("。")
+    description, embedded_quote = split_current_quote(description)
+    quote = current_quote or embedded_quote
+    if quote:
+        # Keep the whole counterexample, including every condition and result.
+        example = re.search(r"(?:^|[。；\n])\s*反例[：:]\s*(\S.*)$", description, re.S)
+        return target, canonical(condition), canonical(example[1] if example else description), quote
     return target, canonical(condition), canonical(description)
 
 
@@ -1703,7 +1751,8 @@ def coalesce_findings(output, issues):
     for finding in ordered:
         if finding.status != "open":
             continue
-        key = finding.severity, finding_identity(finding.target_item, finding.closure_condition, finding.description)
+        key = finding.severity, finding_identity(
+            finding.target_item, finding.closure_condition, finding.description, finding.current_quote)
         # A reassessment can explain progress in new words. The original
         # description remains an alias while the same obligation is open.
         if finding.issue_id in prior and (original := getattr(prior[finding.issue_id], "description", None)):
@@ -2017,7 +2066,8 @@ def validate_initial_routing(request: RoleRequest, output: InitialDraftOutput, v
 
 
 def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outline: bool = False,
-                    assembled_initial_draft: bool = False, live_review: bool = False) -> RoleOutput:
+                    assembled_initial_draft: bool = False, live_review: bool = False,
+                    last_review_attempt: bool = False) -> RoleOutput:
     """按固定角色解码，再核对可见消息、调度建议、草稿或冻结评审的引用。"""
     context = None
     if request.role == "reviewer":
@@ -2262,11 +2312,21 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             ]))
         for field in ("technical_constraints", "acceptance_criteria"):
             output.content = _split_long_sentences(output.content, field)
+        from .repair_plan import apply_selected_repair_criteria, missing_repairs
         check_source_map(output.content, output.source_map, visible)
+        if output.repair_criterion_ids:
+            apply_selected_repair_criteria(request, output, visible)
+            check_source_map(output.content, output.source_map, visible)
+        if request.draft:
+            baseline = {row["id"]: row["acceptance_criteria"] for row in request.draft.content["requirements"]}
+            for row in output.content["requirements"]:
+                # A writer may paste the same criterion while also selecting
+                # its reference. Preserve distinct clauses and their order.
+                if row["acceptance_criteria"] != baseline.get(row["id"]):
+                    row["acceptance_criteria"] = list(dict.fromkeys(row["acceptance_criteria"]))
         if output.requirement_scopes.keys() - output.source_map.keys():
             raise RoleRuleError("requirement_scopes contains an unknown requirement ID")
         check_draft_changes(request, output)
-        from .repair_plan import missing_repairs
         gaps = missing_repairs(request, output, visible)
         if gaps:
             sample = ", ".join(f"{key}→{rid}" for key, rid in gaps[:8])
@@ -2334,7 +2394,8 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
             if missing:
                 raise RoleRuleError(
                     f"requirements 数组下标 {','.join(missing[:8])} 缺少可观察验收。"
-                    "依据原文保留触发条件，用具体结果说明显示、返回、拒绝或保留什么。不要只写操作或泛称符合预期。"
+                    "逐项写“执行具体操作后，返回或显示具体结果”；依据原文列出错误码、字段值或可比较的状态。"
+                    "重启等场景在验收中写出重新查询所返回的具体值。"
                 )
     elif isinstance(output, IntegrationOutput):
         if request.scribe_contract:
@@ -2359,17 +2420,30 @@ def validate_output(request: RoleRequest, raw: str, *, allow_missing_agenda_outl
                 raise RoleRuleError("draft decision must reference an available suggestion from the current revision")
             decisions = {item.suggestion_id: item for item in output.draft_decisions}
             joint = joint_writes(request.working_review.suggestions, decisions)
+            invalid_merges = set()
             for item in request.working_review.suggestions:
                 choice = decisions.get(item.suggestion_id)
-                if choice and choice.merged_text and (item.target_id not in joint or item.operation != "update"):
-                    raise RoleRuleError("draft_decisions/merged_text 须逐项采纳互补更新并保留全部原文，不得改写或扩展")
+                if (choice and (choice.merge_originals or choice.merged_text)
+                        and (item.target_id not in joint or item.operation != "update")):
+                    invalid_merges.add(item.target_id)
                 if choice and choice.decision == "accept":
                     check_sources(item.source_seqs, visible, "draft_decisions/source_seqs")
+            # A bad optional merge must not discard the discussion or overwrite the source item.
+            if invalid_merges:
+                for item in request.working_review.suggestions:
+                    choice = decisions.get(item.suggestion_id)
+                    if choice and item.target_id in invalid_merges:
+                        decisions[item.suggestion_id] = choice.model_copy(update={
+                            "decision": "defer" if choice.decision == "accept" else choice.decision,
+                            "reason": "合并未通过兼容性检查，保留原条目，等待逐项裁决。",
+                            "merge_originals": False, "merged_text": None,
+                        })
+                output = output.model_copy(update={"draft_decisions": list(decisions.values())})
     elif isinstance(output, ReviewReport):
         output = merge_review_report(output, request.issues)
-        check_review(request, output, visible)
+        check_review(request, output, visible, last_attempt=last_review_attempt)
     elif isinstance(output, ReviewOutput):
-        check_review(request, output, visible)
+        check_review(request, output, visible, last_attempt=last_review_attempt)
     if isinstance(output, ReviewOutput):
         coalesce_findings(output, request.issues)
     return output

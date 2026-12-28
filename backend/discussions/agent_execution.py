@@ -1414,6 +1414,13 @@ class AgentExecution:
         conflicts = business_conflicts(suggestions)
         for target in sorted(conflicts - covered):
             competing = [item for item in suggestions if item.target_id == target and item.operation in {"update", "delete", "retain"}]
+            if request.scribe_contract and all(
+                item.operation == "update" and item.severity == "advisory" and not item.requires_user_confirmation
+                for item in competing
+            ):
+                # Disagreeing optional rewrites can be deferred without changing the draft.
+                # The role's actual objections still carry independently identified business conflicts.
+                continue
             refs = sorted({seq for item in competing
                            for seq in (*item.source_seqs, request.working_review.suggestion_message_seqs[item.suggestion_id])})
             changes = "；".join(dict.fromkeys(item.proposed_change for item in competing))

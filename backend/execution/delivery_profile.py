@@ -35,15 +35,21 @@ class DeliveryDefinition(Contract):
     build_node_id: Identifier
     sources: dict[Identifier, str] = Field(min_length=1, max_length=8)
     cases: list[CheckCase] = Field(min_length=1, max_length=16)
+    source_baselines: dict[str, str] | None = Field(default=None, max_length=8)
 
     @model_validator(mode="after")
     def validate_profile(self):
         filenames = self.sources.values()
         if "verification" in self.sources or "logic.py" not in filenames or any(
-            not SAFE_MODULE.fullmatch(name) or name.split(".")[0] in {"con", "prn", "aux", "nul"}
+            (name != "frontend.html" and not SAFE_MODULE.fullmatch(name)) or name.split(".")[0] in {"con", "prn", "aux", "nul"}
             or re.fullmatch(r"(?:com|lpt)[0-9]\.py", name) for name in filenames
         ):
             raise ValueError("源码映射只允许受支持的 Python 文件名，需包含 logic.py")
+        if self.source_baselines and (set(self.source_baselines) - set(filenames)
+                or any(not 0 < len(text.encode("utf-8")) <= 16_384 for text in self.source_baselines.values())):
+            raise ValueError("源码基线必须对应交付文件，且符合单文件产物大小上限")
+        if len(set(filenames)) != len(filenames):
+            raise ValueError("交付源文件名必须唯一")
         if len({case.id for case in self.cases}) != len(self.cases):
             raise ValueError("验收用例编号必须唯一")
         if len(dump(self.model_dump()).encode("utf-8")) > 28_000:
@@ -94,4 +100,9 @@ def configure(ir, definition, spec, *, enabled, mode, check):
         raise invalid_graph("测试与构建必须消费同一批已验证源码")
     if len(set(aligned[0].values())) != len(aligned[0]):
         raise invalid_graph("每个源文件端口须引用不同的 Agent 产物")
-    return {**definition.model_dump(mode="json"), "runtime": f"CPython {sys.version_info.major}.{sys.version_info.minor}"}
+    for port, name in definition.sources.items():
+        if name == "frontend.html":
+            node_id, _ = aligned[0][port]
+            if len(nodes[node_id]["output_ports"]) != 1:
+                raise invalid_graph("前端节点须独立提交 frontend.html")
+    return {**definition.model_dump(mode="json", exclude_none=True), "runtime": f"CPython {sys.version_info.major}.{sys.version_info.minor}"}

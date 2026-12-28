@@ -425,7 +425,8 @@ def _review(req):
                 resolution = f"相关来源消息 {_supporting_messages(req, items[target], sources)}"
             detail = f"复核 {target}，已记录：{resolution}。"
         else:
-            detail = issue.description
+            from discussion_orchestration.review_validation import split_current_quote
+            detail, _ = split_current_quote(issue.description)
         findings.append(dict(issue_id=issue.issue_id, severity=issue.severity, target_item=target,
                              description=detail, owner_role=issue.owner_role, closure_condition=issue.closure_condition,
                              source_seqs=sources, status="closed" if resolved else "open"))

@@ -210,11 +210,21 @@ def compile_ir(package, resource=RESOURCE):
     return graph
 
 def capability_issues(content):
-    """Only implementation tasks have a general native source-output executor."""
-    supported = {"engineering.implementation"}
+    """The native agent can author Python test sources. The host owns execution."""
+    from .assembly import classify
+
+    test_sources = {
+        task.task_id for task in content.tasks
+        if task.deliverables and all(
+            item.target_path and item.target_path.endswith(".py") and classify(item.target_path) == "TEST"
+            for item in task.deliverables
+        )
+    }
     return [{"path": f"/capability_requirements/engineering/{row.task_id}", "task_id": row.task_id,
              "capability": row.capability, "message": f"{row.task_id} 缺少可执行的能力映射（{row.capability}）"}
-            for row in content.capability_requirements.engineering if row.capability not in supported]
+            for row in content.capability_requirements.engineering
+            if row.capability != "engineering.implementation"
+            and not (row.capability == "engineering.verification" and row.task_id in test_sources)]
 
 
 def _package_graph(content):

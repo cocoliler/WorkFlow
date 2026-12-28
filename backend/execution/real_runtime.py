@@ -45,7 +45,7 @@ def _over_context_limit(context_bytes):
     return _context_tokens(context_bytes) > CONTEXT_LIMIT_TOKENS
 
 
-CHECK_EXTENSIONS = {"python": "py", "json": "json"}
+CHECK_EXTENSIONS = {"python": "py", "json": "json", "html": "html"}
 CREDENTIAL = re.compile(
     r"(?i)\bsk-[a-z0-9_-]{16,}|\bbearer\s+[a-z0-9_.-]{20,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"
 )
@@ -190,6 +190,9 @@ def _finite_float(value):
 
 def _inspect_content(content, check):
     """静态验证磁盘正文，模型不执行源码，也无权声明检查已通过。"""
+    if check["kind"] == "html":
+        from .frontend_source import inspect_html
+        return inspect_html(content)
     required = set(check["required_names"])
     if check["kind"] == "python":
         try:

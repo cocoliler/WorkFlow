@@ -194,7 +194,7 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   clearReference: () => void;
 
 }) {
-  const { projectId } = useProject();
+  const { projectId, project } = useProject();
   const sessionKey = storageKey + '.' + projectId;
   const ideaKey = 'workflow.idea.' + projectId;
   const readDraft = (key: string) => {
@@ -209,7 +209,13 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const contextSize = usePaneSize('workflow.width.discussion', 264, 205, 382, 'right');
   const inspectorSize = usePaneSize('workflow.width.spec', 398, 290, 520, 'left');
   const pendingScroll = useRef<number | undefined>(undefined);
-  const [id, setId] = useState(() => readStorage(sessionKey) || (readStorage("design-room.project") === projectId ? readStorage(storageKey) : null));
+  const [id, setId] = useState(() => {
+    const saved = readStorage(sessionKey) || (readStorage("design-room.project") === projectId ? readStorage(storageKey) : null);
+    // Reopen the project on its latest discussion unless a draft or explicit link needs attention.
+    if (project.stage === 'discussion' || reference || readDraft(ideaKey) ||
+        (saved && readDraft('workflow.composer.' + projectId + '.' + saved))) return saved;
+    return null;
+  });
   const [session, setSession] = useState<Session | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -453,6 +459,10 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
       shouldScroll.current = false;
       updateThreadPosition(list);
       return;
+    }
+    if (session?.status === 'completed' && messages.length && shouldScroll.current && !readingAnchor.current && !highlight) {
+      list.scrollTop = 0;
+      shouldScroll.current = false;
     }
     if (shouldScroll.current && !readingAnchor.current) {
       const target = list.querySelector(':scope > .clarification-card:not([hidden])');
@@ -1004,7 +1014,8 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
   const activeDraft = session?.active_draft;
   const artifact = discussionArtifact(session);
   const workingDraftSeq = session?.initial_draft?.discussion_seq;
-  const hasDraftAnchor = workingDraftSeq != null && messages.some(message => message.seq === workingDraftSeq && message.kind !== 'system');
+  const hasDraftAnchor = workingDraftSeq != null && rounds.some(round =>
+    round.entries.some(entry => entry.type !== 'Progress' && entry.message.seq === workingDraftSeq));
   const currentReview = reviews?.filter((review) => review.draft_id === activeDraft?.draft_id).at(-1);
   const [readingHistory, setReadingHistory] = useState(false);
   const readiness = session?.signoff_readiness;
@@ -1545,13 +1556,12 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                 onClick={() => jumpToRound(message.seq)} />;
             })}
           </nav>}
-          <div ref={thread} id="discussion-thread" data-session-id={id} className="thread" role="region" aria-label="讨论消息" tabIndex={-1}
+          <div key={id ?? "new"} ref={thread} id="discussion-thread" data-session-id={id} className="thread" role="region" aria-label="讨论消息" tabIndex={-1}
             onScroll={(event) => {
               const list = event.currentTarget;
               shouldScroll.current = isAtThreadBottom(list);
               updateThreadPosition(list);
             }}>
-            {!hasDraftAnchor && workingDraftCard}
             {id ? <MessageReferenceContext.Provider value={{
               locate, requirement: showReference, requirements: new Set(activeDraft?.content.requirements?.map(item => item.id)),
               messages: messageAuthors,
@@ -1704,7 +1714,9 @@ export function DiscussionWorkspace({ openDemo, openPlanning, reference, clearRe
                   renderActions={(message) => <>{messageReferences(message)}{replyButton(message.seq)}</>} />)}
               </details>}
             </details>;
-            })}</MessageReferenceContext.Provider> : restoring ? (
+            })}
+            {!hasDraftAnchor && session && messages.length >= session.last_seq && workingDraftCard}
+            </MessageReferenceContext.Provider> : restoring ? (
               readError ? <button onClick={() => void refresh.current()}>重新读取项目历史</button>
                 : <p role="status">正在读取项目历史…</p>
             ) : <form className="welcome live-form" onSubmit={(event) => { event.preventDefault(); create(); }}>

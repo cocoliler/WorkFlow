@@ -548,7 +548,13 @@ class HostWorkingDraftTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self._check_same_object_proposals(mutually_exclusive=False, merge=True, mode=mode)
 
-    def _check_same_object_proposals(self, *, mutually_exclusive, merge=False, mode="1"):
+    def test_same_target_union_can_use_originals_without_transcribing(self):
+        self._check_same_object_proposals(mutually_exclusive=False, merge=True, use_originals=True)
+
+    def test_incompatible_union_defers_without_stopping_discussion(self):
+        self._check_same_object_proposals(mutually_exclusive=True, merge=True, use_originals=True)
+
+    def _check_same_object_proposals(self, *, mutually_exclusive, merge=False, mode="1", use_originals=False):
         original = SimulationProvider.complete
         checked = []
 
@@ -577,7 +583,10 @@ class HostWorkingDraftTests(unittest.TestCase):
                     for item in request.working_review.suggestions
                 ]
                 if merge and output["draft_decisions"]:
-                    output["draft_decisions"][0]["merged_text"] = "保留操作日志；注明开始和结束时间"
+                    if use_originals:
+                        output["draft_decisions"][0]["merge_originals"] = True
+                    else:
+                        output["draft_decisions"][0]["merged_text"] = "保留操作日志；注明开始和结束时间"
             return Completion(json.dumps(output), result.usage)
 
         with patch.dict(os.environ, {"DISCUSSION_FOCUSED_COLLABORATION": mode}), \
@@ -585,12 +594,16 @@ class HostWorkingDraftTests(unittest.TestCase):
             sid, path = self.create()
             state = self.wait_for_agents(path)
         self.assertEqual(state["status"], "awaiting_confirmation", state["participants"])
-        if merge:
+        if merge and not mutually_exclusive:
             current = state["initial_draft"]
             edits = current["working_changes"]["edits"]
             self.assertEqual({item["suggestion"]["agent_role"] for item in edits}, {"product", "architect"})
             self.assertEqual([item["decision"] for item in edits], ["accept", "accept"])
-            self.assertEqual(current["working_draft"]["content"]["modules"][0]["text"], "保留操作日志；注明开始和结束时间")
+            text = current["working_draft"]["content"]["modules"][0]["text"]
+            if use_originals:
+                self.assertCountEqual(text.split("；"), ["保留操作日志", "注明开始和结束时间"])
+            else:
+                self.assertEqual(text, "保留操作日志；注明开始和结束时间")
         if not mutually_exclusive:
             self.assertEqual(checked, [])
             self.assertIsNone(state["scorecard"])

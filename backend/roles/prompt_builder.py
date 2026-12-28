@@ -420,6 +420,12 @@ def input_rules(request, *, bind_format=False):
                 re.search(r"重启后|重新启动后", text) for text in users.values()):
             rules.append("用户已写明重启后可观察结果时，在对应验收中沿用原句，保留记录对象、状态与时间范围。"
                          "有效数据仍在不表示保留所有历史记录。仅在用户要求时才约定历史、轮询或自动推送。")
+        if request.kind == "draft" and request.working_review:
+            rules.append("交付标签由系统填充。特别是 technical_constraints 中的运行环境请写作普通句子，"
+                         "例如‘程序在指定环境中运行’，用原文的具体环境替换示例，省略‘运行环境：’前缀。"
+                         "用户明确要求逐项验收时按其粒度成稿。每项验收写操作后返回的具体字段值或错误码。")
+            if not request.draft:
+                rules.append("首稿的需求编号由系统分配，requirements 数组各项省略 id 和编号字段。")
         if upstream_inputs(users):
             rules.append(UPSTREAM_HINT)
         if sqlite_only(users):
@@ -473,6 +479,13 @@ def encode_task(request, *, review_targets=None):
         frozen.pop("analysis", None)
     if request.kind == "draft":
         from .repair_plan import repair_plan, retained_criteria
+        if not request.draft:
+            constraints["acceptance_guidance"] = (
+                "按用户列出的独立需求逐项成稿，不另拆每项的异常分支。每条需求内至少写一句完整的可观察验收："
+                "具体输入或操作后，显示/返回具体字段、数值或提示原文。重启后也写出重新查询的具体值。"
+                "不要只写动作、能力或抽象结论。每项 source_seqs 同时引用用户原始目标和相关补充说明。"
+                "验收中用具体结果描述变化，保留用户的对象原词，不扩展无依据的功能。"
+            )
         if request.scribe_contract and not request.draft:
             from discussion_orchestration.candidate_scope import explicit_input_format
             source = explicit_input_format({m.seq: m.text for m in request.messages if m.role == "user"})
@@ -560,6 +573,53 @@ def compact_integration_messages(request, messages):
     if changed:
         return [messages[0], {**messages[1], "content": _encode(task)}, *messages[2:]]
     return None
+
+
+def review_evidence_prompt(request, messages):
+    """Extend the provider prompt without changing saved review checkpoint keys."""
+    if request.kind != "review":
+        return messages
+    hint = (
+        "保留历史阻断前，请核对本版目标的完整正文、验收及相关顶层条目。"
+        "开放阻断的 current_quote 必须指向本版实际存在且仍有问题的一整条原句。"
+        "已消失的旧句、拼接句和仅复述历史结论均不能作为阻断依据。"
+        "如冲突只剩在项目目标等其他条目，按证据复核旧目标，指出本版仍有冲突的真实目标。"
+    )
+    if any(issue.unchanged_criteria for issue in request.issues):
+        hint += (
+            "未修改条目的关闭依据也可在 description 使用简写“原验收[序号] 输入：具体场景 核对结果：具体结果”。"
+            "序号从 1 起，只能选该问题 unchanged_criteria 中的条文，系统按编号还原原文。"
+            "保留来源编号。依据不足时保持 open，开放建议不阻断 PASS。"
+        )
+    from discussion_orchestration.review_validation import split_current_quote
+    from .repair_plan import quote_entries, requested_criterion, resolve_quote
+    shared = {}
+    removed_quotes = []
+    for issue in request.issues:
+        _, old_quote = split_current_quote(issue.description)
+        if (request.draft and issue.severity == "blocking" and old_quote
+                and not resolve_quote(list(quote_entries(request.draft, issue.target_item)), old_quote)):
+            removed_quotes.append({"issue_id": issue.issue_id, "target_item": issue.target_item})
+        if issue.severity == "blocking" and issue.closure_source_seqs and (clause := requested_criterion(issue.verification)):
+            key = (issue.target_item, tuple(issue.successor_ids or ()), clause)
+            shared.setdefault(key, []).append(issue)
+    groups = []
+    for issues in shared.values():
+        if len(issues) > 1 and (sources := set.intersection(*(set(i.closure_source_seqs) for i in issues))):
+            groups.append({"issue_ids": [i.issue_id for i in issues], "source_seqs": sorted(sources)})
+    if groups:
+        hint += (
+            "以下各组的目标、整改验收和可用来源相同。每组先共用一次反例核对，"
+            "再按各自原关闭条件逐个返回状态，禁止把另一个问题的通过直接当成本项通过。"
+            + _encode(groups)
+        )
+    if removed_quotes:
+        hint += (
+            "以下问题的上版引文已不在本版目标中。用原反例分别检查本版需求正文、验收、项目目标和关联模块。"
+            "若现行文字已经排除该反例且有关闭依据，关闭该编号并说明对应结果；若反例仍成立，指出本版实际造成冲突的条文。"
+            + _encode(removed_quotes)
+        )
+    return [{**messages[0], "content": messages[0]["content"] + "\n" + hint}, *messages[1:]]
 
 
 def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
@@ -676,9 +736,28 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "只有当前阻断以‘当前稿原文「…」’点名的条文才可替换；语义重叠也两条并存，不得合并、拆分或改写。"
             "保留原来源与其余字段，返回完整 JSON。"
         )
-    elif kind == "draft" and diagnostic.startswith("整改漏项 "):
+    elif kind == "draft" and diagnostic == "dict_type at repair_criterion_ids":
         feedback["format_instruction"] = (
-            "按 _task_constraints.repair_plan 先逐项复制再成稿。顶层验收用已分条的数组；"
+            "repair_criterion_ids 必须是 JSON 对象，键为既有需求 ID，值为问题 ID 数组。"
+            "没有需要追加的整改条文时省略整个字段，勿填数组。"
+        )
+    elif kind == "draft" and diagnostic.startswith("repair_criterion_ids"):
+        feedback["format_instruction"] = (
+            "保留候选稿已写入的正文和验收，修正 repair_criterion_ids。"
+            "该字段可省略；使用时只复制 _task_constraints.repair_plan 对应需求下有 acceptance_criterion 的编号，"
+            "不要从 issues 或历史消息自行分配编号。若省略，则逐条保留对应验收及来源。"
+        )
+    elif kind == "draft" and diagnostic.startswith("整改漏项 "):
+        plan = read_prompt_data(messages).get("_task_constraints", {}).get("repair_plan", {})
+        required = {
+            target: {key: edit for key, edit in edits.items() if f"{key}→{target}" in diagnostic}
+            for target, edits in plan.items()
+        }
+        feedback["missing_repairs"] = {target: edits for target, edits in required.items() if edits}
+        feedback["format_instruction"] = (
+            "先逐条处理 missing_repairs。新旧文义冲突时改写被 reviewed_criteria 点名的旧句，保留其余条件。"
+            "既有需求可用顶层 repair_criterion_ids 按需求选择缺失的问题 ID，由程序还原准确条文及来源。"
+            "按 _task_constraints.repair_plan 核对其他条目。顶层验收用已分条的数组；"
             "需求或模块每个问题各用一个完整原文字符串，连同标点、反引号与数值。"
             "相似但不同的条文不可合并。原有验收条文逐字保留并追加新条文，不得删除或改写未被当前阻断点名的原条文。"
             "核对来源后返回完整 JSON。"
@@ -934,4 +1013,10 @@ def retry_messages(messages, diagnostic, *, simple_outline=False, kind=None):
             "scorecard": {"options": [{"option_id": key, "title": f"方案 {key}", "scores": scores,
                                        "covered_issue_ids": [], "constraint_source_seqs": []} for key in ("A", "B")]},
         }
+    if kind == "review" and ("current_quote" in diagnostic or "当前稿原文不属于本版目标" in diagnostic):
+        feedback["format_instruction"] = feedback.get("format_instruction", "") + (
+            "重新判断报错所指问题，保留其他有效复核结论。"
+            "先将原反例代入当前稿。如果当前稿已经解决问题且有可用关闭证据，返回该编号 closed 并说明结果。"
+            "只有反例仍成立时才返回 open，引用当前目标一条完整原文；如果剩余冲突在其他目标，单独指向真正有问题的条目。"
+        )
     return [*messages, {"role": "user", "content": _encode(feedback)}]

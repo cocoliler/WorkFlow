@@ -20,14 +20,14 @@ from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, 
 from .evidence import load_checkpoint, matches_outputs, read_evidence, retract_outputs, stage_inputs
 from .graph_runner import execute_graph, parallel_limit
 from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
-from .runtime import ExecutionFailure, execute_node, prepare_workspace
+from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
 from .workflow import workflow_resources
 from .workflow_operations import execute_builtin
 
 
 logger = logging.getLogger("flowstudio.execution")
 MAX_PENDING = 25
-MAX_DEEPSEEK_NODES = 4
+MAX_DEEPSEEK_NODES = 20
 CANCELED = "EXECUTION_CANCELED"
 
 
@@ -1162,6 +1162,7 @@ class ExecutionService:
                 evidence = execute_node(workspace, **arguments)
             else:
                 guidance, checker, port_checks = None, None, None
+                node_check = configuration["check"]
                 if base_files:
                     arguments["node"] = {**ir_node, "output_ports": [
                         {**port, "description": f"{port.get('description', '')} Git path: {base_files[port['id']]['path']}."}
@@ -1179,7 +1180,16 @@ class ExecutionService:
                 if delivery is not None:
                     mapped_ports = {row["from_port"]: row["to_port"] for row in ir["data_bindings"]
                                     if row["to_node"] == delivery["check_node_id"] and row.get("from_node") == node_id}
-                    if mapped_ports:
+                    if "frontend.html" in (delivery["sources"][name] for name in mapped_ports.values()):
+                        node_check = {"kind": "html", "required_names": []}
+                        guidance = (
+                            "Return a complete self-contained HTML document, with inline CSS and JavaScript and a "
+                            "registration form with id=app. Use existing POST /api/action for all data. Do not use "
+                            "external assets. Read the frozen prior-frontend.html input if present and retain the "
+                            "existing interface, accessibility and behavior while implementing the signed scope. "
+                            "Use write_and_submit for the HTML deliverable."
+                        )
+                    elif mapped_ports:
                         entry_ports = sorted(port for port, name in mapped_ports.items()
                                              if delivery["sources"][name] == "logic.py")
                         helper_ports = sorted(set(mapped_ports) - set(entry_ports))
@@ -1194,9 +1204,23 @@ class ExecutionService:
                                        if port in entry_ports else [] for port in mapped_ports}
                         checker = delivery_build.candidate_checker(workspace, delivery, mapped_ports, emit, cancelled,
                                                                    self.model_secret)
+                    source_baselines = delivery.get("source_baselines") or {}
+                    for name in mapped_ports.values():
+                        output_file = delivery["sources"][name]
+                        if output_file not in source_baselines:
+                            continue
+                        source_bytes = source_baselines[output_file].encode("utf-8")
+                        filename = f"prior-{output_file}"
+                        _Workspace(workspace).write(filename, source_bytes)
+                        arguments["input_artifacts"].append({
+                            "id": new_id(), "node_id": "source-baseline", "source_task_id": None,
+                            "input_port": filename, "deliverable_id": filename,
+                            "path": filename, "size_bytes": len(source_bytes), "sha256": sha256(source_bytes).hexdigest(),
+                        })
+                        guidance += " Read the frozen " + filename + " input and preserve its established behavior."
                 evidence = execute_real_node(workspace, **arguments, provider=self.model, budget=budget,
                                              profile_guidance=guidance, post_verify=checker, port_checks=port_checks,
-                                             check=configuration["check"], cancelled=cancelled,
+                                             check=node_check, cancelled=cancelled,
                                              secret=self.model_secret, user_messages=user_messages,
                                              previous_failures=previous_failures,
                                              record_child=record_child if profile == DELEGATION_PROFILE else None)

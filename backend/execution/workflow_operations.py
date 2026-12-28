@@ -16,6 +16,7 @@ from .runtime import ExecutionFailure, NODE_DEADLINE_SECONDS, _Workspace, _activ
 _CHECK_REPORT = "workflow-check-report/v1"
 _SOURCE_FORMATS = {"py": "python", "json": "json"}
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,230}\.(?:py|json)", re.IGNORECASE)
+_SAFE_HTML_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,230}\.html", re.IGNORECASE)
 _RESERVED_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)", re.IGNORECASE)
 _HASH = re.compile(r"[a-f0-9]{64}")
 _TOOLS = {
@@ -26,10 +27,11 @@ _TOOLS = {
 }
 
 
-def _read_input(files, artifact, secret):
+def _read_input(files, artifact, secret, *, html=False):
     """在节点私有目录内重新检查文件位置、字节数、摘要和正文。"""
     name = artifact.get("path")
-    if not isinstance(name, str) or not _SAFE_NAME.fullmatch(name) or _RESERVED_NAME.match(name):
+    allowed_name = _SAFE_HTML_NAME if html else _SAFE_NAME
+    if not isinstance(name, str) or not allowed_name.fullmatch(name) or _RESERVED_NAME.match(name):
         raise ExecutionFailure("PATH_DENIED")
     identities = [artifact.get(key) for key in ("id", "node_id", "deliverable_id")]
     if any(not isinstance(value, str) or not value or len(value) > 256 for value in identities):
