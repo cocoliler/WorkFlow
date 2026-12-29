@@ -44,6 +44,7 @@ _SYSTEM = (
     "保持任务简明，合并同一交付物的细小步骤；验收标准应可检查且避免复述规格。"
     "只有会阻止拆解的关键信息缺失才写入 blocking_questions，非关键推断放 assumptions。"
     "dependencies 只引用候选任务。图关系由独立编排器校验，不声称已执行或已保存。"
+    "每个 kind=task 的输入都必须在当前任务 dependencies 中列出其 task_id，间接依赖不足以读取产物。"
     f"每个 deliverable 必须是一个可直接运行的单文件，控制在 {MAX_ARTIFACT_BYTES} 字节（约 400 行）以内；"
     f"单个任务最多 {MAX_NODE_DELIVERABLES} 个产物。放不下时拆成有依赖关系的多个任务，"
     "不要把多个文件或整个模块塞进同一个产物，也不要让单个任务承担反复重写。"

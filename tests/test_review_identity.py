@@ -68,6 +68,44 @@ def test_response_reference_without_any_edit_does_not_close_the_other_issue():
     assert problem(session, [a, b])
 
 
+def test_submission_rejects_old_or_combined_quote_but_accepts_current_goal_evidence():
+    old = "导入前预览记录数。"
+    current = "导入前预览书籍数。"
+    condition = "附件另列，不并入书籍数"
+    session, (history,) = scenario([row("FR-08", old)], [row("FR-08", current, condition)],
+                                   [("FR-08", condition)])
+    session.current_draft.content["goals"] = [old]
+    for quote in (old, current + condition):
+        stale = replace(history, summary=f"仍含糊。 当前稿原文「{quote}」")
+        assert "当前稿原文不属于本版目标" in problem(session, [], [stale])[1]
+    goal = replace(history, finding_id="goal", issue_id="goal", target_item="goals",
+                   summary=f"项目目标还含糊。 当前稿原文「{old}」")
+    assert problem(session, [history], [goal]) is None
+    session.current_draft.content["goals"] = [current]
+    assert "当前稿原文不属于本版目标" in problem(session, [history], [goal])[1]
+    assert problem(session, [history]) is None
+
+
+def test_identical_current_counterexamples_merge_without_merging_distinct_results():
+    from backend.roles.design_stages import combine_reviews
+
+    def finding(key, intro, result, quote="原句"):
+        return dict(issue_id=key, target_item="FR-08", severity="blocking", status="open",
+                    description=f"{intro}。反例：空书库导入后显示{result}。",
+                    closure_condition="空库必须显示 0 本书", current_quote=quote, source_seqs=[1])
+
+    def report(findings):
+        return dict(findings=findings, verdict="REVISE", questions=[], source_seqs=[1])
+
+    global_report = report([finding("global", "全局说明", "1 本书")])
+    local_report = report([finding("same", "模块说明", "1 本书"),
+                           finding("different", "模块说明", "2 本书"),
+                           finding("other-quote", "模块说明", "1 本书", "另一原句")])
+    merged = combine_reviews(global_report, [("backup", local_report)], [])
+    assert len(merged["findings"]) == 3
+    assert "global" in merged["module_reviews"]["backup"]["finding_ids"]
+
+
 @pytest.mark.parametrize("changes", [[], [change("a")], [change("a", "b"), change("b", "a")],
                                      [change("a", "b"), change("a", "b")]])
 def test_unresolved_lineage_can_remain_open_but_cannot_close(changes):

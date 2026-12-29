@@ -565,6 +565,107 @@ def test_review_unit_retries_false_alarm_with_feedback_before_checkpointing():
     assert "未修改条目的误报复核" in json.dumps(prompts[1], ensure_ascii=False)
 
 
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("severity", ["advisory", "blocking"])
+def test_unproven_closure_preserves_issue_and_completed_review(strict, severity):
+    from backend.roles.repair_plan import quote_entries
+
+    spec = Fixture().spec
+    row = spec["requirements"][0]
+    target = row["id"]
+    criterion = row["acceptance_criteria"][0]
+    issue = dict(issue_id="old", target_item=target, severity=severity, description="覆盖提示待核对",
+                 closure_condition="说明覆盖后果", owner_role="product", source_seqs=[1],
+                 closure_source_seqs=[1], unchanged_criteria=[criterion])
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="复核", issues=[
+            issue, dict(issue, issue_id="verified"),
+            dict(issue, issue_id="invalid-index", severity="advisory"),
+            dict(issue, issue_id="no-proof", severity="advisory", closure_source_seqs=[]),
+        ],
+        scribe_contract=int(strict),
+        messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user", text="覆盖前须确认")],
+        draft={"id": "d", "session_id": "room", "input_version": 1, "revision": 1, "content": spec,
+               "source_map": {item["id"]: [1] for item in spec["requirements"]}, "design_context": {}})
+    ref = next(code for _, code, line in quote_entries(request.draft, target) if line == criterion)
+    prompts = []
+
+    class Provider:
+        model = "fixture"
+
+        async def complete(self, scoped, messages):
+            prompts.append(messages)
+            answer = dict(draft_id="d", verdict="PASS", source_seqs=[1], questions=[], reassessments=[
+                dict(issue_id="old", status="closed", description="已经满足要求。", source_seqs=[1],
+                     current_quote=ref if strict else None),
+                dict(issue_id="verified", status="closed", source_seqs=[1],
+                     description="原验收[1] 输入：选择空备份 核对结果：确认前保留原书库"),
+                dict(issue_id="invalid-index", status="closed", source_seqs=[1],
+                     description="原验收[2] 输入：选择空备份 核对结果：确认前保留原书库"),
+                dict(issue_id="no-proof", status="closed", source_seqs=[1],
+                     description="原验收[1] 输入：选择空备份 核对结果：确认前保留原书库"),
+            ])
+            if strict:
+                answer["checks"] = []
+            else:
+                answer.update(text="复核完成", new_findings=[])
+            return Completion(json.dumps(answer))
+
+    stages = DesignStages(Provider(), Checkpoints(), "lease")
+    for _ in range(2):
+        result = asyncio.run(stages.complete(request, build_messages(request)))
+        checked = validate_output(request, result.content)
+        findings = {f.issue_id: f for f in checked.findings}
+        assert findings["old"].status == "open" and findings["old"].severity == severity
+        assert findings["old"].description == issue["description"]
+        assert findings["verified"].status == "closed" and criterion in findings["verified"].description
+        assert findings["invalid-index"].status == findings["no-proof"].status == "open"
+        assert checked.verdict == ("PASS" if severity == "advisory" else "REVISE")
+    assert len(prompts) == (1 if severity == "advisory" else 2)
+
+
+def test_review_retries_stale_quote_and_closes_each_fixed_issue():
+    spec = Fixture().spec
+    row = spec["requirements"][0]
+    stale = "导入前预览所有记录总数。"
+    criterion = "有效空备份即使有附属记录，仍显示将导入 0 本书。"
+    row["acceptance_criteria"] = [criterion]
+    issue = dict(issue_id="old", target_item=row["id"], severity="blocking", owner_role="product",
+                 description=f"导入预览混用单位。 当前稿原文「{stale}」",
+                 closure_condition="书籍计数排除附属记录", source_seqs=[1], closure_source_seqs=[1],
+                 verification="验收条文：" + criterion)
+    issues = [issue, dict(issue, issue_id="duplicate")]
+    request = RoleRequest(role="reviewer", kind="review", logical_task_id="review", session_id="room",
+        input_version=1, topic_id="T1", user_input="复核", issues=issues,
+        messages=[SourceMessage(session_id="room", input_version=1, seq=1, role="user", text=criterion)],
+        draft=dict(id="d", session_id="room", input_version=1, revision=6, content=spec,
+                   source_map={item["id"]: [1] for item in spec["requirements"]}, design_context={}))
+    prompts = []
+
+    class Provider:
+        model = "fixture"
+
+        async def complete(self, scoped, messages):
+            prompts.append(messages)
+            first = len(prompts) == 1
+            return Completion(json.dumps(dict(
+                draft_id="d", verdict="REVISE" if first else "PASS", text="完成复核", source_seqs=[1],
+                questions=[], new_findings=[], reassessments=[
+                    dict(issue_id=i["issue_id"], status="open" if first and i == issue else "closed",
+                         description=i["description"] if first and i == issue else criterion, source_seqs=[1])
+                    for i in issues],
+            )))
+
+    result = asyncio.run(DesignStages(Provider(), Checkpoints(), "lease").complete(request, build_messages(request)))
+    checked = validate_output(request, result.content)
+    assert checked.verdict == "PASS"
+    assert {f.issue_id: f.status for f in checked.findings} == {"old": "closed", "duplicate": "closed"}
+    assert len(prompts) == 2
+    assert "上版引文已不在本版" in prompts[0][0]["content"]
+    assert "每组先共用一次反例核对" in prompts[0][0]["content"]
+    assert "重新判断报错所指问题" in prompts[1][-1]["content"]
+
+
 def test_outer_review_rejection_invalidates_named_unit_and_replays_feedback():
     from backend.roles.contracts import PriorIssue
 
@@ -762,6 +863,50 @@ def test_global_acceptance_split_preserves_detailed_evidence():
         validate_output(task, json.dumps(output))
     feedback = json.loads(retry_messages([], str(exc.value), kind="draft")[-1]["content"])
     assert "完整整改条文" in feedback["format_instruction"]
+
+
+def test_legacy_revision_retry_can_select_missing_criterion_without_recopying_it():
+    task, candidate = _candidate(count=2)
+    task.working_review = None
+    target = "FR-0"
+    old = candidate["content"]["requirements"][0]["acceptance_criteria"][0]
+    protected = "取消导入时保留现有数据。"
+    task.draft.content["requirements"][0]["acceptance_criteria"].append(protected)
+    clause = "校验成功后仅显示备份中的书籍数量，附属记录单独计数。"
+    already_present = "备份没有书籍时预览显示 0 本书。"
+    task.messages.append(task.messages[0].model_copy(update={"seq": 2, "role": "product", "text": clause}))
+    from backend.roles.contracts import PriorIssue, RoleRuleError
+    issue = dict(issue_id="missing", target_item=target, severity="blocking", owner_role="product",
+                 description=f"口径冲突。 当前稿原文「{old}」", closure_condition="书籍单独计数",
+                 treatment="明确书籍计数", verification="验收条文：" + clause,
+                 source_seqs=[1], closure_source_seqs=[2])
+    task.issues = [PriorIssue(**issue), PriorIssue(**{**issue, "issue_id": "already",
+                   "verification": "验收条文：" + already_present})]
+    task.messages.append(task.messages[0].model_copy(update={"seq": 3, "role": "product", "text": "待分配的讨论意见"}))
+    task.issues.append(PriorIssue(**{**issue, "issue_id": "unassigned", "target_item": "background",
+                                   "closure_source_seqs": [3], "verification": "验收条文：待分配的验收。"}))
+    row = candidate["content"]["requirements"][0]
+    row["acceptance_criteria"] = ["预览显示覆盖风险，确认前原库不变。", protected, already_present]
+    other = deepcopy(candidate["content"]["requirements"][1])
+    retry = deepcopy(dict(candidate, repair_criterion_ids={target: ["unassigned", "missing", "missing"]}))
+    retry["content"]["requirements"][0]["acceptance_criteria"].append(already_present)
+    provider = WholeProvider(json.dumps(candidate), json.dumps(retry))
+    result = asyncio.run(RoleRunner("s", provider, mode="real").run(task))
+    assert not result.error, result.attempts
+    hint = json.dumps(provider.prompts[1], ensure_ascii=False)
+    assert "missing_repairs" in hint and "reviewed_criteria" in hint
+    assert result.output["content"]["requirements"][0]["acceptance_criteria"] == [*row["acceptance_criteria"], clause]
+    assert result.output["content"]["requirements"][1] == other
+    assert result.output["source_map"][target] == [1, 2]
+    assert "repair_criterion_ids" not in result.output
+    with pytest.raises(RoleRuleError, match="整改漏项.*missing"):
+        validate_output(task, json.dumps(dict(candidate, repair_criterion_ids={target: ["unassigned"]})))
+    with pytest.raises(RoleRuleError, match="没有本目标"):
+        validate_output(task, json.dumps(dict(candidate, repair_criterion_ids={"FR-1": ["missing"]})))
+    incomplete = deepcopy(retry)
+    incomplete["content"]["requirements"][0]["acceptance_criteria"].remove(protected)
+    with pytest.raises(RoleRuleError, match="不得删除未被当前阻断点名"):
+        validate_output(task, json.dumps(incomplete))
 
 
 def test_global_repair_plan_uses_same_split_as_preflight():

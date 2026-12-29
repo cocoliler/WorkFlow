@@ -113,7 +113,8 @@ def wire_messages(request, mode, sizes):
     if mode == "initial":
         detail = (
             "text 只写一句摘要，正文只写一次。按独立业务动作成稿，每条引用支持它的用户原话。"
-            "同一操作的不同前提、结果和异常放在同一条的多项验收，跨模块也只写一条。"
+            "用户明确要求分别成条的验收项逐项保留，其他同一操作的不同前提、结果和异常放在同一条的多项验收。"
+            "只输出 Schema 声明的字段，确认内容和未决事项分别放入已有的 confirmed_assumptions 和 disagreements。"
             "用户已指定操作时点时不要提前执行。建议即使得到回应也不代表用户批准。"
             "有模块归属时用非空 module_ids，省略 scope 或填 modules。只有无归属的全局需求才写 scope=global 并省略 module_ids。引用约束用 constraint_ids。"
             "编号、引用映射以及已绑定字段由程序填入，不输出外层 content 或 id。"

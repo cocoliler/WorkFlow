@@ -18,6 +18,25 @@ from .runtime import ExecutionFailure, _Workspace, _file_name, _json_bytes, prep
 from .workflow_operations import _read_input, _save, _zip_member
 
 MAX_SOURCE_BYTES = 48 * 1024
+FRONTEND_LAUNCHER = b"""import sys
+import web_runtime
+from ui_page import PAGE
+
+
+class FrontendHandler(web_runtime.Handler):
+    def end_headers(self):
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "connect-src 'self'; img-src data:; form-action 'self'; base-uri 'none'",
+        )
+        super().end_headers()
+
+
+web_runtime.PAGE = PAGE
+web_runtime.Handler = FrontendHandler
+sys.exit(web_runtime.main())
+"""
 ALLOWED = {
     ast.Module, ast.FunctionDef, ast.Lambda, ast.arguments, ast.arg, ast.Expr, ast.Assign, ast.AugAssign, ast.Return,
     ast.If, ast.IfExp, ast.For, ast.Break, ast.Continue, ast.Pass, ast.Raise,
@@ -135,9 +154,21 @@ def _archive(entries):
 
 
 def _app(sources):
-    logic = validate_sources(sources)
+    frontend = sources.get("frontend.html")
+    logic = validate_sources({name: data for name, data in sources.items() if name != "frontend.html"})
     launcher = Path(__file__).with_name("web_entry.py").read_bytes()
-    return _archive({"__main__.py": launcher, "logic.py": logic})
+    entries = {"__main__.py": launcher, "logic.py": logic}
+    if frontend is not None:
+        from .frontend_source import inspect_html
+        page = frontend.decode("utf-8")
+        if inspect_html(page):
+            raise ExecutionFailure("DELIVERY_FRONTEND_INVALID")
+        entries.update({
+            "__main__.py": FRONTEND_LAUNCHER,
+            "web_runtime.py": launcher,
+            "ui_page.py": ("PAGE = " + repr(page) + "\n").encode("utf-8"),
+        })
+    return _archive(entries)
 
 
 def _evidence_source(files, mapping, inputs, secret):
@@ -147,7 +178,7 @@ def _evidence_source(files, mapping, inputs, secret):
         if input_port not in mapping:
             continue
         name = mapping[input_port]
-        data, _ = _read_input(files, item, secret)
+        data, _ = _read_input(files, item, secret, html=name == "frontend.html")
         if input_port in handled or (name in sources and data != sources[name]):
             raise ExecutionFailure("INTEGRATION_SOURCE_CONFLICT")
         sources[name] = data
@@ -291,7 +322,7 @@ def execute_build(workspace, node, inputs, config, emit, canceled, secret):
         "# WorkFlow Python Web 应用\n\n"
         "需要 CPython 3.11 或以上。解压后在该目录执行下列命令。\n\n"
         f"测试 {REPRODUCE[0]}\n\n启动 {REPRODUCE[1]}\n\n"
-        "打开 http://127.0.0.1:8765/。按 verification-cases.json 中的格式提交操作。\n"
+        "打开 http://127.0.0.1:8765/ 使用应用。\n"
         "状态写入启动目录下的 state.json。源码位于 source/，应用侦听本机环回地址。\n"
     ).encode("utf-8")
     bundle = _archive({"app.pyz": app, "README.md": readme, "verification.json": _json_bytes(record),

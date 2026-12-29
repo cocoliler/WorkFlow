@@ -1141,6 +1141,9 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
                 output["verdict"] = "REVISE"
                 for finding in output["findings"]:
                     finding["status"] = "open"
+                    target = next(row for row in request.draft.content["requirements"]
+                                  if row["id"] == finding["target_item"])
+                    finding["current_quote"] = target["text"]
             return Completion(json.dumps(output), response.usage)
 
         with TemporaryDirectory() as directory, patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}), \
@@ -1232,6 +1235,9 @@ class DiscussionAgentExecutionTest(unittest.TestCase):
             output["verdict"] = "REVISE"
             for finding in output["findings"]:
                 finding["status"] = "open"
+                target = next(row for row in request.draft.content["requirements"]
+                              if row["id"] == finding["target_item"])
+                finding["current_quote"] = target["text"]
             return Completion(json.dumps(output), response.usage)
 
         with TemporaryDirectory() as directory, patch.dict(os.environ, {"DISCUSSION_AGENT_MODE": "simulation"}), \

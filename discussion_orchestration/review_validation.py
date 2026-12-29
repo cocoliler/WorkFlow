@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .candidate_references import bound_design, candidate_review_targets
+from .candidate_references import bound_design, candidate_objects, candidate_review_targets
 from .enums import IssueStatus, ReasonCode, Role, Severity, Verdict
 from .validation import (
     blocking_issue_ids, candidate_uses_replaced_answer, citation_problem, normalize_issue_text, replaced_answer_seqs,
@@ -21,6 +21,28 @@ def review_parent(session, draft):
 
 def finding_key(finding):
     return finding.issue_id or finding.finding_id
+
+
+def split_current_quote(description):
+    """Read a trailing quotation without treating the review rationale as evidence."""
+    match = re.search(r"\s*当前稿原文「(.+)」\s*。?$", description, re.S)
+    return (description[:match.start()].strip() or description, match[1]) if match else (description, None)
+
+
+def frozen_requirement_quote(draft, target, quote):
+    """Check explicit requirement and top-level quotations at submission."""
+    for entry in draft.content.get("requirements", ()):
+        if entry["id"] == target:
+            return quote in (entry.get("text"), *entry.get("acceptance_criteria", ()))
+    if target in draft.content:
+        value = draft.content[target]
+        if isinstance(value, str):
+            return quote == value
+        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+            return quote in value
+    if target.startswith("@"):
+        return any(key == target and title == quote for key, _, title, _, _ in candidate_objects(draft.content))
+    return None  # Module/decision quotations are resolved by the review role.
 
 
 def answered_blockers(session):
@@ -455,6 +477,10 @@ def review_problem(session, draft, review):
     bindings = {}
     for item in findings:
         key = finding_key(item)
+        if item in review.findings and item.severity == Severity.BLOCKING:
+            _, quote = split_current_quote(item.summary)
+            if quote is not None and frozen_requirement_quote(draft, item.target_item, quote) is False:
+                return mismatch, f"当前稿原文不属于本版目标（问题 {key}，目标 {item.target_item}）"
         original = historical.get(key)
         issue = answered.get(key)
         if key not in tracked and key in session.issues:

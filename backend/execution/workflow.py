@@ -317,7 +317,7 @@ def compile_workflow(package, definition: WorkflowDefinition, resource=RESOURCE)
     _validate_review_repairs(nodes, edges, data, ancestors)
     revision = {
         "schema_version": definition.schema_version,
-        **({"delivery": definition.delivery.model_dump(mode="json")} if definition.delivery else {}),
+        **({"delivery": definition.delivery.model_dump(mode="json", exclude_none=True)} if definition.delivery else {}),
         "nodes": [{**row.model_dump(exclude={key for key in ("prompt", "review_mode", "review_resolves") if getattr(row, key) is None}),
                    "required_names": sorted(row.required_names)}
                   for _, row in sorted(definitions.items())],

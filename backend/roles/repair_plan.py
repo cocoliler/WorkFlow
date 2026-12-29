@@ -162,6 +162,7 @@ def repair_plan(request: "RoleRequest") -> dict[str, dict[str, dict]]:
     from .contracts import _split_long_sentences
 
     plan = {}
+    rows = {row["id"]: row for row in request.draft.content["requirements"]} if request.draft else {}
     for issue, targets in assigned_repairs(request):
         clause = requested_criterion(issue.verification)
         for target in targets:
@@ -170,8 +171,49 @@ def repair_plan(request: "RoleRequest") -> dict[str, dict[str, dict]]:
                 edit[target] = _split_long_sentences({target: [clause]}, target)[target]
             elif clause:
                 edit["acceptance_criterion"] = clause
+            if target in rows:
+                cited = [old for old in rows[target].get("acceptance_criteria", ())
+                         if issue.description.endswith(f"当前稿原文「{old}」")]
+                if cited:
+                    edit["reviewed_criteria"] = cited
             plan.setdefault(target, {})[issue.issue_id] = edit
     return plan
+
+
+def apply_selected_repair_criteria(request, output, visible):
+    """Expand explicitly selected response clauses on the existing requirement."""
+    from .contracts import RoleRuleError
+
+    if not output.repair_criterion_ids:
+        return
+    plan = repair_plan(request)
+    rows = {row["id"]: row for row in output.content["requirements"]}
+    existing = set(request.draft.source_map) if request.draft else set()
+    assigned = {key for rid, edits in plan.items() if rid in existing for key in edits}
+    for target, ids in output.repair_criterion_ids.items():
+        if target not in existing or target not in rows or (request.revision_focus and target not in request.revision_focus):
+            raise RoleRuleError("repair_criterion_ids 只能选择本轮可修订的既有需求")
+        criteria = rows[target]["acceptance_criteria"]
+        applied = False
+        for key in dict.fromkeys(ids):
+            edit = plan.get(target, {}).get(key, {})
+            if not edit:
+                if key in assigned:
+                    raise RoleRuleError(f"repair_criterion_ids/{target} 的 {key} 没有本目标可引用的整改条文")
+                # Historical/unassigned IDs cannot carry text or another target's
+                # evidence. Required repairs are checked on the final draft.
+                continue
+            clause = edit.get("acceptance_criterion")
+            refs = [seq for seq in edit.get("source_seqs", ()) if seq in visible]
+            if not clause or not refs:
+                raise RoleRuleError(f"repair_criterion_ids/{target} 的 {key} 没有本目标可引用的整改条文")
+            if not contains_criterion(criteria, clause):
+                criteria.append(clause)
+            applied = True
+            output.source_map[target] = list(dict.fromkeys([*output.source_map[target], *refs]))
+            output.source_seqs = list(dict.fromkeys([*output.source_seqs, *refs]))
+        if applied:
+            check_untouched_clauses(request, rows[target])
 
 
 def missing_repairs(request: "RoleRequest", output: "ScribeOutput", visible: set[int]) -> list[tuple[str, str]]:

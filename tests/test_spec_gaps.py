@@ -287,6 +287,7 @@ def test_reject_foreign_report_and_stale_baseline(live):
     ("计数器", "单次点击减一按钮后，当前值减少 1。", True),
     ("待办", "用户可将待办标记为已完成。", True),
     ("待办", "同步失败时本地记录不丢失。", True),
+    ("器材台账", "登记数量为布尔值时 INVALID，状态不变。", True),
     ("待办", "未完成。", False),
     ("待办", "用户点击标记按钮。", False),
     ("待办", "增加更多功能。", False),

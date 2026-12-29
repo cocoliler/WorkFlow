@@ -116,30 +116,37 @@ export function LocalDiscussionHistory({ projectId, activeId, activeDiscussion, 
     if (group) group.push(row);
     else groups.set(id, [row]);
   }
+  const [historyOpen, setHistoryOpen] = useState(false);
   return <section className="local-discussions" aria-label="项目历史">
-    <h3>{needle ? '搜索结果' : '项目历史'}</h3>
+    <h3>{needle ? '搜索结果' : '项目讨论'}</h3>
     {[...groups].map(([id, group]) => <section key={id} className="project-history-group" data-project-id={id}>
-      {(groups.size > 1 || group.length > 1) && <h4 title={id}>{id === projectId ? '当前项目' : group[0].title}</h4>}
-      <ul>{group.map(({ item, title }) => {
+      {groups.size > 1 && <h4 title={id}>{id === projectId ? '当前项目' : group[0].title}</h4>}
+      <ul>{group.map(({ item, title: name }, index) => {
+      if (index && !needle && !historyOpen && item.id !== activeId) return null;
       const current = activeId === item.id;
       const status = labels[item.status] ?? item.status;
+      const title = group.some(other => other.item.id !== item.id && other.title === name)
+        ? `${status} · ${item.round_no} 轮` : name;
       return <li className="history-row" key={item.id}>
         <button className="history-open" type="button" disabled={disabled} aria-current={current ? 'page' : undefined}
-          aria-label={title} aria-description={status} title={title} onClick={() => onOpen(item)}>
+          aria-label={title === name ? name : title + " · " + name} aria-description={status} title={item.title || title} onClick={() => onOpen(item)}>
           <SidebarIcon kind="chat" />
           <span className="history-content"><span className="history-title">{title}</span>
-            <span className="history-meta">{status}{item.updated_at && <time dateTime={item.updated_at}>
+            <span className="history-meta"><span>{title === name ? `${status} · ${item.round_no} 轮` : name}</span>{item.updated_at && <time dateTime={item.updated_at}>
               {updatedLabel.format(new Date(item.updated_at))}
             </time>}</span>
           </span>
         </button>
         <ComposerMenu label={`会话操作：${title}`} title="会话操作" className="history-actions" placement="auto" disabled={disabled}
           trigger={<SidebarIcon kind="more" />} commands={[
-            { id: 'copy', label: '复制标题', run: () => void copy(title) },
+            { id: 'copy', label: '复制标题', run: () => void copy(name) },
             { id: 'delete', label: '删除会话', danger: true, run: () => void remove(item, title) },
           ]} />
       </li>;
       })}</ul>
+      {!needle && group.length > 1 && <button type="button" className="history-more quiet-control"
+        aria-expanded={historyOpen} onClick={() => setHistoryOpen(value => !value)}>
+        {historyOpen ? '收起历史讨论' : `历史讨论（${group.length - 1}）`}</button>}
     </section>)}
     {loading && <p role="status">{needle ? '正在搜索会话…' : '正在读取会话…'}</p>}
     {!loading && !error && !rows.length && <p>{needle ? '没有匹配的会话。' : '还没有协作会话。'}</p>}

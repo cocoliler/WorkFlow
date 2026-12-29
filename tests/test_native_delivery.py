@@ -23,6 +23,30 @@ SOURCE = """def handle(state, request):
 WRONG = SOURCE.replace('[request["item"]]', '["bad"]')
 
 
+def test_real_binding_accepts_a_ten_task_plan(project, monkeypatch):
+    app, frozen = project
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+
+    def expand(record):
+        template, = record["tasks"]
+        record["tasks"] = [
+            {**template, "task_id": f"T{index}", "deliverables": [
+                {**template["deliverables"][0], "target_path": f"task_{index}.py"},
+            ]}
+            for index in range(1, 11)
+        ]
+        return record
+
+    with TestClient(app(execution_provider_factory=provider())) as client:
+        base, plan = frozen(client, transform=expand)
+        response = client.post(base + "/execution-bindings", json={
+            "plan_revision_id": plan["id"], "mode": "DEEPSEEK",
+            "check": {"kind": "python", "required_names": []},
+        })
+        assert response.status_code == 200, response.text
+        assert len(response.json()["ir"]["nodes"]) == 10
+
+
 def test_web_retry_reports_handler_contract_policy_and_conflict(project, monkeypatch):
     app, frozen = project
     monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")

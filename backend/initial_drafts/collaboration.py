@@ -67,6 +67,7 @@ class DraftDecision(DraftModel):
     decision: Literal["accept", "reject", "defer"]
     reason: Text
     merged_text: Text | None = None
+    merge_originals: bool = False
 
 
 def draft_entry_source_seqs(content) -> set[int]:
@@ -466,7 +467,12 @@ def joint_writes(suggestions, decisions):
             continue
         proposals = list(dict.fromkeys(s.proposed_change for s in items))
         merged = {decisions[s.suggestion_id].merged_text for s in items} - {None}
-        if len(proposals) > 1 or merged:
+        merge_originals = any(decisions[s.suggestion_id].merge_originals for s in items)
+        if merge_originals:
+            if merged:
+                continue
+            text = "；".join(dict.fromkeys(part for proposal in proposals for part in proposal.split("；")))
+        elif len(proposals) > 1 or merged:
             if len(merged) != 1:
                 continue
             text, = merged

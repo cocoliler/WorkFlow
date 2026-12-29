@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from backend.initial_drafts.collaboration import draft_entry_source_seqs
 from .contracts import _recover_role_json, ReviewOutput, RoleRuleError, build_messages, finding_identity, review_target_ids, validate_output
-from .prompt_builder import ContextProblem, fit_role_prompt, read_prompt_data, retry_messages
+from .prompt_builder import ContextProblem, fit_role_prompt, read_prompt_data, retry_messages, review_evidence_prompt
 from .provider import CONTEXT_ERRORS, Completion, ProviderError
 from .review_reuse import digest, seed_reviews
 from .runner import _validation_diagnostic
@@ -145,6 +145,7 @@ class DesignStages:
                     units.pop(name)
             async with gate:
                 retry_diagnostic = state.get("validation_feedback", {}).get(name)
+                large_review = name == "review:global" and len(request.issues) >= 12
                 for retry in range(2):
                     if budget_failure:
                         raise ProviderError(budget_failure.code)
@@ -154,7 +155,7 @@ class DesignStages:
                         async with asyncio.timeout(50):
                             response = await call(retry_diagnostic)
                         charge(response)
-                        result = validate(response.content, live=self.real)
+                        result = validate(response.content, live=self.real, last_attempt=bool(retry or large_review))
                     except TimeoutError:
                         code, retry_diagnostic = "timeout", "timeout" if request.scribe_contract else "上一请求超时，简明完成本段"
                     except ProviderError as exc:
@@ -176,7 +177,7 @@ class DesignStages:
                         return result
                     if request.scribe_contract and code in {"timeout", "output_truncated"}:
                         retry_diagnostic = code
-                    expensive = (name == "review:global" and len(request.issues) >= 12
+                    expensive = (large_review
                                  and not (request.scribe_contract and code in {"timeout", "output_truncated"}))
                     if expensive and code == "invalid_output":
                         state.setdefault("validation_feedback", {})[name] = retry_diagnostic[:500]
@@ -198,7 +199,7 @@ class DesignStages:
             return results
 
         async def send_role(scoped, prompt):
-            final_prompt, valid_request, _ = fit_role_prompt(scoped, prompt)
+            final_prompt, valid_request, _ = fit_role_prompt(scoped, review_evidence_prompt(scoped, prompt))
             if len(valid_request.messages) != len(scoped.messages):
                 raise ContextProblem("context_evidence_missing", "角色分段遗漏任务快照中的消息")
             return await self.provider.complete(valid_request, final_prompt)
@@ -276,8 +277,8 @@ class DesignStages:
                 "protected_source_seqs": sorted(seqs),
                 "messages": [m for m in request.messages if m.seq in seqs or (
                     m.role == "user" and m.seq not in draft.rename_approval_seqs)]})
-            def validate(raw, *, live=False):
-                output = validate_output(sub, raw, live_review=live)
+            def validate(raw, *, live=False, last_attempt=False):
+                output = validate_output(sub, raw, live_review=live, last_review_attempt=last_attempt)
                 report = output.model_dump(mode="json")
                 for item in report["findings"]:
                     if item["target_item"] not in allowed:
@@ -288,10 +289,10 @@ class DesignStages:
                 sub, retry_messages(prompt, feedback, kind="review") if feedback else prompt), validate)
 
         local = await parallel(module_review(module) for module in modules)
-        def global_review(raw, *, live=False):
+        def global_review(raw, *, live=False, last_attempt=False):
             if len(request.issues) >= 12 and not request.scribe_contract:
                 raw = expand_review_delta(request, raw)
-            return validate_output(request, raw, live_review=live).model_dump(mode="json")
+            return validate_output(request, raw, live_review=live, last_review_attempt=last_attempt).model_dump(mode="json")
         prior = {issue.issue_id for issue in request.issues}
 
         overview = [{"module_id": mid, "verdict": review["verdict"], "source_seqs": review["source_seqs"],
@@ -320,7 +321,7 @@ class DesignStages:
 
 def _failure(item):
     # Keep case, operators, permissions and counterexamples. Never merge by similarity.
-    return finding_identity(item["target_item"], item["closure_condition"], item["description"])
+    return finding_identity(item["target_item"], item["closure_condition"], item["description"], item.get("current_quote"))
 
 
 def _module_key(item, prior):
