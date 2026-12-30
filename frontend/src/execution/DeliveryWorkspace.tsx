@@ -11,6 +11,13 @@ type Manifest = {
   build_profile: string; build_environment: string; generated_at: string; artifacts: Artifact[];
   source?: { plan_revision_id: string }; package_contents?: Record<string, { sha256: string; size_bytes: number }>;
   source_snapshot?: { id: string; name: string }[];
+  source_runs?: { run_id: string; binding_id: string; plan_revision_id: string; verified_cases: string[] }[];
+  tests?: { passed: number; failed: number; not_run: number; cold_passed: number; cold_failed: number };
+  rendered_artifacts?: {
+    path: string; source_sha256: string; rendered_sha256: string; manifest_hash: string;
+    render_rule_version: string; source_kind: 'WORKFLOW_RENDERED';
+  }[];
+  document_binding?: { render_rule_version: string };
   known_limitations?: string[];
   checks: { case_id: string; status: string; node_id: string; evidence_id: string }[];
   coverage: { requirement_id: string; status: string; checks: string[] }[];
@@ -28,14 +35,29 @@ type Delivery = {
 };
 type Quality = {
   planning: { revisions: number; incremental_revisions: number };
-  execution: { runs: number; succeeded: number; failed: number; fixture_runs: number; real_runs: number; automatic_repairs: number };
-  reuse: { computed_nodes: number; reused_nodes: number; cache_entries: number; cache_hit_rate: number };
-  verification: { assemblies: number; assemblies_passed: number; first_pass_rate: number; cases: Record<string, number> };
+  execution: {
+    runs: number; succeeded: number; failed: number; fixture_runs: number; real_runs: number;
+    automatic_repairs: number; tokens: number; model_calls: number; tool_calls: number;
+    budget_recovered_tokens: number; budget_released_calls: number; unknown_reserved_tokens: number;
+  };
+  reuse: {
+    computed_nodes: number; reused_nodes: number; cache_entries: number; cache_hit_rate: number;
+    cache_objects: number; cache_bytes: number;
+  };
+  verification: {
+    assemblies: number; assemblies_passed: number; first_pass_rate: number; cases: Record<string, number>;
+    cache: { entries: number; hits: number; misses: number; hit_rate: number };
+  };
   delivery: { releases: number; delivered: number };
   tags: { fixture: boolean; real_model: boolean; verified: boolean; delivered: boolean };
 };
 type ReleaseSummary = {
   id: string; status: 'DELIVERED'; manifest_hash: string; created_at: string; artifact_count: number; name: string | null;
+};
+type ReleaseDetail = {
+  id: string; status: 'DELIVERED'; manifest_hash: string; manifest: Manifest & {
+    release_id: string; status: 'DELIVERED'; created_at: string;
+  };
 };
 type AssemblyFile = {
   node_id: string; deliverable_id: string; target_path: string; sha256: string; size_bytes: number; inferred?: boolean;
@@ -60,6 +82,7 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
   const base = '/projects/' + encodeURIComponent(projectId) + '/execution-runs';
   const releaseBase = '/projects/' + encodeURIComponent(projectId) + '/execution-releases';
   const qualityBase = '/projects/' + encodeURIComponent(projectId) + '/execution-quality';
+  const cacheBase = '/projects/' + encodeURIComponent(projectId) + '/execution-cache/gc';
   const [runId, setRunId] = useRunSelection();
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [delivery, setDelivery] = useState<{ runId: string; revision: number; record: Delivery } | null>(null);
@@ -72,7 +95,11 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
   const [releases, setReleases] = useState<ReleaseSummary[]>([]);
   const [selectedRuns, setSelectedRuns] = useState<string[]>([]);
   const [releaseError, setReleaseError] = useState('');
+  const [releaseDetail, setReleaseDetail] = useState<ReleaseDetail | null>(null);
+  const [releaseDetailError, setReleaseDetailError] = useState('');
   const [creatingRelease, setCreatingRelease] = useState(false);
+  const [collectingCache, setCollectingCache] = useState(false);
+  const [cacheError, setCacheError] = useState('');
   const acceptance = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -147,7 +174,24 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     AGENT_ERROR: '独立验证未完成',
   } as Record<string, string>)[route] ?? route;
   const originLabel = (origin?: VerificationCase['origin']) =>
-    origin === 'AGENT' ? '独立测试' : origin === 'COLD' ? '交付包复验' : '自带测试';
+    origin === 'AGENT' ? '独立验证代理' : origin === 'COLD' ? '交付包冷复验'
+      : origin === 'HOST' ? '主验证（宿主）' : '自带测试';
+  const verification = record?.verification ?? [];
+  const primaryVerification = verification.filter(item => item.origin !== 'COLD');
+  const coldVerification = verification.filter(item => item.origin === 'COLD');
+  function verificationList(items: VerificationCase[]) {
+    return <ul className="execution-list">{items.map(item =>
+      <li key={(item.origin ?? 'HOST') + ':' + item.case_id}>
+        <span><small data-tone={item.status === 'PASS' ? 'ok' : 'bad'}>
+          {item.status === 'PASS' ? 'PASS' : item.status === 'NOT_RUN' ? '未执行' : 'FAIL'}</small> · <code>{item.case_id}</code></span>
+        <small>{originLabel(item.origin)} · {item.exit_code === null ? '无退出码' : '退出码 ' + item.exit_code}
+          {item.duration_ms !== null ? ' · ' + item.duration_ms + ' ms' : ''}</small>
+        {!!(item.stdout_tail || item.stderr_tail) && <details><summary>{item.status === 'PASS' ? '输出尾部' : '失败输出'}</summary>
+          {item.stderr_tail && <pre><code>{item.stderr_tail}</code></pre>}
+          {item.stdout_tail && <pre><code>{item.stdout_tail}</code></pre>}
+        </details>}
+      </li>)}</ul>;
+  }
   function artifactLabel(artifact: Artifact) {
     if (artifact.id === packageFile?.id) return artifact.path?.endsWith('.zip') ? '软件包（ZIP）' : '软件包';
     if (manifest?.checks.some(check => check.evidence_id === artifact.id)) return '验证报告';
@@ -195,6 +239,31 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     }
   }
 
+  async function collectCache() {
+    if (collectingCache) return;
+    setCollectingCache(true);
+    setCacheError('');
+    try {
+      await api(cacheBase, {});
+      setViewRevision(value => value + 1);
+    } catch (cause) {
+      setCacheError(cause instanceof Error ? cause.message : '执行缓存回收失败');
+    } finally {
+      setCollectingCache(false);
+    }
+  }
+
+  async function showRelease(id: string) {
+    setReleaseDetailError('');
+    try {
+      setReleaseDetail(await api<ReleaseDetail>(
+        releaseBase + '/' + encodeURIComponent(id),
+      ));
+    } catch (cause) {
+      setReleaseDetailError(cause instanceof Error ? cause.message : '读取发布来源失败');
+    }
+  }
+
   function toggleReleaseRun(id: string) {
     setSelectedRuns(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
   }
@@ -217,8 +286,18 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
         <div><dt>规划修订</dt><dd>{quality.planning.revisions} 个 · 增量 {quality.planning.incremental_revisions}</dd></div>
         <div><dt>执行运行</dt><dd>{quality.execution.succeeded} / {quality.execution.runs} 成功 · 自动修复 {quality.execution.automatic_repairs}</dd></div>
         <div><dt>节点复用</dt><dd>{quality.reuse.reused_nodes} / {quality.reuse.computed_nodes} · 命中率 {(quality.reuse.cache_hit_rate * 100).toFixed(0)}%</dd></div>
+        <div><dt>验证结果复用</dt><dd>{quality.verification.cache.hits} 次命中 · {quality.verification.cache.misses} 次执行 ·
+          命中率 {(quality.verification.cache.hit_rate * 100).toFixed(0)}%</dd></div>
         <div><dt>验证与发布</dt><dd>首验通过率 {(quality.verification.first_pass_rate * 100).toFixed(0)}% · {quality.verification.cases.PASS ?? 0} 项通过 · {quality.delivery.delivered} 个正式发布</dd></div>
+        <div><dt>执行缓存</dt><dd>{quality.reuse.cache_entries} 条索引 · {quality.reuse.cache_objects} 个对象 ·
+          {(quality.reuse.cache_bytes / 1024).toFixed(1)} KiB</dd></div>
       </dl>
+      <p>模型调用 {quality.execution.model_calls} 次 · {quality.execution.tokens.toLocaleString('zh-CN')} token
+        {!!quality.execution.budget_recovered_tokens && <> · 重试回收 {quality.execution.budget_recovered_tokens.toLocaleString('zh-CN')} token</>}
+        {!!quality.execution.unknown_reserved_tokens && <> · 未知用量保守保留 {quality.execution.unknown_reserved_tokens.toLocaleString('zh-CN')} token</>}</p>
+      <button type="button" disabled={collectingCache || !!project.archived_at} onClick={() => void collectCache()}>
+        {collectingCache ? '正在回收执行缓存…' : '回收未引用执行缓存'}</button>
+      {cacheError && <p role="alert">{cacheError}</p>}
       <p>{[
         quality.tags.fixture && '本地替身已使用',
         quality.tags.real_model && '真实模型已使用',
@@ -244,7 +323,31 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
           {item.name || '正式发布'} · {item.artifact_count} 个文件
         </a>
         <small>{formatTime(item.created_at)} · <code>{item.manifest_hash}</code></small>
+        <button type="button" onClick={() => void showRelease(item.id)}>查看来源与文档渲染</button>
       </li>)}</ul>}
+      {releaseDetailError && <p role="alert">{releaseDetailError}</p>}
+      {releaseDetail && <div className="execution-release-source">
+        <h3>发布来源 · <code>{releaseDetail.id.slice(0, 8)}</code></h3>
+        <dl className="execution-meta">
+          <dt>Manifest SHA-256</dt><dd><code>{releaseDetail.manifest_hash}</code></dd>
+          <dt>来源 Runs</dt><dd>{releaseDetail.manifest.source_runs?.map(item => <div key={item.run_id}>
+            <code>{item.run_id}</code></div>) ?? <span>未记录</span>}</dd>
+          <dt>验证统计</dt><dd>{releaseDetail.manifest.tests?.passed ?? 0} 通过 ·
+            {releaseDetail.manifest.tests?.failed ?? 0} 失败 ·
+            {releaseDetail.manifest.tests?.cold_passed ?? 0} 项冷复验通过</dd>
+          <dt>渲染规则</dt><dd><code>{releaseDetail.manifest.document_binding?.render_rule_version ?? '未记录'}</code></dd>
+        </dl>
+        {releaseDetail.manifest.rendered_artifacts?.length
+          ? <details><summary>最终文档渲染 · {releaseDetail.manifest.rendered_artifacts.length} 个</summary>
+            <ul className="execution-list">{releaseDetail.manifest.rendered_artifacts.map(item => <li key={item.path}>
+              <strong>{item.path}</strong>
+              <small>源文档 SHA-256 <code>{item.source_sha256}</code></small>
+              <small>渲染文档 SHA-256 <code>{item.rendered_sha256}</code></small>
+              <small>绑定 Manifest <code>{item.manifest_hash}</code></small>
+            </li>)}</ul>
+          </details>
+          : <p>此发布没有需要替换占位符的最终文档。</p>}
+      </div>}
     </section>}
     {releaseError && <p role="alert">{releaseError}</p>}
     {!runs && !error && <p role="status">正在读取运行记录…</p>}
@@ -319,16 +422,14 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
             </li>)}
           </ul>}
         </div>}
-        {!!record.verification?.length && <ul className="execution-list">{record.verification.map(item => <li key={(item.origin ?? 'HOST') + ':' + item.case_id}>
-          <span><small data-tone={item.status === 'PASS' ? 'ok' : 'bad'}>
-            {item.status === 'PASS' ? 'PASS' : item.status === 'NOT_RUN' ? '未执行' : 'FAIL'}</small> · <code>{item.case_id}</code></span>
-          <small>{originLabel(item.origin)} · {item.exit_code === null ? '无退出码' : '退出码 ' + item.exit_code}
-            {item.duration_ms !== null ? ' · ' + item.duration_ms + ' ms' : ''}</small>
-          {!!(item.stdout_tail || item.stderr_tail) && <details><summary>{item.status === 'PASS' ? '输出尾部' : '失败输出'}</summary>
-            {item.stderr_tail && <pre><code>{item.stderr_tail}</code></pre>}
-            {item.stdout_tail && <pre><code>{item.stdout_tail}</code></pre>}
-          </details>}
-        </li>)}</ul>}
+        {!!primaryVerification.length && <>
+          <h3>主验证 · {primaryVerification.length} 项</h3>
+          {verificationList(primaryVerification)}
+        </>}
+        {!!coldVerification.length && <>
+          <h3>交付包冷复验 · {coldVerification.length} 项</h3>
+          {verificationList(coldVerification)}
+        </>}
       </section>}
     </div> : <div className="execution-empty">
       <h2>{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付产物完整性检查失败' : '尚无交付产物'}</h2>

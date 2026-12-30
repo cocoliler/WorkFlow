@@ -17,7 +17,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
-from . import assembly, journal
+from . import assembly, assembly_verify, document_render, journal
 from .compiler import digest, dump
 from .runtime import ExecutionFailure
 
@@ -73,8 +73,9 @@ def _behavior_proved(checks):
         row.get("status") == "PASS"
         and (
             str(row.get("case_id", "")).startswith("canonical:")
+            or assembly_verify.is_browser_check(row.get("case_id", ""))
             or str(row.get("case_id", "")).split(":")[-1]
-            in {"unittest", "node-test", "browser"}
+            in {"unittest", "node-test"}
         )
         for row in checks
     )
@@ -115,8 +116,8 @@ def _run_verification(conn, run):
             for row in entries
         )
         if web_entry and not any(
-            row["case_id"].split(":")[-1] == "browser" and row["status"] == "PASS"
-            for row in checks
+            assembly_verify.is_browser_check(row["case_id"])
+            and row["status"] == "PASS" for row in checks
         ):
             raise ExecutionFailure("RELEASE_VERIFICATION_REQUIRED")
     passed = bool(
@@ -263,6 +264,28 @@ def request_hash(project_id, sources, name=None):
     return digest({"project_id": project_id, "sources": sources, "name": name})
 
 
+def _template_refs(binding):
+    rows = binding.get("configuration", {}).get("template_refs") or ()
+    result = []
+    for row in rows:
+        if (not isinstance(row, dict)
+                or not isinstance(row.get("template_id"), str)
+                or not isinstance(row.get("version"), str)
+                or not isinstance(row.get("manifest_hash"), str)
+                or len(row["manifest_hash"]) != 71
+                or not row["manifest_hash"].startswith("sha256:")):
+            raise ExecutionFailure("RELEASE_TEMPLATE_REFERENCE_INVALID")
+        result.append({
+            "template_id": row["template_id"],
+            "version": row["version"],
+            "manifest_hash": row["manifest_hash"],
+        })
+    return sorted(
+        result,
+        key=lambda row: (row["template_id"], row["version"], row["manifest_hash"]),
+    )
+
+
 def create(
     conn,
     root,
@@ -289,6 +312,7 @@ def create(
         raise ExecutionFailure("RELEASE_SOURCE_REQUIRED")
 
     files, seen, runs, checks_summary, cold_checks = [], {}, [], [], []
+    template_refs = {}
     total_bytes = 0
     for source in sources:
         run = conn.execute(
@@ -304,6 +328,13 @@ def create(
             (project_id, run["binding_id"]),
         ).fetchone()
         binding = json.loads(binding_row["binding_json"])
+        run_templates = _template_refs(binding)
+        for reference in run_templates:
+            key = (reference["template_id"], reference["version"])
+            previous = template_refs.get(key)
+            if previous is not None and previous["manifest_hash"] != reference["manifest_hash"]:
+                raise ExecutionFailure("RELEASE_TEMPLATE_CONFLICT")
+            template_refs[key] = reference
         if "fixture" in str(binding.get("configuration", {}).get("profile_revision", "")).casefold():
             raise ExecutionFailure("RELEASE_FIXTURE_NOT_ALLOWED")
         checks, refs, assembly_row, delivery = _run_verification(conn, run)
@@ -320,6 +351,9 @@ def create(
             )
         if not candidates:
             raise ExecutionFailure("RELEASE_ARTIFACT_REQUIRED")
+        for item in candidates:
+            item["asset_origin"] = "MODEL_ARTIFACT"
+            item["template_refs"] = run_templates
         candidate_roles = {assembly.classify(item["path"]) for item in candidates}
         if (delivery is None and "CODE" in candidate_roles
                 and not _behavior_proved(checks)):
@@ -328,8 +362,8 @@ def create(
             PurePosixPath(item["path"]).name.casefold() == "index.html"
             for item in candidates
         ) and not any(
-            row["case_id"].split(":")[-1] == "browser" and row["status"] == "PASS"
-            for row in checks
+            assembly_verify.is_browser_check(row["case_id"])
+            and row["status"] == "PASS" for row in checks
         )):
             raise ExecutionFailure("RELEASE_VERIFICATION_REQUIRED")
         for item in candidates:
@@ -358,6 +392,7 @@ def create(
             "binding_id": run["binding_id"],
             "plan_revision_id": run["plan_revision_id"],
             "verified_cases": refs,
+            "template_refs": run_templates,
         })
 
     release_id, now = new_id(), timestamp()
@@ -373,11 +408,15 @@ def create(
         "status": "DELIVERED",
         "created_at": now,
         "source_runs": runs,
+        "template_refs": [
+            template_refs[key] for key in sorted(template_refs)
+        ],
         "artifacts": public_files,
         "document_binding": {
             "mode": "source-sha256",
             "manifest_file": "RELEASE_MANIFEST.json",
             "acceptance_report": "ACCEPTANCE_REPORT.md",
+            "render_rule_version": document_render.RULE_VERSION,
             "paths": [
                 item["path"] for item in public_files
                 if PurePosixPath(item["path"]).suffix.casefold() in {".md", ".txt"}
@@ -406,6 +445,11 @@ def create(
     }
     manifest_hash = "sha256:" + digest(manifest)
     manifest["manifest_hash"] = manifest_hash
+    delivery_files, rendered_artifacts = document_render.render_documents(
+        files, manifest,
+    )
+    if rendered_artifacts:
+        manifest["rendered_artifacts"] = rendered_artifacts
 
     release_root = Path(root) / "releases" / release_id
     release_root.parent.mkdir(parents=True, exist_ok=True)
@@ -413,7 +457,7 @@ def create(
     try:
         materialized = temporary / "generated_release"
         materialized.mkdir()
-        for item in files:
+        for item in delivery_files:
             target = materialized.joinpath(*PurePosixPath(item["path"]).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(item["data"])
@@ -421,7 +465,7 @@ def create(
         (materialized / "RELEASE_MANIFEST.json").write_bytes(manifest_bytes)
         checksums = "".join(
             f"{item['sha256']}  {item['path']}\n"
-            for item in public_files
+            for item in delivery_files
         )
         (materialized / "SHA256SUMS").write_text(checksums, encoding="utf-8")
         readme = (
@@ -517,7 +561,8 @@ def get_release(conn, project_id, release_id):
         raise ExecutionFailure("RELEASE_NOT_FOUND")
     manifest = json.loads(row["manifest_json"])
     claimed = manifest.pop("manifest_hash", None)
-    if claimed != row["manifest_hash"] or "sha256:" + digest(manifest) != claimed:
+    if (claimed != row["manifest_hash"]
+            or not document_render.verify_manifest(manifest, claimed)):
         raise ExecutionFailure("RELEASE_MANIFEST_INTEGRITY")
     return {
         "id": row["id"],

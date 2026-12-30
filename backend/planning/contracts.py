@@ -233,7 +233,7 @@ def _repair_history(rows):
 
 def compile_task_contract(
     task, spec, *, check=None, verification_profile=None,
-    canonical_vectors=(), repair_history=(),
+    canonical_vectors=(), browser_profiles=(), template_packs=(), repair_history=(),
 ):
     """Compile a frozen task into the current, prompt-safe executable contract."""
     task = _dump(task)
@@ -289,6 +289,7 @@ def compile_task_contract(
         "fixtures": fixtures,
         "forbidden": forbidden,
         "canonical_vectors": list(canonical_vectors),
+        "browser_profiles": list(browser_profiles),
         "verification": {
             "profile": verification_profile or "static-source/v1",
             "check": _dump(check) if check else None,
@@ -296,6 +297,8 @@ def compile_task_contract(
         },
         "spec_refs": sorted(task.get("source_requirement_ids", ())),
     }
+    if template_packs:
+        contract["template_packs"] = list(template_packs)
     contract_hash = sha256_hex(contract)
     result = {
         **contract,

@@ -13,6 +13,7 @@ from backend.planning.api import require_key
 from backend.platform.contracts import Contract
 from .compiler import EXECUTOR, dump
 from .git_base import GitBase
+from .templates import TemplatePackReference
 from .workflow import WorkflowDefinition
 
 
@@ -42,6 +43,8 @@ class BindRequest(Contract):
     git_base: GitBase | None = None
     verification_profile: dict[str, JsonValue] | None = None
     canonical_vectors: list[dict[str, JsonValue]] | None = Field(default=None, max_length=8)
+    browser_profiles: list[dict[str, JsonValue]] | None = Field(default=None, max_length=4)
+    template_packs: list[TemplatePackReference] | None = Field(default=None, max_length=8)
 
     @model_validator(mode="after")
     def validate_mode(self):
@@ -135,6 +138,20 @@ def create_router(execution):
     def canonical_vectors(project_id: UUID, request: Request):
         return execution.canonical_vectors(scope(request, project_id))
 
+    @router.get("/browser-profiles")
+    def browser_profiles(project_id: UUID, request: Request):
+        return execution.browser_profiles(scope(request, project_id))
+
+    @router.get("/template-packs")
+    def template_packs(project_id: UUID, request: Request):
+        return execution.template_packs(scope(request, project_id))
+
+    @router.get("/template-packs/{template_id:path}/{version}")
+    def template_pack(project_id: UUID, template_id: str, version: str, request: Request):
+        return execution.template_pack(
+            scope(request, project_id), template_id, version,
+        )
+
     @router.post("/execution-bindings")
     def bind(project_id: UUID, body: BindRequest, request: Request):
         return execution.bind(scope(request, project_id), str(body.plan_revision_id), body.executor,
@@ -143,7 +160,12 @@ def create_router(execution):
                               allow_delegation=body.allow_delegation, workflow=body.workflow,
                               git_source=body.git_base, expected_package_hash=body.expected_package_hash,
                               verification_profile=body.verification_profile,
-                              canonical_vectors=body.canonical_vectors)
+                              canonical_vectors=body.canonical_vectors,
+                              browser_profiles=body.browser_profiles,
+                              template_packs=(
+                                  [row.model_dump(mode="json") for row in body.template_packs]
+                                  if body.template_packs is not None else None
+                              ))
 
     @router.post("/execution-runs", status_code=202)
     def start(project_id: UUID, body: StartRequest, request: Request,
@@ -158,6 +180,13 @@ def create_router(execution):
     @router.get("/execution-quality")
     def quality(project_id: UUID, request: Request):
         return execution.quality(scope(request, project_id))
+
+    @router.post("/execution-cache/gc")
+    def collect_cache(
+        project_id: UUID, request: Request,
+        max_bytes: int | None = Query(default=None, ge=0, le=2**40),
+    ):
+        return execution.collect_cache(scope(request, project_id), max_bytes)
 
     @router.get("/execution-runs/{run_id}")
     def run(project_id: UUID, run_id: UUID, request: Request):

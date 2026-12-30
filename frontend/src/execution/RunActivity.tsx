@@ -6,7 +6,8 @@ import { RunControls } from './RunControls';
 import type { AgentSession } from './agentSessions';
 import { agentAnchor, AgentSessions, nodeAnchor, TaskInspector } from './TaskInspector';
 import { ErrorCode } from './ExecutionErrorCode';
-import { acceptSnapshot, activityRows, assemblyChecks, assemblyPhase, cancelState, modelUsage, readRunEvent,
+import { acceptSnapshot, activityRows, assemblyChecks, assemblyPhase, cancelState, modelUsage,
+  optimizationEventDetail, readRunEvent,
   type RunEvent } from './runEvents';
 import { workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
 
@@ -42,6 +43,7 @@ const names: Record<string, string> = {
   'node.ready': '任务就绪', 'node.started': '开始任务', 'node.succeeded': '任务完成',
   'task.reused': '复用已验证工件',
   'node.checkpoint.restored': '恢复节点候选检查点', 'node.checkpoint.invalid': '忽略损坏的节点检查点',
+  'node.budget.adapted': '调整节点模型预算',
   'node.failed': '任务失败', 'node.blocked': '任务阻塞', 'node.skipped': '已跳过任务',
   'condition.selected': '已选择分支', 'condition.resolved': '已选择分支',
   'workflow.check.completed': '工作流校验完成',
@@ -58,6 +60,9 @@ const names: Record<string, string> = {
   'tool.started': '开始工具调用', 'tool.completed': '工具调用结束',
   'verification.completed': '独立校验结束', 'artifact.registered': '登记验证产物',
   'verification.manifest.created': '生成文档验证 Manifest',
+  'verification.cache.hit': '复用宿主验证缓存', 'verification.cache.miss': '执行宿主验证并写入缓存',
+  'budget.recovered': '重试前回收已释放的模型预算',
+  'cache.gc.completed': '回收执行缓存对象',
   'artifact.diff': '候选文件变更',
   'assembly.started': '开始组装产物', 'assembly.host.completed': '宿主检查完成',
   'assembly.agent.started': '开始独立验证', 'assembly.agent.completed': '独立验证结束',
@@ -340,6 +345,7 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
   const { type, timestamp, node_id: nodeId, agent_id: agentId, parent_agent_id: parentAgentId,
     activity_id: activityId, payload } = event;
   const usage = modelUsage(event);
+  const optimizationDetail = optimizationEventDetail(event);
   const checks = assemblyChecks(event);
   const toolAnchor = typeof activityId === 'string' && activityId ? 'execution-tool-' + activityId : undefined;
   const toolOutput = type === 'tool.output.delta';
@@ -394,6 +400,7 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
       {typeof payload.code === 'string' && !canceled && <> · <ErrorCode code={payload.code} /></>}
       {typeof payload.exit_code === 'number' && <> · 退出码 {payload.exit_code}</>}
       {typeof payload.summary === 'string' && <div>{payload.summary}</div>}
+      {optimizationDetail && <div>{optimizationDetail}</div>}
       {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）</>}
       {!!checks.length && <div>{checks.map((check, index) => <span key={check.caseId}>
         {index > 0 && ' · '}

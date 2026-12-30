@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { groupAgentSessions, sessionTokens } from '../src/execution/agentSessions.ts';
-import { acceptSnapshot, activityRows, cancelState, modelUsage, readRunEvent, terminalRunEvent } from '../src/execution/runEvents.ts';
+import {
+  acceptSnapshot, activityRows, cancelState, modelUsage, optimizationEventDetail,
+  readRunEvent, terminalRunEvent,
+} from '../src/execution/runEvents.ts';
 
 import { parseRequiredNames } from '../src/execution/runOptions.ts';
 import { finishRequestIntent, pendingRequestKey } from '../src/requestIntent.ts';
@@ -165,4 +168,18 @@ test('subagent frames retain their parent identity and do not end the run', () =
   assert.deepEqual(decode(child), { event: child });
   assert.equal(terminalRunEvent(child.type), false);
   assert.equal(terminalRunEvent('agent.canceled'), false);
+});
+
+test('optimization events expose cache, budget and reclamation evidence', () => {
+  assert.equal(optimizationEventDetail({ ...event, type: 'verification.cache.hit',
+    payload: { cases: 4 } }), '复用 4 项宿主验证结果');
+  assert.equal(optimizationEventDetail({ ...event, type: 'verification.cache.miss',
+    payload: { cases: 4, stored: true } }), '执行并写入 4 项宿主验证结果');
+  assert.match(optimizationEventDetail({ ...event, type: 'node.budget.adapted', payload: {
+    reason: 'RECOVERABLE_HISTORY',
+    budget: { model_calls: 8, total_tokens: 96000 },
+  } }) ?? '', /历史可恢复失败.*96,000 token/);
+  assert.match(optimizationEventDetail({ ...event, type: 'budget.recovered', payload: {
+    released_calls: 1, recovered_tokens: 1200, unknown_tokens_reserved: 3000,
+  } }) ?? '', /回收 1,200 token.*保守保留 3,000/);
 });

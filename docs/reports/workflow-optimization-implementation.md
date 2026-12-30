@@ -1,6 +1,8 @@
 # WorkFlow 全生命周期优化实施记录
 
 > 依据：`workflow-execution-loop-optimization-proposal.md` 与 `workflow-full-lifecycle-issues-and-optimizations.md`
+> 后续路线：`workflow-optimization-next-steps.md`
+> 模板体系：`workflow-template-system-design.md`
 > 实施日期：2026-12-30
 
 ## 1. 已落地能力
@@ -24,6 +26,15 @@
 | 自动产物与人工文件混淆 | Release 只读取执行证据和冻结组装包，不扫描 `manual_scratch`；每个文件标记 `source_kind=WORKFLOW` 与 `manual_modified=false` | `backend/execution/release_manifest.py` |
 | 缺少质量视图 | 新增项目级质量聚合：规划修订、成功/失败 Run、错误码、Token、自动修复、缓存命中率、验证通过率、Release 与真实/替身标签 | `GET /api/v1/projects/{project_id}/execution-quality` |
 | 可恢复错误消耗主预算 | `CANDIDATE_SIZE_INVALID`、`CANDIDATE_NO_PROGRESS` 和 bundle 校验错误使用独立小型恢复额度，并向模型返回限制与实际修复提示 | `backend/execution/real_runtime.py` |
+| 文档预验证、最终主验证和冷复验重复启动宿主检查 | 新增内容寻址 primary 验证缓存；键覆盖代码/配置产物、验证 Profile、浏览器 Profile、Canonical metadata 与 Python/Node/浏览器运行时指纹，文档变化不使代码验证失效；损坏缓存自动删除并真实重跑，冷复验绝不复用缓存 | `backend/execution/verification_cache.py`、`AssemblyVerify.run` |
+| 贪吃蛇浏览器验收依赖临时外部脚本 | 新增宿主内置 `snake-web-v1`：覆盖 DOM、HUD、开始/暂停/恢复/重开、键盘与 pointer 阈值、自然碰撞、最高分及静音持久化、Web Audio、控制台、外部请求和 320px 响应式；支持具名 Profile 与 HTML 入口绑定 | `backend/execution/browser_gate.py`、`GET .../browser-profiles` |
+| 检查点正文以 Base64 重复保存 | 检查点升级为 `node-checkpoint/v2` CAS：候选、bundle 文件和流式片段写入内容寻址对象，`state.json` 只存 SHA、大小和引用，加载时逐对象校验摘要并兼容旧 v1 | `backend/execution/node_checkpoint.py` |
+| 节点缓存只增不删 | 索引记录最近命中与次数；项目级 GC 清理失效和未最终验证条目、保护其他项目对象、按 LRU 与配额淘汰对象，并在 Run 成功后自动执行和写事件 | `backend/execution/node_cache.py`、`POST .../execution-cache/gc` |
+| 失败 attempt 的模型预留持续占用重试预算 | 模型预留增加释放标记；确认结算的回执可在重试前回收，未知用量保留保守占用；质量视图显示回收量、释放调用数及未知预留 | `backend/execution/journal.py`、`ExecutionService._retry` |
+| Release 文档数值与最终 Manifest 脱节 | 源文档保持不变，Release 阶段按 `release-render/v1` 渲染占位符；发布包使用渲染后字节，并记录源 SHA、渲染 SHA、Manifest SHA 和规则版本 | `backend/execution/document_render.py`、`backend/execution/release_manifest.py` |
+| 节点预算只按静态产物数计算 | 真实模型节点读取同节点/同源任务的最近 20 条记录：可恢复失败增加调用/工具/Token/时间，连续稳定简单任务缩减预算并记录来源；工具和门禁节点不进入自适应 | `backend/execution/adaptive_budget.py`、`node.budget.adapted` |
+| 单 Run 宿主检查串行 | 每个组装的语法/测试、Canonical vectors 与浏览器检查进入最多 4 线程的宿主检查池；临时浏览器启动失败只在 DevTools endpoint 未建立时有限重试一次 | `backend/execution/assembly_verify.py`、`backend/execution/browser_gate.py` |
+| 优化配置和来源主要藏在 API | 执行页可选择 Canonical/浏览器 Profile 与目标路径；运行页显示预算、缓存、GC 事件和语义摘要；任务检查器显示复用、重算、检查点与预算来源；交付页分栏主验证/冷复验、缓存容量并展示 Release 渲染来源和三类 SHA | `frontend/src/execution/ExecutionWorkspace.tsx`、`DeliveryWorkspace.tsx`、`TaskInspector.tsx` |
 
 ## 2. 节点续跑与长文档
 
@@ -108,3 +119,63 @@
 - `tests/test_workflow_optimization_integration.py`：同一冻结计划连续运行两次，代码节点复用而文档节点重新读取最新验证 Manifest；JavaScript 核心通过宿主 canonical vectors；`NODE_DEADLINE_EXCEEDED` 后原 Run 重试恢复候选并继续提交。
 
 前端生产构建、Python 静态编译及上述新增测试均通过。
+
+## 7. 后续优化落地结果
+
+本次继续完成综合能力优化，不包含版本化工程模板：
+
+- primary 验证缓存把同项目、同代码字节和同运行时下的结果复用于文档预验证及最终主验证；冷复验始终在独立解包目录真实执行。
+- `snake-web-v1` 由宿主冻结并在 API 中可发现，不会因模型改写测试而放宽。该 Profile 会拒绝缺失静音持久化和 `hidden` 展示语义的旧实现，因此它也是对原案例历史缺陷的可执行断言。
+- 节点缓存版本升到 `node-cache/v2`，保留 `.js`、`.mjs`、`.cjs`、`.css` 等真实产物扩展名；旧 v1 条目因缓存材料版本变化自然失效。
+- 自适应预算只作用于真实模型节点。策略没有改变静态授权的上界语义，而是在当前 attempt 中记录实际采用的预算和原因。
+- 宿主检查并行限制在单 Run 内；没有把 SQLite 写事务包进子进程或改变全局 Run claim 并发，长检查期间只写短进度事件。
+
+### 7.1 验证结果缓存与来源
+
+`ExecutionService._primary_verification` 在相同项目内读写 `execution_verification_cache`。缓存 material 包含规范化产物路径、大小、摘要、角色、验证 Profile、浏览器与 Canonical metadata，以及 Python/Node/浏览器运行时指纹；Markdown、纯文本和最终渲染文档不会使代码验证失效。命中、未命中分别写 `verification.cache.hit` / `miss`，质量接口返回 entries、hits、misses 和 hit rate。
+
+### 7.2 检查点与节点缓存回收
+
+检查点 JSON 不再保存候选正文或 Base64。对象写入 `node-checkpoints/objects/<sha-prefix>/<sha>`，状态文件超过 256 KiB 或内容损坏会拒绝恢复。节点缓存对象共享内容地址，项目 GC 删除失效索引和无引用对象，但保留其他项目引用的对象；Run 成功后自动回收，也可由 API 或交付页手动触发。
+
+### 7.3 最终文档渲染
+
+Release Manifest 先生成 `manifest_hash`，再渲染文本类产物。渲染记录写入 `rendered_artifacts`，包含：
+
+- `source_sha256`；
+- `rendered_sha256`；
+- `manifest_hash`；
+- `render_rule_version=release-render/v1`；
+- `source_kind=WORKFLOW_RENDERED`。
+
+Manifest 完整性摘要排除 `manifest_hash` 和派生记录本身，下载 Release 时重新核对。执行产物中的源文档保持原样，只有不可变 Release 包含最终渲染字节。
+
+## 8. 完整贪吃蛇基准
+
+`scripts/benchmark_workflow_optimization.py` 在短临时目录中创建独立项目，使用离线脚本化模型提供方执行 T1–T4 代码和 T5 文档，同一冻结计划连续运行两次，再生成 Release。测试同时运行关闭节点复用和 primary 验证缓存的控制组，启用真实 Node、Canonical runner、Headless Chromium 与冷复验。
+
+2026-12-30 的本机单次观察结果如下，完整表和历史边界说明见 [workflow-optimization-benchmark.md](workflow-optimization-benchmark.md)：
+
+| 指标 | 关闭复用 | 完整优化 |
+| --- | ---: | ---: |
+| 总墙钟时间 | 55.347 秒 | 32.938 秒 |
+| 第二次 Run 复用/重跑节点 | 0 / 5 | 4 / 1 |
+| 模型调用 | 10 | 6 |
+| 工具调用 | 26 | 18 |
+| Node 校验启动 | 12 | 6 |
+| Canonical runner 启动 | 6 | 3 |
+| 浏览器进程启动 | 6 | 3 |
+| primary 验证缓存命中/未命中 | 0 / 4 | 3 / 1 |
+| 正式 Release | 未创建对照 | 5 文件、来源完整率 100%、`DELIVERED` |
+
+模型提供方是离线脚本，Token 数只验证账本传播，不是在线费用；墙钟耗时受本机 Node/Chromium 启动影响，不代表真实 DeepSeek 任务时长。基准不注入节点失败，所以检查点恢复为 0，恢复能力由独立专项测试验证。
+
+复现命令：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_workflow_optimization.py --repeat 1
+```
+
+进一步优化路线仍见 `workflow-optimization-next-steps.md`。本文记录的综合能力阶段当时没有包含模板；随后已单独实施模板核心加载、版本冻结与缓存/Release 复用机制，边界和入口见 [workflow-template-core-implementation.md](workflow-template-core-implementation.md)。宿主工程文件合并与模板 UI 仍留待后续。
+
+版本化模板体系的详细设计见 `workflow-template-system-design.md`。

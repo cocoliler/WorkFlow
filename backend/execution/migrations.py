@@ -21,6 +21,23 @@ def initialize(store):
             verifications = {row["name"] for row in conn.execute("PRAGMA table_info(execution_verifications)")}
             if "origin" not in verifications:
                 conn.execute("ALTER TABLE execution_verifications ADD COLUMN origin TEXT NOT NULL DEFAULT 'HOST'")
+            node_cache_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(execution_node_cache)")
+            }
+            if "last_hit_at" not in node_cache_columns:
+                conn.execute("ALTER TABLE execution_node_cache ADD COLUMN last_hit_at TEXT")
+                conn.execute("UPDATE execution_node_cache SET last_hit_at=created_at")
+            if "hit_count" not in node_cache_columns:
+                conn.execute(
+                    "ALTER TABLE execution_node_cache ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0"
+                )
+            reservations = {
+                row["name"] for row in conn.execute("PRAGMA table_info(execution_model_reservations)")
+            }
+            if "released" not in reservations:
+                conn.execute(
+                    "ALTER TABLE execution_model_reservations ADD COLUMN released INTEGER NOT NULL DEFAULT 0"
+                )
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("execution schema migration failed foreign key validation")
             conn.execute("COMMIT")

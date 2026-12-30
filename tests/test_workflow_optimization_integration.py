@@ -48,8 +48,9 @@ class CountingProvider:
             self.document_summaries.append(summary)
             document = (
                 "# 验收报告\n\n"
-                f"宿主验证通过 {summary['totals']['passed']} 项，"
-                f"未执行 {summary['totals']['not_run']} 项。\n"
+                "Manifest: `{{manifest_hash}}`\n\n"
+                "宿主验证：{{tests.passed}} 项通过，{{tests.not_run}} 项未执行。\n"
+                "浏览器：{{browser.status}}（{{browser.passed}} 项）。\n"
             )
             calls = (
                 ToolCall("begin-stream", "begin_stream", {
@@ -127,11 +128,34 @@ def test_second_run_reuses_verified_node_without_model_call(project, monkeypatch
         })
         assert invalid_profile.status_code == 422
         assert invalid_profile.json()["error"]["code"] == "VERIFICATION_PROFILE_INVALID"
+        incompatible_template = client.post(base + "/execution-bindings", json={
+            "plan_revision_id": plan["id"], "mode": "DEEPSEEK",
+            "check": {"kind": "python", "required_names": []},
+            "template_packs": [{
+                "template_id": "verification/static-web-baseline",
+                "version": "1.0.0",
+            }],
+        })
+        assert incompatible_template.status_code == 422
+        assert incompatible_template.json()["error"]["code"] == "TEMPLATE_INCOMPATIBLE"
         binding = client.post(base + "/execution-bindings", json={
             "plan_revision_id": plan["id"], "mode": "DEEPSEEK",
             "check": {"kind": "python", "required_names": []},
+            "template_packs": [{
+                "template_id": "docs/acceptance-report",
+                "version": "1.0.0",
+            }],
         })
         assert binding.status_code == 200, binding.text
+        binding_payload = binding.json()
+        template_ref, = binding_payload["configuration"]["template_refs"]
+        assert template_ref["template_id"] == "docs/acceptance-report"
+        assert template_ref["version"] == "1.0.0"
+        assert template_ref["manifest_hash"].startswith("sha256:")
+        assert binding_payload["ir"]["template"]["packs"] == [template_ref]
+        for node in binding_payload["ir"]["nodes"]:
+            contract = node["task_context"]["contract"]
+            assert contract["template_packs"] == [template_ref]
         binding_id = binding.json()["id"]
 
         paths, states = [], []
@@ -162,6 +186,9 @@ def test_second_run_reuses_verified_node_without_model_call(project, monkeypatch
         assert '"type":"task.reused"' in second
         assert '"type":"verification.manifest.created"' in first
         assert '"type":"verification.manifest.created"' in second
+        assert '"type":"verification.cache.miss"' in first
+        assert '"type":"verification.cache.hit"' in first
+        assert '"type":"verification.cache.hit"' in second
         delivery = client.get(paths[1] + "/delivery").json()
         assert delivery["assembly"]["status"] == "PASSED"
         assert {file["target_path"] for file in delivery["assembly"]["files"]} == {
@@ -174,7 +201,7 @@ def test_second_run_reuses_verified_node_without_model_call(project, monkeypatch
             paths[1] + "/artifacts/" + report_artifact["id"] + "?download=true",
         )
         assert report_response.status_code == 200
-        assert "宿主验证通过 3 项" in report_response.content.decode("utf-8")
+        assert "{{manifest_hash}}" in report_response.content.decode("utf-8")
         artifact = next(
             item for item in states[1]["artifacts"] if item["deliverable_id"] == "app"
         )
@@ -188,6 +215,16 @@ def test_second_run_reuses_verified_node_without_model_call(project, monkeypatch
         assert release.status_code == 201, release.text
         manifest = release.json()["manifest"]
         assert manifest["status"] == "DELIVERED"
+        assert manifest["template_refs"] == [template_ref]
+        assert all(
+            item["asset_origin"] == "MODEL_ARTIFACT"
+            and item["template_refs"] == [template_ref]
+            for item in manifest["artifacts"]
+        )
+        rendered = manifest["rendered_artifacts"][0]
+        assert rendered["path"] == "docs/acceptance-report.md"
+        assert rendered["source_kind"] == "WORKFLOW_RENDERED"
+        assert rendered["manifest_hash"] == manifest["manifest_hash"]
         assert {row["path"] for row in manifest["artifacts"]} == {
             "app.py", "demo.py", "docs/acceptance-report.md", "test_app.py",
         }
@@ -202,10 +239,18 @@ def test_second_run_reuses_verified_node_without_model_call(project, monkeypatch
             } <= set(archive.namelist())
             acceptance = archive.read("ACCEPTANCE_REPORT.md").decode("utf-8")
             assert "Tests passed: 3" in acceptance
+            rendered_report = archive.read("docs/acceptance-report.md").decode("utf-8")
+            assert manifest["manifest_hash"] in rendered_report
+            assert "宿主验证：3 项通过，0 项未执行" in rendered_report
+            assert "{{" not in rendered_report
         quality = client.get(base + "/execution-quality").json()
         assert quality["reuse"]["reused_nodes"] >= 1
         assert quality["delivery"]["delivered"] == 1
         assert quality["verification"]["first_pass_rate"] == 1
+        assert quality["verification"]["cache"]["hits"] >= 3
+        assert quality["verification"]["cache"]["misses"] >= 1
+        assert quality["templates"]["bindings"] == 1
+        assert quality["templates"]["references"][0]["template_id"] == "docs/acceptance-report"
         assert quality["tags"]["verified"] and quality["tags"]["delivered"]
 
 
@@ -260,6 +305,15 @@ def test_canonical_vectors_are_host_enforced_for_javascript(project, monkeypatch
         })
         assert wrong_target.status_code == 422
         assert wrong_target.json()["error"]["code"] == "CANONICAL_VECTOR_TARGET_MISSING"
+        wrong_browser = client.post(base + "/execution-bindings", json={
+            "plan_revision_id": plan["id"], "mode": "DEEPSEEK",
+            "check": {"kind": "javascript", "required_names": []},
+            "browser_profiles": [{
+                "profile_id": "snake-web-v1", "entry_path": "index.html",
+            }],
+        })
+        assert wrong_browser.status_code == 422
+        assert wrong_browser.json()["error"]["code"] == "BROWSER_PROFILE_TARGET_MISSING"
         binding = client.post(base + "/execution-bindings", json={
             "plan_revision_id": plan["id"], "mode": "DEEPSEEK",
             "check": {"kind": "javascript", "required_names": []},

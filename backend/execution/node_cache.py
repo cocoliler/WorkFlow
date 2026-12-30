@@ -15,8 +15,12 @@ from .evidence import read_evidence
 from .runtime import ExecutionFailure
 
 
-CACHE_VERSION = "node-cache/v1"
-_ALLOWED_SUFFIXES = {".py", ".json", ".html", ".tar", ".md", ".txt", ".zip"}
+CACHE_VERSION = "node-cache/v2"
+ALLOWED_SUFFIXES = {
+    ".py", ".md", ".txt", ".json", ".toml", ".cfg", ".ini",
+    ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".svg", ".xml", ".yaml", ".yml", ".zip", ".tar",
+}
 
 
 class CacheMiss(LookupError):
@@ -105,6 +109,7 @@ def material_key(
             "ref": resource.get("verification_profile_ref"),
             "check": check,
             "browser": configuration.get("verification_profile"),
+            "browser_profiles": configuration.get("browser_profile_metadata"),
             "canonical_vectors": configuration.get("canonical_vector_metadata"),
             "verification_digest": verification_digest,
         },
@@ -118,6 +123,8 @@ def material_key(
         "base_snapshot": (configuration.get("base_snapshot") or {}).get("sha256"),
         "base_files": base_files,
     }
+    if configuration.get("template_refs"):
+        material["template_packs"] = configuration["template_refs"]
     material["cache_key"] = digest(material)
     return material
 
@@ -206,7 +213,7 @@ def store(conn, root, run, node, attempt, evidence, workspace, material, *, isol
             if stored_digest != item["sha256"]:
                 raise CacheMiss("artifact changed while caching")
             suffix = PurePosixPath(item["path"]).suffix.casefold()
-            if suffix not in _ALLOWED_SUFFIXES:
+            if suffix not in ALLOWED_SUFFIXES:
                 suffix = ".bin"
             artifacts.append({
                 "deliverable_id": item["deliverable_id"],
@@ -231,20 +238,22 @@ def store(conn, root, run, node, attempt, evidence, workspace, material, *, isol
                  )""",
             (material["cache_key"], run["id"]),
         )
+        now = timestamp()
         conn.execute(
             """INSERT INTO execution_node_cache
                (cache_key,project_id,source_run_id,source_node_id,source_attempt_id,
-                artifacts_json,material_json,created_at)
-               VALUES (?,?,?,?,?,?,?,?)
+                artifacts_json,material_json,created_at,last_hit_at,hit_count)
+               VALUES (?,?,?,?,?,?,?,?,?,0)
                ON CONFLICT(cache_key) DO UPDATE SET
                  source_attempt_id=excluded.source_attempt_id,
                  artifacts_json=excluded.artifacts_json,
                  material_json=excluded.material_json,
-                 created_at=excluded.created_at
+                 created_at=excluded.created_at,
+                 last_hit_at=excluded.last_hit_at
                WHERE execution_node_cache.source_run_id=excluded.source_run_id""",
             (
                 material["cache_key"], run["project_id"], run["id"], node["node_id"],
-                attempt["id"], dump(artifacts), dump(material), timestamp(),
+                attempt["id"], dump(artifacts), dump(material), now, now,
             ),
         )
         return conn.execute(
@@ -293,6 +302,12 @@ def lookup(conn, root, project_id, key):
             (project_id, key),
         )
         raise CacheMiss("cache entry invalid") from None
+    conn.execute(
+        """UPDATE execution_node_cache
+           SET hit_count=hit_count+1,last_hit_at=?
+           WHERE project_id=? AND cache_key=?""",
+        (timestamp(), project_id, key),
+    )
     return {
         "cache_key": key,
         "source_run_id": row["source_run_id"],
@@ -303,12 +318,149 @@ def lookup(conn, root, project_id, key):
     }
 
 
+def _quota(value=None):
+    if value is not None:
+        return max(0, int(value))
+    raw = os.getenv("FLOWSTUDIO_EXECUTION_CACHE_MAX_BYTES", str(512 * 1024 * 1024))
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 512 * 1024 * 1024
+
+
+def _referenced_artifacts(raw):
+    try:
+        rows = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    result = {}
+    for row in rows:
+        if (not isinstance(row, dict)
+                or not isinstance(row.get("sha256"), str)
+                or len(row["sha256"]) != 64
+                or type(row.get("size_bytes")) is not int
+                or row["size_bytes"] <= 0):
+            return None
+        result[row["sha256"]] = row["size_bytes"]
+    return result or None
+
+
+def gc(conn, root, *, project_id=None, max_bytes=None, protected_run_ids=()):
+    """Evict invalid/stale cache entries and enforce a project or global LRU quota."""
+    quota = _quota(max_bytes)
+    protected_runs = set(protected_run_ids)
+    rows = conn.execute(
+        """SELECT c.cache_key,c.project_id,c.source_run_id,c.artifacts_json,
+                  c.created_at,c.last_hit_at,
+                  r.status AS source_run_status,
+                  EXISTS(SELECT 1 FROM execution_assemblies a
+                         WHERE a.run_id=r.id AND a.status='PASSED') AS assembly_passed,
+                  EXISTS(SELECT 1 FROM execution_deliveries d WHERE d.run_id=r.id) AS delivery_verified
+           FROM execution_node_cache c
+           JOIN execution_runs r ON r.id=c.source_run_id"""
+    ).fetchall()
+    valid, delete_keys = {}, []
+    for row in rows:
+        artifacts = _referenced_artifacts(row["artifacts_json"])
+        protected_source = row["source_run_id"] in protected_runs
+        if (artifacts is None or (not protected_source and (
+                row["source_run_status"] != "SUCCEEDED"
+                or not (row["assembly_passed"] or row["delivery_verified"])))):
+            delete_keys.append(row["cache_key"])
+        else:
+            valid[row["cache_key"]] = (row, artifacts)
+    protected, candidates = {}, []
+    for key, (row, artifacts) in valid.items():
+        if project_id is not None and row["project_id"] != project_id:
+            protected[key] = (row, artifacts)
+        else:
+            candidates.append((key, row, artifacts))
+    used_refs = {
+        digest_value
+        for _, artifacts in protected.values()
+        for digest_value in artifacts
+    }
+    used_bytes = 0
+    candidates.sort(
+        key=lambda entry: (
+            entry[1]["last_hit_at"] or entry[1]["created_at"],
+            entry[1]["created_at"],
+            entry[0],
+        ),
+        reverse=True,
+    )
+    for key, _row, artifacts in candidates:
+        new_shas = set(artifacts) - used_refs
+        new_bytes = sum(artifacts[digest_value] for digest_value in new_shas)
+        if used_bytes + new_bytes > quota:
+            delete_keys.append(key)
+            continue
+        used_refs.update(new_shas)
+        used_bytes += new_bytes
+    for key in delete_keys:
+        conn.execute("DELETE FROM execution_node_cache WHERE cache_key=?", (key,))
+    objects_root = Path(root) / "node-cache" / "objects"
+    removed_objects = removed_bytes = 0
+    if objects_root.exists():
+        for path in sorted(objects_root.glob("*/*")):
+            if not path.is_file() or path.name in used_refs:
+                continue
+            try:
+                size = path.stat().st_size
+                path.unlink()
+                removed_objects += 1
+                removed_bytes += size
+            except OSError:
+                continue
+        for directory in sorted(objects_root.glob("*"), reverse=True):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        try:
+            objects_root.rmdir()
+        except OSError:
+            pass
+    return {
+        "entries_deleted": len(delete_keys),
+        "objects_deleted": removed_objects,
+        "bytes_deleted": removed_bytes,
+        "entries_kept": len(protected) + len(candidates) - sum(
+            key in set(delete_keys) for key, _, _ in candidates
+        ),
+        "bytes_kept": used_bytes,
+        "quota_bytes": quota,
+    }
+
+
+def stats(conn, root, project_id):
+    rows = conn.execute(
+        """SELECT artifacts_json FROM execution_node_cache
+           JOIN execution_runs r ON r.id=execution_node_cache.source_run_id
+           WHERE execution_node_cache.project_id=? AND r.status='SUCCEEDED'
+             AND (
+               EXISTS(SELECT 1 FROM execution_assemblies a
+                      WHERE a.run_id=r.id AND a.status='PASSED')
+               OR EXISTS(SELECT 1 FROM execution_deliveries d WHERE d.run_id=r.id)
+             )""",
+        (project_id,),
+    ).fetchall()
+    refs = {}
+    for row in rows:
+        refs.update(_referenced_artifacts(row["artifacts_json"]) or {})
+    return {"entries": len(rows), "objects": len(refs), "bytes": sum(refs.values())}
+
+
 __all__ = [
     "CACHE_VERSION",
     "CacheMiss",
     "cache_key",
     "eligible",
+    "gc",
     "lookup",
     "material_key",
+    "stats",
     "store",
 ]

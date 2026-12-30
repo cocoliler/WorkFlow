@@ -1,0 +1,20 @@
+{
+  "schema_version": "template-pack/v1",
+  "template_id": "verification/static-web-baseline",
+  "version": "1.0.0",
+  "kind": ["verification"],
+  "description": "通用静态 Web 验收模板声明；核心阶段冻结版本与来源，不新增领域断言。",
+  "compatibility": {
+    "languages": ["html", "css", "javascript"],
+    "capabilities": ["engineering.verification"],
+    "artifact_formats": ["bundle/json"]
+  },
+  "variables": {},
+  "workflow": {
+    "stages": ["verification"],
+    "roles": ["verification"],
+    "verification_profile_refs": []
+  },
+  "files": [],
+  "documents": []
+}

@@ -6,6 +6,9 @@ import { RunActivity, runStatus, type RunSnapshot, type RunSummary } from './Run
 import { useRunSelection } from './runSelection';
 import { finishRequestIntent, pendingRequestKey } from '../requestIntent';
 import { parseRequiredNames, type CheckKind } from './runOptions';
+import {
+  canonicalProfileProblem, profileBindings, profileTargetProblem, type ProfileSelections,
+} from './profileBindings';
 import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
 
@@ -37,6 +40,15 @@ type RunList = {
 };
 type GitFile = { node_id: string; output_port: string; path: string };
 type RunMode = 'FIXTURE' | 'DEEPSEEK';
+type HostProfile = {
+  profile_id: string;
+  profile_hash: string;
+  language?: string;
+  target_hint?: string;
+  cases?: unknown[];
+  steps?: unknown[];
+};
+type HostProfileRegistry = { profiles: HostProfile[] };
 const views = [['launch', '新建运行'], ['history', '运行历史']] as const;
 
 function parseGitFiles(text: string): GitFile[] | null {
@@ -60,6 +72,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
 
   const [runs, setRuns] = useState<RunList | null>(null);
   const [plans, setPlans] = useState<Plan[]>([]);
+  const [canonicalProfiles, setCanonicalProfiles] = useState<HostProfile[]>([]);
+  const [browserProfiles, setBrowserProfiles] = useState<HostProfile[]>([]);
+  const [canonicalSelections, setCanonicalSelections] = useState<ProfileSelections>({});
+  const [browserSelections, setBrowserSelections] = useState<ProfileSelections>({});
   const [requestedPlan] = useState(() => new URLSearchParams(location.search).get('plan') ?? '');
   const [planId, setPlanId] = useState(requestedPlan);
   const [compatibility, setCompatibility] = useState<PackageCompatibility | null>(null);
@@ -98,10 +114,14 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
     void Promise.all([
       api<RunList>(root + '/execution-runs', undefined, undefined, controller.signal),
       api<Plan[]>(root + '/planning-plans?mode=REAL', undefined, undefined, controller.signal),
-    ]).then(([list, versions]) => {
+      api<HostProfileRegistry>(root + '/canonical-vectors', undefined, undefined, controller.signal),
+      api<HostProfileRegistry>(root + '/browser-profiles', undefined, undefined, controller.signal),
+    ]).then(([list, versions, canonical, browsers]) => {
       if (controller.signal.aborted) return;
       setRuns(list);
       setPlans(versions);
+      setCanonicalProfiles(canonical.profiles);
+      setBrowserProfiles(browsers.profiles);
       setPlanId(selected => selected || versions[0]?.id || '');
       setAllowOnline(false);
       setWorkflowConfirmed(false);
@@ -144,9 +164,47 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   else if (gitRepository && (!online || workflow.status !== 'ready' || buildProfile)) {
     gitError = 'Git 源码修改需要 DeepSeek、显式工作流和静态校验。';
   } else if (gitRepository && !gitFiles) gitError = '请填写 1 至 16 条有效的 Agent 输出路径绑定。';
+  const canonicalProfileError = online ? canonicalProfiles.flatMap(profile => {
+    if (!(profile.profile_id in canonicalSelections)) return [];
+    const problem = canonicalProfileProblem(profile.language, checkKind)
+      ?? profileTargetProblem(canonicalSelections[profile.profile_id], 'canonical');
+    return problem ? [profile.profile_id + '：' + problem] : [];
+  })[0] ?? '' : '';
+  const browserProfileError = online ? browserProfiles.flatMap(profile => {
+    if (!(profile.profile_id in browserSelections)) return [];
+    const problem = profileTargetProblem(browserSelections[profile.profile_id], 'browser');
+    return problem ? [profile.profile_id + '：' + problem] : [];
+  })[0] ?? '' : '';
+  const profileError = canonicalProfileError || browserProfileError;
   const canStart = enabled && !project.archived_at && compatible?.status === 'AWAITING_EXECUTION_BINDING'
     && (!online || (allowOnline && requiredNames !== null && !compatible.real_issues.length))
-    && !workflowLoading && !workflowError && !gitError && (workflow.status === 'empty' || workflowConfirmed);
+    && !workflowLoading && !workflowError && !gitError && !profileError
+    && (workflow.status === 'empty' || workflowConfirmed);
+
+  function toggleProfile(
+    profile: HostProfile, enabled: boolean, kind: 'canonical' | 'browser',
+  ) {
+    const update = kind === 'canonical' ? setCanonicalSelections : setBrowserSelections;
+    update(current => {
+      const next = { ...current };
+      if (enabled) {
+        next[profile.profile_id] = kind === 'canonical'
+          ? profile.target_hint ?? '' : 'index.html';
+      } else delete next[profile.profile_id];
+      return next;
+    });
+    setAllowOnline(false);
+    setStartError('');
+  }
+
+  function editProfileTarget(
+    profileId: string, target: string, kind: 'canonical' | 'browser',
+  ) {
+    const update = kind === 'canonical' ? setCanonicalSelections : setBrowserSelections;
+    update(current => ({ ...current, [profileId]: target }));
+    setAllowOnline(false);
+    setStartError('');
+  }
 
   function resetWorkflowConfirmation() {
     setWorkflowConfirmed(false);
@@ -199,6 +257,12 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
         ...(online && {
           mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames },
           ...(allowDelegation && { allow_delegation: true }),
+          ...(Object.keys(canonicalSelections).length && {
+            canonical_vectors: profileBindings(canonicalSelections, 'canonical'),
+          }),
+          ...(Object.keys(browserSelections).length && {
+            browser_profiles: profileBindings(browserSelections, 'browser'),
+          }),
         }),
       }, undefined, controller.signal);
       if (controller.signal.aborted) return;
@@ -337,6 +401,51 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
                 onChange={event => { setNames(event.target.value); setAllowOnline(false); }} />
             </label>
             {requiredNames === null && <p role="alert">请填写至多 16 个不同名称，每个名称以字母或下划线开头，最长 64 字符。</p>}
+            <details className="execution-workflow-input">
+              <summary>宿主验收 Profile（可选）</summary>
+              <p>Profile 和断言由宿主冻结，模型不能修改。目标必须与冻结任务的最终产物路径一致。</p>
+              {!!canonicalProfiles.length && <fieldset className="execution-profile-group">
+                <legend>Canonical vectors</legend>
+                {canonicalProfiles.map(profile => {
+                  const selected = profile.profile_id in canonicalSelections;
+                  const incompatible = canonicalProfileProblem(profile.language, checkKind);
+                  return <div className="execution-profile-row" key={profile.profile_id}>
+                    <label className="execution-check">
+                      <input type="checkbox" checked={selected} disabled={busy || !!incompatible}
+                        onChange={event => toggleProfile(profile, event.target.checked, 'canonical')} />
+                      <span><code>{profile.profile_id}</code> · {profile.cases?.length ?? 0} 项宿主用例
+                        {incompatible && <small>{incompatible}</small>}</span>
+                    </label>
+                    {selected && <label className="execution-field">目标 JavaScript 产物
+                      <input type="text" maxLength={200} disabled={busy}
+                        value={canonicalSelections[profile.profile_id]}
+                        aria-invalid={!!profileTargetProblem(canonicalSelections[profile.profile_id], 'canonical')}
+                        onChange={event => editProfileTarget(profile.profile_id, event.target.value, 'canonical')} />
+                    </label>}
+                  </div>;
+                })}
+              </fieldset>}
+              {!!browserProfiles.length && <fieldset className="execution-profile-group">
+                <legend>浏览器宿主验证</legend>
+                {browserProfiles.map(profile => {
+                  const selected = profile.profile_id in browserSelections;
+                  return <div className="execution-profile-row" key={profile.profile_id}>
+                    <label className="execution-check">
+                      <input type="checkbox" checked={selected} disabled={busy}
+                        onChange={event => toggleProfile(profile, event.target.checked, 'browser')} />
+                      <span><code>{profile.profile_id}</code> · {profile.steps?.length ?? 0} 个交互步骤</span>
+                    </label>
+                    {selected && <label className="execution-field">HTML 入口产物
+                      <input type="text" maxLength={200} disabled={busy}
+                        value={browserSelections[profile.profile_id]}
+                        aria-invalid={!!profileTargetProblem(browserSelections[profile.profile_id], 'browser')}
+                        onChange={event => editProfileTarget(profile.profile_id, event.target.value, 'browser')} />
+                    </label>}
+                  </div>;
+                })}
+              </fieldset>}
+              {profileError && <p role="alert">{profileError}</p>}
+            </details>
             <p>每次最多使用 4 个模型节点。{buildProfile
               ? '启动后会在受控工作区运行冻结用例。正式构建还需审批实际源码与测试证据。'
               : '系统按所选规则进行静态校验。'}</p>

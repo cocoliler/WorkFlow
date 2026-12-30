@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS execution_model_reservations (
     activity_id TEXT NOT NULL,
     reservation_tokens INTEGER NOT NULL,
     settled_tokens INTEGER,
+    released INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(run_id, activity_id)
 );
 CREATE TABLE IF NOT EXISTS execution_deliveries (
@@ -210,10 +211,24 @@ CREATE TABLE IF NOT EXISTS execution_node_cache (
     source_attempt_id TEXT NOT NULL,
     artifacts_json TEXT NOT NULL,
     material_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    last_hit_at TEXT,
+    hit_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS execution_node_cache_project
     ON execution_node_cache(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS execution_verification_cache (
+    cache_key TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    results_hash TEXT NOT NULL,
+    results_json TEXT NOT NULL,
+    material_json TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_hit_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS execution_verification_cache_project
+    ON execution_verification_cache(project_id, last_hit_at DESC);
 CREATE TABLE IF NOT EXISTS execution_releases (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),
@@ -229,3 +244,10 @@ CREATE TABLE IF NOT EXISTS execution_releases (
 );
 CREATE INDEX IF NOT EXISTS execution_releases_project
     ON execution_releases(project_id, created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS execution_template_versions (
+    template_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    manifest_hash TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    PRIMARY KEY(template_id, version)
+);

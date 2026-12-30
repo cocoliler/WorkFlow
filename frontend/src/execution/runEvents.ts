@@ -85,6 +85,44 @@ export function assemblyChecks(event: RunEvent) {
   });
 }
 
+export function optimizationEventDetail(event: RunEvent) {
+  const { payload, type } = event;
+  const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value.toLocaleString('zh-CN') : null;
+  if (type === 'verification.cache.hit' || type === 'verification.cache.miss') {
+    const cases = count(payload.cases);
+    return (type.endsWith('.hit') ? '复用' : '执行并写入') + (cases === null ? '' : ` ${cases} 项`)
+      + '宿主验证结果';
+  }
+  if (type === 'node.budget.adapted') {
+    const budget = payload.budget && typeof payload.budget === 'object'
+      ? payload.budget as Record<string, unknown> : null;
+    const calls = count(budget?.model_calls);
+    const tokens = count(budget?.total_tokens);
+    const reason = payload.reason === 'RECOVERABLE_HISTORY' ? '历史可恢复失败'
+      : payload.reason === 'STABLE_SIMPLE_TASK' ? '连续稳定成功' : '静态预算';
+    return reason + (calls === null ? '' : ` · ${calls} 次模型调用`)
+      + (tokens === null ? '' : ` · ${tokens} token 上限`);
+  }
+  if (type === 'budget.recovered') {
+    const calls = count(payload.released_calls);
+    const tokens = count(payload.recovered_tokens);
+    const unknown = count(payload.unknown_tokens_reserved);
+    return (calls === null ? '' : `释放 ${calls} 次预留`)
+      + (tokens === null ? '' : ` · 回收 ${tokens} token`)
+      + (unknown === null || unknown === '0' ? '' : ` · 保守保留 ${unknown} 未知用量 token`);
+  }
+  if (type === 'cache.gc.completed') {
+    const entries = count(payload.entries_deleted);
+    const objects = count(payload.objects_deleted);
+    const bytes = count(payload.bytes_deleted);
+    return (entries === null ? '' : `${entries} 条缓存`)
+      + (objects === null ? '' : ` · ${objects} 个对象`)
+      + (bytes === null ? '' : ` · ${bytes} B`);
+  }
+  return null;
+}
+
 export function activityRows(events: RunEvent[], includeTechnical: boolean) {
   const rows: { main: RunEvent; start?: RunEvent }[] = [];
   for (const event of events) {

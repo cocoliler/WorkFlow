@@ -3,15 +3,22 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { extname, join, normalize, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, normalize, resolve, sep } from 'node:path';
 
-const [browserPath, profilePath] = process.argv.slice(2);
+const [browserPath, profilePath, entryPath = 'index.html'] = process.argv.slice(2);
 if (!browserPath || !profilePath) {
   process.stderr.write('browser executable and profile path are required\n');
   process.exit(2);
 }
 
-const root = resolve(process.cwd());
+const workspace = resolve(process.cwd());
+const entryAbsolute = resolve(workspace, ...entryPath.replaceAll('\\', '/').split('/'));
+if (!entryAbsolute.startsWith(workspace + sep)) {
+  process.stderr.write('browser entry path escapes workspace\n');
+  process.exit(2);
+}
+const root = dirname(entryAbsolute);
+const entryName = basename(entryAbsolute);
 let profile = {};
 try {
   profile = JSON.parse(await readFile(profilePath, 'utf8'));
@@ -47,7 +54,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(400).end();
     return;
   }
-  const relative = raw === '/' ? '/index.html' : raw;
+  const relative = raw === '/' ? `/${entryName}` : raw;
   if (relative.split('/').some(part => part === '..' || part.startsWith('.'))) {
     response.writeHead(403).end();
     return;
@@ -232,7 +239,11 @@ try {
     const text = await readFile(activePort, 'utf8');
     const [debugPort, path] = text.trim().split(/\r?\n/);
     return debugPort && path ? { port: Number(debugPort), path } : null;
-  }, 12000, 'browser did not expose a debugging endpoint');
+  // Cold Windows and malware-scanned machines can take well over ten seconds
+  // to initialize a brand-new Chromium profile.  The outer host timeout still
+  // bounds the complete gate, so allow the local debug endpoint a realistic
+  // startup window instead of turning a slow host into a product failure.
+  }, 30000, 'browser did not expose a debugging endpoint');
   const targets = await (await fetch(`http://127.0.0.1:${endpoint.port}/json/list`)).json();
   const target = targets.find(item => item.type === 'page' && item.webSocketDebuggerUrl);
   if (!target) throw new Error('browser did not create a page target');
@@ -242,6 +253,9 @@ try {
     cdp.send('Page.enable'), cdp.send('Runtime.enable'),
     cdp.send('Network.enable'), cdp.send('Log.enable'),
   ]);
+  for (const source of profile.init_scripts || []) {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source });
+  }
 
   const consoleErrors = [];
   const externalRequests = [];
@@ -314,7 +328,7 @@ try {
     } else if (action === 'key') {
       actual = await evaluate(cdp, `(() => {
         const event = new KeyboardEvent('keydown', {key:${JSON.stringify(step.key)}, code:${JSON.stringify(step.code || '')}, bubbles:true});
-        (document.activeElement || window).dispatchEvent(event);
+        (document.body || document.documentElement).dispatchEvent(event);
         window.dispatchEvent(new KeyboardEvent('keyup', {key:${JSON.stringify(step.key)}, code:${JSON.stringify(step.code || '')}, bubbles:true}));
         return true;
       })()`);
@@ -341,6 +355,21 @@ try {
         type: 'mouseReleased', x: step.x2, y: step.y2,
         button: 'left', buttons: 0, clickCount: 1,
       });
+    } else if (action === 'swipe') {
+      actual = await evaluate(cdp, `(() => {
+        const target = document.querySelector(${JSON.stringify(step.selector)});
+        if (!target) return false;
+        const rect = target.getBoundingClientRect();
+        const startX = rect.left + rect.width / 2;
+        const startY = rect.top + rect.height / 2;
+        const init = {pointerId: 7, pointerType: 'touch', bubbles: true};
+        target.dispatchEvent(new PointerEvent('pointerdown', {...init, clientX: startX, clientY: startY}));
+        target.dispatchEvent(new PointerEvent('pointerup', {
+          ...init, clientX: startX + ${Number(step.dx)}, clientY: startY + ${Number(step.dy)},
+        }));
+        return true;
+      })()`);
+      if (actual !== true) throw new Error(`step ${index + 1} swipe target missing`);
     } else if (action === 'viewport') {
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: Number(step.width), height: Number(step.height), deviceScaleFactor: 1, mobile: false,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,8 +21,8 @@ for entry in (ROOT, ROOT / "backend"):
         sys.path.insert(0, str(entry))
 
 from backend.execution import (  # noqa: E402
-    artifact_bundle, assembly, assembly_verify, browser_gate, canonical_vectors,
-    node_cache, node_checkpoint, release_manifest,
+    adaptive_budget, artifact_bundle, assembly, assembly_verify, browser_gate, canonical_vectors,
+    journal, node_cache, node_checkpoint, release_manifest, verification_cache,
 )
 from backend.execution.compiler import digest  # noqa: E402
 from backend.execution.graph_runner import edge_matches  # noqa: E402
@@ -185,7 +187,8 @@ class NodeCacheTest(unittest.TestCase):
             CREATE TABLE execution_node_cache(
               cache_key TEXT PRIMARY KEY, project_id TEXT, source_run_id TEXT,
               source_node_id TEXT, source_attempt_id TEXT, artifacts_json TEXT,
-              material_json TEXT, created_at TEXT
+              material_json TEXT, created_at TEXT, last_hit_at TEXT,
+              hit_count INTEGER DEFAULT 0
             );
         """)
         return connection
@@ -225,9 +228,9 @@ class NodeCacheTest(unittest.TestCase):
             workspace = root / "r1"
             workspace.mkdir()
             payload = b"def run():\n    return 1\n"
-            _Workspace(workspace).write("result.py", payload)
+            _Workspace(workspace).write("result.js", payload)
             evidence = [{
-                "id": "a1", "deliverable_id": "app", "path": "result.py",
+                "id": "a1", "deliverable_id": "app", "path": "result.js",
                 "sha256": sha256(payload).hexdigest(), "size_bytes": len(payload),
             }]
             self.assertTrue(node_cache.store(
@@ -240,6 +243,7 @@ class NodeCacheTest(unittest.TestCase):
             connection.execute("INSERT INTO execution_assemblies VALUES ('r1','PASSED')")
             cached = node_cache.lookup(connection, root, "p1", first["cache_key"])
             self.assertEqual(cached["artifacts"][0]["data"], b"def run():\n    return 1\n")
+            self.assertEqual(cached["artifacts"][0]["suffix"], ".js")
             connection.execute("UPDATE execution_assemblies SET status='FAILED' WHERE run_id='r1'")
             with self.assertRaises(node_cache.CacheMiss):
                 node_cache.lookup(connection, root, "p1", first["cache_key"])
@@ -260,6 +264,243 @@ class NodeCacheTest(unittest.TestCase):
     def test_reused_outcome_activates_success_edges(self):
         self.assertTrue(edge_matches(
             {"from": "T1", "to": "T2", "on": "success"}, "reused", set(), {},
+        ))
+
+    def test_gc_uses_lru_quota_and_preserves_other_projects(self):
+        connection = self._database()
+        self.addCleanup(connection.close)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def object_for(data):
+                digest = sha256(data).hexdigest()
+                node_cache._write_object(root, data)
+                return digest, len(data)
+
+            old = object_for(b"a" * 100)
+            recent = object_for(b"b" * 10)
+            other = object_for(b"c" * 20)
+            unreferenced = object_for(b"d" * 30)
+            for run_id, project, stamp, artifact in (
+                ("r1", "p1", "2026-01-01T00:00:00Z", old),
+                ("r2", "p1", "2026-02-01T00:00:00Z", recent),
+                ("r3", "p2", "2026-01-01T00:00:00Z", other),
+            ):
+                connection.execute(
+                    "INSERT INTO execution_runs VALUES (?,?,'SUCCEEDED')",
+                    (run_id, project),
+                )
+                connection.execute(
+                    "INSERT INTO execution_assemblies VALUES (?,'PASSED')", (run_id,),
+                )
+                key = sha256(run_id.encode()).hexdigest()
+                artifacts = json.dumps([{
+                    "deliverable_id": "app",
+                    "sha256": artifact[0],
+                    "size_bytes": artifact[1],
+                    "suffix": ".py",
+                }])
+                connection.execute(
+                    """INSERT INTO execution_node_cache
+                       (cache_key,project_id,source_run_id,source_node_id,source_attempt_id,
+                        artifacts_json,material_json,created_at,last_hit_at,hit_count)
+                       VALUES (?,?,?,?,?,?,?,?,?,0)""",
+                    (key, project, run_id, "T1", "a", artifacts, "{}", stamp, stamp),
+                )
+            removed = node_cache.gc(
+                connection, root, project_id="p1", max_bytes=20,
+            )
+            self.assertEqual(removed["entries_deleted"], 1)
+            self.assertEqual(removed["objects_deleted"], 2)
+            keys = {
+                row[0] for row in connection.execute(
+                    "SELECT project_id FROM execution_node_cache"
+                )
+            }
+            self.assertEqual(keys, {"p1", "p2"})
+            self.assertFalse(node_cache._object_path(root, old[0]).exists())
+            self.assertTrue(node_cache._object_path(root, recent[0]).exists())
+            self.assertTrue(node_cache._object_path(root, other[0]).exists())
+            self.assertFalse(node_cache._object_path(root, unreferenced[0]).exists())
+
+    def test_gc_can_protect_the_run_committing_its_verified_cache(self):
+        connection = self._database()
+        self.addCleanup(connection.close)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = b"const answer = 42;\n"
+            object_sha = sha256(payload).hexdigest()
+            node_cache._write_object(root, payload)
+            connection.execute("INSERT INTO execution_runs VALUES ('r1','p1','RUNNING')")
+            connection.execute(
+                """INSERT INTO execution_node_cache
+                   (cache_key,project_id,source_run_id,source_node_id,source_attempt_id,
+                    artifacts_json,material_json,created_at,last_hit_at,hit_count)
+                   VALUES (?,?,?,?,?,?,?,?,?,0)""",
+                (
+                    "a" * 64, "p1", "r1", "T1", "attempt-1",
+                    json.dumps([{
+                        "deliverable_id": "app", "sha256": object_sha,
+                        "size_bytes": len(payload), "suffix": ".js",
+                    }]),
+                    "{}", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z",
+                ),
+            )
+            kept = node_cache.gc(
+                connection, root, project_id="p1", protected_run_ids=("r1",),
+            )
+            self.assertEqual(kept["entries_deleted"], 0)
+            self.assertEqual(kept["objects_deleted"], 0)
+            self.assertTrue(node_cache._object_path(root, object_sha).exists())
+            removed = node_cache.gc(connection, root, project_id="p1")
+            self.assertEqual(removed["entries_deleted"], 1)
+            self.assertEqual(removed["objects_deleted"], 1)
+
+
+class VerificationCacheTest(unittest.TestCase):
+    def test_key_tracks_runtime_and_code_but_ignores_rendered_docs(self):
+        entries = [
+            {"target_path": "game.js", "sha256": "a" * 64, "size_bytes": 10, "role": "CODE"},
+            {"target_path": "README.md", "sha256": "b" * 64, "size_bytes": 5, "role": "DOC"},
+        ]
+        first, _ = verification_cache.cache_key(
+            entries, profile={"profile_id": "web"}, runtime={"node": "22.1"},
+        )
+        docs_changed, _ = verification_cache.cache_key(
+            [{**entries[0]}, {**entries[1], "sha256": "c" * 64}],
+            profile={"profile_id": "web"}, runtime={"node": "22.1"},
+        )
+        runtime_changed, _ = verification_cache.cache_key(
+            entries, profile={"profile_id": "web"}, runtime={"node": "22.2"},
+        )
+        code_changed, _ = verification_cache.cache_key(
+            [{**entries[0], "sha256": "d" * 64}, entries[1]],
+            profile={"profile_id": "web"}, runtime={"node": "22.1"},
+        )
+        self.assertEqual(first, docs_changed)
+        self.assertNotEqual(first, runtime_changed)
+        self.assertNotEqual(first, code_changed)
+
+    def test_corrupt_cache_falls_back_and_is_removed(self):
+        connection = _json_conn()
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            CREATE TABLE execution_verification_cache(
+              cache_key TEXT PRIMARY KEY, project_id TEXT, results_hash TEXT,
+              results_json TEXT, material_json TEXT, hit_count INTEGER,
+              created_at TEXT, last_hit_at TEXT
+            );
+        """)
+        key, material = verification_cache.cache_key(
+            [{"target_path": "app.py", "sha256": "a" * 64, "size_bytes": 1}],
+            runtime={"python": "3.13"},
+        )
+        results = [{"case_id": "unittest", "status": "PASS", "exit_code": 0}]
+        self.assertTrue(verification_cache.store(connection, "p1", key, results, material))
+        self.assertEqual(verification_cache.lookup(connection, "p1", key), results)
+        connection.execute(
+            "UPDATE execution_verification_cache SET results_json='not-json' WHERE cache_key=?",
+            (key,),
+        )
+        self.assertIsNone(verification_cache.lookup(connection, "p1", key))
+        self.assertIsNone(connection.execute(
+            "SELECT 1 FROM execution_verification_cache WHERE cache_key=?", (key,),
+        ).fetchone())
+
+
+class RetryBudgetTest(unittest.TestCase):
+    def test_only_settled_reservations_are_released(self):
+        connection = _json_conn()
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            CREATE TABLE execution_model_reservations(
+              run_id TEXT, activity_id TEXT, reservation_tokens INTEGER,
+              settled_tokens INTEGER, released INTEGER DEFAULT 0
+            );
+        """)
+        connection.executemany(
+            "INSERT INTO execution_model_reservations VALUES (?,?,?,?,0)",
+            [("r1", "settled", 2000, 1200), ("r1", "unknown", 3000, None)],
+        )
+        result = journal.release_settled_reservations(connection, "r1")
+        self.assertEqual(result, {
+            "released_calls": 1,
+            "recovered_tokens": 1200,
+            "unknown_calls_retained": 1,
+            "unknown_tokens_reserved": 3000,
+        })
+        flags = {
+            row["activity_id"]: row["released"]
+            for row in connection.execute(
+                "SELECT activity_id,released FROM execution_model_reservations"
+            )
+        }
+        self.assertEqual(flags, {"settled": 1, "unknown": 0})
+
+
+class AdaptiveBudgetTest(unittest.TestCase):
+    def setUp(self):
+        self.budget = {
+            "model_calls": 6,
+            "tool_calls": 18,
+            "total_tokens": 72_000,
+            "output_tokens": 4_096,
+            "duration_seconds": 120,
+            "max_repairs": 1,
+        }
+        self.node = {
+            "node_id": "T1",
+            "kind": "agent",
+            "input_ports": [{"id": "requirement"}],
+            "output_ports": [{"id": "code"}],
+            "task_context": {"capability": "engineering.implementation"},
+        }
+
+    def test_recoverable_failures_expand_the_next_model_budget(self):
+        result = adaptive_budget.adapt(
+            self.budget,
+            self.node,
+            [
+                {"status": "FAILED", "outcome": None, "error_code": "NODE_DEADLINE_EXCEEDED"},
+                {"status": "FAILED", "outcome": None, "error_code": "TOKEN_BUDGET_EXCEEDED"},
+            ],
+        )
+        self.assertEqual(result["reason"], "RECOVERABLE_HISTORY")
+        self.assertEqual(result["sample_size"], 2)
+        self.assertEqual(result["budget"]["model_calls"], 8)
+        self.assertEqual(result["budget"]["tool_calls"], 24)
+        self.assertEqual(result["budget"]["total_tokens"], 96_000)
+        self.assertEqual(result["budget"]["duration_seconds"], 150)
+        self.assertEqual(self.budget["model_calls"], 6)
+
+    def test_only_stable_simple_model_nodes_are_trimmed(self):
+        history = [
+            {"status": "SUCCEEDED", "outcome": "success", "error_code": None},
+            {"status": "SUCCEEDED", "outcome": "reused", "error_code": None},
+        ]
+        result = adaptive_budget.adapt(self.budget, self.node, history)
+        self.assertEqual(result["reason"], "STABLE_SIMPLE_TASK")
+        self.assertEqual(result["budget"]["model_calls"], 5)
+        self.assertEqual(result["budget"]["tool_calls"], 16)
+
+        documentation = {
+            **self.node,
+            "task_context": {"capability": "engineering.documentation"},
+        }
+        self.assertEqual(
+            adaptive_budget.adapt(self.budget, documentation, history)["reason"],
+            "BASE",
+        )
+
+    def test_tool_and_gate_nodes_do_not_enter_model_budget_adaptation(self):
+        for node in (
+            {"node_id": "build", "kind": "build"},
+            {"node_id": "gate", "kind": "human"},
+            {"node_id": "checks", "kind": "tool"},
+        ):
+            self.assertFalse(adaptive_budget.eligible(node))
+        self.assertTrue(adaptive_budget.eligible(
+            {"node_id": "review", "kind": "review", "review_mode": "semantic"},
         ))
 
 
@@ -283,6 +524,10 @@ class RecoveryCheckpointTest(unittest.TestCase):
             saved = checkpoint.load()
             self.assertIn("app", saved["candidates"])
             self.assertEqual(saved["streams"]["report"], "# Report\n")
+            raw = checkpoint.raw()
+            self.assertNotIn("data", raw["candidates"]["app"])
+            self.assertIn("sha256", raw["streams"]["report"])
+            self.assertNotIn("# Report", checkpoint.path.read_text(encoding="utf-8"))
 
             second = prepare_workspace(root / "second", "22222222-2222-4222-8222-222222222222")
             restored = WorkspaceTools(
@@ -401,6 +646,18 @@ class CanonicalVectorTest(unittest.TestCase):
 
 
 class ReleaseManifestTest(unittest.TestCase):
+    def test_named_browser_profiles_are_behavior_evidence(self):
+        for case_id in (
+            "browser", "browser:snake-web-v1", "cold:browser",
+            "cold:browser:snake-web-v1",
+        ):
+            self.assertTrue(release_manifest._behavior_proved([{
+                "case_id": case_id, "status": "PASS",
+            }]))
+        self.assertFalse(release_manifest._behavior_proved([{
+            "case_id": "browser:snake-web-v1", "status": "FAIL",
+        }]))
+
     def test_compose_release_is_immutable_and_traceable(self):
         connection = _json_conn()
         self.addCleanup(connection.close)
@@ -572,6 +829,87 @@ class BrowserGateTest(unittest.TestCase):
             self.assertEqual(statuses["browser"], "PASS")
 
 
+class BrowserRetryTest(unittest.TestCase):
+    def test_only_transient_browser_startup_failure_is_retried(self):
+        launches = []
+
+        class Process:
+            def __init__(self, index):
+                self.index = index
+                self.returncode = 0
+
+            def communicate(self, timeout=None):
+                launches.append(self.index)
+                if self.index == 1:
+                    self.returncode = 1
+                    return b"", b"browser did not expose a debugging endpoint"
+                return b'{"status":"PASS"}', b""
+
+        @contextmanager
+        def limited(*_args, **_kwargs):
+            yield Process(len(launches) + 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(browser_gate, "executable", return_value="browser"), \
+                    patch.object(browser_gate.shutil, "which", return_value="node"), \
+                    patch.object(browser_gate, "_limited_process", limited):
+                result = browser_gate.run(Path(directory), {"steps": []})
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(launches, [1, 2])
+
+
+@unittest.skipUnless(
+    shutil.which("node") and browser_gate.executable()
+    and (ROOT / "snake-game" / "index.html").is_file(),
+    "Node.js, Chromium and snake fixture are required",
+)
+class SnakeWebProfileTest(unittest.TestCase):
+    def test_builtin_profile_enforces_dom_hud_swipe_persistence_and_audio(self):
+        registry = browser_gate.profiles()["profiles"]
+        profile, = registry
+        self.assertEqual(profile["profile_id"], "snake-web-v1")
+        self.assertEqual(len(profile["profile_hash"]), 64)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "snake"
+            shutil.copytree(ROOT / "snake-game", root)
+            script = root / "game.js"
+            text = script.read_text(encoding="utf-8")
+            text = text.replace(
+                "let soundEnabled = true;",
+                "let soundEnabled = (() => { try { return localStorage.getItem('snake-club-sound') !== '0'; } "
+                "catch (error) { return true; } })();",
+            )
+            text = text.replace(
+                "soundEnabled = !soundEnabled;\n"
+                "    elements.soundToggle.setAttribute",
+                "soundEnabled = !soundEnabled;\n"
+                "    try { localStorage.setItem('snake-club-sound', soundEnabled ? '1' : '0'); } catch (error) {}\n"
+                "    elements.soundToggle.setAttribute",
+            )
+            text = text.replace(
+                "  updateInterface();\n  window.requestAnimationFrame",
+                "  updateInterface();\n"
+                "  elements.soundToggle.setAttribute('aria-pressed', String(soundEnabled));\n"
+                "  elements.soundLabel.textContent = soundEnabled ? '音效 开' : '音效 关';\n"
+                "  window.requestAnimationFrame",
+            )
+            script.write_text(text, encoding="utf-8")
+            styles = root / "styles.css"
+            styles.write_text(
+                styles.read_text(encoding="utf-8").replace(
+                    ".game-overlay[hidden] {\n  visibility: hidden;",
+                    ".game-overlay[hidden] {\n  display: none;\n  visibility: hidden;",
+                ),
+                encoding="utf-8",
+            )
+            result, = browser_gate.run_bindings(root, [{
+                "profile_id": "snake-web-v1", "entry_path": "index.html",
+            }])
+            self.assertEqual(result["status"], "PASS", result)
+            self.assertEqual(result["case_id"], "browser:snake-web-v1")
+
+
 class ApiSurfaceTest(unittest.TestCase):
     def test_quality_and_release_routes_are_registered(self):
         from fastapi.testclient import TestClient
@@ -597,6 +935,29 @@ class ApiSurfaceTest(unittest.TestCase):
                 self.assertEqual(
                     vectors.json()["profiles"][0]["profile_id"], "snake-core-v1",
                 )
+                browsers = client.get(base + "/browser-profiles")
+                self.assertEqual(browsers.status_code, 200, browsers.text)
+                self.assertEqual(
+                    browsers.json()["profiles"][0]["profile_id"], "snake-web-v1",
+                )
+                templates = client.get(base + "/template-packs")
+                self.assertEqual(templates.status_code, 200, templates.text)
+                self.assertEqual(
+                    [row["template_id"] for row in templates.json()["packs"]],
+                    ["docs/acceptance-report", "verification/static-web-baseline"],
+                )
+                detail = client.get(
+                    base + "/template-packs/docs/acceptance-report/1.0.0",
+                )
+                self.assertEqual(detail.status_code, 200, detail.text)
+                self.assertEqual(
+                    detail.json()["manifest_hash"],
+                    templates.json()["packs"][0]["manifest_hash"],
+                )
+                missing = client.get(
+                    base + "/template-packs/docs/acceptance-report/9.9.9",
+                )
+                self.assertEqual(missing.status_code, 404)
 
 
 if __name__ == "__main__":

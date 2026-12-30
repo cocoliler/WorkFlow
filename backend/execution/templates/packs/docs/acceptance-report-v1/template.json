@@ -1,0 +1,67 @@
+{
+  "schema_version": "template-pack/v1",
+  "template_id": "docs/acceptance-report",
+  "version": "1.0.0",
+  "kind": ["documentation"],
+  "description": "由宿主验证 Manifest 填充的稳定验收报告版式，不包含业务规则。",
+  "compatibility": {
+    "languages": [],
+    "capabilities": ["engineering.documentation"],
+    "artifact_formats": ["artifact/stream"]
+  },
+  "variables": {
+    "manifest_hash": {
+      "type": "text",
+      "required": true,
+      "max_length": 80
+    },
+    "tests_passed": {
+      "type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    "tests_failed": {
+      "type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    "tests_not_run": {
+      "type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    "cold_passed": {
+      "type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    "browser_passed": {
+      "type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    "source_runs": {
+      "type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    "artifact_count": {
+      "type": "number",
+      "required": true,
+      "minimum": 0
+    }
+  },
+  "workflow": {
+    "stages": ["documentation"],
+    "roles": ["documentation"],
+    "verification_profile_refs": []
+  },
+  "files": [],
+  "documents": [
+    {
+      "path": "ACCEPTANCE_REPORT.md",
+      "template": "assets/acceptance-report.md",
+      "role": "rendered_document"
+    }
+  ]
+}

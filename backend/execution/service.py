@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
 from threading import Event, Lock
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -16,7 +17,8 @@ from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import (assembly, assembly_verify, browser_gate, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
                canonical_vectors as canonical_vector_registry, journal, model_nodes, node_cache,
-               node_checkpoint, release_manifest, rework, verification_agent)
+               adaptive_budget, node_checkpoint, release_manifest, rework, verification_agent,
+               verification_cache)
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
@@ -26,6 +28,7 @@ from .real_runtime import MAX_DIFF_BYTES, _candidate_stem, _clip, _private, exec
 from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
 from .workflow import workflow_resources
 from .workflow_operations import execute_builtin
+from .templates import TemplateRegistry, TemplateRegistryError
 
 
 logger = logging.getLogger("flowstudio.execution")
@@ -51,6 +54,13 @@ class ExecutionService:
         self.model_secret = model_secret
         self.delivery_enabled = delivery_enabled
         self.git_repositories = git_repositories or {}
+        template_roots = [Path(__file__).resolve().parent / "templates" / "packs"]
+        template_roots.extend(
+            Path(value).expanduser()
+            for value in os.getenv("FLOWSTUDIO_TEMPLATE_ROOTS", "").split(os.pathsep)
+            if value.strip()
+        )
+        self.templates = TemplateRegistry(template_roots)
         self._active = {}
         self._active_lock = Lock()
         self._dispatch_lock = Lock()
@@ -64,11 +74,39 @@ class ExecutionService:
 
     def start_worker(self):
         initialize(self.store)
+        self._register_template_versions()
         with self.store._write() as conn:
             self._recover(conn, startup=True)
         self.stopping = False
         if self.enabled or self.model is not None:
             self.worker = asyncio.create_task(self._work())
+
+    def _register_template_versions(self):
+        """Persist the first observed digest so a version cannot be rewritten later."""
+        packs = self.templates.list()["packs"]
+        with self.store._write() as conn:
+            for pack in packs:
+                prior = conn.execute(
+                    """SELECT manifest_hash FROM execution_template_versions
+                       WHERE template_id=? AND version=?""",
+                    (pack["template_id"], pack["version"]),
+                ).fetchone()
+                if prior is not None:
+                    if prior["manifest_hash"] != pack["manifest_hash"]:
+                        raise TemplateRegistryError(
+                            "TEMPLATE_VERSION_IMMUTABLE",
+                            f"{pack['template_id']}@{pack['version']}",
+                        )
+                    continue
+                conn.execute(
+                    """INSERT INTO execution_template_versions
+                       (template_id,version,manifest_hash,registered_at)
+                       VALUES (?,?,?,?)""",
+                    (
+                        pack["template_id"], pack["version"],
+                        pack["manifest_hash"], timestamp(),
+                    ),
+                )
 
     async def stop_worker(self):
         with self._active_lock:
@@ -148,9 +186,35 @@ class ExecutionService:
             self.services.projects.require_in(conn, pid)
         return canonical_vector_registry.profiles()
 
+    def browser_profiles(self, pid):
+        with self.store.connect() as conn:
+            self.services.projects.require_in(conn, pid)
+        return browser_gate.profiles()
+
+    def template_packs(self, pid):
+        with self.store.connect() as conn:
+            self.services.projects.require_in(conn, pid)
+        return self.templates.list()
+
+    def template_pack(self, pid, template_id, version):
+        with self.store.connect() as conn:
+            self.services.projects.require_in(conn, pid)
+        try:
+            return self.templates.get(template_id, version)
+        except TemplateRegistryError as error:
+            raise ApiError(error.code, "找不到指定版本的宿主模板", status=404) from None
+
+    def _freeze_templates(self, references):
+        try:
+            return self.templates.freeze(references)
+        except TemplateRegistryError as error:
+            raise ApiError(
+                error.code, "模板引用、版本或完整性校验失败", status=422,
+            ) from None
+
     def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None, allow_delegation=False,
              workflow=None, git_source=None, expected_package_hash=None, verification_profile=None,
-             canonical_vectors=None):
+             canonical_vectors=None, browser_profiles=None, template_packs=None):
         validate_executor(executor)
         if git_source is not None:
             if workflow is None or mode != "DEEPSEEK" or check is None:
@@ -182,6 +246,28 @@ class ExecutionService:
                     "canonical_vectors": normalized_vectors,
                     "canonical_vector_metadata": canonical_vector_registry.metadata(normalized_vectors),
                 }
+        normalized_browsers = []
+        if browser_profiles is not None:
+            try:
+                normalized_browsers = browser_gate.validate_bindings(browser_profiles)
+            except ExecutionFailure:
+                raise ApiError(
+                    "BROWSER_PROFILE_BINDING_INVALID", "浏览器宿主 Profile 或入口路径无效", status=422,
+                ) from None
+            if _private(dump(normalized_browsers), self.model_secret):
+                raise ApiError("VALIDATION_FAILED", "浏览器宿主 Profile 配置不能包含密钥", status=422)
+            if normalized_browsers:
+                configuration = {
+                    **configuration,
+                    "browser_profiles": normalized_browsers,
+                    "browser_profile_metadata": browser_gate.metadata(normalized_browsers),
+                }
+        frozen_templates = self._freeze_templates(template_packs)
+        if frozen_templates:
+            configuration = {
+                **configuration,
+                "template_refs": frozen_templates,
+            }
         package = self.packages.get(pid, plan_id, request_id)
         if expected_package_hash is not None and package.package_hash != expected_package_hash:
             raise ApiError("REVISION_CONFLICT", "工程规划交付包摘要已变化，请重新读取", status=409)
@@ -190,6 +276,11 @@ class ExecutionService:
         if mode == "DEEPSEEK" and len(package.content.tasks) > MAX_DEEPSEEK_NODES:
             raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个节点", status=422)
         ir = compile_package(package, resource, workflow=workflow)
+        if frozen_templates:
+            self._validate_template_compatibility(frozen_templates, ir, check)
+            if not ir.get("template"):
+                ir["template"] = {}
+            ir["template"]["packs"] = frozen_templates
         parent_plan_id = package.content.frozen_plan.parent_plan_id
         if parent_plan_id and ir.get("template"):
             try:
@@ -223,6 +314,8 @@ class ExecutionService:
                     check=check,
                     verification_profile=resource.get("verification_profile_ref"),
                     canonical_vectors=configuration.get("canonical_vector_metadata", ()),
+                    browser_profiles=configuration.get("browser_profile_metadata", ()),
+                    template_packs=frozen_templates,
                 )
         if normalized_vectors:
             artifact_targets = {
@@ -235,6 +328,18 @@ class ExecutionService:
                 raise ApiError(
                     "CANONICAL_VECTOR_TARGET_MISSING",
                     "canonical vectors 目标未匹配任何冻结产物路径", status=422,
+                )
+        if normalized_browsers:
+            html_targets = {
+                port.get("target_path")
+                for node in ir["nodes"]
+                for port in node.get("output_ports", ())
+                if str(port.get("target_path", "")).casefold().endswith((".html", ".htm"))
+            }
+            if any(row["entry_path"] not in html_targets for row in normalized_browsers):
+                raise ApiError(
+                    "BROWSER_PROFILE_TARGET_MISSING",
+                    "浏览器宿主 Profile 入口未匹配任何冻结 HTML 产物", status=422,
                 )
         model_count = sum(node["kind"] in {"llm", "agent"} or node.get("review_mode") == "semantic" for node in ir["nodes"])
         if any(node["kind"] == "llm" or node.get("review_mode") == "semantic" for node in ir["nodes"]) and mode != "DEEPSEEK":
@@ -268,6 +373,51 @@ class ExecutionService:
                          (result["id"], *lookup, dump(result)))
             return result
 
+    def _validate_template_compatibility(self, template_refs, ir, check):
+        language_by_suffix = {
+            ".py": "python", ".js": "javascript", ".mjs": "javascript",
+            ".cjs": "javascript", ".jsx": "javascript", ".ts": "typescript",
+            ".tsx": "typescript", ".html": "html", ".htm": "html",
+            ".css": "css",
+        }
+        languages = set()
+        if isinstance(check, dict) and check.get("kind"):
+            languages.add(str(check["kind"]).casefold())
+        capabilities, formats = set(), set()
+        for node in ir.get("nodes", ()):
+            capability = (node.get("task_context") or {}).get("capability")
+            if capability:
+                capabilities.add(capability)
+            for port in node.get("output_ports", ()):
+                if port.get("format"):
+                    formats.add(port["format"])
+                suffix = Path(str(port.get("target_path") or "")).suffix.casefold()
+                if suffix in language_by_suffix:
+                    languages.add(language_by_suffix[suffix])
+        for template_ref in template_refs:
+            try:
+                compatibility = self.templates.get(
+                    template_ref["template_id"], template_ref["version"],
+                )["compatibility"]
+            except TemplateRegistryError:
+                raise ApiError(
+                    "TEMPLATE_INTEGRITY_CHANGED",
+                    "宿主模板在绑定过程中发生变化，请重试",
+                    status=409,
+                ) from None
+            for field, actual in (
+                ("languages", languages),
+                ("capabilities", capabilities),
+                ("artifact_formats", formats),
+            ):
+                expected = set(compatibility.get(field) or ())
+                if expected and actual.isdisjoint(expected):
+                    raise ApiError(
+                        "TEMPLATE_INCOMPATIBLE",
+                        "宿主模板与冻结任务的语言、能力或工件格式不兼容",
+                        status=422,
+                    )
+
     def _require_binding_config(self, binding):
         stored = binding["configuration"]
         profile = stored["profile_revision"]
@@ -291,6 +441,40 @@ class ExecutionService:
                 **configuration,
                 "canonical_vectors": normalized,
                 "canonical_vector_metadata": canonical_vector_registry.metadata(normalized),
+            }
+        if stored.get("browser_profiles"):
+            try:
+                normalized = browser_gate.validate_bindings(stored["browser_profiles"])
+            except ExecutionFailure:
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED", "浏览器宿主 Profile 配置已失效，请重新绑定", status=409,
+                ) from None
+            configuration = {
+                **configuration,
+                "browser_profiles": normalized,
+                "browser_profile_metadata": browser_gate.metadata(normalized),
+            }
+        if stored.get("template_refs"):
+            try:
+                normalized_templates = self.templates.freeze([
+                    {"template_id": row["template_id"], "version": row["version"]}
+                    for row in stored["template_refs"]
+                ])
+            except (TemplateRegistryError, KeyError, TypeError):
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED",
+                    "宿主模板版本或摘要已变化，请重新绑定",
+                    status=409,
+                ) from None
+            if normalized_templates != stored["template_refs"]:
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED",
+                    "宿主模板版本或摘要已变化，请重新绑定",
+                    status=409,
+                )
+            configuration = {
+                **configuration,
+                "template_refs": normalized_templates,
             }
         if ir["source"]["workflow_revision_id"]:
             kinds = {node["kind"] for node in ir["nodes"]}
@@ -451,6 +635,9 @@ class ExecutionService:
             conn.execute("""UPDATE execution_tool_intents SET completion_status='RECONCILED'
                             WHERE run_id=? AND completion_status IS NULL""", (run_id,))
             journal.append(conn, run, "run.reconciled", {"activity_ids": [item["activity_id"] for item in unknown]})
+        recovered = journal.release_settled_reservations(conn, run_id)
+        if recovered["released_calls"]:
+            journal.append(conn, run, "budget.recovered", recovered)
         pending = conn.execute("""UPDATE execution_nodes SET status='PENDING',error_code=NULL
                                 WHERE run_id=? AND status IN ('FAILED','BLOCKED') AND outcome IS NULL
                                 RETURNING *""", (run_id,)).fetchall()
@@ -568,7 +755,10 @@ class ExecutionService:
         assembly_files = (record.get("assembly") or {}).get("files", ())
         roles = {row.get("role") for row in assembly_files if isinstance(row, dict)}
         host_contract = any(
-            (row["case_id"] == "browser" or row["case_id"].startswith("canonical:"))
+            (
+                assembly_verify.is_browser_check(row["case_id"])
+                or row["case_id"].startswith("canonical:")
+            )
             and row["status"] == "PASS"
             for row in checks
         )
@@ -782,6 +972,10 @@ class ExecutionService:
                    WHERE r.project_id=?""",
                 (pid,),
             ).fetchall()
+            binding_rows = conn.execute(
+                "SELECT binding_json FROM execution_bindings WHERE project_id=?",
+                (pid,),
+            ).fetchall()
             errors = Counter(row["error_code"] for row in runs if row["error_code"])
             fixture_runs = sum("fixture" in str(row["profile"]).casefold() for row in runs)
             node_rows = conn.execute(
@@ -812,6 +1006,7 @@ class ExecutionService:
                      )""",
                 (pid,),
             ).fetchone()[0]
+            node_cache_stats = node_cache.stats(conn, self.root, pid)
             reused = conn.execute(
                 """SELECT COUNT(*) FROM run_events e
                    JOIN execution_runs r ON r.id=e.run_id
@@ -833,8 +1028,41 @@ class ExecutionService:
                    JOIN execution_runs r ON r.id=s.run_id WHERE r.project_id=?""",
                 (pid,),
             ).fetchone()
+            recovered_budget = conn.execute(
+                """SELECT COALESCE(SUM(json_extract(e.body_json,'$.payload.recovered_tokens')),0) AS tokens,
+                          COALESCE(SUM(json_extract(e.body_json,'$.payload.released_calls')),0) AS calls
+                   FROM run_events e JOIN execution_runs r ON r.id=e.run_id
+                   WHERE r.project_id=?
+                     AND json_extract(e.body_json,'$.type')='budget.recovered'""",
+                (pid,),
+            ).fetchone()
+            unknown_budget = conn.execute(
+                """SELECT COUNT(*) AS calls,COALESCE(SUM(m.reservation_tokens),0) AS tokens
+                   FROM execution_model_reservations m
+                   JOIN execution_runs r ON r.id=m.run_id
+                   WHERE r.project_id=? AND m.released=0 AND m.settled_tokens IS NULL""",
+                (pid,),
+            ).fetchone()
             releases = conn.execute(
                 "SELECT COUNT(*) FROM execution_releases WHERE project_id=?",
+                (pid,),
+            ).fetchone()[0]
+            verification_cache_entries = conn.execute(
+                "SELECT COUNT(*) FROM execution_verification_cache WHERE project_id=?",
+                (pid,),
+            ).fetchone()[0]
+            verification_cache_hits = conn.execute(
+                """SELECT COUNT(*) FROM run_events e
+                   JOIN execution_runs r ON r.id=e.run_id
+                   WHERE r.project_id=?
+                     AND json_extract(e.body_json,'$.type')='verification.cache.hit'""",
+                (pid,),
+            ).fetchone()[0]
+            verification_cache_misses = conn.execute(
+                """SELECT COUNT(*) FROM run_events e
+                   JOIN execution_runs r ON r.id=e.run_id
+                   WHERE r.project_id=?
+                     AND json_extract(e.body_json,'$.type')='verification.cache.miss'""",
                 (pid,),
             ).fetchone()[0]
             first_assemblies = conn.execute(
@@ -876,6 +1104,20 @@ class ExecutionService:
         )
         computed_nodes = sum(row["status"] == "SUCCEEDED" for row in node_rows)
         verification_counts = {row["status"]: row["count"] for row in verification}
+        template_usage = Counter()
+        template_bindings = 0
+        for row in binding_rows:
+            references = json.loads(row["binding_json"]).get(
+                "configuration", {},
+            ).get("template_refs") or ()
+            if references:
+                template_bindings += 1
+            for reference in references:
+                template_usage[(
+                    reference.get("template_id"),
+                    reference.get("version"),
+                    reference.get("manifest_hash"),
+                )] += 1
         return {
             "project_id": pid,
             "planning": {
@@ -893,11 +1135,16 @@ class ExecutionService:
                 "model_calls": usage["model_calls"],
                 "tool_calls": usage["tool_calls"],
                 "automatic_repairs": repairs,
+                "budget_recovered_tokens": recovered_budget["tokens"],
+                "budget_released_calls": recovered_budget["calls"],
+                "unknown_reserved_tokens": unknown_budget["tokens"],
             },
             "reuse": {
                 "computed_nodes": computed_nodes,
                 "reused_nodes": reused,
-                "cache_entries": reuse_entries,
+                "cache_entries": max(reuse_entries, node_cache_stats["entries"]),
+                "cache_objects": node_cache_stats["objects"],
+                "cache_bytes": node_cache_stats["bytes"],
                 "cache_hit_rate": round(reused / computed_nodes, 4) if computed_nodes else 0,
             },
             "verification": {
@@ -907,10 +1154,33 @@ class ExecutionService:
                     round(first_passed / first_total, 4) if first_total else 0
                 ),
                 "cases": verification_counts,
+                "cache": {
+                    "entries": verification_cache_entries,
+                    "hits": verification_cache_hits,
+                    "misses": verification_cache_misses,
+                    "hit_rate": round(
+                        verification_cache_hits
+                        / (verification_cache_hits + verification_cache_misses),
+                        4,
+                    ) if verification_cache_hits + verification_cache_misses else 0,
+                },
             },
             "delivery": {
                 "releases": releases,
                 "delivered": releases,
+            },
+            "templates": {
+                "bindings": template_bindings,
+                "references": [
+                    {
+                        "template_id": template_id,
+                        "version": version,
+                        "manifest_hash": manifest_hash,
+                        "bindings": count,
+                    }
+                    for (template_id, version, manifest_hash), count
+                    in sorted(template_usage.items())
+                ],
             },
             "tags": {
                 "fixture": fixture_runs > 0,
@@ -919,6 +1189,13 @@ class ExecutionService:
                 "delivered": releases > 0,
             },
         }
+
+    def collect_cache(self, pid, max_bytes=None):
+        with self.store._write() as conn:
+            self.services.projects.require_in(conn, pid)
+            return node_cache.gc(
+                conn, self.root, project_id=pid, max_bytes=max_bytes,
+            )
 
     def agent(self, pid, run_id, agent_id):
         with self.store.connect() as conn:
@@ -1244,10 +1521,25 @@ class ExecutionService:
                 break
             attempt += 1
         node_checkpoint.cleanup(run_workspace)
+        collected = None
+        try:
+            with self.store._write() as conn:
+                collected = node_cache.gc(
+                    conn, self.root, project_id=run["project_id"],
+                    protected_run_ids=(run["id"],),
+                )
+        except StorageBusy:
+            logger.warning("Execution cache collection deferred by storage contention")
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
-            journal.update_run(conn, journal.require_run(conn, run["project_id"], run["id"]), "SUCCEEDED")
+            if collected is not None and (
+                    collected["entries_deleted"] or collected["objects_deleted"]):
+                journal.append(conn, run, "cache.gc.completed", collected)
+            journal.update_run(
+                conn, journal.require_run(conn, run["project_id"], run["id"]),
+                "SUCCEEDED",
+            )
 
     def _assemble_and_verify(self, run, binding, run_workspace, isolated):
         """计划派生的收尾：按 target_path 组装，再在组装目录内独立执行检查。
@@ -1356,6 +1648,79 @@ class ExecutionService:
         with self.store._write() as conn:
             journal.append(conn, run, event_type, payload)
 
+    def _node_budget_history(self, project_id, node):
+        identities = tuple(dict.fromkeys(
+            value for value in (node.get("node_id"), node.get("source_task_id")) if value
+        ))
+        if not identities:
+            return []
+        placeholders = ",".join("?" for _ in identities)
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                f"""SELECT n.status,n.outcome,n.error_code,r.error_code AS run_error
+                    FROM execution_nodes n
+                    JOIN execution_runs r ON r.id=n.run_id
+                    WHERE r.project_id=? AND n.node_id IN ({placeholders})
+                    ORDER BY r.created_at DESC,r.id DESC LIMIT 20""",
+                (project_id, *identities),
+            ).fetchall()
+        return [
+            {
+                "status": row["status"],
+                "outcome": row["outcome"],
+                "error_code": row["error_code"] or (
+                    row["run_error"] if row["status"] == "FAILED" else None
+                ),
+            }
+            for row in reversed(rows)
+        ]
+
+    def _primary_verification(
+        self, run, root, entries, profile=None, canonical=None,
+        canonical_metadata=None, browsers=None, browser_metadata=None,
+        templates=None,
+    ):
+        key, material = verification_cache.cache_key(
+            entries, profile=profile,
+            canonical=canonical_metadata if canonical_metadata is not None else canonical,
+            browsers=browser_metadata if browser_metadata is not None else browsers,
+            runtime=assembly_verify.runtime_fingerprint(),
+            templates=templates,
+        )
+        try:
+            with self.store.connect() as conn:
+                cached = verification_cache.lookup(conn, run["project_id"], key)
+        except Exception:
+            cached = None
+        if cached is not None:
+            try:
+                with self.store._write() as conn:
+                    journal.append(conn, run, "verification.cache.hit", {
+                        "cache_key": key,
+                        "cases": len(cached),
+                        "status": "PASSED" if all(
+                            item["status"] == "PASS" for item in cached
+                        ) else "FAILED",
+                    })
+            except StorageBusy:
+                logger.warning("Verification cache hit event deferred by storage contention")
+            return cached
+        results = assembly_verify.run(root, profile, canonical, browsers)
+        try:
+            with self.store._write() as conn:
+                stored = verification_cache.store(
+                    conn, run["project_id"], key, results, material,
+                )
+                journal.append(conn, run, "verification.cache.miss", {
+                    "cache_key": key,
+                    "cases": len(results),
+                    "stored": stored,
+                })
+        except StorageBusy:
+            logger.warning("Verification cache publication deferred by storage contention")
+        return results
+
     def _assemble_and_verify_strict(self, run, binding, run_workspace, isolated):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
@@ -1380,7 +1745,14 @@ class ExecutionService:
         )
         verification_profile = binding.get("configuration", {}).get("verification_profile")
         vector_bindings = binding.get("configuration", {}).get("canonical_vectors")
-        results = assembly_verify.run(root, verification_profile, vector_bindings)
+        vector_metadata = binding.get("configuration", {}).get("canonical_vector_metadata")
+        browser_bindings = binding.get("configuration", {}).get("browser_profiles")
+        browser_metadata = binding.get("configuration", {}).get("browser_profile_metadata")
+        template_refs = binding.get("configuration", {}).get("template_refs")
+        results = self._primary_verification(
+            run, root, entries, verification_profile, vector_bindings,
+            vector_metadata, browser_bindings, browser_metadata, template_refs,
+        )
         host_passed = all(item["status"] == "PASS" for item in results)
         self._progress(run, "assembly.host.completed", _checklist(results))
         if verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
@@ -1398,7 +1770,8 @@ class ExecutionService:
             paths.extend(item["path"] for item in agent["files"])
         archive, archive_sha = self._archive(root, paths)
         cold = self._cold_verify(
-            run, archive, run_workspace, verification_profile, vector_bindings,
+            run, archive, run_workspace, verification_profile,
+            vector_bindings, browser_bindings,
         ) if archive else []
         passed = host_passed and agent_passed and all(item["status"] == "PASS" for item in cold)
         with self.store._write() as conn:
@@ -1427,13 +1800,13 @@ class ExecutionService:
                 "node_ids": sorted({entry["node_id"] for entry in entries}),
                 "agent": None if agent is None else agent["status"]}
 
-    def _cold_verify(self, run, archive, run_workspace, profile=None, canonical=None):
+    def _cold_verify(self, run, archive, run_workspace, profile=None, canonical=None, browsers=None):
         """把刚封好的 ZIP 解到干净目录重跑，证明交付包本身可复现。"""
         directory = run_workspace / "cold-verify"
         self._progress(run, "assembly.cold.started", {})
         try:
             results = assembly_verify.cold_run(
-                run_workspace / archive, directory, profile, canonical,
+                run_workspace / archive, directory, profile, canonical, browsers,
             )
         except (ExecutionFailure, OSError) as error:
             results = [{"case_id": "cold:archive", "status": "FAIL", "exit_code": None, "duration_ms": 0,
@@ -1497,7 +1870,14 @@ class ExecutionService:
             )
             profile = configuration.get("verification_profile")
             vectors = configuration.get("canonical_vectors")
-            results = assembly_verify.run(root, profile, vectors)
+            vector_metadata = configuration.get("canonical_vector_metadata")
+            browsers = configuration.get("browser_profiles")
+            browser_metadata = configuration.get("browser_profile_metadata")
+            template_refs = configuration.get("template_refs")
+            results = self._primary_verification(
+                run, root, entries, profile, vectors, vector_metadata,
+                browsers, browser_metadata, template_refs,
+            )
         except (ExecutionFailure, OSError) as error:
             results = [{
                 "case_id": "pre-documentation",
@@ -1536,7 +1916,11 @@ class ExecutionService:
                 for row in entries[:64]
             ],
             "artifacts_truncated": len(entries) > 64,
-            "instruction": "Use these host-observed counts and case results verbatim; never invent test totals.",
+            "instruction": (
+                "Use these host-observed counts and case results verbatim; never invent test totals. "
+                "Release-bound documents may use placeholders {{manifest_hash}}, {{tests.passed}}, "
+                "{{browser.passed}} and {{source_runs}} for final host rendering."
+            ),
         }
         data = dump(summary).encode("utf-8")
         files = _Workspace(workspace)
@@ -1630,12 +2014,27 @@ class ExecutionService:
             }
             for item in inputs
         ]
-        # 整轮上限由 IR 的节点预算派生，避免固定额度先于节点预算耗尽；返工时按尝试次数放大。
-        run_limits = run_budget_limits(ir, rework_attempts)
         if cancelled():
             raise ExecutionFailure(CANCELED)
         resource = resources[ir_node["resource_binding_id"]]
-        profile, budget = resource["profile_revision"], ir_node.get("model_budget", resource["budget"])
+        profile = resource["profile_revision"]
+        static_budget = ir_node.get("model_budget", resource["budget"])
+        budget = static_budget
+        adaptation = {"reason": "BASE", "sample_size": 0}
+        if profile != PROFILE and adaptive_budget.eligible(ir_node):
+            adaptation = adaptive_budget.adapt(
+                static_budget, ir_node,
+                self._node_budget_history(run["project_id"], ir_node),
+            )
+            budget = adaptation["budget"]
+        # 整轮上限由 IR 的节点预算派生，显式重试只追加本 attempt 的增量。
+        run_limits = run_budget_limits(ir, rework_attempts)
+        run_limits["model_calls"] += max(
+            0, budget["model_calls"] - static_budget["model_calls"],
+        )
+        run_limits["total_tokens"] += max(
+            0, budget["total_tokens"] - static_budget["total_tokens"],
+        )
         base_files = baseline.files_for(node_id) if baseline else {}
         cache_material = (
             node_cache.material_key(
@@ -1670,6 +2069,13 @@ class ExecutionService:
         if isinstance(claim, controls.Deferred):
             raise claim
         node, attempt = claim
+        if adaptation["reason"] != "BASE":
+            with self.store._write() as conn:
+                journal.append(conn, run, "node.budget.adapted", {
+                    "reason": adaptation["reason"],
+                    "sample_size": adaptation["sample_size"],
+                    "budget": budget,
+                }, node=node, attempt=attempt)
         workspace = prepare_workspace(run_workspace / "nodes", attempt["id"]) if isolated else run_workspace
         if cache_material is not None:
             try:
@@ -1697,9 +2103,11 @@ class ExecutionService:
                 files = _Workspace(workspace)
                 evidence = []
                 for item in cached["artifacts"]:
-                    suffix = item["suffix"] if item["suffix"] in {
-                        ".py", ".json", ".html", ".tar", ".md", ".txt", ".zip",
-                    } else ".bin"
+                    suffix = (
+                        item["suffix"]
+                        if item["suffix"] in node_cache.ALLOWED_SUFFIXES
+                        else ".bin"
+                    )
                     name = f"{_candidate_stem(node_id, item['deliverable_id'])}.v1{suffix}"
                     files.write(name, item["data"])
                     evidence.append({
@@ -1833,7 +2241,8 @@ class ExecutionService:
                 arguments["input_artifacts"] = [*arguments["input_artifacts"], artifact]
                 documentation_guidance = (
                     "Read the host verification-manifest input and copy its aggregate test and browser "
-                    "counts into acceptance documentation verbatim; do not invent or recompute totals."
+                    "counts into acceptance documentation verbatim, or use documented release placeholders; "
+                    "do not invent or recompute totals."
                 )
             if profile == PROFILE:
                 evidence = execute_node(workspace, **arguments)

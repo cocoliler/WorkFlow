@@ -6,8 +6,11 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from time import monotonic
 from zipfile import ZipFile
+from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import browser_gate, canonical_vectors
 from .delivery_process import _limited_process, registered_interpreter
@@ -17,6 +20,34 @@ from .runtime import ExecutionFailure
 MAX_TAIL = 2000
 _TEST_PATTERN = "*test*.py"
 _ENTRY_NAMES = ("demo.py", "self_check.py", "main.py")
+
+
+def is_browser_check(case_id):
+    """Recognize legacy browser cases, named profiles and cold replay prefixes."""
+    return "browser" in str(case_id).split(":")
+
+
+@lru_cache(maxsize=1)
+def runtime_fingerprint():
+    node = shutil.which("node")
+    node_version = None
+    if node:
+        try:
+            completed = subprocess.run(
+                [node, "--version"], capture_output=True, text=True, timeout=3,
+                check=False, shell=False,
+            )
+            if completed.returncode == 0:
+                node_version = completed.stdout.strip()[:64]
+        except (OSError, subprocess.TimeoutExpired):
+            node_version = None
+    return {
+        "python": sys.version,
+        "python_executable": str(registered_interpreter()),
+        "node": node,
+        "node_version": node_version,
+        "browser": browser_gate.runtime_fingerprint(),
+    }
 
 
 def _tail(data):
@@ -113,12 +144,15 @@ def checks(directory):
     return plan
 
 
-def run(directory, profile=None, canonical=None):
+def run(directory, profile=None, canonical=None, browsers=None):
     """执行全部检查并返回逐项结果；不抛异常，失败交给调用方判定。"""
-    results = []
-    for item in checks(directory):
+    plan = checks(directory)
+
+    def run_plan(item):
         if "node_check" in item:
-            outcome = _node_syntax(Path(directory), item["node"], item["node_check"], item["timeout"])
+            outcome = _node_syntax(
+                Path(directory), item["node"], item["node_check"], item["timeout"],
+            )
         elif "argv" in item:
             outcome = _execute(directory, item["argv"], item["timeout"])
         else:
@@ -126,11 +160,46 @@ def run(directory, profile=None, canonical=None):
         if (canonical and item["case_id"] == "node-test"
                 and outcome["status"] == "NOT_RUN"
                 and outcome["stderr_tail"] == "NO_NODE_TEST_FILES"):
-            continue
-        results.append({"case_id": item["case_id"], **outcome})
-    results.extend(canonical_vectors.run(directory, canonical))
-    if (Path(directory) / "index.html").is_file():
-        results.append(browser_gate.run(directory, profile))
+            return None
+        return {"case_id": item["case_id"], **outcome}
+
+    jobs = [(index, (lambda value=item: run_plan(value)))
+            for index, item in enumerate(plan)]
+    next_index = len(jobs)
+    if canonical:
+        jobs.append((
+            next_index,
+            lambda: canonical_vectors.run(directory, canonical),
+        ))
+        next_index += 1
+    if browsers:
+        jobs.append((
+            next_index,
+            lambda: browser_gate.run_bindings(directory, browsers),
+        ))
+    elif (Path(directory) / "index.html").is_file():
+        jobs.append((
+            next_index,
+            lambda: [browser_gate.run(directory, profile)],
+        ))
+    collected = {}
+    if jobs:
+        with ThreadPoolExecutor(
+            max_workers=min(4, len(jobs)), thread_name_prefix="host-verify",
+        ) as pool:
+            futures = {
+                pool.submit(function): index
+                for index, function in jobs
+            }
+            for future in as_completed(futures):
+                collected[futures[future]] = future.result()
+    results = []
+    for index in sorted(collected):
+        value = collected[index]
+        if isinstance(value, list):
+            results.extend(value)
+        elif value is not None:
+            results.append(value)
     return results
 
 
@@ -184,12 +253,12 @@ def extract(archive_path, directory):
     return root
 
 
-def cold_run(archive_path, directory, profile=None, canonical=None):
+def cold_run(archive_path, directory, profile=None, canonical=None, browsers=None):
     """交付包复验：在解包后的干净目录重跑同一组检查，含冻结的独立测试。"""
     root = extract(archive_path, directory)
     results = [{"case_id": "cold:" + item["case_id"],
                 **{key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}}
-               for item in run(root, profile, canonical)]
+               for item in run(root, profile, canonical, browsers)]
     if any(path.is_file() for path in (root / "verification").glob("test_*.py")):
         outcome = _execute(root, [str(registered_interpreter()), "-m", "unittest", "discover", "-s", "verification",
                                   "-p", "test_*.py"], 120)

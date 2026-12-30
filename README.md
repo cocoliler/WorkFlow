@@ -100,7 +100,7 @@ React 工作台通过 FastAPI 访问项目数据。同一项目内，规划器�
 | 角色怎样交换消息 | [消息交互](docs/agent-message-interactions.md) · [讨论编排](discussion_orchestration/README.md) · [角色配置](backend/roles/README.md) |
 | 如何传递需求版本 | [项目设计包](architecture/PROJECT_DESIGN_PACKAGE.md) · [规格导出](spec_handoff/README.md) · [规格 Schema](tech/artifacts/schema/design-spec.schema.json) |
 | 如何生成和运行任务 | [规划器](backend/planning/) · [图执行器](backend/execution/graph_runner.py) · [构建逻辑](backend/execution/delivery_build.py) |
-| 全生命周期优化 | [执行闭环优化实施记录](docs/reports/workflow-optimization-implementation.md) · [问题与目标](docs/reports/workflow-full-lifecycle-issues-and-optimizations.md) |
+| 全生命周期优化 | [执行闭环优化实施记录](docs/reports/workflow-optimization-implementation.md) · [完整贪吃蛇基准](docs/reports/workflow-optimization-benchmark.md) · [后续优化路线](docs/reports/workflow-optimization-next-steps.md) · [模板核心实施记录](docs/reports/workflow-template-core-implementation.md) · [模板完整方案](docs/reports/workflow-template-complete-solution.md) · [模板体系设计](docs/reports/workflow-template-system-design.md) · [问题与目标](docs/reports/workflow-full-lifecycle-issues-and-optimizations.md) |
 | 如何调试工作台 | [前端开发](frontend/README.md) · [运行观测](frontend/src/observation/README.md) · [验证命令](docs/usage.md#开发验证) |
 
 发现问题时，可在 [Issues](https://github.com/cocoliler/WorkFlow/issues) 附上复现步骤、运行模式、预期结果和实际表现。请先移除密钥、私人需求及敏感日志。

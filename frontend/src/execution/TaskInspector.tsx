@@ -19,9 +19,21 @@ export function TaskInspector({ snapshot, events }: { snapshot: RunSnapshot; eve
   const groups = new Map<string, { name: string; nodes: WorkflowNode[] }>();
   const stageOrder = new Map(stages?.flatMap(stage => stage.node_ids).map((id, index) => [id, index]));
   const attemptCounts = new Map<string, number>();
+  const checkpointRestores = new Map<string, number>();
+  const budgetAdaptations = new Map<string, { reason: string; sample: number }>();
   for (const event of events) {
     if (event.node_id && event.type === 'attempt.started') {
       attemptCounts.set(event.node_id, (attemptCounts.get(event.node_id) ?? 0) + 1);
+    }
+    if (event.node_id && event.type === 'node.checkpoint.restored') {
+      checkpointRestores.set(event.node_id, (checkpointRestores.get(event.node_id) ?? 0) + 1);
+    }
+    if (event.node_id && event.type === 'node.budget.adapted') {
+      budgetAdaptations.set(event.node_id, {
+        reason: event.payload.reason === 'RECOVERABLE_HISTORY' ? '历史可恢复失败'
+          : event.payload.reason === 'STABLE_SIMPLE_TASK' ? '连续稳定成功' : '静态预算',
+        sample: typeof event.payload.sample_size === 'number' ? event.payload.sample_size : 0,
+      });
     }
   }
   const ordered = [...nodes].sort((a, b) => (stageOrder.get(a.node_id) ?? Infinity) - (stageOrder.get(b.node_id) ?? Infinity));
@@ -65,6 +77,17 @@ export function TaskInspector({ snapshot, events }: { snapshot: RunSnapshot; eve
                 {details?.source_task_id && <><dt>冻结任务</dt><dd><code>{details.source_task_id}</code></dd></>}
                 {details?.requirement_refs.length ? <><dt>需求</dt><dd><code>{details.requirement_refs.join('、')}</code></dd></> : null}
                 <dt>尝试</dt><dd>{attemptCounts.get(node.node_id) ?? '未记录'}</dd>
+                {node.outcome === 'reused' && <><dt>节点来源</dt><dd>已验证节点缓存复用</dd></>}
+                {node.status === 'SUCCEEDED' && node.outcome !== 'reused' && <>
+                  <dt>节点来源</dt><dd>本轮重新计算并通过验证</dd>
+                </>}
+                {!!checkpointRestores.get(node.node_id) && <>
+                  <dt>检查点恢复</dt><dd>{checkpointRestores.get(node.node_id)} 次候选/流式缓冲恢复</dd>
+                </>}
+                {budgetAdaptations.get(node.node_id) && (() => {
+                  const adaptation = budgetAdaptations.get(node.node_id)!;
+                  return <><dt>预算调整</dt><dd>{adaptation.reason} · {adaptation.sample} 条历史</dd></>;
+                })()}
                 {details?.input_artifacts.length ? <><dt>输入</dt><dd>{details.input_artifacts.map(input =>
                   <div key={input.port}><code>{input.node_id}/{input.deliverable_id}</code>{artifacts.some(item =>
                     item.node_id === input.node_id && item.deliverable_id === input.deliverable_id) && ' · 已登记'}</div>)}</dd></> : null}

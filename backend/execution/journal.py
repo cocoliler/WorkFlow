@@ -374,18 +374,53 @@ def track_intent(conn, run, attempt, event_type, payload, activity_id):
 
 def track_model_reservation(conn, run, event_type, payload, activity_id, limits=None):
     if event_type == "model.started" and "reservation_tokens" in payload:
-        # 预留计入同一个 Run，多个节点或重试也共用总额度。
+        # Only active-reservation rows consume the current attempt ceiling;
+        # settled rows from a failed attempt can be released by explicit retry.
         count, tokens = conn.execute("""SELECT COUNT(*), COALESCE(SUM(COALESCE(settled_tokens,reservation_tokens)),0)
-            FROM execution_model_reservations WHERE run_id=?""", (run["id"],)).fetchone()
+            FROM execution_model_reservations WHERE run_id=? AND released=0""", (run["id"],)).fetchone()
         reservation = payload["reservation_tokens"]
         ceiling_calls, ceiling_tokens = ((limits["model_calls"], limits["total_tokens"]) if limits
                                         else (RUN_MODEL_CALLS_FLOOR, RUN_TOKENS_FLOOR))
         if count >= ceiling_calls or tokens + reservation > ceiling_tokens:
             raise ExecutionFailure("RUN_MODEL_BUDGET_EXCEEDED")
-        conn.execute("INSERT INTO execution_model_reservations VALUES (?,?,?,NULL)", (run["id"], activity_id, reservation))
+        conn.execute(
+            """INSERT INTO execution_model_reservations
+               (run_id,activity_id,reservation_tokens,settled_tokens,released)
+               VALUES (?,?,?,NULL,0)""",
+            (run["id"], activity_id, reservation),
+        )
     elif event_type == "model.completed" and type(payload.get("total_tokens")) is int:
-        conn.execute("UPDATE execution_model_reservations SET settled_tokens=? WHERE run_id=? AND activity_id=?",
-                     (payload["total_tokens"], run["id"], activity_id))
+        conn.execute(
+            """UPDATE execution_model_reservations SET settled_tokens=?
+               WHERE run_id=? AND activity_id=? AND released=0""",
+            (payload["total_tokens"], run["id"], activity_id),
+        )
+
+
+def release_settled_reservations(conn, run_id):
+    """Release only reservations whose actual usage was settled by a receipt."""
+    rows = conn.execute(
+        """SELECT activity_id,settled_tokens FROM execution_model_reservations
+           WHERE run_id=? AND released=0 AND settled_tokens IS NOT NULL""",
+        (run_id,),
+    ).fetchall()
+    if rows:
+        conn.executemany(
+            "UPDATE execution_model_reservations SET released=1 WHERE run_id=? AND activity_id=?",
+            [(run_id, row["activity_id"]) for row in rows],
+        )
+    unknown = conn.execute(
+        """SELECT COUNT(*),COALESCE(SUM(reservation_tokens),0)
+           FROM execution_model_reservations
+           WHERE run_id=? AND released=0 AND settled_tokens IS NULL""",
+        (run_id,),
+    ).fetchone()
+    return {
+        "released_calls": len(rows),
+        "recovered_tokens": sum(row["settled_tokens"] for row in rows),
+        "unknown_calls_retained": unknown[0],
+        "unknown_tokens_reserved": unknown[1],
+    }
 
 
 def events(conn, run_id, after, limit=200, *, through=None):
