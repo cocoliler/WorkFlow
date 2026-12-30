@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import Response, StreamingResponse
-from pydantic import Field, model_validator
+from pydantic import Field, JsonValue, model_validator
 
 from backend.discussions.errors import ApiError
 from backend.planning.api import require_key
@@ -17,7 +17,7 @@ from .workflow import WorkflowDefinition
 
 
 class StaticCheck(Contract):
-    kind: Literal["python", "json"]
+    kind: Literal["python", "json", "javascript"]
     required_names: list[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")]] = Field(
         default_factory=list, max_length=16,
     )
@@ -40,6 +40,8 @@ class BindRequest(Contract):
     allow_delegation: bool = Field(default=False, strict=True)
     workflow: WorkflowDefinition | None = None
     git_base: GitBase | None = None
+    verification_profile: dict[str, JsonValue] | None = None
+    canonical_vectors: list[dict[str, JsonValue]] | None = Field(default=None, max_length=8)
 
     @model_validator(mode="after")
     def validate_mode(self):
@@ -85,6 +87,34 @@ class DeliveryAcceptance(Contract):
     manifest_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
 
 
+class ReleaseSource(Contract):
+    run_id: UUID
+    node_ids: list[str] = Field(default_factory=list, max_length=128)
+    artifact_ids: list[UUID] = Field(default_factory=list, max_length=512)
+
+    @model_validator(mode="after")
+    def unique_filters(self):
+        if len(set(self.node_ids)) != len(self.node_ids):
+            raise ValueError("发布来源不能重复节点 ID")
+        if len(set(self.artifact_ids)) != len(self.artifact_ids):
+            raise ValueError("发布来源不能重复产物 ID")
+        return self
+
+
+class ReleaseRequest(Contract):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    source_run_ids: list[UUID] = Field(default_factory=list, max_length=16)
+    sources: list[ReleaseSource] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def require_sources(self):
+        if bool(self.source_run_ids) == bool(self.sources):
+            raise ValueError("请恰好提供 source_run_ids 或 sources 之一")
+        if len(set(self.source_run_ids)) != len(self.source_run_ids):
+            raise ValueError("发布来源运行不能重复")
+        return self
+
+
 class ApprovalRequest(Contract):
     subject_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     decision: Literal["approve", "deny"]
@@ -101,13 +131,19 @@ def create_router(execution):
     def compatibility(project_id: UUID, plan_id: UUID, request: Request):
         return execution.package_status(scope(request, project_id), str(plan_id), request.state.request_id)
 
+    @router.get("/canonical-vectors")
+    def canonical_vectors(project_id: UUID, request: Request):
+        return execution.canonical_vectors(scope(request, project_id))
+
     @router.post("/execution-bindings")
     def bind(project_id: UUID, body: BindRequest, request: Request):
         return execution.bind(scope(request, project_id), str(body.plan_revision_id), body.executor,
                               request.state.request_id, mode=body.mode,
                               check=body.check.model_dump() if body.check else None,
                               allow_delegation=body.allow_delegation, workflow=body.workflow,
-                              git_source=body.git_base, expected_package_hash=body.expected_package_hash)
+                              git_source=body.git_base, expected_package_hash=body.expected_package_hash,
+                              verification_profile=body.verification_profile,
+                              canonical_vectors=body.canonical_vectors)
 
     @router.post("/execution-runs", status_code=202)
     def start(project_id: UUID, body: StartRequest, request: Request,
@@ -118,6 +154,10 @@ def create_router(execution):
     @router.get("/execution-runs")
     def runs(project_id: UUID, request: Request, limit: int = Query(default=20, ge=1, le=50)):
         return execution.list(scope(request, project_id), limit)
+
+    @router.get("/execution-quality")
+    def quality(project_id: UUID, request: Request):
+        return execution.quality(scope(request, project_id))
 
     @router.get("/execution-runs/{run_id}")
     def run(project_id: UUID, run_id: UUID, request: Request):
@@ -154,6 +194,41 @@ def create_router(execution):
     @router.post("/execution-runs/{run_id}/delivery/accept")
     def accept(project_id: UUID, run_id: UUID, request: Request, body: DeliveryAcceptance):
         return execution.accept_delivery(scope(request, project_id), str(run_id), body.manifest_hash)
+
+    @router.post("/execution-releases", status_code=201)
+    def create_release(project_id: UUID, body: ReleaseRequest, request: Request,
+                       key: UUID | None = Header(default=None, alias="Idempotency-Key")):
+        pid = scope(request, project_id)
+        if body.source_run_ids:
+            sources = [{"run_id": str(run_id)} for run_id in body.source_run_ids]
+        else:
+            sources = [
+                {
+                    "run_id": str(source.run_id),
+                    "node_ids": source.node_ids,
+                    "artifact_ids": [str(item) for item in source.artifact_ids],
+                }
+                for source in body.sources
+            ]
+        return execution.create_release(
+            pid, sources, body.name, require_key(key), request.state.request_id,
+        )
+
+    @router.get("/execution-releases")
+    def releases(project_id: UUID, request: Request, limit: int = Query(default=20, ge=1, le=50)):
+        return execution.releases(scope(request, project_id), limit)
+
+    @router.get("/execution-releases/{release_id}")
+    def release(project_id: UUID, release_id: UUID, request: Request):
+        return execution.release(scope(request, project_id), str(release_id))
+
+    @router.get("/execution-releases/{release_id}/archive")
+    def release_archive(project_id: UUID, release_id: UUID, request: Request):
+        data, digest = execution.release_archive(scope(request, project_id), str(release_id))
+        return Response(content=data, media_type="application/zip", headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="release-{digest[:12]}.zip"',
+        })
 
     @router.get("/execution-runs/{run_id}/agents/{agent_id}")
     def agent(project_id: UUID, run_id: UUID, agent_id: UUID, request: Request):

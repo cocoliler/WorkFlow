@@ -9,7 +9,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import Field
 
-from .contracts import DraftItem, DraftModel, Identifier, Sources, Text, WorkingDraft, working_draft_id
+from .contracts import (
+    TARGET_ID_SECTIONS, DraftItem, DraftModel, Identifier, Sources, Text, WorkingDraft, working_draft_id,
+)
 from .validation import EvidenceContext, InitialDraftQualityGate
 
 
@@ -109,8 +111,7 @@ def target_index(content, *, strict=True):
     index = {}
     paths = {}
     ambiguous = set()
-    for section in ("positioning", "goals", "actors", "scenarios", *ANCHOR_SECTIONS,
-                    "scope_in", "scope_out", "external_dependencies", "suggestions"):
+    for section in TARGET_ID_SECTIONS:
         values = getattr(content, section)
         if section == "positioning":
             values = (values,) if values else ()

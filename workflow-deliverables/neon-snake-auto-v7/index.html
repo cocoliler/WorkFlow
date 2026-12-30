@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050a16'/%3E%3Cpath d='M7 20h8v-8h10' fill='none' stroke='%2333f1ff' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='25' cy='21' r='3' fill='%23ff2fd0'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main id="shell" class="shell">
+<header class="topbar">
+<h1 class="title">霓虹贪吃蛇 <span class="title-en">· NEON SNAKE</span></h1>
+<p class="tagline">20×20 网格 · 方向键 / WASD · 空格或 P 暂停 · R 重开</p>
+</header>
+<section class="hud" aria-label="游戏数据">
+<div class="hud-card"><span class="hud-label">分数</span><strong class="hud-value" id="score">0</strong></div>
+<div class="hud-card"><span class="hud-label">最高分</span><strong class="hud-value" id="best">0</strong></div>
+<div class="hud-card"><span class="hud-label">长度</span><strong class="hud-value" id="len">3</strong></div>
+<div class="hud-card"><span class="hud-label">速度</span><strong class="hud-value" id="speed">1</strong></div>
+<div class="hud-card"><span class="hud-label">纪录</span><strong class="hud-value" id="record">—</strong></div>
+<p class="tip" id="tip">按「开始游戏」或方向键出发</p>
+<p class="final-score" id="final-score">0</p>
+</section>
+<section class="stage" id="board-area">
+<div class="board-wrap">
+<canvas id="board" width="640" height="640" role="img" aria-label="贪吃蛇棋盘 20×20"></canvas>
+<div class="scanlines" aria-hidden="true"></div>
+<div class="overlay" id="ov-over">
+<div class="overlay-card">
+<h2>游戏结束</h2>
+<p>本局得分 <b id="final-score-echo">0</b></p>
+<p class="overlay-hint">撞墙或撞到自己都会结束</p>
+<button type="button" class="btn btn-primary" id="btn-new">再来一局</button>
+</div>
+</div>
+<div class="overlay" id="ov-pause">
+<div class="overlay-card">
+<h2>已暂停</h2>
+<p class="overlay-hint">队列已清空，继续后按原方向前进</p>
+<button type="button" class="btn btn-primary" id="btn-resume">继续游戏</button>
+</div>
+</div>
+<div class="overlay is-visible" id="ov-start">
+<div class="overlay-card">
+<h2>霓虹贪吃蛇</h2>
+<p class="overlay-hint">吃食物加分 · 速度逐级提升 · 最低 70ms/步</p>
+<button type="button" class="btn btn-primary" id="btn-start">开始游戏</button>
+</div>
+</div>
+</div>
+</section>
+<section class="controls" aria-label="操作">
+<div class="actions">
+<button type="button" class="btn" id="btn-pause">暂停</button>
+<button type="button" class="btn" id="btn-restart">重新开始</button>
+<button type="button" class="btn" id="btn-mute" aria-pressed="false">音效：开</button>
+</div>
+<div class="pad" id="pad" aria-label="触控方向键">
+<button type="button" class="btn pad-btn pad-up" data-dir="up">上</button>
+<button type="button" class="btn pad-btn pad-left" data-dir="left">左</button>
+<button type="button" class="btn pad-btn pad-down" data-dir="down">下</button>
+<button type="button" class="btn pad-btn pad-right" data-dir="right">右</button>
+</div>
+</section>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

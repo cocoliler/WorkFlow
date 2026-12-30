@@ -1,0 +1,118 @@
+{
+  "project": "霓虹贪吃蛇 · NEON SNAKE",
+  "status": "pending_external_acceptance",
+  "generated_note": "生成后待外部验收，以下条目均为待验证状态，真实结果由后续 WorkFlow 文档修订任务在执行测试后回填。",
+  "defaults": {
+    "grid": "20×20",
+    "initial_interval_ms": 160,
+    "interval_step_ms": -10,
+    "min_interval_ms": 70,
+    "score_per_food": 10,
+    "length_per_food": 1,
+    "speed_level_per_food": 1
+  },
+  "tests": {
+    "status": "pending",
+    "command": "node --test tests/game-core.test.mjs",
+    "node_version": "20+",
+    "actual_result": null,
+    "note": "尚未执行；真实测试结果由后续 WorkFlow 文档修订任务写入。"
+  },
+  "files": [
+    {
+      "path": "index.html",
+      "description": "页面结构、HUD、三个界面遮罩、触控方向键按钮"
+    },
+    {
+      "path": "styles.css",
+      "description": "深色霓虹街机视觉、扫描线、响应式、focus-visible、prefers-reduced-motion"
+    },
+    {
+      "path": "src/core.js",
+      "description": "纯规则逻辑：网格、方向队列、步进、计分、速度、快照"
+    },
+    {
+      "path": "src/input.js",
+      "description": "输入层：键盘、指针滑动、触控方向键，统一方向意图接口"
+    },
+    {
+      "path": "src/app.js",
+      "description": "调度与渲染：Canvas、HUD、overlay、Web Audio 音效、localStorage"
+    },
+    {
+      "path": "tests/game-core.test.mjs",
+      "description": "Node.js 逻辑测试（node:test + assert/strict）"
+    },
+    {
+      "path": "README.md",
+      "description": "中文文档：启动、操作、参数、测试命令、交付清单、验收清单"
+    },
+    {
+      "path": "acceptance-report.json",
+      "description": "本待验收报告"
+    }
+  ],
+  "verification": "pending",
+  "verifications": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "中文单页游戏可直接打开或经静态服务器运行，无外部图片/字体/音频依赖。",
+      "files": ["index.html", "styles.css", "src/app.js", "README.md"],
+      "verification": "静态服务器启动（python -m http.server 8000）或直接打开 index.html，确认中文界面与开始入口显示；浏览器控制台无错误；Network 面板无外部图片/字体/音频请求。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格，蛇以 160ms/步初始间隔持续移动。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "运行 node --test tests/game-core.test.mjs，覆盖 GRID_SIZE=20、BASE_INTERVAL_MS=160 与每步移动一格。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "食物只生成在空格；吃食物后分数 +10、长度 +1、速度等级 +1、间隔 -10ms。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "测试断言食物坐标不与蛇身重叠，且进食后 score/length/speedLevel/intervalMs 按默认参数变化。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "移动间隔最低 70ms/步，达到后继续正常成长与计分但间隔不再变化。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "测试连续进食至 MIN_INTERVAL_MS=70 后再进食，断言间隔保持 70ms 而分数与长度继续增长。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "撞墙或撞到自身即游戏结束并进入结束界面。",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "测试构造撞墙与自撞局面，断言 status 变为 over、moved 为 false；浏览器中确认结束界面显示。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "方向队列容量 2，每移动节拍最多消费 1 条；按到达顺序与当前方向或队尾比较，仅直接 180° 反向被拒绝；满队列丢弃最新输入。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "测试覆盖 duplicate、reversal、queue-full、队尾反向、每步仅消费 1 条等用例。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "开始/暂停/继续/结束界面与按钮可用；空格或 P 暂停，R 重开；暂停、结束、重开后清空队列。",
+      "files": ["index.html", "src/input.js", "src/app.js", "src/core.js", "tests/game-core.test.mjs"],
+      "verification": "浏览器中逐个点击按钮并测试空格/P/R；测试断言 pause、over、reset 后 queue 为空。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "方向键/WASD、触控方向键与滑动手势（位移 ≥24px 且主轴 ≥1.5 倍次轴）统一转换方向意图，同一滑动只触发一次。",
+      "files": ["src/input.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "测试 classifySwipe 的阈值与比例判据样本（如 (24,0)→right、(24,17)→null）；浏览器中分别用键盘、触控按钮、滑动验证。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "深色霓虹街机风、发光蛇头与渐变蛇身、脉动食物、HUD、扫描线、状态提示与可静音 Web Audio 合成音效，支持 prefers-reduced-motion。",
+      "files": ["styles.css", "src/app.js", "index.html"],
+      "verification": "浏览器中核对视觉元素、声音与静音切换、最佳分持久化；开启 prefers-reduced-motion 后确认动画停止。状态：待外部验收。"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "Node.js 可独立运行的逻辑测试与含启动、操作、测试命令、验收清单的中文 README，固定默认参数一致。",
+      "files": ["tests/game-core.test.mjs", "README.md", "acceptance-report.json"],
+      "verification": "Node.js 20+ 执行 node --test tests/game-core.test.mjs 全部通过；核对 README 章节与默认参数 160ms/-10ms/70ms 一致。当前 tests.status 为 pending，待外部验收后回填。"
+    }
+  ]
+}

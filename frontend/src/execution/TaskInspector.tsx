@@ -49,7 +49,8 @@ export function TaskInspector({ snapshot, events }: { snapshot: RunSnapshot; eve
           : group.nodes.some(node => node.status === 'RUNNING') ? '执行中'
             : skipped === group.nodes.length ? '已跳过' : done + skipped === group.nodes.length ? '完成' : '待处理'}</small></h4>
         {group.nodes.map(node => {
-          const outcome = node.kind === 'condition' || node.kind === 'review' ? workflowOutcomeLabel(node.outcome) : null;
+          const outcome = node.kind === 'condition' || node.kind === 'review' || node.outcome === 'reused'
+            ? workflowOutcomeLabel(node.outcome) : null;
           const details = node.details;
           const outputs = artifacts.filter(item => item.node_id === node.node_id);
           return <details id={nodeAnchor(node.node_id)} key={node.node_id} className="execution-task">

@@ -90,8 +90,14 @@ class Prompt:
             "diagnostic": str(error),
         })
 
-    def with_graph_repair(self, response: ProviderResponse, errors: Sequence[Issue]) -> Prompt:
-        """从真实硬错误中选择有界的定位信息，保留完整报告供调用方使用。"""
+    def with_graph_repair(
+        self,
+        response: ProviderResponse,
+        errors: Sequence[Issue],
+        valid_requirement_ids: Sequence[str] = (),
+        task_ids: Sequence[str] = (),
+    ) -> Prompt:
+        """从真实硬错误中选择有界诊断，并注入针对性修复动作。"""
         issues = []
         issue_bytes = 2  # JSON 数组括号
         for error in errors:
@@ -107,11 +113,15 @@ class Prompt:
                 break
             issues.append(item)
             issue_bytes += item_bytes
-        return self._with_repair_data(response, {
+        feedback = {
             "kind": "graph",
             "issues": issues,
             "issues_truncated": len(issues) < len(errors),
-        })
+        }
+        actions = _graph_repair_actions(errors, valid_requirement_ids, task_ids)
+        if actions:
+            feedback["actions"] = actions
+        return self._with_repair_data(response, feedback)
 
     def with_graph_limit_repair(self, response: ProviderResponse, *, limit: int, actual: int) -> Prompt:
         """把 D 的真实上限作为数据返回，无须为上限伪造缺陷项。"""
@@ -154,3 +164,50 @@ def build_prompt(
         version += "-design-v1"
     prompt = Prompt(system + (_GRAPH_REPAIR if validate_graph else _REPAIR), canonical_json(material), version)
     return prompt if repair is None else prompt.with_repair(*repair)
+
+
+def _bounded_ids(values, limit):
+    """Keep repair hints deterministic, unique and bounded in UTF-8 bytes."""
+    result, size = [], 0
+    for value in sorted(set(values)):
+        if not isinstance(value, str):
+            continue
+        cost = len(value.encode("utf-8")) + 4
+        if len(result) >= limit or size + cost > 2048:
+            break
+        result.append(value)
+        size += cost
+    return result
+
+
+def _graph_repair_actions(
+    errors: Sequence[Issue],
+    valid_requirement_ids: Sequence[str],
+    task_ids: Sequence[str],
+) -> list[dict[str, object]]:
+    """Turn stable error codes into the minimal data needed for surgical repair."""
+    codes = {error.code.value for error in errors}
+    actions: list[dict[str, object]] = []
+    if "UNKNOWN_REQUIREMENT" in codes:
+        actions.append({
+            "code": "UNKNOWN_REQUIREMENT",
+            "allowed_requirement_ids": _bounded_ids(valid_requirement_ids, 40),
+            "instruction": "Replace only invalid requirement references with IDs from this list.",
+        })
+    if codes & {"SELF_DEPENDENCY", "MISSING_DEPENDENCY"}:
+        actions.append({
+            "code": "DEPENDENCY_REFERENCE",
+            "available_task_ids": _bounded_ids(task_ids, 80),
+            "instruction": "Remove a self edge; replace missing IDs with existing task IDs or the intended valid upstream edge.",
+        })
+    if "DUPLICATE_ID" in codes:
+        actions.append({
+            "code": "DUPLICATE_ID",
+            "instruction": "Keep the first occurrence and rename later task or assumption IDs; update every incoming reference in the same response.",
+        })
+    if "INPUT_NOT_DEPENDENCY" in codes:
+        actions.append({
+            "code": "INPUT_NOT_DEPENDENCY",
+            "instruction": "For each task input that references another task, add that task to dependencies.",
+        })
+    return actions

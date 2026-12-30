@@ -359,7 +359,12 @@ async def _generate_proposal(
                         if report.errors:
                             graph_failure = GraphFailure.INVALID
                             if budget.has_attempts:
-                                next_prompt = initial_prompt.with_graph_repair(response, report.errors)
+                                next_prompt = initial_prompt.with_graph_repair(
+                                    response,
+                                    report.errors,
+                                    spec.content.requirement_ids,
+                                    [task.task_id for task in proposal.tasks],
+                                )
         except ProposalError as error:
             repair_error = error
             attempt_error = _run_error(error.code, str(error), request_id)

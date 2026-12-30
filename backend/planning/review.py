@@ -5,6 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
+from .contracts import change_classification, compile_task_contract
 from .incremental import read_impact, version_diff
 from .repository import plan_content_hash
 from .se_contracts import PlanningConfig, TaskProposal
@@ -181,6 +182,31 @@ class PlanningReview:
                 return compile_preview()
             except ValueError:
                 raise ApiError("RESULT_NOT_READY", "任务图超出节点视图可展示规模，请使用任务画布", status=409) from None
+
+    def task_contracts(self, pid, draft_id):
+        draft = self.get(pid, draft_id)
+        run = self.planning.get(pid, draft["run_id"])
+        spec = self.planning._spec(run)
+        contracts = [
+            compile_task_contract(
+                task, spec.content, verification_profile="static-source/v1",
+            )
+            for task in draft["proposal"]["tasks"]
+        ]
+        classification = None
+        if incremental := draft.get("incremental"):
+            parent = self.repo.get_plan(pid, incremental["parent_plan_id"])
+            parent_spec = self.planning._spec(self.planning.get(pid, parent["run_id"]))
+            classification = change_classification(
+                parent["proposal"], draft["proposal"], parent_spec.content, spec.content,
+            )
+        return {
+            "draft_id": draft_id,
+            "revision": draft["revision"],
+            "spec_revision_id": draft["spec_revision_id"],
+            "contracts": contracts,
+            "change_classification": classification,
+        }
 
     @staticmethod
     def _workflow_subject(draft, run):

@@ -24,6 +24,7 @@ _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 # 每个 SSE 分块约 200-400 字节（含 id/model/choices 等字段），单块通常只承载一个
 # token。8192 输出预算的原始流可达 2-3MB，1MB 上限会在正常生成中途误判超限。
 _MAX_STREAM_BYTES = 8 * 1024 * 1024
+_MAX_INCOMPLETE_EVENT_BYTES = 1024 * 1024
 _MAX_TOOL_CALLS = 16
 _MAX_TOOL_ARGUMENT_CHARS = 65536
 _NO_ACTION = {"length", "content_filter", "insufficient_system_resource", "aborted"}
@@ -125,6 +126,10 @@ async def _sse_data(response: httpx.Response) -> AsyncIterator[bytes]:
                 value = line[5:]
                 data.append(value[1:] if value.startswith(b" ") else value)
     if buffer or data:
+        # A truncated tail over 1 MiB is primarily a size violation; keeping
+        # the generic interruption code would hide the budget diagnosis.
+        if size > _MAX_INCOMPLETE_EVENT_BYTES:
+            raise ExecutionFailure("MODEL_RESPONSE_TOO_LARGE")
         raise ExecutionFailure("MODEL_STREAM_INTERRUPTED")
 
 

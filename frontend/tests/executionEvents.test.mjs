@@ -108,8 +108,10 @@ test('model usage is shown only for a model result with a coherent numeric count
 test('verification names honor Python and JSON contracts before sending a request', () => {
   assert.deepEqual(parseRequiredNames(' slugify, make_index， count ', 'python'), ['slugify', 'make_index', 'count']);
   assert.deepEqual(parseRequiredNames('item-id', 'json'), ['item-id']);
+  assert.deepEqual(parseRequiredNames('createGame, $step', 'javascript'), ['createGame', '$step']);
   assert.deepEqual(parseRequiredNames(' ', 'json'), []);
   assert.equal(parseRequiredNames('item-id', 'python'), null);
+  assert.equal(parseRequiredNames('item-id', 'javascript'), null);
   assert.equal(parseRequiredNames('name， name', 'json'), null);
   assert.equal(parseRequiredNames(Array.from({ length: 17 }, (_, i) => 'item' + i).join(','), 'json'), null);
 });

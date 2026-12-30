@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#05060f">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2305060f'/%3E%3Cpath d='M7 21h9a4 4 0 0 0 4-4v-6' fill='none' stroke='%2300f0ff' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='20' cy='11' r='4' fill='%23ff3df0'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="scanlines" aria-hidden="true"></div>
+<main class="wrap">
+<header class="top">
+<h1 class="neon">霓虹贪吃蛇</h1>
+<p class="sub">NEON SNAKE</p>
+</header>
+<div class="layout">
+<section class="board-area" id="board-area">
+<div class="stage">
+<canvas id="board" width="640" height="640" role="img" aria-label="霓虹贪吃蛇 20×20 游戏棋盘">你的浏览器不支持 Canvas，请使用较新的浏览器。</canvas>
+<div class="overlay" id="ov-start">
+<p class="ov-title">准备开始</p>
+<p class="ov-text">方向键 / WASD 或滑动屏幕操控，吃满食物冲破霓虹。</p>
+<button type="button" id="btn-start" class="btn primary">开始游戏</button>
+</div>
+<div class="overlay" id="ov-pause" hidden>
+<p class="ov-title">已暂停</p>
+<p class="ov-text">按空格或 P 继续游戏。</p>
+<button type="button" id="btn-resume" class="btn primary">继续游戏</button>
+</div>
+<div class="overlay" id="ov-over" hidden>
+<p class="ov-title">游戏结束</p>
+<p class="over">本局得分 <b id="final-score">0</b></p>
+<p class="record" id="record" hidden>新纪录！</p>
+<button type="button" id="btn-restart" class="btn primary">重新开始</button>
+</div>
+</div>
+</section>
+<section class="side">
+<div class="hud">
+<div class="card"><span>分数</span><b id="score">0</b></div>
+<div class="card"><span>最高分</span><b id="best">0</b></div>
+<div class="card"><span>长度</span><b id="len">3</b></div>
+<div class="card"><span>速度</span><b id="speed">L1</b></div>
+</div>
+<p class="tip" id="tip">按空格或 P 暂停，R 重新开始</p>
+<div class="controls">
+<button type="button" id="btn-pause" class="btn">暂停</button>
+<button type="button" id="btn-new" class="btn">重新开始</button>
+<button type="button" id="btn-mute" class="btn" aria-pressed="false">音效：开</button>
+</div>
+<div class="pad" id="pad">
+<button type="button" class="btn key up" data-dir="up" aria-label="向上">▲</button>
+<button type="button" class="btn key left" data-dir="left" aria-label="向左">◀</button>
+<button type="button" class="btn key down" data-dir="down" aria-label="向下">▼</button>
+<button type="button" class="btn key right" data-dir="right" aria-label="向右">▶</button>
+</div>
+<p class="hint">滑动 24px 以上可转向</p>
+</section>
+</div>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0f1e'/%3E%3Cpath d='M7 20h6v-8h7v8h5' fill='none' stroke='%2322e6ff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='25' cy='11' r='2.5' fill='%23ff3fd8'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1 class="title">霓虹贪吃蛇 <span>NEON SNAKE</span></h1>
+    <button id="btn-mute" class="chip" type="button" aria-pressed="false">🔊 音效开</button>
+  </header>
+  <section class="hud" aria-label="游戏数据">
+    <div class="card"><b>分数</b><span id="score">0</span></div>
+    <div class="card"><b>最高分</b><span id="best">0</span></div>
+    <div class="card"><b>长度</b><span id="len">3</span></div>
+    <div class="card"><b>速度</b><span id="speed">Lv 1</span></div>
+    <p class="record" id="record" hidden>🏆 新纪录！</p>
+  </section>
+  <main id="board-area" class="stage">
+    <canvas id="board" width="640" height="640" role="img" aria-label="20 乘 20 霓虹贪吃蛇棋盘">你的浏览器不支持 Canvas。</canvas>
+    <div class="scan" aria-hidden="true"></div>
+    <div id="ov-start" class="ov">
+      <h2>霓虹贪吃蛇</h2>
+      <p>方向键 / WASD / 滑动控制，空格或 P 暂停，R 重开。</p>
+      <button id="btn-start" class="btn primary" type="button">开始游戏</button>
+      <p class="tip" id="tip">吃食物 +10 分，速度逐级提升至 70ms 上限。</p>
+    </div>
+    <div id="ov-pause" class="ov" hidden>
+      <h2>已暂停</h2>
+      <p>按空格或 P 也可继续。</p>
+      <button id="btn-resume" class="btn primary" type="button">继续游戏</button>
+    </div>
+    <div id="ov-over" class="ov" hidden>
+      <h2>游戏结束</h2>
+      <p>本局得分 <strong id="final-score">0</strong></p>
+      <button id="btn-restart" class="btn primary" type="button">重新开始</button>
+    </div>
+  </main>
+  <div class="controls">
+    <div id="pad" class="pad" aria-label="触控方向键">
+      <button type="button" data-dir="up" aria-label="向上">▲</button>
+      <button type="button" data-dir="left" aria-label="向左">◀</button>
+      <button type="button" data-dir="down" aria-label="向下">▼</button>
+      <button type="button" data-dir="right" aria-label="向右">▶</button>
+    </div>
+    <div class="actions">
+      <button id="btn-pause" class="btn" type="button">暂停</button>
+      <button id="btn-new" class="btn" type="button">新开一局</button>
+    </div>
+  </div>
+  <footer class="tips">
+    <p>滑动 ≥24px 且主轴明确占优时转向；禁止 180° 直接反向。</p>
+  </footer>
+</div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

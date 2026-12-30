@@ -45,6 +45,11 @@ def create_router(planning):
         request.state.project_id = str(project_id)
         return planning.options(str(project_id))
 
+    @router.get("/spec-revisions/{spec_id}/verifiability")
+    def spec_verifiability(project_id: UUID, spec_id: UUID, request: Request):
+        request.state.project_id = str(project_id)
+        return planning.spec_verifiability(str(project_id), str(spec_id))
+
     @router.get("/planning-runs")
     def list_runs(project_id: UUID, request: Request, limit: int = Query(default=15, ge=1, le=50)):
         request.state.project_id = str(project_id)
@@ -91,5 +96,10 @@ def create_router(planning):
               limit: int = Query(default=15, ge=1, le=50)):
         request.state.project_id = str(project_id)
         return planning.plans(str(project_id), mode, limit)
+
+    @router.get("/planning-plans/{plan_id}/task-contracts")
+    def task_contracts(project_id: UUID, plan_id: UUID, request: Request):
+        request.state.project_id = str(project_id)
+        return planning.task_contracts(str(project_id), str(plan_id))
 
     return router

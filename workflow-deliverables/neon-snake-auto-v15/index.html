@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Crect%20width='32'%20height='32'%20rx='7'%20fill='%23060b18'/%3E%3Cpath%20d='M6%2022h8v-8h6v-4h6'%20fill='none'%20stroke='%233ef2ff'%20stroke-width='4'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3Ccircle%20cx='26'%20cy='10'%20r='3'%20fill='%23ff3ea5'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="scanlines" aria-hidden="true"></div>
+<div class="wrap">
+<header class="topbar">
+<h1 class="title">霓虹贪吃蛇 · NEON SNAKE</h1>
+<p class="subtitle">方向键 / WASD 转向 · 空格或 P 暂停 · R 重开</p>
+</header>
+<section class="hud" aria-label="游戏数据">
+<div class="hud-card"><span class="hud-label">分数</span><span class="hud-value" id="score">0</span></div>
+<div class="hud-card"><span class="hud-label">最高分</span><span class="hud-value" id="best">0</span></div>
+<div class="hud-card"><span class="hud-label">长度</span><span class="hud-value" id="len">3</span></div>
+<div class="hud-card"><span class="hud-label">速度</span><span class="hud-value" id="speed">160ms</span></div>
+<div class="hud-card"><span class="hud-label">记录</span><span class="hud-value" id="record">—</span></div>
+<div class="hud-card"><span class="hud-label">本局</span><span class="hud-value" id="final-score">0</span></div>
+<div class="hud-card"><span class="hud-label">提示</span><span class="hud-value" id="tip">按开始键出发</span></div>
+</section>
+<main class="stage">
+<div class="board-wrap" id="board-area">
+<canvas id="board" width="640" height="640" role="img" aria-label="霓虹贪吃蛇棋盘">你的浏览器不支持 Canvas。</canvas>
+<div class="overlay" id="ov-start">
+<h2 class="ov-title">准备出发</h2>
+<p class="ov-text">吃到霓虹能量块得分，撞墙或撞到自己即结束。</p>
+<button type="button" class="btn primary" id="btn-start">开始游戏</button>
+</div>
+<div class="overlay hidden" id="ov-pause">
+<h2 class="ov-title">已暂停</h2>
+<p class="ov-text">按空格或 P 继续，也可点击下方按钮。</p>
+<button type="button" class="btn primary" id="btn-resume">继续游戏</button>
+</div>
+<div class="overlay hidden" id="ov-over">
+<h2 class="ov-title">游戏结束</h2>
+<p class="ov-text">本局得分：<strong id="final-score-view">0</strong></p>
+<button type="button" class="btn primary" id="btn-restart">重新开始</button>
+</div>
+</div>
+<section class="controls" aria-label="操作区">
+<div class="btns">
+<button type="button" class="btn primary" id="btn-pause">暂停</button>
+<button type="button" class="btn" id="btn-new">新游戏</button>
+<button type="button" class="btn" id="btn-mute" aria-pressed="false">音效：开</button>
+</div>
+<div class="pad" id="pad" role="group" aria-label="触控方向键">
+<button type="button" class="pad-btn" data-dir="up" aria-label="向上">▲</button>
+<button type="button" class="pad-btn" data-dir="left" aria-label="向左">◀</button>
+<button type="button" class="pad-btn" data-dir="right" aria-label="向右">▶</button>
+<button type="button" class="pad-btn" data-dir="down" aria-label="向下">▼</button>
+</div>
+</section>
+</main>
+<footer class="foot">原生 HTML5 Canvas · 零外部依赖 · 音效为 Web Audio 合成</footer>
+</div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

@@ -40,6 +40,8 @@ const names: Record<string, string> = {
   'instruction.received': '收到用户指导', 'instruction.applied': '指导已进入 Agent 上下文',
   'instruction.rejected': '指导未应用',
   'node.ready': '任务就绪', 'node.started': '开始任务', 'node.succeeded': '任务完成',
+  'task.reused': '复用已验证工件',
+  'node.checkpoint.restored': '恢复节点候选检查点', 'node.checkpoint.invalid': '忽略损坏的节点检查点',
   'node.failed': '任务失败', 'node.blocked': '任务阻塞', 'node.skipped': '已跳过任务',
   'condition.selected': '已选择分支', 'condition.resolved': '已选择分支',
   'workflow.check.completed': '工作流校验完成',
@@ -55,6 +57,7 @@ const names: Record<string, string> = {
   'model.started': '调用模型', 'model.completed': '收到模型结果',
   'tool.started': '开始工具调用', 'tool.completed': '工具调用结束',
   'verification.completed': '独立校验结束', 'artifact.registered': '登记验证产物',
+  'verification.manifest.created': '生成文档验证 Manifest',
   'artifact.diff': '候选文件变更',
   'assembly.started': '开始组装产物', 'assembly.host.completed': '宿主检查完成',
   'assembly.agent.started': '开始独立验证', 'assembly.agent.completed': '独立验证结束',
@@ -353,6 +356,8 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
     const toolLabels: Record<string, string> = {
       read_content: '读取授权文件或产物', list_workspace: '检查工作区',
       write_candidate: '保存候选文件', write_and_submit: '写入并提交验证', submit: '提交产物验证',
+      begin_artifact: '开始多文件工件', write_file: '写入包内文件', commit_artifact: '提交多文件工件',
+      begin_stream: '开始流式文档', append_stream: '追加流式文档', finish_stream: '提交流式文档',
     };
     if (typeof payload.tool === 'string') title = toolLabels[payload.tool] ?? title;
   }

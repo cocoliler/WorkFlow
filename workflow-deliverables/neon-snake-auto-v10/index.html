@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23070a14'/%3E%3Cpath d='M7 21h10a4 4 0 000-8h-3' fill='none' stroke='%2300f0ff' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='23' cy='12' r='2.4' fill='%23ff2fd0'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main class="shell">
+<header class="topbar">
+<h1 class="logo">霓虹贪吃蛇 <span>NEON SNAKE</span></h1>
+<button id="btn-mute" class="btn ghost" type="button" aria-pressed="false">音效：开</button>
+</header>
+<section class="hud" aria-label="游戏数据">
+<div class="card"><span class="k">分数</span><b id="score">0</b></div>
+<div class="card"><span class="k">最高分</span><b id="best">0</b></div>
+<div class="card"><span class="k">长度</span><b id="len">3</b></div>
+<div class="card"><span class="k">速度</span><b id="speed">Lv 1</b></div>
+<div class="card"><span class="k">记录</span><b id="record">0</b></div>
+</section>
+<section id="board-area" class="board-area">
+<div class="frame">
+<canvas id="board" width="640" height="640" role="img" aria-label="贪吃蛇棋盘"></canvas>
+<div class="scanlines" aria-hidden="true"></div>
+<div id="ov-start" class="overlay is-on" role="dialog" aria-label="开始游戏">
+<h2>准备出发</h2>
+<p class="sub">方向键 / WASD 控制，空格或 P 暂停，R 重开</p>
+<button id="btn-start" class="btn primary" type="button">开始游戏</button>
+<div class="row">
+<button id="btn-pause" class="btn ghost" type="button">暂停</button>
+</div>
+</div>
+<div id="ov-pause" class="overlay" role="dialog" aria-label="已暂停">
+<h2>已暂停</h2>
+<p class="sub">空格或 P 继续游戏</p>
+<button id="btn-resume" class="btn primary" type="button">继续游戏</button>
+</div>
+<div id="ov-over" class="overlay" role="dialog" aria-label="游戏结束">
+<h2>游戏结束</h2>
+<p class="sub">本局得分 <b id="final-score">0</b></p>
+<div class="row">
+<button id="btn-restart" class="btn primary" type="button">重新开始</button>
+<button id="btn-new" class="btn ghost" type="button">返回开始</button>
+</div>
+</div>
+</div>
+<p id="tip" class="tip">提示：禁止直接反向，转向最多缓存 2 条</p>
+</section>
+<section id="pad" class="pad" aria-label="触控方向键">
+<button type="button" data-dir="up" aria-label="向上">▲</button>
+<button type="button" data-dir="left" aria-label="向左">◀</button>
+<button type="button" data-dir="down" aria-label="向下">▼</button>
+<button type="button" data-dir="right" aria-label="向右">▶</button>
+</section>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

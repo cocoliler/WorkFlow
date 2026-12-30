@@ -84,5 +84,6 @@ export function groupWorkflowNodes(nodes: WorkflowNode[], stages: WorkflowStage[
 export function workflowOutcomeLabel(outcome: unknown): string | null {
   if (outcome === 'pass') return '通过';
   if (outcome === 'changes_required') return '需修改';
+  if (outcome === 'reused') return '复用已验证工件';
   return null;
 }

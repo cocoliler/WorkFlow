@@ -1,0 +1,125 @@
+{
+  "project": "霓虹贪吃蛇 · NEON SNAKE",
+  "report_version": 1,
+  "overall_status": "pending",
+  "status_label": "生成后待外部验收",
+  "note": "本报告由文档任务在实现完成但尚未执行验收时生成，所有条目为 pending；真实测试输出、浏览器实测结果与截图证据由后续工作流文档任务在执行 node --test tests/game-core.test.mjs 与浏览器验收后回填，不得在此之前声称已通过。",
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "defaults": {
+    "gridSize": 20,
+    "initialIntervalMs": 160,
+    "intervalStepMs": -10,
+    "minIntervalMs": 70,
+    "scorePerFood": 10,
+    "lengthPerFood": 1,
+    "speedLevelPerFood": 1,
+    "directionQueueCapacity": 2,
+    "swipeMinPx": 24,
+    "swipeRatio": 1.5
+  },
+  "tests": {
+    "status": "pending",
+    "command": "node --test tests/game-core.test.mjs",
+    "runtime": "Node.js 20+",
+    "expected": "全部逻辑测试通过、无失败项",
+    "actual": null,
+    "note": "尚未执行；执行后由后续工作流回填实际输出与通过数量。"
+  },
+  "verification": {
+    "method": "静态检查 + 浏览器人工验收 + Node.js 逻辑测试",
+    "static_checks": [
+      "README.md 含静态服务器命令、操作说明、默认参数、测试命令、交付文件清单与 FR-01 至 FR-10 清单",
+      "acceptance-report.json 为合法 JSON 且含 FR-01 至 FR-10 逐条记录、files 与 verification 字段",
+      "tests.status 为 pending 且 command 为 node --test tests/game-core.test.mjs"
+    ],
+    "browser_steps": [
+      "执行 python -m http.server 8000 并访问 http://localhost:8000/index.html",
+      "确认中文界面、开始入口、无控制台错误、无外部资源请求",
+      "用方向键 / WASD、空格或 P、R、触控方向键与 ≥24px 滑动各验证一次",
+      "在 320px 宽度下确认无横向滚动，开启 prefers-reduced-motion 确认动画停止"
+    ],
+    "executed": false,
+    "executed_at": null
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "可在浏览器直接打开 index.html 或通过任意静态服务器运行的中文单页游戏，不依赖外部图片、字体或音频资源",
+      "status": "pending",
+      "files": ["index.html", "styles.css", "src/core.js", "src/input.js", "src/app.js"],
+      "verification": "执行 python -m http.server 8000 后访问 http://localhost:8000/index.html，确认中文界面与开始入口显示正常；打开 DevTools Console 确认无错误，Network 面板确认无外部图片 / 字体 / 音频请求。"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格中蛇按固定节拍持续移动，每节拍前进一格",
+      "status": "pending",
+      "files": ["src/core.js", "src/app.js"],
+      "verification": "运行 node --test tests/game-core.test.mjs 验证 GRID_SIZE=20、BASE_INTERVAL_MS=160 与一次 stepGame 前进一格；浏览器中观察蛇按节拍移动且位置与网格对齐。"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "食物只生成在空格，吃到后分数 +10、长度 +1、速度等级 +1",
+      "status": "pending",
+      "files": ["src/core.js", "src/app.js"],
+      "verification": "用 node --test 的核心用例验证食物不与蛇身重叠、进食后 score/length/speedLevel 的增量；浏览器中吃一次食物核对 HUD 分数、长度与速度等级变化。"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "速度逐级提升并设 70ms/步下限，封顶后继续成长计分",
+      "status": "pending",
+      "files": ["src/core.js", "README.md"],
+      "verification": "用 node --test 验证每食物间隔 -10ms、MIN_INTERVAL_MS=70 封顶，以及连续进食到 70ms 后仍长度 +1、分数 +10 且 intervalMs 保持 70。"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "撞墙或撞到自己即结束，显示结束界面与重新开始入口",
+      "status": "pending",
+      "files": ["src/core.js", "src/app.js", "index.html"],
+      "verification": "用 node --test 验证撞墙与自撞返回 status=over、moved=false 并清空队列；浏览器中分别触发撞墙与自撞，确认 #ov-over 覆盖层与 #final-score 显示且重新开始可用。"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "方向输入队列：容量 2、按到达顺序比较当前方向或队尾、拒绝直接 180° 反向、每节拍只消费 1 条、满队列丢弃最新输入",
+      "status": "pending",
+      "files": ["src/core.js", "src/input.js", "tests/game-core.test.mjs"],
+      "verification": "用 node --test 逐项验证 queue-full / reversal / duplicate 原因码、队列长度上限 2、与队尾比较反向、每次 stepGame 只消费 1 条；浏览器中快速连按转向键确认蛇沿缓存的合法转向执行。"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "空格或 P 暂停 / 继续，R 重新开始，暂停 / 结束 / 重开清空方向队列",
+      "status": "pending",
+      "files": ["src/core.js", "src/input.js", "src/app.js"],
+      "verification": "用 node --test 验证 togglePause 与 resetGame 清空 queue 并保持暂停前方向；浏览器中按空格 / P 确认 #ov-pause 出现与消失，按 R 确认分数、长度、速度与队列重置。"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "开始 / 暂停 / 结束界面、HUD 与按钮完整，窄屏可用且无横向滚动",
+      "status": "pending",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "静态检查 index.html 中 #score、#best、#len、#speed、#record、#tip、#final-score、#ov-start/#ov-pause/#ov-over 与 #btn-* 按钮及 #pad 内 4 个 data-dir 按钮；在 DevTools 设备模式设 320px 宽度确认 document.scrollWidth <= 320。"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "深色霓虹街机风视觉、扫描线、Web Audio 合成音效可静音、最高分与静音状态 localStorage 持久化",
+      "status": "pending",
+      "files": ["styles.css", "src/app.js"],
+      "verification": "浏览器观察棋盘扫描线、发光蛇头与渐变蛇身、脉动食物；吃食物 / 暂停 / 结束时确认音效播放，点击音效按钮确认静音生效；刷新页面确认 highest score 与静音状态保持，并在禁用 localStorage 场景确认无控制台错误。"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "独立 Node.js 逻辑测试全部通过，中文 README 含启动方式、操作说明、测试命令、默认参数与验收清单，并覆盖队列与滑动阈值规则",
+      "status": "pending",
+      "files": ["tests/game-core.test.mjs", "README.md", "src/core.js", "src/input.js"],
+      "verification": "在 Node.js 20+ 执行 node --test tests/game-core.test.mjs，确认全部用例通过无失败；核对 README 含 python -m http.server 8000、方向键 / WASD、空格或 P、R、滑动 ≥24px 且主轴 ≥1.5 倍、160ms / -10ms / 70ms 默认参数、测试命令与 FR-01 至 FR-10 清单；核对测试覆盖队列容量 2、每节拍最多消费 1 条、到达顺序去重、队尾反向比较、满队列丢弃最新输入、状态清空与滑动 24px / 1.5 倍阈值。"
+    }
+  ]
+}

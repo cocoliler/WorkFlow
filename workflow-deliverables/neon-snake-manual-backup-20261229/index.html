@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#070b16">
+<meta name="description" content="霓虹贪吃蛇：零依赖原生 Canvas 中文街机游戏">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b16'/%3E%3Cpath d='M14 32h20v-9h16v18H30v-9' fill='none' stroke='%233ff5d4' stroke-width='8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='47' cy='35' r='3' fill='%23ff4d8d'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#board-area">跳到棋盘</a>
+<div class="wrap">
+<header class="top">
+<h1 class="title"><span class="t1">霓虹</span><span class="t2">贪吃蛇</span></h1>
+<p class="sub">NEON SNAKE · 20 × 20</p>
+</header>
+<main class="stage">
+<section class="hud" aria-label="游戏数据">
+<div class="stat"><span class="k">分数</span><strong class="v" id="score">0</strong></div>
+<div class="stat"><span class="k">最高分</span><strong class="v gold" id="best">0</strong></div>
+<div class="stat"><span class="k">长度</span><strong class="v" id="len">3</strong></div>
+<div class="stat"><span class="k">速度</span><strong class="v green" id="speed">1 级 · 160ms</strong></div>
+</section>
+<div class="board-box" id="board-area">
+<canvas id="board" width="640" height="640" role="img" aria-label="20乘20 霓虹贪吃蛇棋盘">当前浏览器不支持 Canvas。</canvas>
+<div class="scanlines" aria-hidden="true"></div>
+<p class="record" id="record" hidden>新纪录！</p>
+<div class="overlay" id="ov-start">
+<p class="ov-tag">准备就绪</p>
+<p class="ov-txt">方向键 / WASD 转向 · 空格或 P 暂停</p>
+<button class="btn primary" type="button" id="btn-start">开始游戏</button>
+</div>
+<div class="overlay" id="ov-pause" hidden>
+<p class="ov-tag">已暂停</p>
+<p class="ov-txt">按空格或 P 继续</p>
+<button class="btn primary" type="button" id="btn-resume">继续</button>
+</div>
+<div class="overlay" id="ov-over" hidden>
+<p class="ov-tag danger">游戏结束</p>
+<p class="ov-txt">本局得分 <strong id="final-score">0</strong></p>
+<button class="btn primary" type="button" id="btn-restart">重新开始</button>
+</div>
+</div>
+<div class="actions" role="group" aria-label="游戏操作">
+<button class="btn" type="button" id="btn-pause" disabled>暂停</button>
+<button class="btn" type="button" id="btn-new">重新开始</button>
+<button class="btn" type="button" id="btn-mute" aria-pressed="false">静音</button>
+</div>
+<section class="dpad" id="pad" aria-label="触控方向键">
+<button class="dir up" type="button" data-dir="up" aria-label="向上">▲</button>
+<button class="dir left" type="button" data-dir="left" aria-label="向左">◀</button>
+<button class="dir right" type="button" data-dir="right" aria-label="向右">▶</button>
+<button class="dir down" type="button" data-dir="down" aria-label="向下">▼</button>
+<span class="dp-mark" aria-hidden="true"></span>
+</section>
+</main>
+<footer class="foot">
+<p>R 重新开始 · 滑动棋盘转向（≥24px）</p>
+<p id="tip" class="tip" role="status" aria-live="polite"></p>
+</footer>
+</div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

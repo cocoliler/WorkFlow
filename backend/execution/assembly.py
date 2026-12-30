@@ -5,13 +5,18 @@
 """
 
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
+from . import artifact_bundle
 from .runtime import ExecutionFailure
 
 
 ASSEMBLY_DIR = "assembled"
-_ALLOWED_SUFFIXES = frozenset({".py", ".md", ".txt", ".json", ".toml", ".cfg", ".ini"})
+_ALLOWED_SUFFIXES = frozenset({
+    ".py", ".md", ".txt", ".json", ".toml", ".cfg", ".ini",
+    ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".svg", ".xml", ".yaml", ".yml", ".zip", ".tar",
+})
 _RESERVED_STEMS = frozenset({"con", "prn", "aux", "nul"}
                             | {f"com{index}" for index in range(1, 10)}
                             | {f"lpt{index}" for index in range(1, 10)})
@@ -27,11 +32,22 @@ def port_paths(binding):
     return paths
 
 
+def port_formats(binding):
+    """多文件产物格式由冻结 IR 决定，不依赖模型自述。"""
+    formats = {}
+    for node in binding["ir"]["nodes"]:
+        for port in node.get("output_ports") or ():
+            formats[(node["node_id"], port["id"])] = port.get("format", "bundle/json")
+    return formats
+
+
 def path_issue(target_path):
     """返回不可用原因；None 表示可以安全落盘。"""
     if not isinstance(target_path, str) or not target_path.strip():
         return "path is empty"
     normalized = target_path.replace("\\", "/")
+    if any(ord(character) < 32 or ord(character) == 127 for character in normalized):
+        return "path contains control characters"
     if normalized.startswith("/") or ":" in normalized:
         return "path must be relative"
     parts = normalized.split("/")
@@ -57,8 +73,9 @@ def classify(target_path):
     return "CODE"
 
 
-def plan(items, paths):
+def plan(items, paths, formats=None):
     """把证据行映射成组装条目，返回 (entries, issues)。"""
+    formats = formats or {}
     entries, issues, seen = [], [], {}
     for row in items:
         key = (row["node_id"], row["deliverable_id"])
@@ -82,7 +99,10 @@ def plan(items, paths):
                            "message": f"路径已被 {previous[0]}/{previous[1]} 使用"})
             continue
         seen[normalized.casefold()] = (row["node_id"], row["deliverable_id"])
-        entries.append({**row, "target_path": normalized, "target_path_inferred": inferred})
+        entries.append({
+            **row, "target_path": normalized, "target_path_inferred": inferred,
+            "format": formats.get(key, row.get("format", "bundle/json")),
+        })
     roles = {}
     for entry in entries:
         entry["role"] = classify(entry["target_path"])
@@ -98,13 +118,51 @@ def materialize(directory, entries, read):
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     base = root.resolve()
+    materialized, occupied = [], set()
     for entry in entries:
-        destination = (root / entry["target_path"]).resolve()
-        if not destination.is_relative_to(base):
-            raise ExecutionFailure("ASSEMBLY_PATH_INVALID")
         data = read(entry)
         if sha256(data).hexdigest() != entry["sha256"] or len(data) != entry["size_bytes"]:
             raise ExecutionFailure("ASSEMBLY_CONTENT_CHANGED")
+        if entry.get("format") == "bundle/tar":
+            try:
+                files = artifact_bundle.read_archive(data)
+            except artifact_bundle.BundleError:
+                raise ExecutionFailure("ASSEMBLY_BUNDLE_INVALID") from None
+            prefix = PurePosixPath(entry["target_path"])
+            if prefix.suffix.casefold() == ".tar":
+                prefix = prefix.with_suffix("")
+            for member, content in sorted(files.items()):
+                relative = (prefix / member).as_posix()
+                destination = (root / relative).resolve()
+                key = relative.casefold()
+                if not destination.is_relative_to(base) or key in occupied:
+                    raise ExecutionFailure("ASSEMBLY_PATH_DUPLICATE")
+                occupied.add(key)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(content)
+                materialized.append({
+                    **entry,
+                    "target_path": relative,
+                    "sha256": sha256(content).hexdigest(),
+                    "size_bytes": len(content),
+                })
+            continue
+        destination = (root / entry["target_path"]).resolve()
+        key = entry["target_path"].casefold()
+        if not destination.is_relative_to(base) or key in occupied:
+            raise ExecutionFailure("ASSEMBLY_PATH_INVALID")
+        occupied.add(key)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
-    return entries
+        materialized.append(entry)
+    roles = {}
+    for item in materialized:
+        item["role"] = classify(item["target_path"])
+        if item.get("node_id") is not None:
+            roles.setdefault(item["node_id"], set()).add(item["role"])
+    for item in materialized:
+        node_id = item.get("node_id")
+        item["self_authored"] = node_id is not None and item["role"] == "TEST" and bool(
+            roles[node_id] - {"TEST"}
+        )
+    return materialized

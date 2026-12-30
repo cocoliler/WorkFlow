@@ -1,0 +1,123 @@
+{
+  "project": "霓虹贪吃蛇",
+  "generated_by": "T5 docs-json",
+  "overall_status": "pending",
+  "note": "生成后待外部验收，本报告不声明任何条目已通过。",
+  "tests": {
+    "command": "node --test tests/game-core.test.mjs",
+    "environment": "Node.js 20+",
+    "status": "pending",
+    "summary": "逻辑测试尚未在外部环境执行，等待验收方运行并记录结果。"
+  },
+  "items": [
+    {
+      "id": "FR-01",
+      "title": "启动与单页运行",
+      "files": [
+        "index.html",
+        "styles.css",
+        "src/app.js"
+      ],
+      "verification": "在项目根目录运行 python -m http.server 8000 并访问 http://localhost:8000/（或直接打开 index.html），确认页面可渲染、可开始游戏，DevTools Network 面板无任何外部域名请求。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-02",
+      "title": "网格与蛇移动规则",
+      "files": [
+        "src/core.js",
+        "tests/game-core.test.mjs"
+      ],
+      "verification": "运行 node --test tests/game-core.test.mjs 并阅读 queueDirection / stepGame：确认 20×20 网格、方向队列容量 2、每个移动节拍最多消费 1 条、按到达顺序去重、与当前方向或队尾比较后仅拒绝直接 180° 反向、满队列丢弃最新输入。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-03",
+      "title": "食物生成与成长计分",
+      "files": [
+        "src/core.js",
+        "tests/game-core.test.mjs"
+      ],
+      "verification": "运行逻辑测试，核对吃食物后 score +10、length +1、speedLevel +1、intervalMs -10ms 且下限 70ms；确认食物只生成在空格。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-04",
+      "title": "结束判定",
+      "files": [
+        "src/core.js",
+        "tests/game-core.test.mjs",
+        "src/app.js"
+      ],
+      "verification": "运行逻辑测试，确认撞墙与自撞后 status 为 over 且 queue 清空；在页面中触发撞墙确认结束覆盖层出现。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-05",
+      "title": "键盘与触控操作",
+      "files": [
+        "src/input.js",
+        "src/app.js",
+        "styles.css"
+      ],
+      "verification": "桌面端验证方向键 / WASD 转向、空格 / P 暂停继续、R 重新开始；触控端验证方向按钮与滑动手势（位移 ≥24px 且主轴 ≥1.5 倍时触发一次转向，不足 24px 或接近对角不触发）；窄屏验证可用性。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-06",
+      "title": "开始 / 暂停 / 结束界面",
+      "files": [
+        "index.html",
+        "styles.css",
+        "src/app.js"
+      ],
+      "verification": "依次进入 ready / running / paused / over 状态，核对三个覆盖层显隐与开始、继续、重新开始、暂停、新局按钮的行为与文案。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-07",
+      "title": "视觉呈现",
+      "files": [
+        "index.html",
+        "styles.css",
+        "src/app.js"
+      ],
+      "verification": "目视核对深色霓虹街机风、棋盘网格、发光蛇头与渐变蛇身、脉动食物、HUD 与扫描线；确认未加载外部图片、字体或音频资源。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-08",
+      "title": "反馈与音效",
+      "files": [
+        "src/app.js",
+        "src/input.js",
+        "index.html"
+      ],
+      "verification": "触发吃食物、暂停、结束与新纪录，核对视觉提示与 Web Audio 合成音效；点击音效开关确认静音与恢复生效。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-09",
+      "title": "持久化与可访问性",
+      "files": [
+        "src/app.js",
+        "styles.css",
+        "index.html"
+      ],
+      "verification": "刷新页面确认 localStorage 中 neon-snake-best 与 neon-snake-mute(1/0) 生效且存储异常时静默降级；Tab 键验证 focus-visible 焦点样式；开启系统减少动态效果验证 prefers-reduced-motion 降级；320px 宽度下确认无横向滚动。",
+      "status": "pending"
+    },
+    {
+      "id": "FR-10",
+      "title": "逻辑测试与 README",
+      "files": [
+        "tests/game-core.test.mjs",
+        "README.md",
+        "src/core.js",
+        "src/input.js"
+      ],
+      "verification": "在 Node.js 20+ 执行 node --test tests/game-core.test.mjs 确认全部通过且无失败项；通读 README.md 核对启动方式、操作说明、测试命令、默认参数（160ms/步、分数 +10、长度 +1、速度等级 +1、间隔 -10ms、最低 70ms/步）与 FR-01 至 FR-10 验收清单。",
+      "status": "pending"
+    }
+  ]
+}

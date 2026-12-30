@@ -1,0 +1,122 @@
+{
+  "project": "霓虹贪吃蛇",
+  "task": "T5",
+  "status": "pending_external_acceptance",
+  "note": "本报告为生成后待外部验收的静态清单，不代表任何条目已经通过验证；真实结果由后续 WorkFlow 文档修订任务在执行测试与人工验收后回填。",
+  "defaults": {
+    "gridSize": 20,
+    "initialIntervalMs": 160,
+    "scorePerFood": 10,
+    "lengthPerFood": 1,
+    "speedLevelPerFood": 1,
+    "intervalStepMs": -10,
+    "minIntervalMs": 70,
+    "directionQueueCapacity": 2,
+    "queueConsumePerTick": 1,
+    "swipeMinPx": 24,
+    "swipeAxisRatio": 1.5
+  },
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "verification": {
+    "commands": [
+      "python -m http.server 8000",
+      "node --test tests/game-core.test.mjs"
+    ],
+    "runtime": "Node.js 20+ for logic tests; recent two major versions of Chrome/Edge/Firefox/Safari plus iOS Safari and Android Chrome for the browser game",
+    "manualChecks": [
+      "直接打开 index.html 或在静态服务器访问 http://localhost:8000/index.html，页面显示中文界面与开始入口",
+      "打开浏览器 DevTools 确认 Console 无错误、Network 无外部图片/字体/音频请求",
+      "用方向键、WASD、触控方向键、滑动(≥24px 且主轴≥次轴1.5倍)、空格/P、R 逐项操作核对队列与阈值规则",
+      "检查 localStorage 的 neon-snake-best 与 neon-snake-mute 是否持久化，音效是否可静音并可播放",
+      "检查 prefers-reduced-motion 下动画是否停止，以及 320px 宽度无横向滚动",
+      "执行 node --test tests/game-core.test.mjs 并记录真实通过/失败数量"
+    ]
+  },
+  "tests": {
+    "status": "pending",
+    "command": "node --test tests/game-core.test.mjs",
+    "file": "tests/game-core.test.mjs",
+    "note": "从未在本任务中执行；真实结果（通过/失败数量与失败详情）由后续 WorkFlow 文档修订任务运行测试后写入。"
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "status": "pending",
+      "summary": "可在浏览器直接打开 index.html 或经任意静态服务器运行的中文单页游戏，界面不依赖外部图片、字体或音频资源。",
+      "files": ["index.html", "styles.css", "src/core.js", "src/input.js", "src/app.js"],
+      "verification": "直接打开 index.html 并访问 python -m http.server 8000 的 http://localhost:8000/index.html；核对中文界面与开始入口，DevTools Console 无错误，Network 面板无外部图片/字体/音频请求。"
+    },
+    {
+      "requirement_id": "FR-02",
+      "status": "pending",
+      "summary": "20×20 网格中蛇持续自动移动，吃食物成长并累计分数，食物只生成在空格；初始间隔 160ms/步。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "执行 node --test tests/game-core.test.mjs 中网格尺寸/初始间隔/食物空格/步进相关用例，并在浏览器试玩确认自动移动与成长。"
+    },
+    {
+      "requirement_id": "FR-03",
+      "status": "pending",
+      "summary": "方向键与 WASD 控制转向；禁止直接 180° 反向；重复同向忽略；待执行方向队列容量 2，每节拍最多消费 1 条，新输入与当前生效方向或队尾待执行方向比较，满队列丢弃最新输入。",
+      "files": ["src/core.js", "src/input.js", "tests/game-core.test.mjs"],
+      "verification": "执行 node --test tests/game-core.test.mjs 中 duplicate/reversal/queue-full/队尾反向/每步消费 1 条相关用例，并在浏览器用方向键与 WASD 试玩。"
+    },
+    {
+      "requirement_id": "FR-04",
+      "status": "pending",
+      "summary": "空格或 P 暂停/继续，R 重新开始；暂停、结束、重开后清空方向队列并沿原方向继续。",
+      "files": ["src/core.js", "src/input.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "执行 node --test tests/game-core.test.mjs 中 pause/reset 清队列相关用例，并在浏览器按空格、P、R 试玩。"
+    },
+    {
+      "requirement_id": "FR-05",
+      "status": "pending",
+      "summary": "撞墙或撞到自己即结束，结束清空方向队列。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "执行 node --test tests/game-core.test.mjs 中撞墙结束与自撞结束相关用例，确认 status 变为 over 且 queue 为空。"
+    },
+    {
+      "requirement_id": "FR-06",
+      "status": "pending",
+      "summary": "每吃 1 个食物分数 +10、长度 +1、速度等级 +1、间隔 -10ms，最低 70ms；达到下限后仍正常成长与计分。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "执行 node --test tests/game-core.test.mjs 中进食增益、70ms 封顶后仍计分成长、连续进食到 70ms 相关用例。"
+    },
+    {
+      "requirement_id": "FR-07",
+      "status": "pending",
+      "summary": "提供开始、暂停、结束界面与重新开始按钮，HUD 显示分数、最高分、长度、速度等级。",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "浏览器试玩，核对 #ov-start/#ov-pause/#ov-over 三个 overlay、#btn-start/#btn-resume/#btn-pause/#btn-restart/#btn-new 按钮与 HUD #score/#best/#len/#speed/#final-score 的显示与交互。"
+    },
+    {
+      "requirement_id": "FR-08",
+      "status": "pending",
+      "summary": "最高分与音效开关保存在 localStorage；音效由 Web Audio API 合成且可静音。",
+      "files": ["src/app.js"],
+      "verification": "浏览器试玩，检查 localStorage 键 neon-snake-best 与 neon-snake-mute（值 1/0）在刷新后保留，触发进食/暂停/结束/新纪录音效并验证 #btn-mute 静音。"
+    },
+    {
+      "requirement_id": "FR-09",
+      "status": "pending",
+      "summary": "深色霓虹街机视觉（棋盘、发光蛇头、渐变蛇身、脉动食物、轻量扫描线），语义化按钮、focus-visible 焦点样式、支持 prefers-reduced-motion，桌面与移动端（320px 起）无横向滚动。",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "浏览器检查视觉与 #pad 触控布局；键盘 Tab 检查 focus-visible；在 DevTools 开启 prefers-reduced-motion 确认动画停止；将视口宽度设为 320px 确认无横向滚动。"
+    },
+    {
+      "requirement_id": "FR-10",
+      "status": "pending",
+      "summary": "可在独立 Node.js 环境运行的逻辑测试，以及包含启动方式、操作说明、测试命令与验收清单的中文 README；固定默认参数 160ms/步、+10 分、+1 长度、+1 速度等级、-10ms 间隔、最低 70ms；测试覆盖方向队列规则与滑动阈值规则。",
+      "files": ["tests/game-core.test.mjs", "README.md", "acceptance-report.json"],
+      "verification": "在 Node.js 20+ 执行 node --test tests/game-core.test.mjs 并记录真实结果；核对 README.md 是否包含启动方式、操作说明、测试命令、默认参数与 FR-01 至 FR-10 验收清单，并核对测试是否覆盖队列容量 2、每节拍消费 1 条、去重、反向拒绝、满队列丢弃最新、状态清空、滑动 ≥24px 与 1.5 倍主轴规则及统一方向意图事件顺序。"
+    }
+  ]
+}

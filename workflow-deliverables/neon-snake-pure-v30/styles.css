@@ -1,0 +1,130 @@
+:root{
+ --bg:#05070f;--bg2:#0b1226;--card:#101a33;--line:#1e3160;
+ --cyan:#22e3ff;--mag:#ff3df0;--lime:#8bff5c;--gold:#ffd23f;
+ --ink:#e8f2ff;--dim:#93a7cc;--radius:14px;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden}
+body{
+ background:radial-gradient(900px 600px at 50% -10%,#13224a 0%,var(--bg) 62%) no-repeat,var(--bg);
+ color:var(--ink);
+ font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+ line-height:1.5;-webkit-text-size-adjust:100%;
+ min-height:100vh;padding:12px 10px 24px;
+}
+.wrap{max-width:660px;margin:0 auto;display:flex;flex-direction:column;gap:10px;min-width:0}
+.top{display:flex;justify-content:center}
+.title{
+ margin:4px 0 2px;font-size:clamp(20px,6vw,32px);letter-spacing:.08em;
+ text-align:center;display:flex;flex-wrap:wrap;gap:.5em;justify-content:center;
+ text-shadow:0 0 10px rgba(34,227,255,.7),0 0 22px rgba(255,61,240,.45);
+}
+.title-en{color:var(--cyan);font-size:.62em;letter-spacing:.22em;align-self:center;opacity:.95}
+.hud{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.card{
+ min-width:0;background:linear-gradient(180deg,var(--card),#0a1225);
+ border:1px solid var(--line);border-radius:var(--radius);padding:8px 6px;
+ display:flex;flex-direction:column;align-items:center;gap:2px;
+ box-shadow:inset 0 0 18px rgba(34,227,255,.10),0 0 12px rgba(34,227,255,.08);
+}
+.card .k{font-size:11px;letter-spacing:.14em;color:var(--dim)}
+.card .v{font-size:clamp(16px,5vw,22px);font-weight:700;color:var(--cyan);
+ text-shadow:0 0 10px rgba(34,227,255,.6);font-variant-numeric:tabular-nums}
+.tip{margin:0;text-align:center;font-size:12px;color:var(--dim);letter-spacing:.02em}
+
+.stage{
+ position:relative;width:100%;max-width:100%;min-width:0;border-radius:16px;overflow:hidden;
+ border:2px solid rgba(34,227,255,.45);
+ box-shadow:0 0 18px rgba(34,227,255,.28),inset 0 0 30px rgba(255,61,240,.10);
+ background:#04060d;touch-action:none;
+}
+#board{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#04060d;touch-action:none}
+.scanlines{
+ position:absolute;inset:0;pointer-events:none;mix-blend-mode:screen;
+ background:repeating-linear-gradient(180deg,rgba(255,255,255,.07) 0 1px,rgba(0,0,0,0) 1px 4px);
+ animation:scan 7s linear infinite;
+}
+@keyframes scan{from{background-position:0 0}to{background-position:0 64px}}
+/* 由 JS 绘制的类名预留 */
+.seg{stroke:currentColor}
+.snake-head{filter:drop-shadow(0 0 8px var(--lime))}
+.food{pulse:1;animation:pulse 1s ease-in-out infinite;filter:drop-shadow(0 0 10px var(--mag))}
+@keyframes pulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.12);opacity:.78}}
+
+.overlay{
+ position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+ padding:14px;background:rgba(4,7,16,.80);backdrop-filter:blur(3px);
+ animation:fade .18s ease-out;
+}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+.panel{
+ width:100%;max-width:320px;min-width:0;text-align:center;padding:18px 14px;
+ background:linear-gradient(180deg,rgba(16,26,51,.97),rgba(8,13,28,.97));
+ border:1px solid rgba(255,61,240,.5);border-radius:16px;
+ box-shadow:0 0 22px rgba(255,61,240,.32),0 0 22px rgba(34,227,255,.18);
+}
+.ov-title{margin:0 0 8px;font-size:clamp(18px,5.4vw,24px);letter-spacing:.1em;color:var(--mag);
+ text-shadow:0 0 12px rgba(255,61,240,.75)}
+.ov-text{margin:0 0 14px;font-size:13px;color:var(--dim)}
+.ov-text strong{color:var(--gold);font-size:18px;font-variant-numeric:tabular-nums}
+#final-score{color:var(--gold);text-shadow:0 0 10px rgba(255,210,63,.6)}
+.record{margin:0 0 12px;color:var(--gold);font-weight:700;letter-spacing:.12em;
+ text-shadow:0 0 12px rgba(255,210,63,.8);animation:blink 1.1s ease-in-out infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.45}}
+
+.actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.btn{
+ appearance:none;cursor:pointer;font:inherit;font-size:14px;font-weight:600;color:var(--ink);
+ padding:10px 16px;border-radius:12px;border:1px solid rgba(34,227,255,.5);
+ background:linear-gradient(180deg,#12203c,#0a1226);min-height:44px;min-width:0;
+ letter-spacing:.06em;transition:box-shadow .15s,transform .1s,background .15s;
+}
+.btn:hover{box-shadow:0 0 16px rgba(34,227,255,.45)}
+.btn:active{transform:translateY(1px)}
+.btn.primary{
+ color:#04121a;border-color:transparent;
+ background:linear-gradient(180deg,var(--cyan),#12b8e0);
+ box-shadow:0 0 18px rgba(34,227,255,.6);
+}
+.btn.primary:hover{background:linear-gradient(180deg,#7ff2ff,var(--cyan));box-shadow:0 0 24px rgba(34,227,255,.85)}
+button:focus-visible,a:focus-visible,[tabindex]:focus-visible{
+ outline:3px solid var(--gold);outline-offset:3px;border-radius:10px;
+ box-shadow:0 0 0 6px rgba(255,210,63,.24);
+}
+
+.pad{
+ display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:repeat(3,52px);
+ gap:8px;max-width:260px;width:100%;margin:0 auto;min-width:0;
+ grid-template-areas:". up ." "left . right" ". down .";
+}
+.dbtn{
+ appearance:none;cursor:pointer;font:inherit;font-size:18px;color:var(--cyan);
+ border:1px solid rgba(34,227,255,.45);border-radius:14px;
+ background:linear-gradient(180deg,#12203c,#0a1226);min-width:0;
+ box-shadow:inset 0 0 14px rgba(34,227,255,.16);
+ transition:box-shadow .12s,transform .1s;touch-action:manipulation;
+}
+.dbtn:hover{box-shadow:0 0 16px rgba(34,227,255,.5)}
+.dbtn:active,.dbtn.is-active{transform:scale(.96);background:linear-gradient(180deg,#1c3560,#0d1730)}
+.dbtn.up{grid-area:up}.dbtn.left{grid-area:left}.dbtn.down{grid-area:down}.dbtn.right{grid-area:right}
+
+.foot{text-align:center;font-size:11px;color:var(--dim);opacity:.8;letter-spacing:.04em;padding-top:2px}
+
+@media (max-width:400px){
+ .hud{gap:6px}
+ .card{padding:6px 3px;border-radius:11px}
+ .card .k{font-size:10px}
+ .btn{padding:9px 12px;font-size:13px}
+ .pad{grid-template-rows:repeat(3,46px);gap:6px}
+}
+@media (min-width:560px){
+ .pad{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+ *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+ .scanlines{animation:none!important}
+ .food{animation:none!important}
+ .record{animation:none!important}
+ .overlay{animation:none!important}
+}

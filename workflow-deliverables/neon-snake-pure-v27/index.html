@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0f1f'/%3E%3Cpath d='M6 20h8v-8h12' fill='none' stroke='%2322e6ff' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='26' cy='12' r='3' fill='%23ff3fa4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main id="app">
+<header class="top">
+<h1 class="logo">霓虹贪吃蛇<span class="logo-en">NEON SNAKE</span></h1>
+<button id="btn-mute" class="btn ghost" type="button" aria-pressed="false">音效开</button>
+</header>
+<section class="hud" aria-label="游戏信息">
+<div class="card"><span class="k">分数</span><span id="score" class="v">0</span></div>
+<div class="card"><span class="k">最高分</span><span id="best" class="v">0</span></div>
+<div class="card"><span class="k">长度</span><span id="len" class="v">3</span></div>
+<div class="card"><span class="k">速度</span><span id="speed" class="v">Lv.1</span></div>
+<div class="card"><span class="k">新纪录</span><span id="record" class="v rec" hidden>NEW</span></div>
+<div class="card"><span class="k">终极分数</span><span id="final-score" class="v">0</span></div>
+<div class="card wide"><span id="tip" class="tip">方向键 / WASD 移动 · 空格或 P 暂停 · R 重开</span></div>
+</section>
+<section id="board-area" class="board-area">
+<canvas id="board" width="640" height="640" role="img" aria-label="霓虹贪吃蛇 20×20 棋盘"></canvas>
+<div class="scan" aria-hidden="true"></div>
+<div id="ov-start" class="overlay">
+<div class="panel">
+<h2>准备出发</h2>
+<p>吃食物、变长、别撞墙。</p>
+<button id="btn-start" class="btn neon" type="button">开始游戏</button>
+</div>
+</div>
+<div id="ov-pause" class="overlay" hidden>
+<div class="panel">
+<h2>已暂停</h2>
+<p>休息一下，随时继续。</p>
+<button id="btn-resume" class="btn neon" type="button">继续游戏</button>
+</div>
+</div>
+<div id="ov-over" class="overlay" hidden>
+<div class="panel">
+<h2>游戏结束</h2>
+<p>本局分数 <strong id="final-score-2">0</strong></p>
+<button id="btn-restart" class="btn neon" type="button">再来一局</button>
+<button id="btn-new" class="btn ghost" type="button">新开一局</button>
+</div>
+</div>
+</section>
+<section class="controls">
+<button id="btn-pause" class="btn neon" type="button">暂停</button>
+</section>
+<section id="pad" class="pad" aria-label="触控方向键">
+<button type="button" data-dir="up" class="btn pad-btn">上</button>
+<button type="button" data-dir="left" class="btn pad-btn">左</button>
+<button type="button" data-dir="down" class="btn pad-btn">下</button>
+<button type="button" data-dir="right" class="btn pad-btn">右</button>
+</section>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

@@ -317,6 +317,20 @@
           "minLength": 1,
           "title": "Text",
           "type": "string"
+        },
+        "target_path": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.\\-/]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Path"
         }
       },
       "required": [

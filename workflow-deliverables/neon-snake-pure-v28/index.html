@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23080b18'/%3E%3Crect x='6' y='13' width='7' height='7' fill='%2300e5ff'/%3E%3Crect x='13' y='13' width='7' height='7' fill='%2300e5ff'/%3E%3Crect x='20' y='8' width='7' height='7' fill='%23ff2bd6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main class="wrap">
+<h1 class="title">霓虹贪吃蛇 · NEON SNAKE</h1>
+<section class="hud" aria-label="对局数据">
+<div class="hud-item"><span class="hud-k">分数</span><span class="hud-v" id="score">0</span></div>
+<div class="hud-item"><span class="hud-k">最高分</span><span class="hud-v" id="best">0</span></div>
+<div class="hud-item"><span class="hud-k">长度</span><span class="hud-v" id="len">3</span></div>
+<div class="hud-item"><span class="hud-k">速度</span><span class="hud-v" id="speed">1</span></div>
+<div class="hud-item"><span class="hud-k">纪录</span><span class="hud-v" id="record" hidden>新纪录</span></div>
+<div class="hud-item hud-tip"><span class="hud-k">提示</span><span class="hud-v" id="tip">方向键 / WASD 移动，空格暂停</span></div>
+<div class="hud-item hud-final"><span class="hud-k">本局</span><span class="hud-v" id="final-score">0</span></div>
+</section>
+<section id="board-area" class="board-area">
+<canvas id="board" width="640" height="640" role="img" aria-label="霓虹贪吃蛇棋盘，20 乘 20 网格"></canvas>
+<div class="overlay" id="ov-start"><h2>准备开始</h2><p>方向键 / WASD 或触控方向键控制，滑动屏幕也可转向。</p><button type="button" id="btn-start">开始游戏</button></div>
+<div class="overlay" id="ov-pause" hidden><h2>已暂停</h2><p>按空格或 P 继续，按 R 重新开始。</p><button type="button" id="btn-resume">继续游戏</button></div>
+<div class="overlay" id="ov-over" hidden><h2>游戏结束</h2><p>撞墙或撞到自己了，再来一局吧。</p><button type="button" id="btn-restart">重新开始</button></div>
+</section>
+<section class="actions" aria-label="操作按钮">
+<button type="button" id="btn-pause">暂停</button>
+<button type="button" id="btn-new">新游戏</button>
+<button type="button" id="btn-mute" aria-pressed="false">音效：开</button>
+</section>
+<section id="pad" class="pad" aria-label="触控方向键">
+<button type="button" data-dir="up" aria-label="向上">▲</button>
+<button type="button" data-dir="left" aria-label="向左">◀</button>
+<button type="button" data-dir="down" aria-label="向下">▼</button>
+<button type="button" data-dir="right" aria-label="向右">▶</button>
+</section>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

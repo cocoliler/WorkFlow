@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="一个无需安装、打开即玩的 12×12 贪吃蛇小游戏。"
+    />
+    <title>贪吃蛇 · Snake</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="ambient ambient-one" aria-hidden="true"></div>
+    <div class="ambient ambient-two" aria-hidden="true"></div>
+
+    <main class="page-shell">
+      <header class="topbar">
+        <a class="brand" href="./index.html" aria-label="贪吃蛇首页">
+          <span class="brand-mark" aria-hidden="true">
+            <i></i>
+            <i></i>
+            <i></i>
+          </span>
+          <span class="brand-copy">
+            <strong>SNAKE CLUB</strong>
+            <small>轻量街机实验室</small>
+          </span>
+        </a>
+
+        <button
+          class="sound-button"
+          id="sound-toggle"
+          type="button"
+          aria-pressed="true"
+          title="切换游戏音效"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9v6h4l5 4V5L8 9H4Z"></path>
+            <path class="sound-wave" d="M16 8.5a5 5 0 0 1 0 7"></path>
+            <path class="sound-wave" d="M18.5 6a8.5 8.5 0 0 1 0 12"></path>
+          </svg>
+          <span id="sound-label">音效 开</span>
+        </button>
+      </header>
+
+      <section class="hero" aria-labelledby="page-title">
+        <div>
+          <p class="eyebrow"><span></span> CLASSIC ARCADE / 12 × 12</p>
+          <h1 id="page-title">贪吃蛇<span>Snake</span></h1>
+          <p class="hero-copy">
+            越吃越长，避开墙壁和自己。方向键、WASD 或棋盘滑动都能控制。
+          </p>
+        </div>
+        <div class="hero-note" aria-hidden="true">
+          <span class="hero-note-index">NO. 01</span>
+          <span>吃一个，长一节。<br />别贪心过头。</span>
+        </div>
+      </section>
+
+      <section class="game-layout" aria-label="贪吃蛇游戏">
+        <article class="board-card">
+          <div class="board-toolbar">
+            <div class="status-pill" id="status-pill" data-phase="ready">
+              <span></span>
+              <strong id="status-label">等待开始</strong>
+            </div>
+            <p>12 × 12 棋盘</p>
+          </div>
+
+          <div class="canvas-wrap" id="canvas-wrap" data-phase="ready">
+            <canvas
+              id="game-canvas"
+              role="img"
+              aria-label="贪吃蛇棋盘，长度 3，得分 0"
+            ></canvas>
+
+            <div class="game-overlay" id="game-overlay">
+              <div class="overlay-card">
+                <span class="overlay-kicker" id="overlay-kicker">READY?</span>
+                <h2 id="overlay-title">准备好了吗？</h2>
+                <p id="overlay-copy">吃掉第一个果实，保持移动。</p>
+                <button class="primary-button" id="overlay-action" type="button">
+                  <span id="overlay-action-label">开始游戏</span>
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="m9 6 6 6-6 6"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="board-footer">
+            <span><kbd>WASD</kbd> / <kbd>方向键</kbd> 移动</span>
+            <span class="touch-hint">触屏：在棋盘上滑动</span>
+            <span><kbd>Space</kbd> 暂停 · <kbd>R</kbd> 重开</span>
+          </div>
+        </article>
+
+        <aside class="side-panel" aria-label="游戏数据与控制">
+          <section class="score-card">
+            <div class="score-main">
+              <p>当前得分</p>
+              <strong id="score-value">00</strong>
+            </div>
+            <div class="best-score">
+              <span>BEST</span>
+              <strong id="best-value">00</strong>
+            </div>
+          </section>
+
+          <section class="metric-grid" aria-label="本局数据">
+            <div class="metric">
+              <span>蛇身长度</span>
+              <strong><b id="length-value">3</b> 节</strong>
+            </div>
+            <div class="metric">
+              <span>当前速度</span>
+              <strong><b id="speed-value">1.0</b>×</strong>
+            </div>
+          </section>
+
+          <section class="control-card">
+            <div class="section-heading">
+              <div>
+                <span>CONTROL</span>
+                <h2>操作面板</h2>
+              </div>
+              <span class="control-dot" aria-hidden="true"></span>
+            </div>
+
+            <div class="action-buttons">
+              <button class="secondary-button" id="pause-button" type="button">
+                <span class="button-icon pause-icon" aria-hidden="true"></span>
+                <span id="pause-button-label">开始</span>
+              </button>
+              <button class="secondary-button" id="restart-button" type="button">
+                <span class="button-icon restart-icon" aria-hidden="true">↻</span>
+                <span>重新开始</span>
+              </button>
+            </div>
+
+            <div class="dpad" aria-label="方向控制">
+              <button type="button" data-direction="up" aria-label="向上">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 14 6-6 6 6"></path>
+                </svg>
+              </button>
+              <button type="button" data-direction="left" aria-label="向左">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m14 6-6 6 6 6"></path>
+                </svg>
+              </button>
+              <span class="dpad-center" aria-hidden="true"></span>
+              <button type="button" data-direction="right" aria-label="向右">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m10 6 6 6-6 6"></path>
+                </svg>
+              </button>
+              <button type="button" data-direction="down" aria-label="向下">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 10 6 6 6-6"></path>
+                </svg>
+              </button>
+            </div>
+          </section>
+
+          <section class="tip-card">
+            <span class="tip-number">TIP</span>
+            <p>每吃到一个果实，速度都会略微提升。撞到棋盘边缘或自己的身体时，本局结束。</p>
+          </section>
+        </aside>
+      </section>
+
+      <footer class="page-footer">
+        <span>© 2026 SNAKE CLUB</span>
+        <span>无需安装 · 数据仅保存在本机</span>
+      </footer>
+    </main>
+
+    <noscript>请启用 JavaScript 后运行这个贪吃蛇小游戏。</noscript>
+    <script src="./game-core.js"></script>
+    <script src="./game.js"></script>
+  </body>
+</html>

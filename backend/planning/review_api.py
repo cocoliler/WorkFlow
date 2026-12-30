@@ -98,6 +98,10 @@ def create_router(review, engineering_packages):
     def draft_validation(project_id: UUID, draft_id: UUID, request: Request):
         return review.validation(scope(request, project_id), str(draft_id))
 
+    @router.get("/planning-drafts/{draft_id}/task-contracts")
+    def draft_task_contracts(project_id: UUID, draft_id: UUID, request: Request):
+        return review.task_contracts(scope(request, project_id), str(draft_id))
+
     @router.get("/planning-drafts/{draft_id}/version-diff")
     def draft_diff(project_id: UUID, draft_id: UUID, request: Request):
         return review.diff(scope(request, project_id), str(draft_id))

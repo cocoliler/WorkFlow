@@ -134,6 +134,9 @@ function describeAgentDiagnostic(role: string, diagnostic: string) {
       : page[4];
     return `${scope}未通过校验。${reason}`;
   }
+  if (/globally unique|ambiguous working draft target/i.test(diagnostic)) {
+    return '初稿的不同章节复用了同一个条目标识。继续生成会保留已完成章节，并只修正冲突章节的唯一标识。';
+  }
   if (diagnostic.startsWith('plan:')) {
     if (diagnostic.startsWith('plan: action:')) return '模型选择的初稿操作与当前阶段不符。继续生成时会重新核对新建或更新操作。';
     return '模型返回的初稿计划格式不正确。继续生成时会重新校验计划，保留已完成的内容。';

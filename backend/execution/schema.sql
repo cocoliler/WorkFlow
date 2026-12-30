@@ -202,3 +202,30 @@ CREATE TABLE IF NOT EXISTS execution_rework (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (run_id, attempt)
 );
+CREATE TABLE IF NOT EXISTS execution_node_cache (
+    cache_key TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    source_run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    source_node_id TEXT NOT NULL,
+    source_attempt_id TEXT NOT NULL,
+    artifacts_json TEXT NOT NULL,
+    material_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS execution_node_cache_project
+    ON execution_node_cache(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS execution_releases (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    idempotency_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    manifest_hash TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    archive_path TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('DELIVERED')),
+    created_at TEXT NOT NULL,
+    UNIQUE(project_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS execution_releases_project
+    ON execution_releases(project_id, created_at DESC, id DESC);

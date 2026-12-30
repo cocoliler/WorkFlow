@@ -1,0 +1,94 @@
+{
+  "document": "acceptance-report.json",
+  "project": "霓虹贪吃蛇",
+  "generated_at_stage": "T5 文档汇总",
+  "overall_status": "pending",
+  "overall_note": "本报告为生成后的待外部验收记录，所有条目尚未由验收流程执行确认，不表示已通过。真实结果由后续 WorkFlow 文档修订任务在验收执行后写入。",
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "tests": {
+    "status": "pending",
+    "command": "node --test tests/game-core.test.mjs",
+    "note": "测试未在此阶段执行；真实通过/失败结果由后续 WorkFlow 文档修订任务回填。"
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "中文单页游戏可直接打开 index.html 或经静态服务器运行，无外部图片/字体/音频资源",
+      "files": ["index.html", "styles.css", "src/app.js", "README.md"],
+      "verification": "人工：直接打开 index.html 与执行 python -m http.server 8000 后访问 localhost:8000，确认中文界面与开始入口可见，浏览器 DevTools Network 无外部资源请求、Console 无错误。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格中蛇持续移动，吃食物成长并累计分数",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "node --test tests/game-core.test.mjs 覆盖初始 grid 20×20 与 160ms；浏览器试玩确认蛇持续移动、吃食物后长度与分数增加、HUD 同步更新。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "食物只生成在空格，不落在蛇身上",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "node --test 中食物空格相关用例断言食物坐标不在 snake 内；浏览器长时间试玩观察食物不重叠蛇身。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "撞墙或撞到自己即结束，展示结束界面与重新开始入口",
+      "files": ["src/core.js", "src/app.js", "index.html", "tests/game-core.test.mjs"],
+      "verification": "node --test 中撞墙与自撞用例断言 gameOver=true、status=over、队列清空；浏览器验证撞墙/自撞后出现 #ov-over 与重新开始按钮。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "方向键与 WASD 控制转向，禁止直接 180° 反向",
+      "files": ["src/input.js", "src/core.js", "tests/game-core.test.mjs"],
+      "verification": "node --test 中断言直接反向被拒（reason=reversal）且方向不变；浏览器分别用方向键与 WASD 验证转向与反向无效。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "方向队列容量 2、每节拍最多消费 1 条、按到达顺序去重、仅与当前方向或队尾比较反向、满队列丢弃最新输入",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "node --test 覆盖 duplicate、queue-full、队尾反向、每步消费 1 条的用例；连续快速按键观察仅前两条合法转向生效、第三输入被丢弃。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "空格或 P 暂停/继续，R 重新开始；暂停、结束、重开后清空方向队列",
+      "files": ["src/input.js", "src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "node --test 断言暂停后 queue=[] 并沿原方向继续、resetGame 清空全部状态；浏览器用空格、P、R 验证暂停/继续/重开与 pause 界面。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "每食物 +10 分、长度 +1、速度等级 +1、间隔 -10ms，最低 70ms，封顶后仍成长计分",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "node --test 断言进食后 score/length/speedLevel/intervalMs 变化与 70ms 封顶后继续计分成长；浏览器观察 HUD 速度等级与节奏加快。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "触控方向键与滑动手势（≥24px 且主轴明确占优触发一次），窄屏无横向滚动，localStorage 持久化最高分与静音，音效可静音",
+      "files": ["src/input.js", "src/app.js", "index.html", "styles.css", "tests/game-core.test.mjs"],
+      "verification": "浏览器移动端模拟：点击 #pad 四键、滑动 ≥24px 与 <24px 对角滑动对比；320px 宽度检查无横向滚动；刷新页面确认 neon-snake-best 与 neon-snake-mute 生效。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "可独立运行的 Node.js 逻辑测试与含启动方式、操作说明、测试命令、默认参数、验收清单的中文 README",
+      "files": ["tests/game-core.test.mjs", "README.md", "acceptance-report.json"],
+      "verification": "Node.js 20+ 执行 node --test tests/game-core.test.mjs 检查全部用例通过；对照 README 逐项核对启动方式、操作说明、测试命令、默认参数 160/-10/70 与 FR-01 至 FR-10 清单。",
+      "status": "pending"
+    }
+  ]
+}

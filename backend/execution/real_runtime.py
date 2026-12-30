@@ -12,6 +12,7 @@ from time import monotonic
 
 from backend.planning.se_contracts.constants import MAX_ARTIFACT_BYTES, MAX_TASK_DELIVERABLES, MAX_TASK_INPUTS
 from backend.platform.contracts import new_id
+from . import artifact_bundle, node_checkpoint
 from .delegation import (CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, OBJECTIVE_MAX_BYTES, Budget, DelegationManager)
 from .runtime import ExecutionFailure, _Workspace, _check_deadline, _file_name, _json_bytes, prepare_workspace
 
@@ -45,7 +46,7 @@ def _over_context_limit(context_bytes):
     return _context_tokens(context_bytes) > CONTEXT_LIMIT_TOKENS
 
 
-CHECK_EXTENSIONS = {"python": "py", "json": "json", "html": "html"}
+CHECK_EXTENSIONS = {"python": "py", "json": "json", "html": "html", "javascript": "js"}
 CREDENTIAL = re.compile(
     r"(?i)\bsk-[a-z0-9_-]{16,}|\bbearer\s+[a-z0-9_.-]{20,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"
 )
@@ -112,7 +113,24 @@ FINALIZE = _tool("write_and_submit", f"Write the final output and submit candida
                  deliverable_id={"type": "string"}, expected_sha256={"type": ["string", "null"]},
                  content={"type": "string"})
 SUBMISSION_TOOLS = {"submit", "write_and_submit"}
-CANDIDATE_WRITE_TOOLS = {"write_candidate", "write_and_submit"}
+CANDIDATE_WRITE_TOOLS = {"write_candidate", "write_and_submit", "commit_artifact", "finish_stream"}
+MAX_STREAM_ARTIFACT_BYTES = 128 * 1024
+BUNDLE_TOOLS = [
+    _tool("begin_artifact", "Start a bounded multi-file artifact for one bundle/tar deliverable.",
+          deliverable_id={"type": "string"}, format={"type": "string", "enum": ["bundle/tar"]}),
+    _tool("write_file", "Add or replace one UTF-8 file inside a bundle/tar artifact.",
+          deliverable_id={"type": "string"}, path={"type": "string"}, content={"type": "string"}),
+    _tool("commit_artifact", "Package the current bundle files as a deterministic tar candidate.",
+          deliverable_id={"type": "string"}, expected_sha256={"type": ["string", "null"]}),
+]
+STREAM_TOOLS = [
+    _tool("begin_stream", "Start or continue a bounded streamed text artifact. Set reset=true only to discard prior chunks.",
+          deliverable_id={"type": "string"}, reset={"type": "boolean"}),
+    _tool("append_stream", "Append one UTF-8 text chunk to a streamed text artifact.",
+          deliverable_id={"type": "string"}, chunk={"type": "string"}),
+    _tool("finish_stream", "Turn the accumulated stream chunks into a verifiable candidate.",
+          deliverable_id={"type": "string"}, expected_sha256={"type": ["string", "null"]}),
+]
 # 单帧流格式错误由模型侧偶发产生，重试一次即可恢复；重试仍失败才终止节点。
 FORMAT_RETRY_CODES = {"MODEL_INVALID_TOOL_CALL", "MODEL_INVALID_RESPONSE"}
 DELEGATION_NAMES = {tool["function"]["name"] for tool in DELEGATION_TOOLS}
@@ -141,11 +159,16 @@ def _guard(deadline, cancelled):
     _check_deadline(deadline)
 
 
-def _read_verified(files, artifact, secret, *, error_code):
+def _read_verified_bytes(files, artifact, *, error_code, max_bytes=MAX_ARTIFACT_BYTES):
     data = files.read(artifact["path"])
-    if (len(data) > MAX_ARTIFACT_BYTES or len(data) != artifact["size_bytes"]
+    if (len(data) > max_bytes or len(data) != artifact["size_bytes"]
             or sha256(data).hexdigest() != artifact["sha256"]):
         raise ExecutionFailure(error_code)
+    return data
+
+
+def _read_verified(files, artifact, secret, *, error_code, max_bytes=MAX_ARTIFACT_BYTES):
+    data = _read_verified_bytes(files, artifact, error_code=error_code, max_bytes=max_bytes)
     try:
         content = data.decode("utf-8")
     except UnicodeError:
@@ -163,9 +186,26 @@ def _get_inputs(files, artifacts, extension, secret, *, staged=False):
     inputs = {}
     for artifact in artifacts:
         stem = _candidate_stem(artifact["node_id"], artifact["deliverable_id"])
-        if not staged and not re.fullmatch(re.escape(stem) + r"\.v[1-9][0-9]{0,3}\." + extension, artifact["path"]):
+        alternatives = [extension]
+        if artifact.get("format") == "bundle/tar":
+            alternatives.append("tar")
+        if artifact.get("format") == "artifact/stream":
+            suffix = str(artifact.get("suffix", ".txt")).casefold().removeprefix(".")
+            if re.fullmatch(r"[a-z0-9]{1,8}", suffix):
+                alternatives.append(suffix)
+        accepted_extension = "|".join(dict.fromkeys(alternatives))
+        if not staged and not artifact.get("host_input") and not re.fullmatch(
+                re.escape(stem) + r"\.v[1-9][0-9]{0,3}\.(?:" + accepted_extension + r")",
+                artifact["path"]):
             raise ExecutionFailure("PATH_DENIED")
-        _read_verified(files, artifact, secret, error_code="INPUT_ARTIFACT_INVALID")
+        _read_verified_bytes(
+            files, artifact, error_code="INPUT_ARTIFACT_INVALID",
+            max_bytes=artifact_bundle.MAX_BUNDLE_BYTES + 65_536
+            if artifact.get("format") == "bundle/tar"
+            else MAX_STREAM_ARTIFACT_BYTES
+            if artifact.get("format") == "artifact/stream" or artifact.get("host_input")
+            else MAX_ARTIFACT_BYTES,
+        )
         inputs[artifact["id"]] = artifact
     return inputs
 
@@ -194,6 +234,14 @@ def _inspect_content(content, check):
         from .frontend_source import inspect_html
         return inspect_html(content)
     required = set(check["required_names"])
+    if check["kind"] == "javascript":
+        declared = set(re.findall(
+            r"\b(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            content,
+        ))
+        if missing := sorted(required - declared):
+            return {"code": "REQUIRED_NAMES_MISSING", "names": missing}
+        return None
     if check["kind"] == "python":
         try:
             tree = ast.parse(content)
@@ -228,7 +276,8 @@ class Candidate:
 class WorkspaceTools:
     """以冻结产物端口为唯一写入范围，保留经过 CAS 校验的独占新修订。"""
 
-    def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=(), port_checks=None):
+    def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=(), port_checks=None,
+                 formats=None, target_suffixes=None, resume_state=None, on_checkpoint=None):
         self.files = files
         self.node_id = node_id
         self.deliverables = deliverables
@@ -236,9 +285,101 @@ class WorkspaceTools:
         self.input_bindings = input_bindings
         self.check = check
         self.port_checks = port_checks or {}
+        self.formats = dict(formats or {})
         self.secret = secret
         self.candidates = {}
         self._static_failures = {}
+        self._bundles = {}
+        self._streams = {}
+        self._target_suffixes = dict(target_suffixes or {})
+        self._on_checkpoint = on_checkpoint
+        self._restore_checkpoint(resume_state)
+
+    def _restore_checkpoint(self, state):
+        if not isinstance(state, dict):
+            return
+        for deliverable, row in state.get("candidates", {}).items():
+            if (deliverable not in self.deliverables or not isinstance(row, dict)
+                    or not isinstance(row.get("artifact"), dict)
+                    or type(row.get("revision")) is not int or row["revision"] < 1):
+                raise ExecutionFailure("CHECKPOINT_INVALID")
+            artifact = dict(row["artifact"])
+            if artifact.get("deliverable_id") != deliverable:
+                raise ExecutionFailure("CHECKPOINT_INVALID")
+            data = node_checkpoint.decode_bytes(
+                row.get("data"), artifact.get("size_bytes"), artifact.get("sha256"),
+            )
+            path = artifact.get("path")
+            if not isinstance(path, str) or "/" in path or "\\" in path or ":" in path:
+                raise ExecutionFailure("CHECKPOINT_INVALID")
+            try:
+                existing = self.files.read(path)
+            except ExecutionFailure:
+                existing = None
+            if existing is not None:
+                if existing != data:
+                    raise ExecutionFailure("CHECKPOINT_INVALID")
+            else:
+                self.files.write(path, data)
+            self.candidates[deliverable] = Candidate(artifact, row["revision"])
+        for deliverable, files in state.get("bundles", {}).items():
+            if (deliverable not in self.deliverables or self.formats.get(deliverable) != "bundle/tar"
+                    or not isinstance(files, dict) or len(files) > artifact_bundle.MAX_BUNDLE_FILES):
+                raise ExecutionFailure("CHECKPOINT_INVALID")
+            writer = artifact_bundle.BundleWriter(secret=self.secret)
+            try:
+                for path, content in files.items():
+                    writer.write_file(path, content)
+            except artifact_bundle.BundleError:
+                raise ExecutionFailure("CHECKPOINT_INVALID") from None
+            self._bundles[deliverable] = writer
+        for deliverable, content in state.get("streams", {}).items():
+            if (deliverable not in self.deliverables or self.formats.get(deliverable) != "artifact/stream"
+                    or not isinstance(content, str)
+                    or len(content.encode("utf-8")) > MAX_STREAM_ARTIFACT_BYTES):
+                raise ExecutionFailure("CHECKPOINT_INVALID")
+            self._streams[deliverable] = content
+
+    def _checkpoint_state(self):
+        candidates = {}
+        for deliverable, candidate in self.candidates.items():
+            artifact = candidate.artifact
+            limit = (
+                artifact_bundle.MAX_BUNDLE_BYTES + 65_536
+                if artifact.get("format") == "bundle/tar"
+                else MAX_STREAM_ARTIFACT_BYTES
+                if artifact.get("format") == "artifact/stream"
+                else MAX_ARTIFACT_BYTES
+            )
+            data = _read_verified_bytes(
+                self.files, artifact, error_code="CANDIDATE_CHANGED", max_bytes=limit,
+            )
+            candidates[deliverable] = {
+                "artifact": artifact,
+                "revision": candidate.revision,
+                "data": node_checkpoint.encode_bytes(data),
+            }
+        bundles = {
+            deliverable: {
+                path: content.decode("utf-8")
+                for path, content in writer.files.items()
+            }
+            for deliverable, writer in self._bundles.items()
+        }
+        return {
+            "candidates": candidates,
+            "bundles": bundles,
+            "streams": dict(self._streams),
+        }
+
+    def _persist_checkpoint(self):
+        if self._on_checkpoint is not None:
+            try:
+                self._on_checkpoint(self._checkpoint_state())
+            except ExecutionFailure:
+                # Checkpointing is a recovery optimization; the live attempt
+                # still owns its already-validated workspace state.
+                pass
 
     @staticmethod
     def _summaries(artifacts, *fields):
@@ -248,6 +389,7 @@ class WorkspaceTools:
         return {"inputs": self._summaries(self.inputs.values(), "id", "node_id", "deliverable_id", "sha256"),
                 **({"input_bindings": self.input_bindings} if self.input_bindings else {}),
                 "outputs": sorted(self.deliverables),
+                **({"artifact_formats": dict(sorted(self.formats.items()))} if self.formats else {}),
                 "candidates": self._summaries((item.artifact for item in self.candidates.values()),
                                               "deliverable_id", "sha256", "size_bytes")}
 
@@ -261,20 +403,40 @@ class WorkspaceTools:
                 raise ExecutionFailure("READ_TARGET_NOT_FOUND")
         else:
             raise ExecutionFailure("READ_TARGET_NOT_FOUND")
-        return {"content": _read_verified(self.files, artifact, self.secret, error_code=error),
+        if artifact.get("format") == "bundle/tar":
+            data = _read_verified_bytes(
+                self.files, artifact, error_code=error,
+                max_bytes=artifact_bundle.MAX_BUNDLE_BYTES + 65_536,
+            )
+            try:
+                files = artifact_bundle.files_for_read(data)
+            except artifact_bundle.BundleError as bundle_error:
+                raise ExecutionFailure(bundle_error.code) from None
+            if any(_private(content, self.secret) for content in files.values()):
+                raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
+            return {"format": "bundle/tar", "files": files, "sha256": artifact["sha256"]}
+        return {"content": _read_verified(
+            self.files, artifact, self.secret, error_code=error,
+            max_bytes=MAX_STREAM_ARTIFACT_BYTES
+            if artifact.get("format") == "artifact/stream" or artifact.get("host_input")
+            else MAX_ARTIFACT_BYTES,
+        ),
                 "sha256": artifact["sha256"]}
 
-    def write_candidate(self, deliverable_id, expected_sha256, content):
-        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables or not isinstance(content, str)
+    def _write_candidate_bytes(self, deliverable_id, expected_sha256, data, *, fmt, diff):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or not isinstance(data, (bytes, bytearray))
                 or (expected_sha256 is not None and not isinstance(expected_sha256, str))):
             raise ExecutionFailure("TOOL_CALL_DENIED")
-        if _private(content, self.secret):
-            raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
-        try:
-            data = content.encode("utf-8")
-        except UnicodeError:
-            raise ExecutionFailure("TOOL_CALL_DENIED") from None
-        if not data or len(data) > MAX_ARTIFACT_BYTES:
+        data = bytes(data)
+        limit = (
+            artifact_bundle.MAX_BUNDLE_BYTES + 65_536
+            if fmt == "bundle/tar"
+            else MAX_STREAM_ARTIFACT_BYTES
+            if fmt == "artifact/stream"
+            else MAX_ARTIFACT_BYTES
+        )
+        if not data or len(data) > limit:
             raise ExecutionFailure("CANDIDATE_SIZE_INVALID")
         previous = self.candidates.get(deliverable_id)
         actual_sha = previous.artifact["sha256"] if previous else None
@@ -283,18 +445,178 @@ class WorkspaceTools:
         digest = sha256(data).hexdigest()
         if digest == actual_sha:
             raise ExecutionFailure("CANDIDATE_NO_PROGRESS")
-        before = (_read_verified(self.files, previous.artifact, self.secret, error_code="CANDIDATE_CHANGED")
-                  if previous else "")
+        if previous:
+            previous_limit = (
+                artifact_bundle.MAX_BUNDLE_BYTES + 65_536
+                if previous.artifact.get("format") == "bundle/tar"
+                else MAX_STREAM_ARTIFACT_BYTES
+                if previous.artifact.get("format") == "artifact/stream"
+                else MAX_ARTIFACT_BYTES
+            )
+            _read_verified_bytes(
+                self.files, previous.artifact, error_code="CANDIDATE_CHANGED", max_bytes=previous_limit,
+            )
         revision = previous.revision + 1 if previous else 1
         stem = _candidate_stem(self.node_id, deliverable_id)
-        path = f"{stem}.v{revision}.{CHECK_EXTENSIONS[self.check['kind']]}"
+        if fmt == "bundle/tar":
+            extension = "tar"
+        elif fmt == "artifact/stream":
+            suffix = str(self._target_suffixes.get(deliverable_id, ".txt")).casefold()
+            extension = suffix.removeprefix(".") if re.fullmatch(
+                r"\.[a-z0-9]{1,8}", suffix,
+            ) else "txt"
+        else:
+            extension = CHECK_EXTENSIONS[self.check["kind"]]
+        path = f"{stem}.v{revision}.{extension}"
         self.files.write(path, data)
         evidence = {"id": new_id(), "deliverable_id": deliverable_id, "path": path,
-                    "sha256": digest, "size_bytes": len(data)}
+                    "sha256": digest, "size_bytes": len(data), "format": fmt}
         self.candidates[deliverable_id] = Candidate(evidence, revision)
+        self._persist_checkpoint()
+        return evidence, diff
+
+    def write_candidate(self, deliverable_id, expected_sha256, content):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or not isinstance(content, str)
+                or (expected_sha256 is not None and not isinstance(expected_sha256, str))):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        if self.formats.get(deliverable_id) in {"bundle/tar", "artifact/stream"}:
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        if _private(content, self.secret):
+            raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
+        try:
+            data = content.encode("utf-8")
+        except UnicodeError:
+            raise ExecutionFailure("TOOL_CALL_DENIED") from None
+        previous = self.candidates.get(deliverable_id)
+        before = ""
+        if previous:
+            previous_bytes = _read_verified_bytes(
+                self.files, previous.artifact, error_code="CANDIDATE_CHANGED",
+            )
+            before = previous_bytes.decode("utf-8")
         diff = "\n".join(unified_diff(before.splitlines(), content.splitlines(), fromfile="before", tofile="candidate",
                                       lineterm=""))
-        return evidence, diff
+        return self._write_candidate_bytes(
+            deliverable_id, expected_sha256, data, fmt="bundle/json", diff=diff,
+        )
+
+    def begin_artifact(self, deliverable_id, format):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or format != "bundle/tar" or self.formats.get(deliverable_id) != "bundle/tar"):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        writer = self._bundles.setdefault(
+            deliverable_id, artifact_bundle.BundleWriter(secret=self.secret),
+        )
+        return {
+            "deliverable_id": deliverable_id,
+            "format": "bundle/tar",
+            "max_total_bytes": artifact_bundle.MAX_BUNDLE_BYTES,
+            "remaining_bytes": writer.remaining_bytes,
+            "max_files": artifact_bundle.MAX_BUNDLE_FILES,
+        }
+
+    def write_file(self, deliverable_id, path, content):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or self.formats.get(deliverable_id) != "bundle/tar"):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        if not isinstance(path, str) or not isinstance(content, str):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        if _private(content, self.secret):
+            raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
+        writer = self._bundles.setdefault(
+            deliverable_id, artifact_bundle.BundleWriter(secret=self.secret),
+        )
+        try:
+            result = writer.write_file(path, content)
+        except artifact_bundle.BundleError as error:
+            raise ExecutionFailure(error.code) from None
+        self._persist_checkpoint()
+        return result
+
+    def commit_artifact(self, deliverable_id, expected_sha256):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or self.formats.get(deliverable_id) != "bundle/tar"
+                or (expected_sha256 is not None and not isinstance(expected_sha256, str))):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        writer = self._bundles.get(deliverable_id)
+        if writer is None:
+            raise ExecutionFailure("BUNDLE_EMPTY")
+        try:
+            data = writer.archive()
+        except artifact_bundle.BundleError as error:
+            raise ExecutionFailure(error.code) from None
+        return self._write_candidate_bytes(
+            deliverable_id, expected_sha256, data, fmt="bundle/tar",
+            diff=f"bundle/tar {len(writer.files)} files, {len(data)} archive bytes",
+        )
+
+    def begin_stream(self, deliverable_id, reset):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or self.formats.get(deliverable_id) != "artifact/stream"
+                or type(reset) is not bool):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        if reset:
+            self._streams[deliverable_id] = ""
+        else:
+            current = self._streams.get(deliverable_id)
+            if current is not None:
+                return {
+                    "deliverable_id": deliverable_id,
+                    "format": "artifact/stream",
+                    "buffered_bytes": len(current.encode("utf-8")),
+                    "remaining_bytes": MAX_STREAM_ARTIFACT_BYTES - len(current.encode("utf-8")),
+                    "resumed": True,
+                }
+            self._streams[deliverable_id] = ""
+        self._persist_checkpoint()
+        return {
+            "deliverable_id": deliverable_id,
+            "format": "artifact/stream",
+            "buffered_bytes": 0,
+            "remaining_bytes": MAX_STREAM_ARTIFACT_BYTES,
+            "resumed": False,
+        }
+
+    def append_stream(self, deliverable_id, chunk):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or self.formats.get(deliverable_id) != "artifact/stream"
+                or not isinstance(chunk, str) or not chunk):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        if _private(chunk, self.secret):
+            raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
+        current = self._streams.setdefault(deliverable_id, "")
+        try:
+            chunk_size = len(chunk.encode("utf-8"))
+            current_size = len(current.encode("utf-8"))
+        except UnicodeError:
+            raise ExecutionFailure("TOOL_CALL_DENIED") from None
+        if current_size + chunk_size > MAX_STREAM_ARTIFACT_BYTES:
+            raise ExecutionFailure("STREAM_SIZE_INVALID")
+        self._streams[deliverable_id] = current + chunk
+        self._persist_checkpoint()
+        return {
+            "deliverable_id": deliverable_id,
+            "chunk_bytes": chunk_size,
+            "buffered_bytes": current_size + chunk_size,
+            "remaining_bytes": MAX_STREAM_ARTIFACT_BYTES - current_size - chunk_size,
+        }
+
+    def finish_stream(self, deliverable_id, expected_sha256):
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables
+                or self.formats.get(deliverable_id) != "artifact/stream"
+                or (expected_sha256 is not None and not isinstance(expected_sha256, str))):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        content = self._streams.get(deliverable_id)
+        if not content:
+            raise ExecutionFailure("STREAM_EMPTY")
+        if _private(content, self.secret):
+            raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
+        return self._write_candidate_bytes(
+            deliverable_id, expected_sha256, content.encode("utf-8"),
+            fmt="artifact/stream",
+            diff=f"artifact/stream {len(content.encode('utf-8'))} bytes",
+        )
 
     def submit(self):
         issues = []
@@ -304,13 +626,32 @@ class WorkspaceTools:
             if candidate is None:
                 issues.append({"deliverable_id": deliverable, "code": "REQUIRED_OUTPUT_MISSING"})
                 continue
-            content = _read_verified(self.files, candidate.artifact, self.secret, error_code="CANDIDATE_CHANGED")
             check = self.check if deliverable not in self.port_checks else {
                 "kind": self.check["kind"], "required_names": self.port_checks[deliverable],
             }
             digest = candidate.artifact["sha256"]
             previous = self._static_failures.get(deliverable)
-            issue = previous[1] if previous and previous[0] == digest else _inspect_content(content, check)
+            if previous and previous[0] == digest:
+                issue = previous[1]
+            elif candidate.artifact.get("format") == "bundle/tar":
+                data = _read_verified_bytes(
+                    self.files, candidate.artifact, error_code="CANDIDATE_CHANGED",
+                    max_bytes=artifact_bundle.MAX_BUNDLE_BYTES + 65_536,
+                )
+                issue = artifact_bundle.validate_archive(data, check)
+            elif candidate.artifact.get("format") == "artifact/stream":
+                content = _read_verified(
+                    self.files, candidate.artifact, self.secret,
+                    error_code="CANDIDATE_CHANGED", max_bytes=MAX_STREAM_ARTIFACT_BYTES,
+                )
+                issue = None if content.strip() else {
+                    "code": "TEXT_CONTENT_REQUIRED",
+                }
+            else:
+                content = _read_verified(
+                    self.files, candidate.artifact, self.secret, error_code="CANDIDATE_CHANGED",
+                )
+                issue = _inspect_content(content, check)
             if issue:
                 self._static_failures[deliverable] = (digest, issue)
                 issues.append({"deliverable_id": deliverable, **issue})
@@ -394,6 +735,16 @@ def _reject_tool(payload, activity_id, emit, start, code, detail):
     return result
 
 
+def _consume_recovery(tools, code, limit=2):
+    """Give correctable model mistakes a small independent retry allowance."""
+    counts = getattr(tools, "_recovery_counts", None)
+    if counts is None:
+        counts = {}
+        setattr(tools, "_recovery_counts", counts)
+    counts[code] = counts.get(code, 0) + 1
+    return counts[code] <= limit
+
+
 def _run_tool(tools, call, emit, guard, handlers, parameters):
     guard()
     handler = handlers.get(call.name)
@@ -418,7 +769,8 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
     try:
         guard()
         if (target_id is not None and call.arguments.keys() == parameters[call.name] - {"expected_sha256"}
-                and isinstance(call.arguments["content"], str) and not _private(call.arguments["content"], tools.secret)):
+                and isinstance(call.arguments.get("content"), str)
+                and not _private(call.arguments["content"], tools.secret)):
             raise ExecutionFailure("CANDIDATE_CONFLICT")
         result = handler(**call.arguments)
         guard()
@@ -433,9 +785,34 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
                         "message": "Write rejected. " + message}
         elif error.code == "CANDIDATE_SIZE_INVALID":
             # 尺寸超限是可修复的模型错误：交回工具结果让它压缩实现，而不是让整个节点失败。
-            rejected = {"code": error.code, "deliverable_id": target_id, "max_bytes": MAX_ARTIFACT_BYTES,
-                        "message": f"Write rejected: content must be 1..{MAX_ARTIFACT_BYTES} UTF-8 bytes. "
+            bundle = getattr(tools, "formats", {}).get(target_id) == "bundle/tar"
+            limit = artifact_bundle.MAX_BUNDLE_BYTES if bundle else MAX_ARTIFACT_BYTES
+            rejected = {"code": error.code, "deliverable_id": target_id, "max_bytes": limit,
+                        "message": f"Write rejected: content must fit within {limit} bytes. "
                                    "Shorten the implementation and write again with the same expected_sha256."}
+        elif error.code == "CANDIDATE_NO_PROGRESS":
+            rejected = {"code": error.code, "deliverable_id": target_id,
+                        "message": "The candidate is unchanged. Modify the content before writing again, "
+                                   "or call submit if the current revision is ready."}
+        elif error.code.startswith("BUNDLE_"):
+            guidance = {
+                "BUNDLE_PATH_INVALID": "Use clean relative file paths without drive letters, '..', or control characters.",
+                "BUNDLE_FILE_TOO_LARGE": f"Keep each file at or below {artifact_bundle.MAX_MEMBER_BYTES} bytes.",
+                "BUNDLE_FILE_LIMIT": f"Use at most {artifact_bundle.MAX_BUNDLE_FILES} files.",
+                "BUNDLE_SIZE_INVALID": f"Keep total file bytes at or below {artifact_bundle.MAX_BUNDLE_BYTES}.",
+                "BUNDLE_EMPTY": "Call write_file at least once before commit_artifact.",
+            }.get(error.code, "Use begin_artifact, write_file and commit_artifact with valid UTF-8 files.")
+            rejected = {"code": error.code, "deliverable_id": target_id, "message": guidance}
+        elif error.code in {"STREAM_SIZE_INVALID", "STREAM_EMPTY"}:
+            rejected = {
+                "code": error.code, "deliverable_id": target_id,
+                "max_bytes": MAX_STREAM_ARTIFACT_BYTES,
+                "message": (
+                    "Use smaller chunks, or reset the stream if the document must change."
+                    if error.code == "STREAM_SIZE_INVALID"
+                    else "Append at least one text chunk before finish_stream."
+                ),
+            }
         elif error.code == "READ_TARGET_NOT_FOUND":
             # 读不存在的 ID 是模型笔误：列出真实存在的内容让它改正，而不是终止节点。
             rejected = {"code": error.code, "tool": "read_content",
@@ -452,6 +829,8 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
         if conflict:
             return conflict
         if rejected:
+            if not _consume_recovery(tools, error.code):
+                raise ExecutionFailure("REPAIR_LIMIT_REACHED")
             return rejected
         if call.name in DELEGATION_NAMES and error.code not in {"EXECUTION_CANCELED", "NODE_DEADLINE_EXCEEDED", "TOKEN_BUDGET_EXCEEDED"}:
             return {"code": error.code, "tool": call.name,
@@ -463,7 +842,10 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
                                 "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
         raise
 
-    if call.name in {"write_candidate", "adopt_agent_output", "write_and_submit"}:
+    if call.name in {
+        "write_candidate", "adopt_agent_output", "write_and_submit",
+        "commit_artifact", "finish_stream",
+    }:
         candidate, submission = result if call.name == "write_and_submit" else (result, None)
         artifact, diff = candidate
         payload["deliverable_id"] = artifact["deliverable_id"]
@@ -498,8 +880,15 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
         child_files = _Workspace(root)
         permitted_inputs = [tools.inputs[key] for key in job.input_ids]
         for artifact in permitted_inputs:
-            content = _read_verified(tools.files, artifact, secret, error_code="INPUT_ARTIFACT_INVALID")
-            child_files.write(artifact["path"], content.encode("utf-8"))
+            data = _read_verified_bytes(
+                tools.files, artifact, error_code="INPUT_ARTIFACT_INVALID",
+                max_bytes=artifact_bundle.MAX_BUNDLE_BYTES + 65_536
+                if artifact.get("format") == "bundle/tar"
+                else MAX_STREAM_ARTIFACT_BYTES
+                if artifact.get("format") == "artifact/stream"
+                else MAX_ARTIFACT_BYTES,
+            )
+            child_files.write(artifact["path"], data)
         if job.profile == "review":
             child_check = {"kind": "json", "required_names": ["findings"]}
             child_ports = [{"id": "review_report", "description": "Review findings for permitted inputs"}]
@@ -546,8 +935,12 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
         candidate = tools.candidates.get(deliverable)
         return candidate.artifact["sha256"] if candidate else None
 
+    delegable_outputs = {
+        output for output, port in ports.items()
+        if port.get("format", "bundle/json") not in {"bundle/tar", "artifact/stream"}
+    }
     return DelegationManager(budget=budget, allowed_requirements=set(requirements), allowed_inputs=set(tools.inputs),
-                             output_ids=set(ports), candidate_sha=candidate_sha, run_child=run_child,
+                             output_ids=delegable_outputs, candidate_sha=candidate_sha, run_child=run_child,
                              read_result=child_result, adopt=tools.write_candidate, record=record,
                              cancelled=cancelled, secret=secret)
 
@@ -555,7 +948,7 @@ def _delegation(workspace, tools, node, source, requirements, provider, budget, 
 def execute_real_node(workspace, *, node, source, requirements, input_artifacts, emit, provider, budget, check,
                       cancelled, secret="", record_child=None, skill_profile=None, child_messages=None,
                       input_extension=None, staged_inputs=False, user_messages=None, post_verify=None, profile_guidance=None,
-                      port_checks=None, previous_failures=None):
+                      port_checks=None, previous_failures=None, resume_state=None, on_checkpoint=None):
     """运行有限真实模型回合。各会话持有独立预算、输入和候选文件。"""
     if not isinstance(budget, Budget):
         budget = Budget(budget)
@@ -577,27 +970,84 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
                         staged=staged_inputs)
     input_bindings = [{"port": item["input_port"], "artifact_id": item["id"]} for item in input_artifacts
                       if staged_inputs and "input_port" in item]
-    tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret, input_bindings, port_checks)
+    formats = {
+        port["id"]: port["format"]
+        for port in node["output_ports"]
+        if port.get("format") in {"bundle/tar", "artifact/stream"}
+    }
+    bundle_outputs = {key for key, value in formats.items() if value == "bundle/tar"}
+    stream_outputs = {key for key, value in formats.items() if value == "artifact/stream"}
+    target_suffixes = {
+        port["id"]: "." + port["target_path"].replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[-1]
+        for port in node["output_ports"]
+        if isinstance(port.get("target_path"), str) and "." in port["target_path"].replace("\\", "/").rsplit("/", 1)[-1]
+    }
+    tools = WorkspaceTools(
+        files, node["node_id"], set(deliverables), inputs, check, secret,
+        input_bindings, port_checks, formats=formats, target_suffixes=target_suffixes,
+        resume_state=resume_state, on_checkpoint=on_checkpoint,
+    )
     # 完整的来源摘要仍由宿主绑定和归档。模型只需任务的相关版本引用。
     versions = {key: source[key] for key in ("spec_revision_id", "plan_revision_id", "package_hash") if key in source}
     task = {"task_id": node["node_id"], "versions": versions, "objective": node["objective"],
             "requirements": requirements, "acceptance_criteria": node["acceptance_criteria"],
             "deliverables": [{"id": port["id"], "description": port.get("description", ""),
+                              **({"format": port["format"]} if port.get("format") in {"bundle/tar", "artifact/stream"} else {}),
                               **({"target_path": port["target_path"]} if port.get("target_path") else {})}
                              for port in node["output_ports"]],
             "verification": check, "workspace": tools.list_workspace()}
+    if resume_state and (
+        resume_state.get("candidates") or resume_state.get("streams") or resume_state.get("bundles")
+    ):
+        task["resume_checkpoint"] = {
+            "candidates": [
+                {"deliverable_id": key, "revision": value["revision"],
+                 "sha256": value["artifact"]["sha256"]}
+                for key, value in resume_state.get("candidates", {}).items()
+            ],
+            "buffered_streams": sorted(resume_state.get("streams", {})),
+            "buffered_bundles": sorted(resume_state.get("bundles", {})),
+            "note": "Continue from this verified workspace checkpoint; submit unchanged complete candidates or revise with their current SHA.",
+        }
     task["artifact_budget"] = {
-        "max_bytes_per_output": MAX_ARTIFACT_BYTES,
+        "max_bytes_per_output": (
+            artifact_bundle.MAX_BUNDLE_BYTES if bundle_outputs
+            else MAX_STREAM_ARTIFACT_BYTES if stream_outputs
+            else MAX_ARTIFACT_BYTES
+        ),
         "note": "每个输出是一个不超过预算的完整文件；实现过长时压缩代码，不要超限。",
+        **({
+            "max_bytes_per_bundle": artifact_bundle.MAX_BUNDLE_BYTES,
+            "max_files_per_bundle": artifact_bundle.MAX_BUNDLE_FILES,
+            "bundle_note": "bundle/tar 输出使用有限多文件协议。",
+        } if bundle_outputs else {}),
+        **({
+            "max_bytes_per_stream": MAX_STREAM_ARTIFACT_BYTES,
+            "stream_note": "长文档使用 begin_stream、append_stream 分块追加，再 finish_stream 提交候选。",
+        } if stream_outputs else {}),
     }
     if any(port.get("target_path") for port in node["output_ports"]):
         task["assembly_note"] = "target_path 是产物在最终组装目录中的文件名；跨文件 import 使用不带扩展名的模块名。"
     if node.get("task_context"):
         task["source_task_id"] = node["source_task_id"]
         task["engineering_context"] = node["task_context"]
+        if node["task_context"].get("contract"):
+            task["contract"] = node["task_context"]["contract"]
         task["budget"] = budget.limits
     wire_tools = list(TOOLS)
     handlers = {entry["function"]["name"]: getattr(tools, entry["function"]["name"]) for entry in TOOLS}
+    if bundle_outputs:
+        wire_tools.extend(BUNDLE_TOOLS)
+        handlers.update({
+            entry["function"]["name"]: getattr(tools, entry["function"]["name"])
+            for entry in BUNDLE_TOOLS
+        })
+    if stream_outputs:
+        wire_tools.extend(STREAM_TOOLS)
+        handlers.update({
+            entry["function"]["name"]: getattr(tools, entry["function"]["name"])
+            for entry in STREAM_TOOLS
+        })
     if record_child:
         skill_profile = "lead"
     if skill_profile:
@@ -612,7 +1062,7 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
 
         wire_tools.append(SKILL_TOOL)
         handlers["read_skill"] = read_skill
-    if (skill_profile and skill_profile != "lead") or (profile_guidance and len(deliverables) == 1):
+    if ((skill_profile and skill_profile != "lead") or (profile_guidance and len(deliverables) == 1)) and not (bundle_outputs or stream_outputs):
 
         def write_and_submit(deliverable_id, expected_sha256, content):
             candidate = tools.write_candidate(deliverable_id, expected_sha256, content)
@@ -646,6 +1096,18 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
                   "A text answer does not complete the task.")
     if profile_guidance:
         prompt += " " + profile_guidance
+    if bundle_outputs:
+        prompt += (
+            " For bundle/tar outputs use begin_artifact, then one or more write_file calls with clean relative paths, "
+            "then commit_artifact. A normal write_candidate is not accepted for bundle/tar. Commit before submit; "
+            "fix failed validation with updated write_file calls and a new commit using the current candidate SHA."
+        )
+    if stream_outputs:
+        prompt += (
+            " For artifact/stream outputs use begin_stream, append the full document with one or more append_stream "
+            "calls, then finish_stream before submit. Set reset=true only when replacing all previous chunks. "
+            "Do not use write_candidate for streamed text."
+        )
     if previous_failures:
         prompt += (" The host re-ran this task because assembled verification failed. previous_failures lists "
                    "real exit codes and output tails from that run: fix every listed failure, keep checks that "
@@ -837,7 +1299,11 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
                 if conflict in conflicts_seen:
                     raise ExecutionFailure("CANDIDATE_CONFLICT")
                 conflicts.add(conflict)
-            if (call.name in {"write_candidate", "write_and_submit", "adopt_agent_output"}
+            if (call.name in {
+                "write_candidate", "write_and_submit", "adopt_agent_output",
+                "commit_artifact", "write_file", "begin_stream",
+                "append_stream", "finish_stream",
+            }
                     and isinstance(call.arguments, dict) and isinstance(call.arguments.get("deliverable_id"), str)):
                 candidate = {"source_kind": "candidate", "id": call.arguments["deliverable_id"]}
                 visible_reads.pop(("read_content", _json_bytes(candidate)), None)

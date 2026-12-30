@@ -1,0 +1,104 @@
+{
+  "project": "霓虹贪吃蛇",
+  "generated_by": "T5 docs-json",
+  "status": "pending-external-review",
+  "status_note": "生成后待外部验收：以下条目为验收标准与验证方法，尚未执行测试或人工验收，不声称已通过。",
+  "defaults": {
+    "grid_size": 20,
+    "base_interval_ms": 160,
+    "interval_step_ms": 10,
+    "min_interval_ms": 70,
+    "score_per_food": 10,
+    "length_per_food": 1,
+    "speed_level_per_food": 1,
+    "max_direction_queue": 2,
+    "swipe_min_px": 24,
+    "swipe_ratio": 1.5,
+    "storage_keys": ["neon-snake-best", "neon-snake-mute"]
+  },
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "直接打开 index.html 或经静态服务器运行的中文单页游戏，不依赖外部图片/字体/音频",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "直接打开 index.html 与执行 python -m http.server 8000 访问，确认中文界面与开始入口显示、控制台无错误、DevTools Network 无外部资源请求。"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格内蛇按 160ms/步节拍持续移动，方向缓冲队列容量 2 且每步最多消费 1 条",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "node --test tests/game-core.test.mjs 中网格/间隔、容量 2、每步消费 1 条与未推进快照不变用例。"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "食物只生成在空格；吃食物后分数 +10、长度 +1",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "逻辑测试中食物空格生成与进食 +10/长度 +1 用例；浏览器手动观察 HUD 变化。"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "撞墙或撞到自身即结束，结束清空方向队列",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "逻辑测试中撞墙结束、自撞结束且 queue 为空、status=over 用例；浏览器手动验收结束界面。"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "禁止直接 180° 反向；与当前方向或队尾比较去重；满队列丢弃最新输入",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "逻辑测试中同向 duplicate、直接反向 reversal、容量 2 满队列 queue-full、队尾反向与消费后重试用例。"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "每食物速度等级 +1、间隔 -10ms，最低 70ms；封顶后仍计分与成长",
+      "files": ["src/core.js", "tests/game-core.test.mjs", "README.md"],
+      "verification": "逻辑测试中 160ms 起始、进食递减、70ms 封顶与封顶后继续成长计分用例；README 默认参数核对。"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "方向键/WASD、空格或 P 暂停、R 重开、触控方向键与 ≥24px 主轴占优 1.5 倍滑动触发一次，统一方向意图接口",
+      "files": ["src/input.js", "src/app.js", "src/core.js"],
+      "verification": "浏览器手动验收键盘与触控；input.js 中 classifySwipe 阈值与队列事件顺序由逻辑测试与静态审阅核对。"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "深色霓虹街机风、棋盘/发光蛇头/渐变蛇身/脉动食物/HUD/扫描线、三 overlay 与重开按钮、无外部资源、prefers-reduced-motion",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "桌面与 320px 窄屏浏览器手动验收（无横向滚动、焦点样式可见、reduced-motion 停止动画）。"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "最高分与音效开关持久化到 localStorage，Web Audio 合成音效并允许静音，含吃食物/暂停/结束/新纪录反馈",
+      "files": ["src/app.js"],
+      "verification": "浏览器验收：刷新后最高分与静音状态保留（键 neon-snake-best、neon-snake-mute 值为 1/0），音效可静音，新纪录有视觉提示。"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "Node.js 20+ 可运行逻辑测试全部通过，README 含启动方式/操作/测试命令/默认参数/验收清单，测试覆盖队列与滑动阈值规则",
+      "files": ["tests/game-core.test.mjs", "README.md", "src/core.js", "src/input.js"],
+      "verification": "Node.js 20+ 执行 node --test tests/game-core.test.mjs 并核对无失败项；逐项对照 README 条款与测试用例覆盖面。"
+    }
+  ],
+  "verification": {
+    "method": "external",
+    "commands": ["python -m http.server 8000", "node --test tests/game-core.test.mjs"],
+    "browser_checks": ["chrome-latest", "edge-latest", "firefox-latest", "safari-latest", "ios-safari", "android-chrome"],
+    "executed": false,
+    "result": "pending"
+  },
+  "tests": {
+    "status": "pending",
+    "command": "node --test tests/game-core.test.mjs",
+    "expected": "tests/game-core.test.mjs 中全部用例通过，无失败项",
+    "note": "尚未执行；生成后待外部验收，真实结果与通过项数由后续 WorkFlow 文档修订任务运行测试后写入本文件。"
+  }
+}

@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark" />
+<meta name="description" content="霓虹贪吃蛇 · NEON SNAKE —— 零依赖中文单页浏览器游戏" />
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23060914'/%3E%3Cpath d='M6 22h10a4 4 0 0 0 0-8h-4a4 4 0 0 1 0-8h8' fill='none' stroke='%2338f5ff' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='25' cy='21' r='3' fill='%23ff3ea5'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<main class="shell">
+  <header class="topbar">
+    <h1 class="brand">霓虹贪吃蛇<span class="brand-sub">NEON SNAKE</span></h1>
+    <p class="tagline">方向键 / WASD 转向 · 空格或 P 暂停 · R 重开</p>
+  </header>
+
+  <section class="hud" aria-label="游戏状态">
+    <div class="card"><span class="label">分数</span><strong class="value" id="score">0</strong></div>
+    <div class="card"><span class="label">最高分</span><strong class="value" id="best">0</strong></div>
+    <div class="card"><span class="label">长度</span><strong class="value" id="len">3</strong></div>
+    <div class="card"><span class="label">速度</span><strong class="value" id="speed">160ms</strong></div>
+    <div class="card card-wide"><span class="label">提示</span><strong class="value small" id="tip">按“开始游戏”进入棋盘</strong></div>
+    <div class="card card-wide"><span class="label">记录</span><strong class="value small" id="record">尚未刷新纪录</strong></div>
+    <div class="card card-wide"><span class="label">本局得分</span><strong class="value" id="final-score">0</strong></div>
+  </section>
+
+  <section class="stage" id="board-area">
+    <div class="board-frame">
+      <canvas id="board" width="640" height="640" role="img" aria-label="20×20 贪吃蛇棋盘"></canvas>
+      <div class="scanlines" aria-hidden="true"></div>
+
+      <div class="overlay" id="ov-start">
+        <h2>准备开始</h2>
+        <p>吃食物成长，撞墙或撞到自己即结束。</p>
+        <button type="button" class="btn btn-primary" id="btn-start">开始游戏</button>
+      </div>
+
+      <div class="overlay is-hidden" id="ov-pause" hidden>
+        <h2>已暂停</h2>
+        <p>当前进度已保留，随时继续。</p>
+        <button type="button" class="btn btn-primary" id="btn-resume">继续游戏</button>
+        <button type="button" class="btn" id="btn-restart">重新开始</button>
+      </div>
+
+      <div class="overlay is-hidden" id="ov-over" hidden>
+        <h2>游戏结束</h2>
+        <p>本局得分：<strong id="final-score">0</strong></p>
+        <button type="button" class="btn btn-primary" id="btn-new">再来一局</button>
+        <button type="button" class="btn" id="btn-restart">重新开始</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="controls" aria-label="操作">
+    <button type="button" class="btn" id="btn-pause">暂停</button>
+    <button type="button" class="btn" id="btn-mute">静音</button>
+    <p class="hint">触控方向键或滑动手势（位移 ≥ 24px 且主轴明确）同样可转向。</p>
+  </section>
+
+  <section class="pad" id="pad" aria-label="方向控制">
+    <button type="button" class="pad-btn" data-dir="up" aria-label="向上">▲</button>
+    <button type="button" class="pad-btn" data-dir="left" aria-label="向左">◀</button>
+    <button type="button" class="pad-btn" data-dir="down" aria-label="向下">▼</button>
+    <button type="button" class="pad-btn" data-dir="right" aria-label="向右">▶</button>
+  </section>
+
+  <footer class="foot"><p>原生 HTML5 Canvas + CSS + ES Modules · 无外部资源</p></footer>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

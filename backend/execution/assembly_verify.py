@@ -4,10 +4,12 @@
 """
 
 from pathlib import Path
+import shutil
 import subprocess
 from time import monotonic
 from zipfile import ZipFile
 
+from . import browser_gate, canonical_vectors
 from .delivery_process import _limited_process, registered_interpreter
 from .runtime import ExecutionFailure
 
@@ -62,31 +64,103 @@ def checks(directory):
     """固定的检查序列：语法 → 测试 → 入口。缺少测试或入口时明确记为未执行。"""
     root = Path(directory)
     python = str(registered_interpreter())
-    plan = [{"case_id": "compile", "argv": [python, "-m", "compileall", "-q", "."], "timeout": 30}]
-    if any(path.is_file() for path in root.glob(_TEST_PATTERN)):
-        plan.append({"case_id": "unittest",
-                     "argv": [python, "-m", "unittest", "discover", "-s", ".", "-p", _TEST_PATTERN],
-                     "timeout": 120})
-    else:
-        plan.append(_skipped("unittest", "NO_TEST_FILES"))
-    name = entry_file(root)
-    if name is None:
-        plan.append(_skipped("entry", "NO_ENTRY_FILE"))
-    else:
-        plan.append({"case_id": "entry", "argv": [python, name], "timeout": 60})
+    plan = []
+    python_files = any(
+        path.is_file() and path.suffix.casefold() == ".py"
+        for path in root.rglob("*")
+        if "__pycache__" not in path.parts
+    )
+    if python_files:
+        plan.append({"case_id": "compile", "argv": [python, "-m", "compileall", "-q", "."], "timeout": 30})
+        if any(path.is_file() for path in root.glob(_TEST_PATTERN)):
+            plan.append({"case_id": "unittest",
+                         "argv": [python, "-m", "unittest", "discover", "-s", ".", "-p", _TEST_PATTERN],
+                         "timeout": 120})
+        else:
+            plan.append(_skipped("unittest", "NO_TEST_FILES"))
+        name = entry_file(root)
+        if name is None:
+            plan.append(_skipped("entry", "NO_ENTRY_FILE"))
+        else:
+            plan.append({"case_id": "entry", "argv": [python, name], "timeout": 60})
+    node = shutil.which("node")
+    javascript = sorted(
+        path for path in root.rglob("*")
+        if path.is_file() and path.suffix.casefold() in {".js", ".mjs", ".cjs"}
+        and "node_modules" not in path.parts
+    )
+    javascript_tests = [
+        path for path in javascript
+        if ".test." in path.name.casefold() or ".spec." in path.name.casefold()
+    ]
+    if javascript:
+        if node is None:
+            plan.append(_skipped("node-syntax", "NODE_UNAVAILABLE"))
+            plan.append(_skipped("node-test", "NODE_UNAVAILABLE"))
+        else:
+            plan.append({"case_id": "node-syntax", "node_check": javascript, "node": node, "timeout": 30})
+            if javascript_tests:
+                plan.append({
+                    "case_id": "node-test",
+                    "argv": [
+                        node, "--test", "--test-isolation=none",
+                        *[path.relative_to(root).as_posix() for path in javascript_tests],
+                    ],
+                    "timeout": 120,
+                })
+            else:
+                plan.append(_skipped("node-test", "NO_NODE_TEST_FILES"))
     return plan
 
 
-def run(directory):
+def run(directory, profile=None, canonical=None):
     """执行全部检查并返回逐项结果；不抛异常，失败交给调用方判定。"""
     results = []
     for item in checks(directory):
-        if "argv" in item:
+        if "node_check" in item:
+            outcome = _node_syntax(Path(directory), item["node"], item["node_check"], item["timeout"])
+        elif "argv" in item:
             outcome = _execute(directory, item["argv"], item["timeout"])
         else:
             outcome = {key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}
+        if (canonical and item["case_id"] == "node-test"
+                and outcome["status"] == "NOT_RUN"
+                and outcome["stderr_tail"] == "NO_NODE_TEST_FILES"):
+            continue
         results.append({"case_id": item["case_id"], **outcome})
+    results.extend(canonical_vectors.run(directory, canonical))
+    if (Path(directory) / "index.html").is_file():
+        results.append(browser_gate.run(directory, profile))
     return results
+
+
+def _node_syntax(root, node, paths, timeout):
+    """Run node --check for every source, stopping at the first invalid file."""
+    combined_out, combined_err = [], []
+    total_ms = 0
+    for path in paths:
+        outcome = _execute(
+            root, [node, "--check", path.relative_to(root).as_posix()], timeout,
+        )
+        total_ms += outcome["duration_ms"]
+        if outcome["stdout_tail"]:
+            combined_out.append(outcome["stdout_tail"])
+        if outcome["stderr_tail"]:
+            combined_err.append(outcome["stderr_tail"])
+        if outcome["status"] != "PASS":
+            return {
+                **outcome,
+                "duration_ms": total_ms,
+                "stdout_tail": "\n".join(combined_out)[-MAX_TAIL:],
+                "stderr_tail": "\n".join(combined_err)[-MAX_TAIL:],
+            }
+    return {
+        "status": "PASS",
+        "exit_code": 0,
+        "duration_ms": total_ms,
+        "stdout_tail": "\n".join(combined_out)[-MAX_TAIL:],
+        "stderr_tail": "\n".join(combined_err)[-MAX_TAIL:],
+    }
 
 
 def cleanup(directory):
@@ -110,12 +184,12 @@ def extract(archive_path, directory):
     return root
 
 
-def cold_run(archive_path, directory):
+def cold_run(archive_path, directory, profile=None, canonical=None):
     """交付包复验：在解包后的干净目录重跑同一组检查，含冻结的独立测试。"""
     root = extract(archive_path, directory)
     results = [{"case_id": "cold:" + item["case_id"],
                 **{key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}}
-               for item in run(root)]
+               for item in run(root, profile, canonical)]
     if any(path.is_file() for path in (root / "verification").glob("test_*.py")):
         outcome = _execute(root, [str(registered_interpreter()), "-m", "unittest", "discover", "-s", "verification",
                                   "-p", "test_*.py"], 120)

@@ -24,6 +24,18 @@ type Delivery = {
   assembly?: Assembly | null;
   verification?: VerificationCase[];
   verification_agent?: AgentVerification | null;
+  delivery_stages?: { stage: 'EXECUTION_SUCCEEDED' | 'ARTIFACTS_MATERIALIZED' | 'VERIFICATION_PASSED' | 'DELIVERED'; passed: boolean }[];
+};
+type Quality = {
+  planning: { revisions: number; incremental_revisions: number };
+  execution: { runs: number; succeeded: number; failed: number; fixture_runs: number; real_runs: number; automatic_repairs: number };
+  reuse: { computed_nodes: number; reused_nodes: number; cache_entries: number; cache_hit_rate: number };
+  verification: { assemblies: number; assemblies_passed: number; first_pass_rate: number; cases: Record<string, number> };
+  delivery: { releases: number; delivered: number };
+  tags: { fixture: boolean; real_model: boolean; verified: boolean; delivered: boolean };
+};
+type ReleaseSummary = {
+  id: string; status: 'DELIVERED'; manifest_hash: string; created_at: string; artifact_count: number; name: string | null;
 };
 type AssemblyFile = {
   node_id: string; deliverable_id: string; target_path: string; sha256: string; size_bytes: number; inferred?: boolean;
@@ -46,6 +58,8 @@ type AgentVerification = {
 export function DeliveryWorkspace({ openExecution }: { openExecution: () => void }) {
   const { projectId, project } = useProject();
   const base = '/projects/' + encodeURIComponent(projectId) + '/execution-runs';
+  const releaseBase = '/projects/' + encodeURIComponent(projectId) + '/execution-releases';
+  const qualityBase = '/projects/' + encodeURIComponent(projectId) + '/execution-quality';
   const [runId, setRunId] = useRunSelection();
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [delivery, setDelivery] = useState<{ runId: string; revision: number; record: Delivery } | null>(null);
@@ -54,6 +68,11 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
   const [acceptError, setAcceptError] = useState('');
   const [viewRevision, setViewRevision] = useState(0);
   const [accepting, setAccepting] = useState(false);
+  const [quality, setQuality] = useState<Quality | null>(null);
+  const [releases, setReleases] = useState<ReleaseSummary[]>([]);
+  const [selectedRuns, setSelectedRuns] = useState<string[]>([]);
+  const [releaseError, setReleaseError] = useState('');
+  const [creatingRelease, setCreatingRelease] = useState(false);
   const acceptance = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -67,8 +86,30 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
   }, [base, viewRevision]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    void Promise.all([
+      api<Quality>(qualityBase, undefined, undefined, controller.signal),
+      api<{ items: ReleaseSummary[] }>(releaseBase, undefined, undefined, controller.signal),
+    ]).then(([nextQuality, page]) => {
+      if (controller.signal.aborted) return;
+      setQuality(nextQuality);
+      setReleases(page.items);
+    }).catch(cause => {
+      if (!controller.signal.aborted) setReleaseError(cause instanceof Error ? cause.message : '读取发布质量失败。');
+    });
+    return () => controller.abort();
+  }, [qualityBase, releaseBase, viewRevision]);
+
+  useEffect(() => {
     if (!runId && runs?.[0]) setRunId(runs[0].id);
   }, [runId, runs, setRunId]);
+
+  useEffect(() => {
+    if (!runId) return;
+    const currentSucceeded = runs?.find(row => row.id === runId && row.status === 'SUCCEEDED');
+    const candidate = currentSucceeded?.id ?? runs?.find(row => row.status === 'SUCCEEDED')?.id;
+    if (candidate) setSelectedRuns(current => current.length ? current : [candidate]);
+  }, [runId, runs]);
 
   const run = runs?.find(item => item.id === runId);
   const available = !!run;
@@ -140,6 +181,27 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     }
   }
 
+  async function createRelease() {
+    const succeeded = selectedRuns.filter(id => runs?.find(run => run.id === id)?.status === 'SUCCEEDED');
+    if (!succeeded.length || creatingRelease) return;
+    setCreatingRelease(true); setReleaseError('');
+    try {
+      await api(releaseBase, { name: project.name, source_run_ids: succeeded }, crypto.randomUUID());
+      setViewRevision(value => value + 1);
+    } catch (cause) {
+      setReleaseError(cause instanceof Error ? cause.message : '正式发布未完成');
+    } finally {
+      setCreatingRelease(false);
+    }
+  }
+
+  function toggleReleaseRun(id: string) {
+    setSelectedRuns(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
+  }
+  const releasableSelection = selectedRuns.filter(
+    id => runs?.find(run => run.id === id)?.status === 'SUCCEEDED',
+  );
+
   return <main className="execution-workspace execution-main execution-delivery" aria-labelledby="delivery-title">
     <header className="execution-row execution-page-heading">
       <h1 id="delivery-title">软件交付</h1>
@@ -149,6 +211,42 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
       </div>
     </header>
     {error && <p role="alert">{error}</p>}
+    {quality && <section className="execution-section" aria-labelledby="release-quality-title">
+      <h2 id="release-quality-title">发布质量</h2>
+      <dl className="execution-delivery-stages">
+        <div><dt>规划修订</dt><dd>{quality.planning.revisions} 个 · 增量 {quality.planning.incremental_revisions}</dd></div>
+        <div><dt>执行运行</dt><dd>{quality.execution.succeeded} / {quality.execution.runs} 成功 · 自动修复 {quality.execution.automatic_repairs}</dd></div>
+        <div><dt>节点复用</dt><dd>{quality.reuse.reused_nodes} / {quality.reuse.computed_nodes} · 命中率 {(quality.reuse.cache_hit_rate * 100).toFixed(0)}%</dd></div>
+        <div><dt>验证与发布</dt><dd>首验通过率 {(quality.verification.first_pass_rate * 100).toFixed(0)}% · {quality.verification.cases.PASS ?? 0} 项通过 · {quality.delivery.delivered} 个正式发布</dd></div>
+      </dl>
+      <p>{[
+        quality.tags.fixture && '本地替身已使用',
+        quality.tags.real_model && '真实模型已使用',
+        quality.tags.verified && '存在宿主验证证据',
+        quality.tags.delivered && '存在 DELIVERED 发布',
+      ].filter(Boolean).join(' · ') || '暂无执行证据'}</p>
+      <details>
+        <summary>组合已验证运行并创建正式发布</summary>
+        {!!runs?.length && <ul className="execution-list">{runs.map(row => <li key={row.id}>
+          <label className="execution-check">
+            <input type="checkbox" checked={selectedRuns.includes(row.id)} disabled={row.status !== 'SUCCEEDED'}
+              onChange={() => { if (row.status === 'SUCCEEDED') toggleReleaseRun(row.id); }} />
+            {formatTime(row.created_at)} · {runStatus(row.status)}
+          </label>
+          <small><code>{row.id}</code></small>
+        </li>)}</ul>}
+        <button className="primary" type="button" disabled={!releasableSelection.length || creatingRelease}
+          onClick={() => void createRelease()}>{creatingRelease ? '正在生成发布…' : '生成不可变 Release'}</button>
+        <p><small>发布只读取已登记证据，不会包含 manual_scratch 中的人工文件。</small></p>
+      </details>
+      {!!releases.length && <ul className="execution-list">{releases.map(item => <li key={item.id}>
+        <a href={'/api/v1' + releaseBase + '/' + encodeURIComponent(item.id) + '/archive'}>
+          {item.name || '正式发布'} · {item.artifact_count} 个文件
+        </a>
+        <small>{formatTime(item.created_at)} · <code>{item.manifest_hash}</code></small>
+      </li>)}</ul>}
+    </section>}
+    {releaseError && <p role="alert">{releaseError}</p>}
     {!runs && !error && <p role="status">正在读取运行记录…</p>}
     {runs?.length === 0 && <div className="execution-empty"><h2>还没有工程运行</h2>
       <p>完成实际构建并生成交付清单后，产物会显示在这里。</p></div>}
@@ -172,6 +270,13 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
           <button type="button" onClick={openExecution}>查看运行详情</button>
         </div>
       </div>
+      {record.delivery_stages && <dl className="execution-delivery-stages">
+        {record.delivery_stages.map(stage => <div key={stage.stage}>
+          <dt>{{ EXECUTION_SUCCEEDED: '执行成功', ARTIFACTS_MATERIALIZED: '产物已物化',
+            VERIFICATION_PASSED: '真实验证通过', DELIVERED: '正式交付' }[stage.stage]}</dt>
+          <dd data-tone={stage.passed ? 'ok' : 'bad'}>{stage.passed ? '已通过' : '未完成'}</dd>
+        </div>)}
+      </dl>}
       <section className="execution-section"><h2>产物文件</h2>
         <ul className="execution-list">{record.artifacts.map(item => <li key={item.id}>
           <a href={download(item)}>{item.deliverable_id}</a>

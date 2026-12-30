@@ -32,6 +32,10 @@ REBIND_REQUIRED_ERRORS = frozenset({
     "APPROVAL_DENIED", "APPROVAL_EXPIRED", "CHECKPOINT_EVIDENCE_INVALID", "EXECUTION_SOURCE_NOT_CURRENT",
     "REVIEW_CHANGES_REQUIRED", "REVIEW_REPAIRED_INPUT_STALE", "REVIEW_REPAIR_EVIDENCE_INVALID", "GIT_BASE_MOVED",
 })
+RECOVERABLE_RETRY_ERRORS = frozenset({
+    "NODE_DEADLINE_EXCEEDED", "TOKEN_BUDGET_EXCEEDED", "MODEL_CALL_BUDGET_EXCEEDED",
+    "CANDIDATE_NO_PROGRESS", "MODEL_NO_TOOL_PROGRESS",
+})
 SESSION_ACTIVE = {"QUEUED", "RUNNING"}
 RUN_SUMMARY = "id, binding_id, plan_revision_id, status, created_at, updated_at, error_code"
 SESSION_END = {
@@ -306,6 +310,9 @@ def snapshot(conn, run):
         node["details"] = {
             "source_task_id": definition.get("source_task_id"),
             "objective": definition.get("objective"),
+            "task_contract_hash": (
+                (definition.get("task_context") or {}).get("contract") or {}
+            ).get("contract_hash"),
             "requirement_refs": definition.get("requirement_refs", []),
             "acceptance_criteria": definition.get("acceptance_criteria", []),
             "input_artifacts": inputs_by_node[node["node_id"]],
@@ -315,10 +322,16 @@ def snapshot(conn, run):
     result["accepts_guidance"] = bound["configuration"].get("profile_revision", PROFILE) != PROFILE if "configuration" in bound else False
     retries = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
                            (run["id"],)).fetchone()[0]
-    result["retry_available"] = (bool(ir["source"]["workflow_revision_id"]) and run["status"] in {"FAILED", "INTERRUPTED"}
+    retryable = (
+        bool(ir["source"]["workflow_revision_id"])
+        or run["error_code"] in RECOVERABLE_RETRY_ERRORS
+    )
+    result["retry_available"] = (retryable and run["status"] in {"FAILED", "INTERRUPTED"}
         and not result["cancel_requested"] and retries < MAX_RETRIES and run["error_code"] not in REBIND_REQUIRED_ERRORS)
     if ir["source"]["workflow_revision_id"]:
         result["stages"] = ir["stages"]
+    if ir.get("template"):
+        result["template"] = ir["template"]
     sessions = conn.execute("""SELECT * FROM execution_agent_sessions WHERE run_id=?
                                ORDER BY node_id,parent_agent_id IS NOT NULL,agent_id""", (run["id"],))
     result["agents"] = [

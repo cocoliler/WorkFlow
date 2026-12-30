@@ -36,6 +36,9 @@ DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 6 * TOKEN
 
 DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 16, "tool_calls": 44,
                      "total_tokens": 16 * TOKENS_PER_MODEL_CALL, "duration_seconds": 150}
+DOCUMENTATION_MIN_DURATION_SECONDS = 180
+DOCUMENTATION_EXTRA_CALLS = 4
+DOCUMENTATION_EXTRA_TOOLS = 10
 
 MODEL_CALLS_PER_EXTRA_OUTPUT = 8
 TOOL_CALLS_PER_EXTRA_OUTPUT = 10
@@ -220,11 +223,20 @@ def capability_issues(content):
             for item in task.deliverables
         )
     }
+    documentation_sources = {
+        task.task_id for task in content.tasks
+        if task.deliverables and all(
+            (item.target_path or "").casefold().endswith((".md", ".txt", ".rst", ".json"))
+            for item in task.deliverables
+        )
+    }
     return [{"path": f"/capability_requirements/engineering/{row.task_id}", "task_id": row.task_id,
              "capability": row.capability, "message": f"{row.task_id} 缺少可执行的能力映射（{row.capability}）"}
             for row in content.capability_requirements.engineering
             if row.capability != "engineering.implementation"
-            and not (row.capability == "engineering.verification" and row.task_id in test_sources)]
+            and not (row.capability == "engineering.verification" and row.task_id in test_sources)
+            and not (row.capability == "engineering.documentation"
+                     and row.task_id in documentation_sources)]
 
 
 def _package_graph(content):
@@ -369,6 +381,7 @@ def verify_parallel_batches(declared, dependencies):
 
 def compile_package(package, resource, *, workflow=None):
     """Freeze the planning package into the existing internal execution IR."""
+    from backend.planning.contracts import artifact_format, compile_task_contract
     from backend.planning.se_contracts import sha256_hex
     from .workflow import compile_workflow
 
@@ -409,6 +422,30 @@ def compile_package(package, resource, *, workflow=None):
               "origin_mode": plan.origin_mode, "requirement_sources": spec.requirement_sources,
               "tasks": [task.model_dump(mode="json") for task in content.tasks]}
     ir = compile_workflow(frozen, workflow, resource) if workflow else compile_ir(frozen, resource)
+    template_body = {
+        "template_id": "software-development/engineering-native-v1",
+        "nodes": [
+            {
+                "task_id": task.task_id,
+                "stage": task.stage,
+                "category": task.category,
+                "assigned_role": task.assigned_role,
+                "capabilities": capabilities[task.task_id],
+                "dependencies": sorted(task.dependencies),
+            }
+            for task in sorted(content.tasks, key=lambda item: item.task_id)
+        ],
+        "verification_profile_ref": resource.get("verification_profile_ref"),
+    }
+    ir["template"] = {
+        **template_body,
+        "template_version": sha256_hex(template_body),
+        "parent_workflow_id": (
+            str(content.frozen_plan.parent_plan_id)
+            if content.frozen_plan.parent_plan_id else None
+        ),
+        "inheritance": "INCREMENTAL" if content.frozen_plan.parent_plan_id else "ROOT",
+    }
     if content.blueprint.basis == "STAGED":
         ir["max_parallel"] = 2
     ir["source"].update(package_hash=package.package_hash, package_schema_version=content.schema_version,
@@ -416,8 +453,25 @@ def compile_package(package, resource, *, workflow=None):
     delegation = resource["profile_revision"] == DELEGATION_PROFILE
     for node in ir["nodes"]:
         if node.get("kind") in {"agent", "llm"} and "model_budget" not in node:
-            node["model_budget"] = node_budget(len(node["output_ports"]), len(node.get("input_ports", ())),
-                                               allow_delegation=delegation)
+            budget = node_budget(
+                len(node["output_ports"]), len(node.get("input_ports", ())),
+                allow_delegation=delegation,
+            )
+            if capabilities.get(node.get("source_task_id")) == "engineering.documentation":
+                calls = budget["model_calls"] + DOCUMENTATION_EXTRA_CALLS
+                budget = {
+                    **budget,
+                    "model_calls": calls,
+                    "tool_calls": budget["tool_calls"] + DOCUMENTATION_EXTRA_TOOLS,
+                    "total_tokens": max(
+                        budget["total_tokens"],
+                        calls * TOKENS_PER_MODEL_CALL,
+                    ),
+                    "duration_seconds": max(
+                        budget["duration_seconds"], DOCUMENTATION_MIN_DURATION_SECONDS,
+                    ),
+                }
+            node["model_budget"] = budget
     modules_by_task = defaultdict(list)
     for module in sorted(content.modules, key=lambda row: row.id):
         for task_id in module.task_ids:
@@ -431,11 +485,23 @@ def compile_package(package, resource, *, workflow=None):
         ports = []
         for port in node["output_ports"]:
             item = next(entry for entry in task.deliverables if entry.id == port["id"])
+            fmt = artifact_format(item.model_dump(mode="json"))
+            default_path = inferred_target_path(port["id"])
+            if fmt == "bundle/tar":
+                default_path = default_path.removesuffix(".py") + ".tar"
+            elif fmt == "artifact/stream":
+                default_path = default_path.removesuffix(".py") + ".md"
             ports.append({**port, "description": item.text,
-                          "target_path": item.target_path or inferred_target_path(port["id"]),
+                          "format": fmt,
+                          "target_path": item.target_path or default_path,
                           "target_path_inferred": item.target_path is None})
         node["output_ports"] = ports
         understanding = content.blueprint.understanding
+        contract = compile_task_contract(
+            task.model_dump(mode="json"),
+            spec.content,
+            verification_profile=resource.get("verification_profile_ref"),
+        )
         node["task_context"] = {
             "capability": capabilities[task_id],
             "project": {"name": spec.content.product_name,
@@ -458,5 +524,6 @@ def compile_package(package, resource, *, workflow=None):
             ],
             "workspace_access": node["policy"]["workspace_access"],
             "package_artifacts": [row.model_dump(mode="json") for row in content.work_package_artifacts if row.task_id == task_id],
+            "contract": contract,
         }
     return ir

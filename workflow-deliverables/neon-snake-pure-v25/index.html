@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#060913">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<meta name="description" content="霓虹贪吃蛇：深色霓虹街机风的贪吃蛇网页游戏，支持键盘、触控方向键与滑动手势。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23060913'/%3E%3Crect x='10' y='10' width='44' height='44' rx='8' fill='none' stroke='%2322e0ff' stroke-width='4'/%3E%3Crect x='30' y='12' width='14' height='14' fill='%23ff2fd0'/%3E%3Ccircle cx='40' cy='42' r='8' fill='%236dfcd3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main id="game-shell">
+  <header class="topbar">
+    <h1 class="title"><span class="t-cn">霓虹贪吃蛇</span><span class="t-en">NEON SNAKE</span></h1>
+    <p class="tagline">20×20 网格 · 逐级提速 · 反向无效</p>
+  </header>
+
+  <section class="hud" aria-label="游戏数据">
+    <div class="stat"><span class="k">分数</span><span class="v" id="score">0</span></div>
+    <div class="stat"><span class="k">最高分</span><span class="v" id="best">0</span></div>
+    <div class="stat"><span class="k">长度</span><span class="v" id="len">3</span></div>
+    <div class="stat"><span class="k">速度</span><span class="v" id="speed">1</span></div>
+    <div class="stat stat-record" id="record" hidden><span class="k">纪录</span><span class="v">新纪录!</span></div>
+    <div class="stat stat-tip"><span class="v" id="tip">按 空格 开始 · 方向键 / WASD 移动</span></div>
+    <div class="stat stat-final"><span class="k">本局得分</span><span class="v" id="final-score">0</span></div>
+  </section>
+
+  <section id="board-area" class="board-area" aria-label="棋盘区域">
+    <div class="frame">
+      <canvas id="board" width="640" height="640" role="img" aria-label="贪吃蛇棋盘 20×20 网格"></canvas>
+      <div class="scanlines" aria-hidden="true"></div>
+    </div>
+
+    <div class="overlay" id="ov-start">
+      <div class="panel">
+        <h2 class="ov-title">霓虹贪吃蛇</h2>
+        <p class="ov-text">方向键 / WASD / 滑动 / 触控方向键控制<br>空格 / P 暂停 · R 重开</p>
+        <div class="actions">
+          <button type="button" id="btn-start">开始游戏</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="overlay" id="ov-pause" hidden>
+      <div class="panel">
+        <h2 class="ov-title">已暂停</h2>
+        <p class="ov-text">按 空格 / P 或点击下方按钮继续。</p>
+        <div class="actions">
+          <button type="button" id="btn-resume">继续</button>
+          <button type="button" id="btn-restart">重新开始</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="overlay" id="ov-over" hidden>
+      <div class="panel">
+        <h2 class="ov-title">游戏结束</h2>
+        <p class="ov-text">撞墙或撞到自己。刷新纪录更需稳住节奏！</p>
+        <div class="actions">
+          <button type="button" id="btn-new">再来一局</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="controls" aria-label="操作">
+    <div id="pad" class="pad">
+      <button type="button" data-dir="up" aria-label="向上">▲</button>
+      <button type="button" data-dir="left" aria-label="向左">◀</button>
+      <button type="button" data-dir="down" aria-label="向下">▼</button>
+      <button type="button" data-dir="right" aria-label="向右">▶</button>
+    </div>
+    <div class="tool-row">
+      <button type="button" id="btn-pause">暂停</button>
+      <button type="button" id="btn-mute" aria-pressed="false">音效 开</button>
+    </div>
+  </section>
+
+  <footer class="foot"><p>纯原生 Canvas + CSS + ES Modules · 无外部资源</p></footer>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

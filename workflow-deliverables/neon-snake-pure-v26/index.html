@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23070b18'/%3E%3Cpath d='M7 22h9v-5h-9v-5h11' fill='none' stroke='%2300f0ff' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='24' cy='10' r='3' fill='%23ff4fd8'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="stage">
+<header class="topbar">
+<h1 class="title">霓虹贪吃蛇</h1>
+<p class="subtitle">NEON SNAKE</p>
+<button id="btn-mute" class="btn ghost" type="button" aria-pressed="false">音效：开</button>
+</header>
+<section class="hud" aria-label="游戏信息">
+<div class="card"><span class="k">分数</span><strong id="score">0</strong></div>
+<div class="card"><span class="k">最高分</span><strong id="best">0</strong></div>
+<div class="card"><span class="k">长度</span><strong id="len">3</strong></div>
+<div class="card"><span class="k">速度</span><strong id="speed">1</strong></div>
+</section>
+<div class="record" id="record" hidden>新纪录！</div>
+<div class="board-area" id="board-area">
+<canvas id="board" width="640" height="640" tabindex="0" aria-label="霓虹贪吃蛇 20×20 游戏棋盘" role="img"></canvas>
+<div class="overlay" id="ov-start">
+<div class="panel"><h2>准备出发</h2><p>方向键 / WASD 移动，空格或 P 暂停，R 重开。</p>
+<button id="btn-start" class="btn primary" type="button">开始游戏</button></div>
+</div>
+<div class="overlay" id="ov-pause" hidden>
+<div class="panel"><h2>已暂停</h2><p>按空格或 P 继续。</p>
+<button id="btn-resume" class="btn primary" type="button">继续</button>
+<button id="btn-restart" class="btn" type="button">重新开始</button></div>
+</div>
+<div class="overlay" id="ov-over" hidden>
+<div class="panel"><h2>游戏结束</h2><p>本局得分 <strong id="final-score">0</strong></p>
+<button id="btn-new" class="btn primary" type="button">再玩一次</button></div>
+</div>
+</div>
+<p class="tip" id="tip">吃食物成长，别撞墙或撞到自己。</p>
+<div class="controls">
+<button id="btn-pause" class="btn" type="button">暂停</button>
+</div>
+<div class="pad" id="pad" role="group" aria-label="触控方向键">
+<button class="btn padbtn" type="button" data-dir="up" aria-label="向上">↑</button>
+<button class="btn padbtn" type="button" data-dir="left" aria-label="向左">←</button>
+<button class="btn padbtn" type="button" data-dir="down" aria-label="向下">↓</button>
+<button class="btn padbtn" type="button" data-dir="right" aria-label="向右">→</button>
+</div>
+</div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

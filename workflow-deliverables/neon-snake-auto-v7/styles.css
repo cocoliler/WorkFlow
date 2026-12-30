@@ -1,0 +1,43 @@
+:root{--bg:#050a16;--bg2:#0a1124;--cyan:#33f1ff;--mag:#ff2fd0;--ink:#e8f6ff;--dim:#8ea6bd;--card:rgba(12,22,42,.82);--line:rgba(51,241,255,.35)}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;max-width:100%;overflow-x:hidden}
+body{background:radial-gradient(1100px 640px at 50% -12%,#12203d 0%,var(--bg) 62%);color:var(--ink);font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,"Courier New",monospace;line-height:1.5;-webkit-text-size-adjust:100%}
+.shell{max-width:760px;margin:0 auto;padding:14px 12px 26px;display:flex;flex-direction:column;gap:12px}
+.topbar{text-align:center}
+.title{margin:0;font-size:clamp(19px,5.6vw,30px);letter-spacing:.06em;color:#fff;text-shadow:0 0 8px var(--cyan),0 0 22px rgba(51,241,255,.55)}
+.title-en{display:block;font-size:.52em;color:var(--mag);text-shadow:0 0 10px rgba(255,47,208,.7);letter-spacing:.22em;margin-top:4px}
+.tagline{margin:6px 0 0;font-size:12px;color:var(--dim)}
+.hud{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}
+.hud-card{flex:1 1 74px;min-width:0;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:7px 8px;display:flex;flex-direction:column;gap:2px;box-shadow:0 0 12px rgba(51,241,255,.12) inset}
+.hud-label{font-size:11px;color:var(--dim);letter-spacing:.06em}
+.hud-value{font-size:clamp(15px,4.6vw,20px);color:var(--cyan);text-shadow:0 0 10px rgba(51,241,255,.6)}
+.tip{flex:1 1 100%;margin:0;font-size:12px;color:var(--dim);text-align:center}
+.final-score{display:none}
+.final-score.is-record{display:block;flex:1 1 100%;margin:0;text-align:center;color:var(--mag);font-size:13px;text-shadow:0 0 10px rgba(255,47,208,.8);animation:pulse 1s ease-in-out infinite}
+.stage{width:100%}
+.board-wrap{position:relative;width:100%;max-width:640px;margin:0 auto;border-radius:14px;border:1px solid var(--line);background:#04080f;overflow:hidden;box-shadow:0 0 18px rgba(51,241,255,.22),0 0 44px rgba(255,47,208,.12)}
+#board{display:block;width:100%;height:auto;aspect-ratio:1/1;touch-action:none}
+.scanlines{position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(180deg,rgba(255,255,255,.045) 0 1px,rgba(0,0,0,0) 1px 3px);mix-blend-mode:screen;animation:scan 6s linear infinite}
+@keyframes scan{0%{background-position:0 0}100%{background-position:0 6px}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.55}}
+.overlay{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:14px;background:rgba(4,8,16,.86);backdrop-filter:blur(3px);text-align:center}
+.overlay.is-visible{display:flex}
+.overlay-card{max-width:300px;padding:16px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card);box-shadow:0 0 22px rgba(51,241,255,.3)}
+.overlay-card h2{margin:0 0 8px;font-size:19px;color:#fff;text-shadow:0 0 12px var(--mag)}
+.overlay-card p{margin:0 0 10px;font-size:12px;color:var(--dim)}
+.overlay-hint{color:var(--dim)}
+.controls{display:flex;flex-direction:column;gap:10px}
+.actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.btn{font:inherit;color:var(--ink);background:linear-gradient(180deg,rgba(51,241,255,.16),rgba(51,241,255,.05));border:1px solid var(--line);border-radius:10px;padding:9px 12px;cursor:pointer;letter-spacing:.04em;transition:box-shadow .18s,transform .12s}
+.btn:hover{box-shadow:0 0 14px rgba(51,241,255,.45)}
+.btn:active{transform:translateY(1px)}
+.btn-primary{border-color:rgba(255,47,208,.6);background:linear-gradient(180deg,rgba(255,47,208,.24),rgba(255,47,208,.08));box-shadow:0 0 16px rgba(255,47,208,.35)}
+:focus-visible{outline:2px solid var(--mag);outline-offset:3px;box-shadow:0 0 0 4px rgba(255,47,208,.22)}
+.pad{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;max-width:300px;margin:0 auto;width:100%}
+.pad-btn{min-height:48px;font-size:15px}
+.pad-up{grid-area:1/2/2/3}
+.pad-left{grid-area:2/1/3/2}
+.pad-down{grid-area:2/2/3/3}
+.pad-right{grid-area:2/3/3/4}
+@media (max-width:360px){.shell{padding:10px 8px 20px}.hud-card{flex:1 1 60px;padding:6px}.btn{padding:8px 10px}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.scanlines{animation:none;background-position:0 0}}

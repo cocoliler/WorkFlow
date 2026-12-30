@@ -1,0 +1,111 @@
+{
+  "project": "霓虹贪吃蛇",
+  "status": "verified",
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "tests": {
+    "status": "passed",
+    "runtime": "Node.js v26.13.0",
+    "command": "node --test tests/game-core.test.mjs",
+    "total": 24,
+    "passed": 24,
+    "failed": 0
+  },
+  "browser": {
+    "engine": "Edge 159 headless CDP",
+    "console_errors": 0,
+    "external_requests": 0,
+    "mobile_320_overflow": false,
+    "mobile_320_width": "clientWidth===scrollWidth===305"
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "可直接打开或静态服务器运行的中文单页游戏，界面不依赖外部图片、字体或音频资源",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "Edge 159 headless CDP 加载页面并逐项检查界面、控制台与网络请求",
+      "status": "passed",
+      "result": "中文界面与开始入口正常，console errors=0，external requests=0"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格中蛇按固定节拍移动，吃食物计分与成长",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "node --test tests/game-core.test.mjs 且浏览器实测进食后状态",
+      "status": "passed",
+      "result": "24/24 passed；进食后 game 为 score=10、length=4、speedLevel=2、intervalMs=150，HUD 10/4/2"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "撞墙或撞到自己即结束并显示结束界面",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "逻辑测试覆盖撞墙/自撞；浏览器实测撞墙显示结束遮罩",
+      "status": "passed",
+      "result": "约 1.8s 无操作向右撞墙显示结束遮罩，测试全部通过"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "食物只生成在空格",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "逻辑测试校验食物不与蛇身重叠",
+      "status": "passed",
+      "result": "食物空格生成测试通过"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "方向键/WASD、禁止 180° 反向、方向队列、空格/P 暂停、R 重开",
+      "files": ["src/core.js", "src/input.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "逻辑测试覆盖队列规则；浏览器实测键盘与触控输入",
+      "status": "passed",
+      "result": "方向键/WASD、队列容量 2 与消费 1 条、反向拒绝、空格/P 暂停恢复、R 重开均通过"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "开始、暂停、结束界面与重新开始按钮",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "浏览器实测各遮罩与按钮显隐及交互",
+      "status": "passed",
+      "result": "初始仅显示开始遮罩，开始进入 running，撞墙显示结束遮罩，重开与暂停/恢复正常"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "最高分与音效开关保存在 localStorage",
+      "files": ["src/app.js"],
+      "verification": "浏览器实测新纪录与静音键持久化",
+      "status": "passed",
+      "result": "新纪录 #record 可见且文本“新纪录！”，neon-snake-best 为 \"10\"；音效在 \"1\"/\"0\" 间持久化并同步 aria-pressed"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "速度逐级提升并设上限 70ms，达上限后仍正常计分成长",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "逻辑测试覆盖间隔递减、封顶与继续进食",
+      "status": "passed",
+      "result": "160ms 起每食物 -10ms，70ms 封顶后仍计分成长，测试通过"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "触控方向键与滑动手势、320px 可用、深色霓虹风格、Web Audio 合成音效",
+      "files": ["index.html", "styles.css", "src/input.js", "src/app.js"],
+      "verification": "浏览器实测触控/滑动、320px 视口与 Web Audio 桩",
+      "status": "passed",
+      "result": "触控键与 pointer 滑动正常；320px clientWidth===scrollWidth===305 无溢出；进食/结束/新纪录触发振荡器，静音后不触发"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "独立 Node.js 逻辑测试与含启动/操作/测试命令/验收清单的中文 README",
+      "files": ["tests/game-core.test.mjs", "README.md"],
+      "verification": "node --test tests/game-core.test.mjs 与 README 内容核对",
+      "status": "passed",
+      "result": "Node.js v26.13.0 执行 24 tests / 24 pass / 0 fail；README 覆盖启动、操作、默认参数与 FR-01 至 FR-10 验收清单"
+    }
+  ]
+}

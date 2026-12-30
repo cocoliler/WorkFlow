@@ -48,7 +48,8 @@ def review_routes(ir, review_ids):
 def edge_matches(edge, actual, review_ids, routers):
     source, expected = edge["from"], edge["on"]
     # 既有 Review→Condition 的 success 边表示交付报告供该 Condition 分流。
-    return actual == expected or (source in review_ids and expected == "success"
+    return actual == expected or (actual == "reused" and expected == "success") or (
+        source in review_ids and expected == "success"
                                   and (actual == "pass" or source == routers.get(edge["to"]) and actual == "changes_required"))
 
 

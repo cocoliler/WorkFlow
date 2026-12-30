@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<meta name="description" content="霓虹贪吃蛇 · NEON SNAKE 是一款零依赖的纯前端街机风格贪吃蛇网页游戏。">
+<meta name="theme-color" content="#05070f">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2305070f'/%3E%3Crect x='6' y='14' width='7' height='7' rx='1.5' fill='%2326e6ff'/%3E%3Crect x='13' y='14' width='7' height='7' rx='1.5' fill='%2334f5c8'/%3E%3Crect x='20' y='14' width='7' height='7' rx='1.5' fill='%23ff3ea5'/%3E%3Ccircle cx='23.5' cy='10' r='2' fill='%23fff27a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+<header class="topbar">
+<h1 class="logo">霓虹贪吃蛇 <span class="logo-sub">· NEON SNAKE</span></h1>
+</header>
+<main class="stage">
+<section class="playfield" aria-label="游戏区域">
+<div class="board-area" id="board-area">
+<div class="board-frame">
+<canvas id="board" width="640" height="640" role="img" aria-label="霓虹贪吃蛇 20×20 棋盘">你的浏览器不支持 Canvas，请升级到较新版本的浏览器。</canvas>
+<div class="scanlines" aria-hidden="true"></div>
+<div class="overlay" id="ov-start">
+<div class="overlay-card">
+<h2 class="overlay-title">准备出发</h2>
+<p class="overlay-text">方向键 / WASD 控制，空格或 P 暂停，R 重开。</p>
+<button type="button" class="btn btn-primary" id="btn-start">开始游戏</button>
+</div>
+</div>
+<div class="overlay is-hidden" id="ov-pause" aria-hidden="true">
+<div class="overlay-card">
+<h2 class="overlay-title">已暂停</h2>
+<p class="overlay-text">按空格或 P 继续，也可以点击下方按钮。</p>
+<button type="button" class="btn btn-primary" id="btn-resume">继续游戏</button>
+</div>
+</div>
+<div class="overlay is-hidden" id="ov-over" aria-hidden="true">
+<div class="overlay-card">
+<h2 class="overlay-title">游戏结束</h2>
+<p class="overlay-text">最终得分：<span class="final-score" id="final-score">0</span></p>
+<p class="overlay-text record" id="record" hidden>新纪录！</p>
+<button type="button" class="btn btn-primary" id="btn-restart">重新开始</button>
+</div>
+</div>
+</div>
+<div class="board-status" id="tip">按“开始游戏”或方向键出发</div>
+</div>
+<section class="hud" aria-label="游戏数据">
+<div class="hud-card"><span class="hud-label">分数</span><span class="hud-value" id="score">0</span></div>
+<div class="hud-card"><span class="hud-label">最高分</span><span class="hud-value" id="best">0</span></div>
+<div class="hud-card"><span class="hud-label">长度</span><span class="hud-value" id="len">3</span></div>
+<div class="hud-card"><span class="hud-label">速度</span><span class="hud-value" id="speed">1</span></div>
+</section>
+<div class="controls">
+<button type="button" class="btn" id="btn-pause">暂停</button>
+<button type="button" class="btn" id="btn-new">重新开始</button>
+<button type="button" class="btn" id="btn-mute" aria-pressed="false">音效：开</button>
+</div>
+<div class="pad" id="pad" role="group" aria-label="触控方向键">
+<button type="button" class="pad-btn" data-dir="up" aria-label="向上">▲</button>
+<button type="button" class="pad-btn" data-dir="left" aria-label="向左">◀</button>
+<button type="button" class="pad-btn" data-dir="right" aria-label="向右">▶</button>
+<button type="button" class="pad-btn" data-dir="down" aria-label="向下">▼</button>
+</div>
+</div>
+</section>
+</main>
+</div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

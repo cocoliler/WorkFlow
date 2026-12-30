@@ -4,6 +4,7 @@ import logging
 from threading import Lock
 
 from backend.discussions.errors import ApiError
+from .contracts import change_classification, compile_task_contract, verify_spec
 from .incremental import read_impact, replan
 from .orchestration import build_plan
 from .pm.planner import GraphFailure, ProposalKind, generate_validated_proposal
@@ -76,6 +77,15 @@ class PlanningService:
                 "offline_real_fixture": offline_real_fixture() or None,
                 "fixtures": sorted(FIXTURES)}
 
+    def spec_verifiability(self, pid, spec_id):
+        revision = self.spec_handoff.specs.get(pid, spec_id)
+        report = verify_spec(revision["content"])
+        return {
+            "spec_revision_id": spec_id,
+            "spec_revision": revision["revision"],
+            **report,
+        }
+
     def create(self, pid, spec_id, mode, fixture_id, granularity, key, request_id, constraints=(), *, strategy="auto"):
         if mode == "TEST" and fixture_id not in FIXTURES:
             raise ApiError("VALIDATION_FAILED", "未登记的规划 fixture")
@@ -115,6 +125,38 @@ class PlanningService:
 
     def plans(self, pid, mode, limit):
         return self.repo.plans(pid, mode, limit)
+
+    def task_contracts(self, pid, plan_id):
+        plan = self.repo.get_plan(pid, plan_id)
+        source = self._source(plan)
+        spec = self._revision_model(source.revision)
+        contracts = [
+            compile_task_contract(
+                task, spec.content,
+                verification_profile="static-source/v1",
+            )
+            for task in plan["proposal"]["tasks"]
+        ]
+        classification = None
+        parent_id = plan.get("parent_plan_id") or (
+            plan.get("incremental_review") or {}
+        ).get("parent_plan_id")
+        if parent_id:
+            parent = self.repo.get_plan(pid, parent_id)
+            try:
+                parent_source = self._source(parent)
+                classification = change_classification(
+                    parent["proposal"], plan["proposal"],
+                    parent_source.revision["content"], source.revision["content"],
+                )
+            except ApiError:
+                classification = None
+        return {
+            "plan_revision_id": plan_id,
+            "spec_revision_id": plan["spec_revision_id"],
+            "contracts": contracts,
+            "change_classification": classification,
+        }
 
     def cancel(self, pid, rid, request_id):
         result = self.repo.cancel(pid, rid, request_id)
@@ -238,6 +280,7 @@ class PlanningService:
         missing = [rid for rid in spec.content.requirement_ids if rid not in covered]
         details = {
             "attempts": attempts, "usage": result.usage.model_dump(mode="json"), "uncovered_requirement_ids": missing,
+            "spec_verifiability": verify_spec(spec.content),
             "proposal": proposal.model_dump(mode="json") if proposal else None,
             "validation_report": report.report.model_dump(mode="json", by_alias=True) if report and report.report else None,
         }

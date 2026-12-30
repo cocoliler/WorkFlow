@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04060f">
+<meta name="description" content="霓虹贪吃蛇 · NEON SNAKE —— 零依赖的深色霓虹街机风贪吃蛇网页游戏。">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050a18'/%3E%3Cpath d='M7 21h6v-5h6v-5h6' fill='none' stroke='%2323f0d8' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Crect x='22' y='8' width='4.6' height='4.6' rx='1.4' fill='%23ff3df0'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="scanlines" aria-hidden="true"></div>
+
+<main class="shell">
+  <header class="topbar">
+    <h1 class="brand">霓虹贪吃蛇 <span class="brand-sub">· NEON SNAKE</span></h1>
+    <p class="tagline">方向键 / WASD 转向 · 空格或 P 暂停 · R 重开 · 手机可滑动或点触控键</p>
+  </header>
+
+  <ul class="hud" aria-label="游戏数据">
+    <li class="hud-card"><span class="hud-label">分数</span><strong id="score" class="hud-value">0</strong></li>
+    <li class="hud-card"><span class="hud-label">最高分</span><strong id="best" class="hud-value">0</strong></li>
+    <li class="hud-card"><span class="hud-label">长度</span><strong id="len" class="hud-value">4</strong></li>
+    <li class="hud-card"><span class="hud-label">速度</span><strong id="speed" class="hud-value">160ms</strong></li>
+    <li class="hud-card"><span class="hud-label">本局</span><strong id="record" class="hud-value hud-value--sm">未开局</strong></li>
+  </ul>
+
+  <section class="stage" id="stage">
+    <div class="board-area" id="board-area">
+      <canvas id="board" width="640" height="640" role="img" aria-label="霓虹贪吃蛇 20×20 棋盘"></canvas>
+
+      <div class="overlay" id="ov-start" role="dialog" aria-modal="false" aria-labelledby="ov-start-title">
+        <div class="overlay-card">
+          <h2 id="ov-start-title" class="overlay-title">准备开局</h2>
+          <p class="overlay-text">20×20 网格，吃食物成长加分；撞墙或撞到自己即结束。</p>
+          <div class="overlay-actions">
+            <button type="button" id="btn-start" class="btn btn--primary">开始游戏</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="overlay overlay--hidden" id="ov-pause" role="dialog" aria-modal="false" aria-labelledby="ov-pause-title" hidden>
+        <div class="overlay-card">
+          <h2 id="ov-pause-title" class="overlay-title">已暂停</h2>
+          <p class="overlay-text">按空格或 P 继续，直接按键也能接着走。</p>
+          <div class="overlay-actions">
+            <button type="button" id="btn-resume" class="btn btn--primary">继续游戏</button>
+            <button type="button" id="btn-restart" class="btn">重新开始</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="overlay overlay--hidden" id="ov-over" role="dialog" aria-modal="false" aria-labelledby="ov-over-title" hidden>
+        <div class="overlay-card">
+          <h2 id="ov-over-title" class="overlay-title">游戏结束</h2>
+          <p class="overlay-text">本局得分 <strong id="final-score" class="final-score">0</strong> 分</p>
+          <div class="overlay-actions">
+            <button type="button" id="btn-new" class="btn btn--primary">再来一局</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls" id="controls" aria-label="操作面板">
+      <div class="control-row">
+        <button type="button" id="btn-pause" class="btn">暂停</button>
+        <button type="button" id="btn-restart" class="btn">重新开始</button>
+        <button type="button" id="btn-new" class="btn">新的一局</button>
+        <button type="button" id="btn-mute" class="btn" aria-pressed="false">音效：开</button>
+      </div>
+
+      <div id="pad" class="pad" role="group" aria-label="触控方向键">
+        <button type="button" data-dir="up" class="pad-btn pad-btn--up" aria-label="向上">▲</button>
+        <button type="button" data-dir="left" class="pad-btn pad-btn--left" aria-label="向左">◀</button>
+        <button type="button" data-dir="down" class="pad-btn pad-btn--down" aria-label="向下">▼</button>
+        <button type="button" data-dir="right" class="pad-btn pad-btn--right" aria-label="向右">▶</button>
+      </div>
+    </div>
+  </section>
+
+  <p id="tip" class="tip">按「开始游戏」或方向键即可开局。</p>
+</main>
+
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

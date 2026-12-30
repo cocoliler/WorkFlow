@@ -3,6 +3,7 @@
 from uuid import NAMESPACE_URL, uuid5
 
 from backend.discussions.errors import ApiError
+from .contracts import verify_spec
 from .orchestration import OrchestrationLimitError, build_plan
 from .orchestration.issues import normalize_text
 from .runtime_workflow import RuntimeSource, compile_runtime
@@ -171,6 +172,13 @@ def layered_report(subject, proposal, derivation, source, settings, *, frozen, c
             layer = "structure"
         layers[layer].append(issue)
     layers["engineering_semantics"].extend(_semantic_findings(proposal, source, settings))
+    for issue in verify_spec(source.revision["content"])["issues"]:
+        layers["engineering_semantics"].append({
+            **issue,
+            "task_ids": [],
+            "edges": [],
+            "code": "SPEC_" + issue["code"],
+        })
     if legacy["valid"] and proposal.tasks:
         for layer, issue in _workflow_findings(subject, source):
             layers[layer].append(issue)

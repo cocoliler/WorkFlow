@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="霓虹贪吃蛇 · NEON SNAKE —— 零依赖的浏览器街机游戏">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23070b1a'/%3E%3Cpath d='M6 20h7v-7h7v7h6' fill='none' stroke='%2300e5ff' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='26' cy='11' r='3.2' fill='%23ff2d95'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div class="scanlines" aria-hidden="true"></div>
+<div class="app">
+
+<header class="top">
+  <div class="brandline">
+    <h1 class="logo">霓虹贪吃蛇 <span class="logo-en">NEON SNAKE</span></h1>
+    <button id="btn-mute" class="btn btn-ghost btn-icon" type="button" aria-pressed="false" aria-label="音效开关" title="音效开关">音效：开</button>
+  </div>
+  <p class="tagline">方向键 / WASD 操控 · 空格或 P 暂停 · R 重开</p>
+</header>
+
+<section class="hud" aria-label="游戏信息">
+  <div class="hud-card"><span class="hud-label">分数</span><strong class="hud-value" id="score">0</strong></div>
+  <div class="hud-card"><span class="hud-label">最高分</span><strong class="hud-value" id="best">0</strong></div>
+  <div class="hud-card"><span class="hud-label">长度</span><strong class="hud-value" id="len">3</strong></div>
+  <div class="hud-card"><span class="hud-label">速度</span><strong class="hud-value" id="speed">1</strong></div>
+</section>
+
+<main class="stage">
+  <div class="board-area" id="board-area">
+    <div class="board-frame">
+      <canvas id="board" width="640" height="640" role="img" aria-label="20×20 贪吃蛇棋盘">20×20 贪吃蛇棋盘，请使用方向键或 WASD 游玩。</canvas>
+
+      <div class="overlay" id="ov-start" data-overlay="start" role="dialog" aria-modal="true" aria-labelledby="ov-start-title">
+        <div class="panel">
+          <h2 class="ov-title" id="ov-start-title">准备出发</h2>
+          <p class="ov-text">吃掉食物成长计分，撞墙或咬到自己即结束。</p>
+          <p class="ov-tip" id="tip">点击开始游戏或按方向键出发。</p>
+          <button id="btn-start" class="btn btn-primary" type="button">开始游戏</button>
+          <ul class="keys"><li>方向键 / WASD 转向</li><li>空格 / P 暂停</li><li>R 重新开始</li></ul>
+        </div>
+      </div>
+
+      <div class="overlay hidden" id="ov-pause" data-overlay="pause" role="dialog" aria-modal="true" aria-labelledby="ov-pause-title" hidden>
+        <div class="panel">
+          <h2 class="ov-title" id="ov-pause-title">已暂停</h2>
+          <p class="ov-text">按空格或 P 继续，也可以点击下方按钮。</p>
+          <button id="btn-resume" class="btn btn-primary" type="button">继续游戏</button>
+          <button id="btn-restart" class="btn" type="button">重新开始</button>
+        </div>
+      </div>
+
+      <div class="overlay hidden" id="ov-over" data-overlay="over" role="dialog" aria-modal="true" aria-labelledby="ov-over-title" hidden>
+        <div class="panel">
+          <h2 class="ov-title" id="ov-over-title">游戏结束</h2>
+          <p class="ov-text">本局得分 <strong id="final-score">0</strong></p>
+          <p class="ov-record" id="record" aria-live="polite"></p>
+          <button id="btn-new" class="btn btn-primary" type="button">再来一局</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="pad-wrap" aria-label="触控方向键">
+    <div class="pad" id="pad">
+      <button type="button" class="pad-btn pad-up" data-dir="up" aria-label="向上">▲</button>
+      <button type="button" class="pad-btn pad-left" data-dir="left" aria-label="向左">◀</button>
+      <button type="button" class="pad-btn pad-down" data-dir="down" aria-label="向下">▼</button>
+      <button type="button" class="pad-btn pad-right" data-dir="right" aria-label="向右">▶</button>
+    </div>
+    <p class="pad-hint">触摸按键或滑动棋盘（位移 ≥24px 且主轴明确）</p>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>原生 HTML5 Canvas + ES Modules · 零外部依赖 · 最高分与音效设置保存在本地</p>
+</footer>
+
+</div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

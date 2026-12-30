@@ -1,0 +1,94 @@
+{
+  "project": "霓虹贪吃蛇",
+  "task": "T5",
+  "status": "pending_external_acceptance",
+  "note": "生成后待外部验收；本报告只记录验收项与验证方法，不虚构通过结果。真实结果由后续 WorkFlow 文档修订任务写入。",
+  "tests": {
+    "status": "pending",
+    "command": "node --test tests/game-core.test.mjs",
+    "runtime": "Node.js 20+",
+    "note": "待验收环境执行；真实结果由后续 WorkFlow 文档修订任务写入。"
+  },
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "直接打开 index.html 或任意静态服务器可运行中文单页游戏，无外部图片/字体/音频请求。",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "浏览器打开并检查 DevTools Network/Console：界面显示、无外部资源请求、无控制台错误。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格中蛇持续移动，方向键/WASD 控制，禁止直接 180° 反向。",
+      "files": ["src/core.js", "src/input.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "人工操作方向键/WASD + 单元测试断言 reversal 拒绝。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "食物只生成在空格；吃食物分数 +10、长度 +1。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "单元测试断言食物位置不在蛇身上及进食计分成长。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "方向队列容量 2，每移动节拍最多消费 1 条；按到达顺序去重，与当前方向或队尾比较反向，满队列丢弃最新输入。",
+      "files": ["src/core.js", "src/input.js", "tests/game-core.test.mjs"],
+      "verification": "单元测试覆盖 duplicate、reversal、queue-full、队尾反向、每步消费 1 条。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "撞墙或撞到自己即结束，显示结束界面与重新开始按钮。",
+      "files": ["src/core.js", "index.html", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "人工操作撞墙/自撞 + 单元测试断言 gameOver、status=over、queue 清空。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "速度随进食逐级提升：等级 +1、间隔 -10ms，最低 70ms；封顶后仍成长计分。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "单元测试断言 intervalMs 从 160 递减至 70 并保持，分数与长度继续增长。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "空格或 P 暂停/继续，暂停清队列并沿原方向；开始/暂停/结束界面与重新开始按钮；R 重开；重开清空全部状态。",
+      "files": ["src/core.js", "src/input.js", "src/app.js", "index.html", "tests/game-core.test.mjs"],
+      "verification": "人工操作按钮与快捷键 + 单元测试断言暂停清队列与 resetGame 清空状态。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "最高分与音效开关保存在 localStorage，Web Audio 合成音效可静音。",
+      "files": ["src/app.js"],
+      "verification": "浏览器 Application 面板检查键 neon-snake-best 与 neon-snake-mute（值 1/0）+ 人工试听与静音。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "移动端触控方向键与滑动手势（位移 ≥24px 且主轴 ≥ 1.5× 次轴，单次手势只触发一次），桌面与 320px 窄屏无横向滚动。",
+      "files": ["src/input.js", "styles.css", "index.html", "src/app.js"],
+      "verification": "设备模拟人工操作触控按钮与滑动，检查 320px 视口无横向滚动；classifySwipe 阈值样例核对。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "独立 Node.js 逻辑测试与中文 README，含启动方式、操作、测试命令、默认参数（160ms/-10ms/70ms）与验收清单，覆盖队列与滑动规则。",
+      "files": ["tests/game-core.test.mjs", "README.md"],
+      "verification": "Node.js 20+ 执行 node --test tests/game-core.test.mjs 全部通过；逐项核对 README 内容。",
+      "status": "pending"
+    }
+  ]
+}

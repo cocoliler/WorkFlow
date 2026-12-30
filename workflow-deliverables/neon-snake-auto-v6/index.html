@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="霓虹贪吃蛇：深色霓虹街机风网页游戏，支持键盘、触控与滑动手势，零外部依赖。">
+<title>霓虹贪吃蛇</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%230b0618'/%3E%3Cpath d='M12 44h16V26h24' fill='none' stroke='%2339ffd0' stroke-width='7' stroke-linecap='round'/%3E%3Ccircle cx='50' cy='26' r='6' fill='%23ff3d8b'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="neon">
+<div class="scanlines" aria-hidden="true"></div>
+<div class="page" id="app">
+  <header class="topbar">
+    <h1 class="brand">霓虹贪吃蛇</h1>
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-ghost" id="btn-pause" aria-pressed="false">暂停</button>
+      <button type="button" class="btn btn-ghost" id="btn-mute" aria-pressed="false">音效：开</button>
+      <button type="button" class="btn btn-ghost" id="btn-new">新局</button>
+    </div>
+  </header>
+
+  <ul class="hud" aria-label="游戏数据">
+    <li class="hud-item hud-score"><span class="hud-label">分数</span><b class="hud-value" id="score">0</b></li>
+    <li class="hud-item"><span class="hud-label">最高分</span><b class="hud-value" id="best">0</b></li>
+    <li class="hud-item"><span class="hud-label">长度</span><b class="hud-value" id="len">3</b></li>
+    <li class="hud-item"><span class="hud-label">速度</span><b class="hud-value" id="speed">1</b></li>
+    <li class="hud-item" id="record" hidden>新纪录</li>
+  </ul>
+
+  <main class="stage" id="board-area">
+    <div class="board-wrap">
+      <canvas id="board" width="640" height="640" role="img" aria-label="20×20 贪吃蛇棋盘">
+        您的浏览器不支持 canvas，请使用最新版本的 Chrome、Edge、Firefox 或 Safari。
+      </canvas>
+      <div class="board-fx" aria-hidden="true"></div>
+      <section class="overlay is-visible" id="ov-start" aria-labelledby="ov-start-title">
+        <h2 class="overlay-title" id="ov-start-title">霓虹贪吃蛇</h2>
+        <p class="overlay-text">方向键或 WASD 控制，空格或 P 暂停，R 重开。</p>
+        <p class="overlay-text">移动端可用下方方向键或滑动手势。</p>
+        <button type="button" class="btn btn-primary" id="btn-start">开始游戏</button>
+      </section>
+      <section class="overlay" id="ov-pause" hidden aria-labelledby="ov-pause-title">
+        <h2 class="overlay-title" id="ov-pause-title">已暂停</h2>
+        <p class="overlay-text">按空格或 P 继续游戏。</p>
+        <div class="overlay-actions">
+          <button type="button" class="btn btn-primary" id="btn-resume">继续</button>
+          <button type="button" class="btn btn-ghost" id="btn-restart">重新开始</button>
+        </div>
+      </section>
+      <section class="overlay" id="ov-over" hidden aria-labelledby="ov-over-title">
+        <h2 class="overlay-title" id="ov-over-title">游戏结束</h2>
+        <p class="overlay-text">本局得分</p>
+        <p class="overlay-score" id="final-score">0</p>
+        <div class="overlay-actions">
+          <button type="button" class="btn btn-primary" id="btn-restart-over">再来一局</button>
+          <button type="button" class="btn btn-ghost" id="btn-restart">重新开始</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <p class="tip" id="tip" role="status" aria-live="polite">按“开始游戏”或空格开始</p>
+
+  <div class="pad" id="pad" role="group" aria-label="触控方向键">
+    <button type="button" class="pad-btn pad-up" data-dir="up" aria-label="向上">▲</button>
+    <button type="button" class="pad-btn pad-left" data-dir="left" aria-label="向左">◀</button>
+    <button type="button" class="pad-btn pad-right" data-dir="right" aria-label="向右">▶</button>
+    <button type="button" class="pad-btn pad-down" data-dir="down" aria-label="向下">▼</button>
+  </div>
+
+  <footer class="foot">
+    <span>空格 / P 暂停 · R 重开</span>
+    <span>滑动手势需位移 ≥ 24px</span>
+  </footer>
+</div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

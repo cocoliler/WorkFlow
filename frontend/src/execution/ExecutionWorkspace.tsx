@@ -327,10 +327,11 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
                 setCheckKind(event.target.value as CheckKind); setAllowOnline(false);
               }}>
                 <option value="python">Python 源码</option>
+                <option value="javascript">JavaScript 源码</option>
                 <option value="json">JSON 对象</option>
               </select>
             </label>
-            <label className="execution-field">{checkKind === 'python' ? '必需的函数或类名' : '必需的顶层字段'}
+            <label className="execution-field">{checkKind === 'json' ? '必需的顶层字段' : '必需的函数或类名'}
               <input type="text" maxLength={1040} disabled={busy} value={names}
                 placeholder="可选，多个名称用逗号分隔" aria-invalid={requiredNames === null}
                 onChange={event => { setNames(event.target.value); setAllowOnline(false); }} />

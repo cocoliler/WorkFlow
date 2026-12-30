@@ -1,0 +1,46 @@
+:root{--bg:#05070f;--cyan:#33f2ff;--mag:#ff48d0;--txt:#e8f4ff;--dim:#93a8c6;--card:rgba(16,24,48,.72)}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden}
+body{min-height:100vh;background:radial-gradient(circle at 50% -10%,#142049 0%,var(--bg) 55%,#02030a 100%);color:var(--txt);font-family:"Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif;display:flex;justify-content:center;padding:12px;position:relative}
+.scanlines{position:fixed;inset:0;pointer-events:none;z-index:9;background:repeating-linear-gradient(180deg,rgba(255,255,255,.045) 0 1px,transparent 1px 3px);animation:scan 6s linear infinite}
+@keyframes scan{0%{transform:translateY(0)}100%{transform:translateY(3px)}}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.shell{width:100%;max-width:720px;min-width:0;display:flex;flex-direction:column;gap:10px}
+.title{margin:0;font-size:clamp(18px,5vw,28px);letter-spacing:.06em;color:#fff;text-shadow:0 0 8px var(--cyan),0 0 18px var(--mag)}
+.title .sub{color:var(--mag);font-size:.7em;text-shadow:0 0 10px var(--mag)}
+.hud{display:grid;grid-template-columns:repeat(auto-fit,minmax(88px,1fr));gap:8px;min-width:0}
+.card{background:var(--card);border:1px solid rgba(51,242,255,.35);border-radius:10px;padding:6px 8px;display:flex;flex-direction:column;gap:2px;min-width:0;box-shadow:0 0 10px rgba(51,242,255,.18) inset}
+.card.wide{grid-column:span 2}
+.label{font-size:11px;color:var(--dim);letter-spacing:.08em}
+.val{font-size:clamp(15px,4.2vw,22px);font-weight:700;color:var(--cyan);text-shadow:0 0 8px rgba(51,242,255,.6);overflow-wrap:anywhere}
+.val.small{font-size:12px;color:var(--txt);text-shadow:none}
+.stage{display:flex;justify-content:center;min-width:0}
+.frame{position:relative;width:100%;max-width:640px;aspect-ratio:1/1;border:2px solid var(--cyan);border-radius:14px;overflow:hidden;box-shadow:0 0 18px rgba(51,242,255,.45),0 0 40px rgba(255,72,208,.22) inset;background:#04060f}
+canvas#board{display:block;width:100%;height:100%;min-width:0}
+.overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(4,7,16,.82);backdrop-filter:blur(2px);padding:12px}
+.overlay.hidden{display:none}
+.panel{text-align:center;padding:16px;border:1px solid var(--mag);border-radius:12px;background:rgba(10,16,34,.92);box-shadow:0 0 22px rgba(255,72,208,.4);max-width:100%}
+.panel h2{margin:0 0 8px;font-size:clamp(16px,4.6vw,22px);color:#fff;text-shadow:0 0 10px var(--mag)}
+.panel p{margin:0 0 12px;color:var(--dim);font-size:13px}
+.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center;min-width:0}
+.pad{display:grid;grid-template-columns:repeat(3,48px);grid-template-rows:repeat(2,44px);gap:6px;justify-items:center}
+.pad [data-dir="up"]{grid-column:2;grid-row:1}
+.pad [data-dir="left"]{grid-column:1;grid-row:2}
+.pad [data-dir="down"]{grid-column:2;grid-row:2}
+.pad [data-dir="right"]{grid-column:3;grid-row:2}
+.key,.btn{font-family:inherit;color:var(--txt);background:linear-gradient(180deg,rgba(30,44,84,.95),rgba(14,22,44,.95));border:1px solid rgba(51,242,255,.55);border-radius:10px;padding:9px 12px;font-size:14px;cursor:pointer;min-height:40px;min-width:44px;transition:transform .08s,box-shadow .15s}
+.key:active,.btn:active{transform:scale(.95)}
+.btn.primary{border-color:var(--mag);box-shadow:0 0 14px rgba(255,72,208,.45);color:#fff}
+.btn:hover,.key:hover{box-shadow:0 0 14px rgba(51,242,255,.55)}
+.key:focus-visible,.btn:focus-visible{outline:3px solid var(--cyan);outline-offset:2px;box-shadow:0 0 0 5px rgba(255,72,208,.35)}
+.actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+.snake-body{fill:url(#snakeGrad)}
+.snake-head{filter:drop-shadow(0 0 6px var(--cyan))}
+.food-cell{animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.6;transform:scale(.85)}50%{opacity:1;transform:scale(1.12)}}
+.flash{animation:flash .28s ease-out}
+@keyframes flash{0%{filter:brightness(2.1)}100%{filter:brightness(1)}}
+.record-pop{animation:pop .5s ease-out}
+@keyframes pop{0%{transform:scale(1)}50%{transform:scale(1.18)}100%{transform:scale(1)}}
+@media (max-width:420px){.hud{grid-template-columns:repeat(2,minmax(0,1fr))}.card.wide{grid-column:span 2}.pad{grid-template-columns:repeat(3,44px);grid-template-rows:repeat(2,40px)}}
+@media (prefers-reduced-motion:reduce){.scanlines,.food-cell,.flash,.record-pop{animation:none!important}.key,.btn{transition:none}.key:active,.btn:active{transform:none}}

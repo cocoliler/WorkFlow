@@ -1,0 +1,87 @@
+{
+  "status": "pending-external-verification",
+  "note": "当前为生成后待外部验收状态；本报告记录验收条目与验证方法，不虚构已通过或已执行结果。真实测试结果由后续工作流文档任务在外部验收通过后回填。",
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "verification": {
+    "method": "manual + automated",
+    "command": "node --test tests/game-core.test.mjs",
+    "status": "pending",
+    "runtime": "Node.js 20+"
+  },
+  "tests": {
+    "command": "node --test tests/game-core.test.mjs",
+    "status": "pending",
+    "note": "逻辑测试已提供；实际执行结果待外部验收回填。"
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "可直接打开 index.html 或经任意静态服务器运行的中文单页游戏，界面不依赖外部图片/字体/音频资源。",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "静态服务器启动后在浏览器打开，检查界面中文显示、Network 无外部资源请求、控制台无错误。"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "页面含棋盘、HUD 与开始/暂停/结束覆盖层及语义化按钮。",
+      "files": ["index.html", "styles.css"],
+      "verification": "手动核对 #score/#best/#len/#speed/#record/#tip/#final-score、#ov-start/#ov-pause/#ov-over 与各按钮。"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "20×20 网格，初始移动间隔 160ms/步。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "运行 node --test tests/game-core.test.mjs 并浏览器观察移动节拍。"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "食物只生成在空格。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "运行 node --test tests/game-core.test.mjs 中食物空格测试。"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "方向输入支持且禁止直接 180° 反向。",
+      "files": ["src/input.js", "src/core.js", "tests/game-core.test.mjs"],
+      "verification": "运行逻辑测试并在浏览器用方向键/WASD 现场操作验证。"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "方向队列容量 2、按到达顺序去重、满队列丢弃最新输入、每步最多消费 1 条。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "运行 node --test tests/game-core.test.mjs 中队列相关测试。"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "撞墙/自撞结束并清空队列；空格或 P 暂停/继续；R 重开；暂停结束重开清空队列。",
+      "files": ["src/core.js", "src/input.js", "tests/game-core.test.mjs"],
+      "verification": "运行逻辑测试并在浏览器验证暂停、重开与结束流程。"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "进食分数 +10、长度 +1、速度等级 +1、间隔 -10ms；最低 70ms 后继续成长计分。",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "运行 node --test tests/game-core.test.mjs 中计分与速度相关测试。"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "触控方向键与滑动手势（位移 ≥24px 且主轴 ≥1.5 倍次轴，单手势只触发一次）；最高分与静音写入 localStorage。",
+      "files": ["src/input.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "运行逻辑测试与移动端手动滑动/触控验证，并检查 localStorage 键值。"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "独立 Node.js 逻辑测试全部通过；README 含启动方式、操作说明、测试命令与验收清单及默认参数。",
+      "files": ["tests/game-core.test.mjs", "README.md"],
+      "verification": "执行 node --test tests/game-core.test.mjs 并审阅 README 内容；结果待外部验收回填。"
+    }
+  ]
+}

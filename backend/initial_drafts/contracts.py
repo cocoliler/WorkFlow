@@ -14,6 +14,12 @@ Sources = tuple[Positive, ...]
 ContentStatus = Literal["confirmed", "proposed", "assumed", "open"]
 OutlineStrategy = Literal["single", "staged", "incremental"]
 QuestionCategory = Literal["blocking", "important", "deferred"]
+TARGET_ID_SECTIONS = (
+    "positioning", "goals", "actors", "scenarios",
+    "modules", "business_flows", "boundaries", "assumptions", "risks",
+    "open_questions", "constraints",
+    "scope_in", "scope_out", "external_dependencies", "suggestions",
+)
 
 
 class DraftModel(BaseModel):

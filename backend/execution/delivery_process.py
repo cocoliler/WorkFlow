@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
+import signal
 import subprocess
 import sys
 from threading import Thread
@@ -43,7 +44,7 @@ def _environment(workspace):
 
 
 @contextmanager
-def _limited_process(workspace, argv):
+def _limited_process(workspace, argv, *, process_count=1, memory_limit=MEMORY_LIMIT):
     flags = 0x00000004 if os.name == "nt" else 0  # CREATE_SUSPENDED：先安装作业限制，再启动。
     with subprocess.Popen(argv, cwd=_io_path(workspace), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env=_environment(workspace), shell=False, creationflags=flags,
@@ -51,20 +52,26 @@ def _limited_process(workspace, argv):
         close_job = None
         try:
             if os.name == "nt":
-                close_job = _attach_job(process)
+                close_job = _attach_job(process, process_count=process_count, memory_limit=memory_limit)
             yield process
         finally:
             if close_job is not None:
                 close_job()
             if process.poll() is None:
-                process.kill()
+                if os.name == "nt":
+                    process.kill()
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 raise ExecutionFailure("PROCESS_EXIT_UNCONFIRMED") from None
 
 
-def _attach_job(process):
+def _attach_job(process, *, process_count=1, memory_limit=MEMORY_LIMIT):
     """Windows 作业对象限制进程数量、内存与退出时清理。它不提供文件或网络沙箱。"""
     import ctypes as c
     from ctypes import wintypes as w
@@ -92,8 +99,9 @@ def _attach_job(process):
         raise ExecutionFailure("PROCESS_ISOLATION_UNAVAILABLE")
     limits = Extended()
     limits.basic.flags = 0x00000008 | 0x00000100 | 0x00002000
-    limits.basic.process_count = 1
-    limits.process_memory = MEMORY_LIMIT
+    limits.basic.process_count = process_count
+    limits.process_memory = memory_limit
+    limits.job_memory = memory_limit * 2
     if not (kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits))
             and kernel.AssignProcessToJobObject(job, int(process._handle)) and resume(int(process._handle)) == 0):
         kernel.CloseHandle(job)

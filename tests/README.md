@@ -18,6 +18,7 @@ node --test frontend/tests/*.test.mjs
 | [初稿恢复](test_adaptive_draft.py)、[模型适配](test_role_provider.py)、[角色运行器](test_role_runner.py) | 模拟长稿分段、流程引用检查、异议级别校验、HTTP 错误分类与整合任务缩减重试 |
 | [表达规范](test_role_reading_guidance.py)、[角色模拟](test_role_simulation.py) | 角色指令、输出 Schema、模拟执行与关键证据保留 |
 | [签收导出](test_signed_spec_export.py) | 签收版本、JSON 下载、旧版回执和哈希 |
+| [全生命周期优化](test_workflow_optimization_integration.py)、[组件回归](../backend/tests/test_workflow_optimization.py) | 规格门禁、任务契约、跨修订复用、节点检查点续跑、流式文档、canonical vectors、多文件工件、Node/浏览器门禁、Release 与质量视图 |
 | [讨论 API](../backend/discussions/README.md#测试)、[规格交付](../spec_handoff/README.md#10-测试)、[前端](../frontend/README.md#本地开发) | 持久化、交付校验、阅读模式、输入框和需求差异 |
 
 自适应初稿包含 pytest 用例。需要同时运行 unittest 与 pytest 用例时，可在本地开发环境中执行。

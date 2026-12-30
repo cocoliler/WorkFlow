@@ -167,9 +167,28 @@ def create_app(db_path=None, *, planning_provider_factory=open_provider, executi
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError):
-        issues = [{"path": "/" + "/".join(str(part) for part in item["loc"] if isinstance(part, int)
-                                          or part in {"body", "path", "query", "header"}),
-                   "message": "参数或请求结构无效"} for item in error.errors()]
+        def issue(item):
+            path = "/" + "/".join(
+                str(part) for part in item["loc"]
+                if isinstance(part, int) or part in {"body", "path", "query", "header"}
+            )
+            detail = {
+                "path": path,
+                "message": "参数或请求结构无效",
+                "code": item.get("type"),
+                "reason": str(item.get("msg", ""))[:240],
+                "received_type": type(item.get("input")).__name__,
+                "repair": "按该字段 Schema 的约束修正后重试",
+            }
+            constraints = {
+                key: value for key, value in (item.get("ctx") or {}).items()
+                if isinstance(value, (str, int, float, bool))
+            }
+            if constraints:
+                detail["constraint"] = constraints
+            return detail
+
+        issues = [issue(item) for item in error.errors()]
         return JSONResponse(error_body("VALIDATION_FAILED", "请求校验失败", issues=issues,
                                        request_id=request.state.request_id), status_code=422)
 

@@ -1,0 +1,100 @@
+{
+  "project": "霓虹贪吃蛇",
+  "stage": "生成后待外部验收",
+  "status": "pending-external-acceptance",
+  "note": "当前仅为生成后的待验收记录，未执行自动化测试与浏览器人工验收，不代表已通过；后续由工作流文档任务在执行验证后写入真实结果。",
+  "tests": {
+    "command": "node --test tests/game-core.test.mjs",
+    "status": "pending",
+    "runtime": "Node.js 20+",
+    "note": "尚未执行，执行后由后续文档任务回填通过数量与结果。"
+  },
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "verification": {
+    "method": "静态检查 + 浏览器人工验收 + Node.js 自动化测试",
+    "launch": ["直接打开 index.html", "python -m http.server 8000 后访问本地页面"],
+    "command": "node --test tests/game-core.test.mjs",
+    "performed": false
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "中文单页游戏，可直接打开 index.html 或经静态服务器运行，不依赖外部图片/字体/音频资源",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "两种启动方式分别打开页面，确认中文界面与开始入口可见、控制台无错误、Network 面板无外部图片/字体/音频请求",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格，蛇按节拍持续移动，吃食物成长并累计分数",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "运行网格 20×20 与初始 160ms 用例、步进与进食成长计分用例；浏览器观察蛇移动、长度与分数变化",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "食物只生成在空格",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "运行食物不在蛇身上的用例；浏览器长时间游玩观察食物始终位于空格",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "撞墙或撞到自己立即结束并显示结束界面",
+      "files": ["src/core.js", "src/app.js", "index.html"],
+      "verification": "运行撞墙结束与自撞结束用例（状态为 over、队列清空）；浏览器故意撞墙确认 #ov-over 显示与 #final-score 数值",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "方向键/WASD 转向，禁止直接 180° 反向；方向队列容量 2、每节拍最多消费 1 条、按到达顺序去重、与当前方向或队尾比较、满队列丢弃最新输入",
+      "files": ["src/core.js", "src/input.js", "tests/game-core.test.mjs"],
+      "verification": "运行非 running 拒绝、同向 duplicate、直接反向 reversal、容量 2 与满队列 queue-full、队尾反向、每步消费 1 条、未推进时多次快照不变而一次 stepGame 移动一格等用例；浏览器快速连按方向键验证不反向且不丢合法转向",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "空格或 P 暂停/继续，R 重新开始；暂停、结束、重开清空队列，暂停后沿原方向继续",
+      "files": ["src/core.js", "src/input.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "运行暂停清队列并沿原方向、重开清空全部状态、结束清队列用例；浏览器按空格/P 切换 #ov-pause，按 R 或 #btn-restart 重新开始",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "开始/暂停/结束三个界面与重新开始按钮，语义化按钮与键盘焦点样式",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "浏览器验证 #ov-start/#ov-pause/#ov-over 显隐、#btn-start/#btn-resume/#btn-restart/#btn-pause/#btn-new 功能，Tab 遍历检查 focus-visible 焦点可见",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "最高分与音效开关保存在 localStorage，音效使用 Web Audio 合成并允许静音",
+      "files": ["src/app.js"],
+      "verification": "浏览器刷新后检查 localStorage 键 neon-snake-best 与 neon-snake-mute（值 1/0）保持；点击 #btn-mute 验证静音与恢复，游玩时听辨合成音效",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "速度逐级提升并设 70ms 上限，达到上限后仍成长计分；深色霓虹街机风、发光蛇头与渐变蛇身、脉动食物、HUD、扫描线、prefers-reduced-motion、窄屏无横向滚动",
+      "files": ["src/core.js", "src/app.js", "styles.css", "tests/game-core.test.mjs"],
+      "verification": "运行每食物 +10 分/+1 长度/+1 等级/-10ms、连续进食到 70ms 封顶、封顶后仍成长计分的用例；浏览器在 320px 宽度确认无横向滚动，开启减少动态效果后动画静止",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "独立 Node.js 逻辑测试与中文 README（启动方式、操作说明、测试命令、默认参数 160ms/-10ms/70ms 与验收清单），覆盖方向队列与滑动阈值规则",
+      "files": ["tests/game-core.test.mjs", "README.md", "acceptance-report.json"],
+      "verification": "执行 node --test tests/game-core.test.mjs 并确认全部通过；核对测试覆盖队列容量 2、每节拍消费 1 条、按到达顺序去重、反向拒绝、满队列丢最新、暂停/结束/重开清空队列，以及滑动位移 ≥24px 且主轴至少 1.5 倍、不足 24px 与接近对角不触发、同一手势只上报一次",
+      "status": "pending"
+    }
+  ]
+}

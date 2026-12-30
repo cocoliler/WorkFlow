@@ -1,0 +1,94 @@
+{
+  "project": "霓虹贪吃蛇",
+  "status": "pending-external-verification",
+  "note": "本报告由文档任务生成，仅记录验收项、对应文件与验证方法。当前尚未在交付环境中执行浏览器与 Node.js 验证，全部为待外部验收状态；后续由工作流文档任务在真实执行后回填通过结论，不预先声称已通过。",
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "tests": {
+    "command": "node --test tests/game-core.test.mjs",
+    "runtime": "Node.js 20+",
+    "status": "pending",
+    "result": null,
+    "note": "测试命令尚未在交付环境执行，真实结果由后续文档任务回填。"
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "可直接打开 index.html 或通过任意静态服务器运行的中文单页游戏，界面不依赖外部图片/字体/音频资源。",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "直接打开 index.html，并用 python -m http.server 8000 启动后访问；确认中文界面与开始入口可见，DevTools 网络面板无外部图片/字体/音频请求，控制台无错误。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格中蛇持续移动、吃食物成长并累计分数，食物只生成在空格。",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "执行 node --test tests/game-core.test.mjs，核对 20×20/160ms 初始状态、食物空格、进食 +10 分与长度 +1 用例；浏览器实玩观察移动与进食。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "撞墙或撞到自己即结束，结束界面可重新开始。",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "执行逻辑测试中撞墙与自撞用例（期望 gameOver=true、moved=false、status=over、queue 清空）；浏览器实玩触发结束 overlay 并点击重新开始。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "方向输入去重、禁止直接 180° 反向、缓冲容量 2 条、每节拍最多消费 1 条、满队列丢弃最新输入、按到达顺序与当前方向或队尾比较。",
+      "files": ["src/core.js", "src/input.js", "tests/game-core.test.mjs"],
+      "verification": "执行逻辑测试中 duplicate、reversal、queue-full、队尾反向、每步消费 1 条用例；浏览器用方向键/WASD 快速连按观察队列行为。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "速度逐级提升并设上限：每食物分数 +10、长度 +1、速度等级 +1、间隔 -10ms，最低 70ms/步；达到 70ms 后仍成长计分。",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "执行逻辑测试中进食提速与连续进食到 70ms 封顶用例；浏览器观察 HUD 速度等级与步进节奏。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "空格或 P 暂停/继续，R 重新开始；暂停、结束、重开清空方向队列。",
+      "files": ["src/core.js", "src/input.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "执行逻辑测试中 pause 清队列并沿原方向继续、reset 清空全部状态的用例；浏览器按空格/P/R 观察 overlay 与状态变化。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "提供开始、暂停、结束界面与重新开始按钮，并有新纪录视觉提示。",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "浏览器依次触发开始、暂停、结束状态，检查 #ov-start/#ov-pause/#ov-over 与 #btn-start/#btn-resume/#btn-restart/#btn-pause/#btn-new 按钮可用；破纪录后观察提示。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "最高分与音效开关保存到 localStorage；音效使用 Web Audio API 合成并允许静音。",
+      "files": ["src/app.js"],
+      "verification": "浏览器游玩得分后刷新页面确认 neon-snake-best 保持；切换静音确认 neon-snake-mute 写入 1/0 且刷新后保持；触发进食/暂停/结束音效并验证静音生效。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "深色霓虹街机风视觉（棋盘、发光蛇头、渐变蛇身、脉动食物、HUD、轻量扫描线），触控方向键与滑动手势，窄屏可用，语义化按钮、焦点样式、prefers-reduced-motion，无横向滚动。",
+      "files": ["index.html", "styles.css", "src/input.js", "src/app.js"],
+      "verification": "桌面与 ≤320px 宽移动视口检查无横向滚动；Tab 键检查 focus-visible 焦点样式；开关 prefers-reduced-motion 确认动画停止；移动端测试触控方向键与 ≥24px 且主轴占优（≥1.5×）的滑动手势。",
+      "status": "pending"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "提供可独立运行的 Node.js 逻辑测试与包含启动方式、操作说明、测试命令、验收清单的中文 README，固定默认参数 160ms/-10ms/70ms。",
+      "files": ["tests/game-core.test.mjs", "README.md", "acceptance-report.json", "src/core.js", "src/input.js"],
+      "verification": "Node.js 20+ 执行 node --test tests/game-core.test.mjs 并确认无失败项；对照 README 检查启动方式、操作说明、测试命令、默认参数与 FR-01 至 FR-10 验收清单；核对测试覆盖队列容量 2、每节拍消费 1 条、去重、与队尾比较反向、满队列丢弃最新、暂停/结束/重开清队列，以及滑动阈值 24px 与主轴 1.5 倍规则。",
+      "status": "pending"
+    }
+  ]
+}

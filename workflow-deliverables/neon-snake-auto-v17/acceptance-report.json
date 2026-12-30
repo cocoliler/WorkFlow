@@ -1,0 +1,127 @@
+{
+  "project": "霓虹贪吃蛇",
+  "status": "pending-external-acceptance",
+  "generated_by": "T5 docs-json",
+  "note": "本文档在功能实现完成后生成，仅记录验证方法与待验收状态；所有 FR 条目的实际验证结果由后续工作流在执行验收与测试后回填，当前不得视为已通过。",
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "verification": {
+    "start": "直接打开 index.html，或在项目根目录执行 python -m http.server 8000 后访问 http://localhost:8000/index.html",
+    "tests": "node --test tests/game-core.test.mjs（Node.js 20+）",
+    "manual": [
+      "浏览器控制台应无错误，Network 面板不应出现外部图片/字体/音频请求",
+      "方向键与 WASD 转向、空格或 P 暂停/继续、R 重开均生效",
+      "触控方向键与滑动手势（位移至少 24px 且主轴至少为次轴 1.5 倍）各只触发一次转向",
+      "320px 宽度视口下无横向滚动",
+      "启用 prefers-reduced-motion 后脉动与扫描线动画停止",
+      "刷新页面后最高分与静音开关保持，禁用 localStorage 时不抛错"
+    ]
+  },
+  "tests": {
+    "status": "pending",
+    "command": "node --test tests/game-core.test.mjs",
+    "runner": "node:test + node:assert/strict",
+    "nodeVersion": "20+",
+    "purpose": "覆盖 20×20 与 160ms 默认参数、食物空格生成、方向队列容量 2/去重/反向拒绝/满队列丢弃最新输入、每步消费 1 条、进食 +10/+1/+1/-10、70ms 下限封顶后仍成长计分、撞墙与自撞结束清队列、暂停清队列保方向、重开清空状态、getSnapshot 深拷贝、滑动阈值 >=24px 且主轴 >=1.5 倍次轴"
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "可在浏览器直接打开 index.html 或经任意静态服务器运行的中文单页游戏，界面不依赖外部图片、字体或音频资源",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": {
+        "method": "打开 index.html 或 python -m http.server 8000 后访问页面，检查中文界面与开始入口可见、控制台无错误、Network 面板无外部图片/字体/音频请求，并审查 index.html/styles.css 中不存在外部资源 URL",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格中蛇持续移动，方向键与 WASD 转向，HUD 实时显示分数、长度与当前速度",
+      "files": ["src/core.js", "src/input.js", "src/app.js", "index.html"],
+      "verification": {
+        "method": "人工操作方向键与 WASD 观察转向与持续移动；核对 #score/#len/#speed 随状态更新；由 tests/game-core.test.mjs 断言 GRID_SIZE=20 与 BASE_INTERVAL_MS=160",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "吃食物后分数 +10、长度 +1、速度等级 +1、间隔 -10ms，最低 70ms；达到下限后继续吃食物仍正常成长与计分；食物只生成在空格",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": {
+        "method": "执行 node --test tests/game-core.test.mjs，检查进食增量、70ms 封顶与封顶后成长计分、食物空格生成的断言结果",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "撞墙或撞到自身即结束，结束界面显示最终分数并可重新开始；结束时清空方向队列",
+      "files": ["src/core.js", "src/app.js", "index.html"],
+      "verification": {
+        "method": "人工制造撞墙与自撞，检查 #ov-over 显示与 #final-score 数值、点击重新开始可开局；以 node --test 断言 gameOver=true、status=over 且 queue=[]",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "方向队列容量 2，每移动节拍最多消费 1 条；按当前方向或队尾比较去重并拒绝直接 180° 反向；满队列只丢弃最新输入",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": {
+        "method": "执行 node --test tests/game-core.test.mjs，检查容量 2、duplicate、reversal、queue-full、队尾反向与每步消费 1 条的断言结果；人工快速连按方向键观察前两条合法转向保留",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "空格或 P 暂停/继续，暂停清空队列并沿原方向恢复；R 重新开始；开始/暂停/结束界面与对应按钮可用",
+      "files": ["src/input.js", "src/app.js", "index.html", "tests/game-core.test.mjs"],
+      "verification": {
+        "method": "人工按下空格、P、R 与各按钮，检查三 overlay 显隐与暂停后沿原方向恢复；以 node --test 断言暂停清空队列与重开清空全部状态",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "移动端提供触控方向键与滑动手势：位移至少 24px 且主轴至少为次轴 1.5 倍时只触发一次转向；窄屏无横向滚动",
+      "files": ["src/input.js", "styles.css", "index.html"],
+      "verification": {
+        "method": "在移动端或窄视口（320px）下手动滑动与点击触控键，检查单次手势只转向一次且无横向滚动；核对 classifySwipe 对 (24,0)、(24,16)、(30,20) 返回 right，(24,17)、(0,20)、(30,21) 返回 null",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "深色霓虹街机风格：渐变蛇身与发光蛇头、脉动食物、轻量扫描线、语义化按钮、键盘焦点样式与 prefers-reduced-motion 支持",
+      "files": ["styles.css", "src/app.js", "index.html"],
+      "verification": {
+        "method": "人工目视检查棋盘与视觉效果，使用 Tab 检查焦点可见，开启系统减少动态效果后确认脉动与扫描线动画停止",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "使用 Web Audio API 合成音效（吃食物/暂停/结束/新纪录）并支持静音；最高分与静音开关保存在 localStorage，存储不可用时降级",
+      "files": ["src/app.js", "index.html"],
+      "verification": {
+        "method": "人工触发各类事件听辨音效并切换 #btn-mute；检查 localStorage 的 neon-snake-best 与 neon-snake-mute（1/0）在刷新后保留；禁用存储时页面不报错",
+        "status": "pending"
+      }
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "提供独立 Node.js 逻辑测试与包含启动方式、操作说明、测试命令、固定默认参数和验收清单的中文 README",
+      "files": ["tests/game-core.test.mjs", "README.md"],
+      "verification": {
+        "method": "在 Node.js 20+ 执行 node --test tests/game-core.test.mjs 并确认无失败项；核对 README 中启动方式、操作说明、测试命令、默认参数 160ms/步、每食物分数 +10、长度 +1、速度等级 +1、间隔 -10ms、最低 70ms/步与 FR-01 至 FR-10 验收清单齐备",
+        "status": "pending"
+      }
+    }
+  ]
+}

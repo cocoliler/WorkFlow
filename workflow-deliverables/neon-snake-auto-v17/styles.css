@@ -1,0 +1,39 @@
+*{box-sizing:border-box}
+:root{--bg:#03070f;--bg2:#071022;--cyan:#00e5ff;--mag:#ff2bd6;--ink:#e8f6ff;--dim:#8fb3cc}
+html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden}
+body{min-height:100vh;background:radial-gradient(120% 90% at 50% 0%,#0a1a34 0%,var(--bg) 60%,#000 100%);color:var(--ink);font-family:"Segoe UI",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;display:flex;justify-content:center;padding:12px}
+.scanlines{position:fixed;inset:0;pointer-events:none;z-index:9;background:repeating-linear-gradient(180deg,rgba(0,229,255,.06) 0 1px,transparent 1px 3px);opacity:.7;animation:scan 6s linear infinite}
+@keyframes scan{100%{background-position:0 60px}}
+.shell{width:100%;max-width:760px;min-width:0;display:flex;flex-direction:column;gap:12px}
+.hud{display:flex;flex-direction:column;gap:8px;min-width:0}
+.title{margin:0;font-size:clamp(16px,4.2vw,26px);letter-spacing:1px;text-align:center;color:var(--cyan);text-shadow:0 0 8px rgba(0,229,255,.75),0 0 18px rgba(255,43,214,.5)}
+.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;min-width:0}
+.card{background:rgba(7,16,34,.85);border:1px solid rgba(0,229,255,.4);border-radius:10px;padding:6px 4px;text-align:center;min-width:0;box-shadow:0 0 10px rgba(0,229,255,.18) inset;display:flex;flex-direction:column;gap:2px}
+.card span{font-size:11px;color:var(--dim);letter-spacing:1px}
+.card strong{font-size:clamp(12px,2.6vw,17px);color:var(--ink);text-shadow:0 0 6px rgba(0,229,255,.6);overflow-wrap:anywhere}
+.board-area{position:relative;width:100%;min-width:0;aspect-ratio:1/1;max-width:640px;margin:0 auto;border-radius:14px;padding:6px;background:linear-gradient(145deg,rgba(0,229,255,.28),rgba(255,43,214,.28));box-shadow:0 0 22px rgba(0,229,255,.35),0 0 34px rgba(255,43,214,.22)}
+#board{display:block;width:100%;height:100%;border-radius:10px;background:#050b14;image-rendering:pixelated;touch-action:none}
+.overlay{position:absolute;inset:6px;display:flex;align-items:center;justify-content:center;padding:10px;border-radius:10px;background:rgba(3,7,15,.82);backdrop-filter:blur(2px);z-index:5;text-align:center}
+.overlay[hidden]{display:none}
+.panel{max-width:320px;width:100%;display:flex;flex-direction:column;gap:10px;align-items:center;padding:14px;border-radius:12px;border:1px solid rgba(0,229,255,.5);background:rgba(6,14,28,.92);box-shadow:0 0 18px rgba(0,229,255,.35)}
+.panel h2{margin:0;font-size:clamp(15px,4vw,21px);color:var(--mag);text-shadow:0 0 8px rgba(255,43,214,.7)}
+.tip{margin:0;font-size:clamp(11px,3vw,13px);line-height:1.5;color:var(--dim)}
+.tip strong{color:var(--cyan)}
+.controls{display:flex;flex-direction:column;gap:10px;align-items:center;min-width:0}
+.actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;min-width:0}
+.btn{font-family:inherit;font-size:clamp(12px,3.2vw,15px);color:var(--ink);background:rgba(8,20,40,.92);border:1px solid rgba(0,229,255,.55);border-radius:10px;padding:10px 16px;min-height:44px;cursor:pointer;box-shadow:0 0 10px rgba(0,229,255,.28);transition:transform .12s ease,box-shadow .12s ease}
+.btn:hover{box-shadow:0 0 16px rgba(0,229,255,.6)}
+.btn:active{transform:scale(.97)}
+.btn.primary{background:linear-gradient(135deg,rgba(0,229,255,.2),rgba(255,43,214,.28));border-color:var(--mag);box-shadow:0 0 14px rgba(255,43,214,.5)}
+.btn:focus-visible,.pad button:focus-visible{outline:3px solid var(--mag);outline-offset:2px;box-shadow:0 0 0 3px rgba(0,229,255,.5)}
+.pad{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:". up ." "left . right" ". down .";gap:8px;width:min(240px,86vw)}
+.pad button{font-family:inherit;font-size:19px;color:var(--cyan);background:rgba(8,20,40,.9);border:1px solid rgba(0,229,255,.5);border-radius:12px;min-height:48px;cursor:pointer;box-shadow:0 0 10px rgba(0,229,255,.25)}
+.pad button[data-dir="up"]{grid-area:up}
+.pad button[data-dir="down"]{grid-area:down}
+.pad button[data-dir="left"]{grid-area:left}
+.pad button[data-dir="right"]{grid-area:right}
+.snake-body{background:linear-gradient(90deg,var(--cyan),var(--mag))}
+.food-pulse{animation:foodPulse 1s ease-in-out infinite}
+@keyframes foodPulse{0%,100%{opacity:.85;transform:scale(1)}50%{opacity:1;transform:scale(1.12)}}
+@media (max-width:560px){.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.card:first-child{grid-column:span 1}}
+@media (prefers-reduced-motion:reduce){.scanlines,.food-pulse{animation:none!important}.btn{transition:none}}

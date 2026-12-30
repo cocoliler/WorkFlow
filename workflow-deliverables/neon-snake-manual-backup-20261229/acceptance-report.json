@@ -1,0 +1,124 @@
+{
+  "schema_version": "workflow-snake-acceptance/v1",
+  "product_name": "霓虹贪吃蛇",
+  "generated_from": {
+    "project_id": "12b2d2a9-b197-4b1d-b4c0-00c54a68b8a4",
+    "plan_revision_id": "822fc36b-eeed-4cd0-8f8f-01faf591c251",
+    "execution_run_id": "95128a16-caa8-42ef-9c4d-9a670ff505f3",
+    "workflow_name": "霓虹贪吃蛇开发与验收工作流"
+  },
+  "automated_tests": {
+    "command": "node --test tests/game-core.test.mjs",
+    "total": 21,
+    "passed": 21,
+    "failed": 0
+  },
+  "browser_checks": {
+    "engine": "Microsoft Edge headless (Chromium CDP)",
+    "console_errors": 0,
+    "external_requests": 0,
+    "start_overlay": "pass",
+    "movement_and_wall_game_over": "pass",
+    "restart_button": "pass",
+    "space_pause_and_resume": "pass",
+    "direction_keys_touch_buttons_and_pointer_swipes": "pass",
+    "mute_local_storage_persistence": "pass",
+    "mobile_320px_horizontal_scroll": "pass",
+    "resource_count": 4
+  },
+  "requirements": [
+    {
+      "id": "FR-01",
+      "status": "pass",
+      "evidence": [
+        "index.html",
+        "styles.css",
+        "src/app.js",
+        "browser console_errors=0; external_requests=0"
+      ]
+    },
+    {
+      "id": "FR-02",
+      "status": "pass",
+      "evidence": [
+        "src/core.js",
+        "tests/game-core.test.mjs",
+        "browser wall collision and game over overlay"
+      ]
+    },
+    {
+      "id": "FR-03",
+      "status": "pass",
+      "evidence": [
+        "src/core.js",
+        "src/input.js",
+        "tests/game-core.test.mjs"
+      ]
+    },
+    {
+      "id": "FR-04",
+      "status": "pass",
+      "evidence": [
+        "src/core.js",
+        "src/input.js",
+        "tests/game-core.test.mjs"
+      ]
+    },
+    {
+      "id": "FR-05",
+      "status": "pass",
+      "evidence": [
+        "src/app.js",
+        "tests/game-core.test.mjs",
+        "browser pause/resume, restart and R key checks"
+      ]
+    },
+    {
+      "id": "FR-06",
+      "status": "pass",
+      "evidence": [
+        "src/input.js",
+        "styles.css",
+        "tests/game-core.test.mjs",
+        "browser 320px scrollWidth=320 clientWidth=320"
+      ]
+    },
+    {
+      "id": "FR-07",
+      "status": "pass",
+      "evidence": [
+        "src/app.js",
+        "browser localStorage neon-snake-mute=1",
+        "Web Audio API synthesized sound without external requests"
+      ]
+    },
+    {
+      "id": "FR-08",
+      "status": "pass",
+      "evidence": [
+        "index.html",
+        "styles.css",
+        "src/app.js",
+        "browser non-empty Canvas render and visible HUD/overlays"
+      ]
+    },
+    {
+      "id": "FR-09",
+      "status": "pass",
+      "evidence": [
+        "index.html",
+        "styles.css",
+        "semantic buttons with visible focus and reduced-motion media query"
+      ]
+    },
+    {
+      "id": "FR-10",
+      "status": "pass",
+      "evidence": [
+        "README.md",
+        "tests/game-core.test.mjs 21/21 passed",
+        "complete static deliverable file list"
+      ]
+    }
+  ]
+}

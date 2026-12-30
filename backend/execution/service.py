@@ -1,5 +1,6 @@
 """执行绑定、顺序调度和可信本地工作区的应用服务。"""
 import asyncio
+from collections import Counter
 from hashlib import sha256
 import json
 import logging
@@ -9,17 +10,19 @@ from threading import Event, Lock
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from backend.discussions.errors import ApiError
+from backend.planning.contracts import compile_task_contract
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
-               journal, model_nodes, rework, verification_agent)
+from . import (assembly, assembly_verify, browser_gate, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
+               canonical_vectors as canonical_vector_registry, journal, model_nodes, node_cache,
+               node_checkpoint, release_manifest, rework, verification_agent)
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
 from .evidence import load_checkpoint, matches_outputs, read_evidence, retract_outputs, stage_inputs
 from .graph_runner import execute_graph, parallel_limit
-from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
+from .real_runtime import MAX_DIFF_BYTES, _candidate_stem, _clip, _private, execute_real_node
 from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
 from .workflow import workflow_resources
 from .workflow_operations import execute_builtin
@@ -140,8 +143,14 @@ class ExecutionService:
                 "work_package_count": sum(row.kind == "WORK_PACKAGE" for row in content.modules),
                 "real_issues": issues}
 
+    def canonical_vectors(self, pid):
+        with self.store.connect() as conn:
+            self.services.projects.require_in(conn, pid)
+        return canonical_vector_registry.profiles()
+
     def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None, allow_delegation=False,
-             workflow=None, git_source=None, expected_package_hash=None):
+             workflow=None, git_source=None, expected_package_hash=None, verification_profile=None,
+             canonical_vectors=None):
         validate_executor(executor)
         if git_source is not None:
             if workflow is None or mode != "DEEPSEEK" or check is None:
@@ -149,6 +158,30 @@ class ExecutionService:
             if workflow.delivery is not None:
                 raise ApiError("GIT_BASE_BUILD_UNSUPPORTED", "Git 源码修改支持静态验收，当前构建配置无法执行该源码", status=422)
         configuration, resource = self._profile(mode, check, allow_delegation)
+        if verification_profile is not None:
+            try:
+                normalized_profile = browser_gate.validate_profile(verification_profile)
+            except ExecutionFailure:
+                raise ApiError("VERIFICATION_PROFILE_INVALID", "浏览器验证配置超出结构或规模限制", status=422) from None
+            if _private(dump(normalized_profile), self.model_secret):
+                raise ApiError("VALIDATION_FAILED", "浏览器验证配置不能包含密钥", status=422)
+            configuration = {**configuration, "verification_profile": normalized_profile}
+        normalized_vectors = []
+        if canonical_vectors is not None:
+            try:
+                normalized_vectors = canonical_vector_registry.validate_bindings(canonical_vectors)
+            except ExecutionFailure:
+                raise ApiError(
+                    "CANONICAL_VECTOR_PROFILE_INVALID", "canonical vectors 配置或目标路径无效", status=422,
+                ) from None
+            if _private(dump(normalized_vectors), self.model_secret):
+                raise ApiError("VALIDATION_FAILED", "canonical vectors 配置不能包含密钥", status=422)
+            if normalized_vectors:
+                configuration = {
+                    **configuration,
+                    "canonical_vectors": normalized_vectors,
+                    "canonical_vector_metadata": canonical_vector_registry.metadata(normalized_vectors),
+                }
         package = self.packages.get(pid, plan_id, request_id)
         if expected_package_hash is not None and package.package_hash != expected_package_hash:
             raise ApiError("REVISION_CONFLICT", "工程规划交付包摘要已变化，请重新读取", status=409)
@@ -157,6 +190,52 @@ class ExecutionService:
         if mode == "DEEPSEEK" and len(package.content.tasks) > MAX_DEEPSEEK_NODES:
             raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个节点", status=422)
         ir = compile_package(package, resource, workflow=workflow)
+        parent_plan_id = package.content.frozen_plan.parent_plan_id
+        if parent_plan_id and ir.get("template"):
+            try:
+                parent = self.packages.repo.get_plan(pid, str(parent_plan_id))
+                before = {
+                    task["task_id"]: task for task in parent["proposal"]["tasks"]
+                }
+                after = {
+                    task.task_id: task.model_dump(mode="json")
+                    for task in package.content.tasks
+                }
+                changed = sorted(
+                    task_id for task_id in before.keys() | after.keys()
+                    if before.get(task_id) != after.get(task_id)
+                )
+                ir["template"].update(
+                    parent_workflow_id=str(parent_plan_id),
+                    changed_tasks=changed,
+                    reused_task_ids=sorted((set(before) & set(after)) - set(changed)),
+                )
+            except (ApiError, KeyError, TypeError, ValueError):
+                pass
+        tasks_by_id = {task.task_id: task for task in package.content.tasks}
+        for node in ir["nodes"]:
+            context = node.get("task_context")
+            task = tasks_by_id.get(node.get("source_task_id"))
+            if context is not None and task is not None:
+                context["contract"] = compile_task_contract(
+                    task.model_dump(mode="json"),
+                    package.content.source_spec.content,
+                    check=check,
+                    verification_profile=resource.get("verification_profile_ref"),
+                    canonical_vectors=configuration.get("canonical_vector_metadata", ()),
+                )
+        if normalized_vectors:
+            artifact_targets = {
+                port.get("target_path")
+                for node in ir["nodes"]
+                for port in node.get("output_ports", ())
+                if port.get("target_path")
+            }
+            if any(row["target_path"] not in artifact_targets for row in normalized_vectors):
+                raise ApiError(
+                    "CANONICAL_VECTOR_TARGET_MISSING",
+                    "canonical vectors 目标未匹配任何冻结产物路径", status=422,
+                )
         model_count = sum(node["kind"] in {"llm", "agent"} or node.get("review_mode") == "semantic" for node in ir["nodes"])
         if any(node["kind"] == "llm" or node.get("review_mode") == "semantic" for node in ir["nodes"]) and mode != "DEEPSEEK":
             raise ApiError("EXECUTION_MODEL_REQUIRED", "直接模型与语义评审节点需要启用真实模型模式", status=422)
@@ -201,6 +280,18 @@ class ExecutionService:
             configuration = {**configuration, "delivery_environment": delivery_build.profile_fingerprint(self.delivery_enabled)}
         if stored["base_snapshot"]["kind"] == "git":
             configuration = {**configuration, "base_snapshot": stored["base_snapshot"]}
+        if stored.get("verification_profile") is not None:
+            configuration = {**configuration, "verification_profile": stored["verification_profile"]}
+        if stored.get("canonical_vectors"):
+            try:
+                normalized = canonical_vector_registry.validate_bindings(stored["canonical_vectors"])
+            except ExecutionFailure:
+                raise ApiError("EXECUTION_BINDING_CHANGED", "canonical vectors 配置已失效，请重新绑定", status=409) from None
+            configuration = {
+                **configuration,
+                "canonical_vectors": normalized,
+                "canonical_vector_metadata": canonical_vector_registry.metadata(normalized),
+            }
         if ir["source"]["workflow_revision_id"]:
             kinds = {node["kind"] for node in ir["nodes"]}
             valid_resources = ir["resource_bindings"] == workflow_resources(kinds, resource)
@@ -342,8 +433,11 @@ class ExecutionService:
 
     def _retry(self, conn, run, reconciled):
         binding = self._verify_binding(conn, run)
-        if (not binding["ir"]["source"]["workflow_revision_id"]
-                or run["error_code"] in journal.REBIND_REQUIRED_ERRORS):
+        retryable = (
+            bool(binding["ir"]["source"]["workflow_revision_id"])
+            or run["error_code"] in journal.RECOVERABLE_RETRY_ERRORS
+        )
+        if not retryable or run["error_code"] in journal.REBIND_REQUIRED_ERRORS:
             raise ApiError("EXECUTION_REBIND_REQUIRED", "请核对工作区并重新绑定工作流", status=409)
         run_id = run["id"]
         count = conn.execute("SELECT COUNT(*) FROM execution_commands WHERE run_id=? AND action='retry'",
@@ -433,6 +527,7 @@ class ExecutionService:
                 record["verification"] = self._verification(conn, run_id)
                 record["verification_agent"] = self._agent(conn, run_id)
                 record["rework"] = self._rework(conn, run_id)
+            record["delivery_stages"] = self._delivery_stages(conn, run, record)
         if record["manifest"] is not None:
             try:
                 for item in record["manifest"]["artifacts"]:
@@ -441,6 +536,67 @@ class ExecutionService:
                 return {"status": "NOT_DELIVERED", "manifest": None, "manifest_hash": None,
                         "accepted_at": None, "reason": "ARTIFACT_INTEGRITY_FAILED"}
         return record
+
+    @staticmethod
+    def _delivery_stages(conn, run, record):
+        """Expose the four independent release gates without changing legacy status strings."""
+        artifacts = conn.execute(
+            "SELECT COUNT(*) FROM execution_evidence WHERE run_id=?",
+            (run["id"],),
+        ).fetchone()[0]
+        assembly = conn.execute(
+            "SELECT status FROM execution_assemblies WHERE run_id=?",
+            (run["id"],),
+        ).fetchone()
+        checks = [
+            {"case_id": row["case_id"], "status": row["status"]}
+            for row in conn.execute(
+                "SELECT case_id,status FROM execution_verifications WHERE run_id=?",
+                (run["id"],),
+            )
+        ]
+        delivery_checks = (
+            [item.get("status") for item in record["manifest"].get("checks", ())]
+            if record.get("manifest") else []
+        )
+        verification_passed = bool(
+            (delivery_checks and all(status == "PASS" for status in delivery_checks))
+            or (assembly is not None and assembly["status"] == "PASSED")
+            or (checks and all(row["status"] != "FAIL" for row in checks)
+                and any(row["status"] == "PASS" for row in checks))
+        )
+        assembly_files = (record.get("assembly") or {}).get("files", ())
+        roles = {row.get("role") for row in assembly_files if isinstance(row, dict)}
+        host_contract = any(
+            (row["case_id"] == "browser" or row["case_id"].startswith("canonical:"))
+            and row["status"] == "PASS"
+            for row in checks
+        )
+        test_gate = any(
+            row["case_id"] in {"unittest", "node-test"} and row["status"] == "PASS"
+            for row in checks
+        )
+        web_entry = any(
+            str(row.get("target_path", "")).replace("\\", "/").rsplit("/", 1)[-1].casefold() == "index.html"
+            for row in assembly_files if isinstance(row, dict)
+        )
+        if web_entry and not host_contract and not delivery_checks:
+            verification_passed = False
+        if "CODE" in roles and not test_gate and not host_contract and not delivery_checks:
+            verification_passed = False
+        materialized = bool(
+            record.get("manifest")
+            or assembly is not None
+            or artifacts
+        )
+        delivered = record.get("status") == "ACCEPTED"
+        values = [
+            ("EXECUTION_SUCCEEDED", run["status"] == "SUCCEEDED"),
+            ("ARTIFACTS_MATERIALIZED", materialized),
+            ("VERIFICATION_PASSED", verification_passed),
+            ("DELIVERED", delivered),
+        ]
+        return [{"stage": stage, "passed": passed} for stage, passed in values]
 
     def _require_delivery_source(self, conn, pid, run):
         binding = self._binding(conn, pid, run["binding_id"])
@@ -520,6 +676,249 @@ class ExecutionService:
             return delivery_manifest.accept(conn, run, manifest_hash,
                                             lambda item: read_evidence(self.root / run_id, item,
                                                                        isolated=isolated))
+
+    def create_release(self, pid, sources, name, idempotency_key, request_id):
+        """Compose verified artifact sets into one immutable active release."""
+        request_digest = release_manifest.request_hash(pid, sources, name)
+        isolated_by_run = {}
+
+        def read(run_id, artifact):
+            if run_id not in isolated_by_run:
+                with self.store.connect() as lookup:
+                    lookup.execute("BEGIN")
+                    row = lookup.execute(
+                        "SELECT binding_json FROM execution_bindings WHERE id=("
+                        "SELECT binding_id FROM execution_runs WHERE project_id=? AND id=?)",
+                        (pid, run_id),
+                    ).fetchone()
+                    isolated_by_run[run_id] = (
+                        parallel_limit(json.loads(row["binding_json"])["ir"]) > 1
+                        if row is not None else False
+                    )
+            return read_evidence(
+                self.root / run_id, artifact, isolated=isolated_by_run[run_id],
+            )
+
+        try:
+            with self.store._write() as conn:
+                self.services.projects.require_in(conn, pid)
+                manifest = release_manifest.create(
+                    conn, self.root, pid, sources,
+                    idempotency_key=idempotency_key,
+                    request_digest=request_digest,
+                    name=name, read=read, request_id=request_id,
+                )
+        except ExecutionFailure as error:
+            messages = {
+                "RELEASE_IDEMPOTENCY_CONFLICT": ("IDEMPOTENCY_CONFLICT", "幂等键已用于其他发布内容", 409),
+                "RELEASE_RUN_NOT_FOUND": ("NOT_FOUND", "找不到发布引用的工程运行", 404),
+                "RELEASE_EXECUTION_INCOMPLETE": ("RESULT_NOT_READY", "发布只能组合已成功的工程运行", 409),
+                "RELEASE_FIXTURE_NOT_ALLOWED": ("RELEASE_FIXTURE_NOT_ALLOWED", "本地测试模型产物不能进入正式发布", 422),
+                "RELEASE_VERIFICATION_REQUIRED": ("RELEASE_VERIFICATION_REQUIRED", "发布来源尚未通过宿主验证", 422),
+                "RELEASE_VERIFICATION_FAILED": ("RELEASE_VERIFICATION_FAILED", "发布来源存在失败验证，不能发布", 409),
+                "RELEASE_PATH_CONFLICT": ("RELEASE_PATH_CONFLICT", "不同来源包含同一路径的不同内容", 409),
+                "RELEASE_PATH_INVALID": ("RELEASE_PATH_INVALID", "发布文件路径无效", 422),
+                "RELEASE_PATH_RESERVED": ("RELEASE_PATH_RESERVED", "发布文件与保留清单名称冲突", 422),
+                "RELEASE_ARTIFACT_REQUIRED": ("RESULT_NOT_READY", "所选来源没有可发布的已验证工件", 409),
+                "RELEASE_ARTIFACT_UNAVAILABLE": ("ARTIFACT_INTEGRITY_FAILED", "发布来源工件缺失或无法读取", 409),
+                "RELEASE_ARTIFACT_INTEGRITY": ("ARTIFACT_INTEGRITY_FAILED", "发布来源工件摘要已变化", 409),
+                "RELEASE_LIMIT_EXCEEDED": ("RELEASE_LIMIT_EXCEEDED", "发布文件数量或总大小超过上限", 422),
+                "RELEASE_SOURCE_REQUIRED": ("VALIDATION_FAILED", "发布至少需要一个来源运行", 422),
+                "RELEASE_WRITE_FAILED": ("STORAGE_BUSY", "无法写入不可变发布目录", 409),
+            }
+            code, message, status = messages.get(
+                error.code, ("RELEASE_FAILED", "发布组合未完成", 409),
+            )
+            raise ApiError(code, message, status=status) from None
+        return {
+            "id": manifest["release_id"],
+            "status": manifest["status"],
+            "manifest_hash": manifest["manifest_hash"],
+            "manifest": manifest,
+        }
+
+    def releases(self, pid, limit):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.services.projects.require_in(conn, pid)
+            return {"items": release_manifest.list_releases(conn, pid, limit)}
+
+    def release(self, pid, release_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.services.projects.require_in(conn, pid)
+            try:
+                return release_manifest.get_release(conn, pid, release_id)
+            except ExecutionFailure as error:
+                if error.code == "RELEASE_NOT_FOUND":
+                    raise ApiError("NOT_FOUND", "找不到当前项目的正式发布", status=404) from None
+                raise ApiError(
+                    "ARTIFACT_INTEGRITY_FAILED", "正式发布清单摘要已变化", status=409,
+                ) from None
+
+    def release_archive(self, pid, release_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.services.projects.require_in(conn, pid)
+            try:
+                return release_manifest.archive_bytes(conn, self.root, pid, release_id)
+            except ExecutionFailure as error:
+                if error.code == "RELEASE_NOT_FOUND":
+                    raise ApiError("NOT_FOUND", "找不到当前项目的正式发布", status=404) from None
+                raise ApiError(
+                    "ARTIFACT_INTEGRITY_FAILED", "正式发布压缩包缺失或摘要已变化", status=409,
+                ) from None
+
+    def quality(self, pid):
+        """Project-level quality view backed only by the execution journal."""
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.services.projects.require_in(conn, pid)
+            runs = conn.execute(
+                """SELECT r.status,r.error_code,
+                          json_extract(b.binding_json,'$.configuration.profile_revision') AS profile
+                   FROM execution_runs r
+                   JOIN execution_bindings b ON b.id=r.binding_id
+                   WHERE r.project_id=?""",
+                (pid,),
+            ).fetchall()
+            errors = Counter(row["error_code"] for row in runs if row["error_code"])
+            fixture_runs = sum("fixture" in str(row["profile"]).casefold() for row in runs)
+            node_rows = conn.execute(
+                """SELECT n.outcome,n.status
+                   FROM execution_nodes n JOIN execution_runs r ON r.id=n.run_id
+                   WHERE r.project_id=?""",
+                (pid,),
+            ).fetchall()
+            assemblies = conn.execute(
+                """SELECT a.status FROM execution_assemblies a
+                   JOIN execution_runs r ON r.id=a.run_id WHERE r.project_id=?""",
+                (pid,),
+            ).fetchall()
+            verification = conn.execute(
+                """SELECT v.status,COUNT(*) AS count FROM execution_verifications v
+                   JOIN execution_runs r ON r.id=v.run_id
+                   WHERE r.project_id=? GROUP BY v.status""",
+                (pid,),
+            ).fetchall()
+            reuse_entries = conn.execute(
+                """SELECT COUNT(*) FROM execution_node_cache c
+                   JOIN execution_runs r ON r.id=c.source_run_id
+                   WHERE c.project_id=? AND r.status='SUCCEEDED'
+                     AND (
+                       EXISTS(SELECT 1 FROM execution_assemblies a
+                              WHERE a.run_id=r.id AND a.status='PASSED')
+                       OR EXISTS(SELECT 1 FROM execution_deliveries d WHERE d.run_id=r.id)
+                     )""",
+                (pid,),
+            ).fetchone()[0]
+            reused = conn.execute(
+                """SELECT COUNT(*) FROM run_events e
+                   JOIN execution_runs r ON r.id=e.run_id
+                   WHERE r.project_id=? AND json_extract(e.body_json,'$.type')='task.reused'""",
+                (pid,),
+            ).fetchone()[0]
+            repairs = conn.execute(
+                """SELECT COUNT(*) FROM run_events e
+                   JOIN execution_runs r ON r.id=e.run_id
+                   WHERE r.project_id=? AND json_extract(e.body_json,'$.type') IN
+                     ('agent.repair.requested','rework.started')""",
+                (pid,),
+            ).fetchone()[0]
+            usage = conn.execute(
+                """SELECT COALESCE(SUM(s.total_tokens),0) AS tokens,
+                          COALESCE(SUM(s.model_calls),0) AS model_calls,
+                          COALESCE(SUM(s.tool_calls),0) AS tool_calls
+                   FROM execution_agent_sessions s
+                   JOIN execution_runs r ON r.id=s.run_id WHERE r.project_id=?""",
+                (pid,),
+            ).fetchone()
+            releases = conn.execute(
+                "SELECT COUNT(*) FROM execution_releases WHERE project_id=?",
+                (pid,),
+            ).fetchone()[0]
+            first_assemblies = conn.execute(
+                """SELECT json_extract(e.body_json,'$.payload.status') AS status
+                   FROM run_events e JOIN execution_runs r ON r.id=e.run_id
+                   WHERE r.project_id=?
+                     AND json_extract(e.body_json,'$.type')='assembly.created'
+                     AND e.seq=(
+                       SELECT MIN(e2.seq) FROM run_events e2
+                       WHERE e2.run_id=e.run_id
+                         AND json_extract(e2.body_json,'$.type')='assembly.created'
+                     )""",
+                (pid,),
+            ).fetchall()
+            delivered_runs = conn.execute(
+                """SELECT COUNT(*) FROM execution_deliveries d
+                   JOIN execution_runs r ON r.id=d.run_id WHERE r.project_id=?""",
+                (pid,),
+            ).fetchone()[0]
+            plan_revisions = 0
+            incremental_revisions = 0
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='planning_frozen_revisions'"
+            ).fetchone():
+                plan_revisions = conn.execute(
+                    "SELECT COUNT(*) FROM planning_frozen_revisions WHERE project_id=?",
+                    (pid,),
+                ).fetchone()[0]
+                incremental_revisions = conn.execute(
+                    """SELECT COUNT(*) FROM planning_frozen_revisions
+                       WHERE project_id=? AND json_extract(plan_json,'$.incremental_review') IS NOT NULL""",
+                    (pid,),
+                ).fetchone()[0]
+        verified_assemblies = sum(row["status"] == "PASSED" for row in assemblies)
+        first_total = len(first_assemblies) + delivered_runs
+        first_passed = (
+            sum(row["status"] == "PASSED" for row in first_assemblies)
+            + delivered_runs
+        )
+        computed_nodes = sum(row["status"] == "SUCCEEDED" for row in node_rows)
+        verification_counts = {row["status"]: row["count"] for row in verification}
+        return {
+            "project_id": pid,
+            "planning": {
+                "revisions": plan_revisions,
+                "incremental_revisions": incremental_revisions,
+            },
+            "execution": {
+                "runs": len(runs),
+                "succeeded": sum(row["status"] == "SUCCEEDED" for row in runs),
+                "failed": sum(row["status"] == "FAILED" for row in runs),
+                "fixture_runs": fixture_runs,
+                "real_runs": len(runs) - fixture_runs,
+                "error_codes": dict(errors.most_common()),
+                "tokens": usage["tokens"],
+                "model_calls": usage["model_calls"],
+                "tool_calls": usage["tool_calls"],
+                "automatic_repairs": repairs,
+            },
+            "reuse": {
+                "computed_nodes": computed_nodes,
+                "reused_nodes": reused,
+                "cache_entries": reuse_entries,
+                "cache_hit_rate": round(reused / computed_nodes, 4) if computed_nodes else 0,
+            },
+            "verification": {
+                "assemblies": len(assemblies),
+                "assemblies_passed": verified_assemblies,
+                "first_pass_rate": (
+                    round(first_passed / first_total, 4) if first_total else 0
+                ),
+                "cases": verification_counts,
+            },
+            "delivery": {
+                "releases": releases,
+                "delivered": releases,
+            },
+            "tags": {
+                "fixture": fixture_runs > 0,
+                "real_model": len(runs) > fixture_runs,
+                "verified": verified_assemblies > 0 or verification_counts.get("PASS", 0) > 0,
+                "delivered": releases > 0,
+            },
+        }
 
     def agent(self, pid, run_id, agent_id):
         with self.store.connect() as conn:
@@ -638,7 +1037,10 @@ class ExecutionService:
         except (ApiError, ExecutionFailure) as error:
             self._fail(run, error.code)
         except Exception as error:
-            logger.error("Native execution failed run_id=%s error_type=%s", run["id"], type(error).__name__)
+            logger.exception(
+                "Native execution failed run_id=%s error_type=%s",
+                run["id"], type(error).__name__,
+            )
             self._fail(run, "EXECUTION_INTERNAL_ERROR")
         finally:
             with self._active_lock:
@@ -698,7 +1100,7 @@ class ExecutionService:
                                     event_type="agent.started", payload={"profile": profile, "budget": budget})
             return node, attempt
 
-    def _finish_node(self, run, node, attempt, evidence, source, profile, outcome):
+    def _finish_node(self, run, node, attempt, evidence, source, profile, outcome, *, reused_from=None):
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
@@ -719,6 +1121,12 @@ class ExecutionService:
                 journal.append(conn, run, "artifact.registered", payload, node=node, attempt=attempt)
             status = {"status": "SUCCEEDED"}
             artifact_ids = [item["id"] for item in evidence]
+            if reused_from is not None:
+                journal.append(conn, run, "task.reused", {
+                    **reused_from,
+                    "outcome": "reused",
+                    "artifact_ids": artifact_ids,
+                }, node=node, attempt=attempt)
             if node["kind"] == "agent" or artifact_ids:
                 journal.append(conn, run, "verification.completed", {**status, "evidence_refs": artifact_ids},
                                node=node, attempt=attempt)
@@ -772,7 +1180,7 @@ class ExecutionService:
             return self._execute_node(run, nodes[node_id], ir, resources, configuration, requirements,
                                       run_workspace, inputs, isolated=isolated, cancelled=cancelled,
                                       baseline=baseline, previous_failures=failures.get(node_id),
-                                      rework_attempts=attempts)
+                                      rework_attempts=attempts, binding=binding)
 
         def pausing():
             with self.store.connect() as conn:
@@ -835,6 +1243,7 @@ class ExecutionService:
             if decision != "rework":
                 break
             attempt += 1
+        node_checkpoint.cleanup(run_workspace)
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
@@ -953,7 +1362,9 @@ class ExecutionService:
             items = journal.artifacts(conn, run["id"])
         if not items:
             return {"status": "PASSED", "checks": [], "issues": [], "node_ids": [], "agent": None}
-        entries, issues = assembly.plan(items, assembly.port_paths(binding))
+        entries, issues = assembly.plan(
+            items, assembly.port_paths(binding), assembly.port_formats(binding),
+        )
         root = run_workspace / assembly.ASSEMBLY_DIR
         if issues:
             with self.store._write() as conn:
@@ -964,8 +1375,12 @@ class ExecutionService:
         # 组装目录必须是本次产物的完整快照，避免恢复运行时残留旧文件进入交付包。
         if root.exists():
             shutil.rmtree(root)
-        assembly.materialize(root, entries, lambda item: read_evidence(run_workspace, item, isolated=isolated))
-        results = assembly_verify.run(root)
+        entries = assembly.materialize(
+            root, entries, lambda item: read_evidence(run_workspace, item, isolated=isolated),
+        )
+        verification_profile = binding.get("configuration", {}).get("verification_profile")
+        vector_bindings = binding.get("configuration", {}).get("canonical_vectors")
+        results = assembly_verify.run(root, verification_profile, vector_bindings)
         host_passed = all(item["status"] == "PASS" for item in results)
         self._progress(run, "assembly.host.completed", _checklist(results))
         if verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
@@ -982,7 +1397,9 @@ class ExecutionService:
         if agent is not None and agent["status"] != "ERROR":
             paths.extend(item["path"] for item in agent["files"])
         archive, archive_sha = self._archive(root, paths)
-        cold = self._cold_verify(run, archive, run_workspace) if archive else []
+        cold = self._cold_verify(
+            run, archive, run_workspace, verification_profile, vector_bindings,
+        ) if archive else []
         passed = host_passed and agent_passed and all(item["status"] == "PASS" for item in cold)
         with self.store._write() as conn:
             self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
@@ -1010,12 +1427,14 @@ class ExecutionService:
                 "node_ids": sorted({entry["node_id"] for entry in entries}),
                 "agent": None if agent is None else agent["status"]}
 
-    def _cold_verify(self, run, archive, run_workspace):
+    def _cold_verify(self, run, archive, run_workspace, profile=None, canonical=None):
         """把刚封好的 ZIP 解到干净目录重跑，证明交付包本身可复现。"""
         directory = run_workspace / "cold-verify"
         self._progress(run, "assembly.cold.started", {})
         try:
-            results = assembly_verify.cold_run(run_workspace / archive, directory)
+            results = assembly_verify.cold_run(
+                run_workspace / archive, directory, profile, canonical,
+            )
         except (ExecutionFailure, OSError) as error:
             results = [{"case_id": "cold:archive", "status": "FAIL", "exit_code": None, "duration_ms": 0,
                         "stdout_tail": "", "stderr_tail": getattr(error, "code", "COLD_VERIFY_FAILED")}]
@@ -1036,6 +1455,106 @@ class ExecutionService:
             return {"status": "ERROR", "checks": [], "files": [],
                     "usage": {"input_tokens": 0, "output_tokens": 0}, "attempts": 0,
                     "message": "AGENT_INTERNAL_ERROR"}
+
+    def _documentation_verification_summary(
+        self, run, binding, ir, run_workspace, workspace, configuration, node,
+    ):
+        """Run the host gates once before a documentation node sees their results."""
+        blockers = [
+            row for row in ir["nodes"]
+            if row["node_id"] != node["node_id"]
+            and row.get("kind") == "agent"
+            and (row.get("task_context") or {}).get("capability") != "engineering.documentation"
+        ]
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            statuses = {
+                row["node_id"]: (row["status"], row["outcome"])
+                for row in conn.execute(
+                    "SELECT node_id,status,outcome FROM execution_nodes WHERE run_id=?",
+                    (run["id"],),
+                )
+            }
+            items = journal.artifacts(conn, run["id"])
+        if not blockers or any(
+            statuses.get(row["node_id"], ("PENDING", None))[0] != "SUCCEEDED"
+            and statuses.get(row["node_id"], ("PENDING", None))[1] != "skipped"
+            for row in blockers
+        ):
+            return None
+        entries, issues = assembly.plan(
+            items, assembly.port_paths(binding), assembly.port_formats(binding),
+        )
+        if not entries:
+            return None
+        root = run_workspace / "pre-documentation-verification"
+        if root.exists():
+            shutil.rmtree(root)
+        try:
+            entries = assembly.materialize(
+                root, entries,
+                lambda item: read_evidence(run_workspace, item, isolated=parallel_limit(ir) > 1),
+            )
+            profile = configuration.get("verification_profile")
+            vectors = configuration.get("canonical_vectors")
+            results = assembly_verify.run(root, profile, vectors)
+        except (ExecutionFailure, OSError) as error:
+            results = [{
+                "case_id": "pre-documentation",
+                "status": "FAIL",
+                "exit_code": None,
+                "duration_ms": 0,
+                "stdout_tail": "",
+                "stderr_tail": getattr(error, "code", "PRE_DOCUMENTATION_VERIFICATION_FAILED"),
+            }]
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        summary = {
+            "schema_version": "verification-manifest/v1",
+            "run_id": run["id"],
+            "generated_at": timestamp(),
+            "status": "PASSED" if all(row["status"] == "PASS" for row in results) else "FAILED",
+            "totals": {
+                "passed": sum(row["status"] == "PASS" for row in results),
+                "failed": sum(row["status"] == "FAIL" for row in results),
+                "not_run": sum(row["status"] == "NOT_RUN" for row in results),
+            },
+            "checks": [
+                {
+                    key: row[key]
+                    for key in ("case_id", "status", "exit_code", "duration_ms")
+                }
+                for row in results
+            ],
+            "issues": issues,
+            "artifact_count": len(entries),
+            "artifacts": [
+                {
+                    key: row[key]
+                    for key in ("node_id", "deliverable_id", "target_path", "sha256", "size_bytes", "role")
+                }
+                for row in entries[:64]
+            ],
+            "artifacts_truncated": len(entries) > 64,
+            "instruction": "Use these host-observed counts and case results verbatim; never invent test totals.",
+        }
+        data = dump(summary).encode("utf-8")
+        files = _Workspace(workspace)
+        files.discard("verification-manifest.json")
+        files.write("verification-manifest.json", data)
+        artifact = {
+            "id": new_id(),
+            "node_id": "verification-manifest",
+            "source_task_id": None,
+            "input_port": "verification-manifest",
+            "deliverable_id": "verification-manifest",
+            "path": "verification-manifest.json",
+            "size_bytes": len(data),
+            "sha256": sha256(data).hexdigest(),
+            "format": "bundle/json",
+            "host_input": True,
+        }
+        return summary, artifact
 
     @staticmethod
     def _record_check(conn, run_id, item, origin):
@@ -1084,16 +1603,58 @@ class ExecutionService:
         return path.name, sha256(path.read_bytes()).hexdigest()
 
     def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,
-                      isolated, cancelled, baseline=None, previous_failures=None, rework_attempts=1):
+                      isolated, cancelled, baseline=None, previous_failures=None, rework_attempts=1,
+                      binding=None):
         source = ir["source"]
         node_id = ir_node["node_id"]
         is_agent = ir_node["kind"] == "agent"
+        artifact_formats = {
+            (node["node_id"], port["id"]): port.get("format", "bundle/json")
+            for node in ir["nodes"] for port in node.get("output_ports", ())
+        }
+        artifact_suffixes = {
+            (node["node_id"], port["id"]): "." + port["target_path"].replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[-1]
+            for node in ir["nodes"] for port in node.get("output_ports", ())
+            if isinstance(port.get("target_path"), str)
+            and "." in port["target_path"].replace("\\", "/").rsplit("/", 1)[-1]
+        }
+        inputs = [
+            {
+                **item,
+                "format": artifact_formats.get(
+                    (item.get("node_id"), item.get("deliverable_id")),
+                    item.get("format", "bundle/json"),
+                ),
+                **({"suffix": artifact_suffixes[(item.get("node_id"), item.get("deliverable_id"))]}
+                   if (item.get("node_id"), item.get("deliverable_id")) in artifact_suffixes else {}),
+            }
+            for item in inputs
+        ]
         # 整轮上限由 IR 的节点预算派生，避免固定额度先于节点预算耗尽；返工时按尝试次数放大。
         run_limits = run_budget_limits(ir, rework_attempts)
         if cancelled():
             raise ExecutionFailure(CANCELED)
         resource = resources[ir_node["resource_binding_id"]]
         profile, budget = resource["profile_revision"], ir_node.get("model_budget", resource["budget"])
+        base_files = baseline.files_for(node_id) if baseline else {}
+        cache_material = (
+            node_cache.material_key(
+                ir_node, source, resource, configuration, inputs,
+                template_version=(ir.get("template") or {}).get("template_version"),
+                baseline_files=base_files,
+                verification_digest=digest(ir.get("delivery")) if ir.get("delivery") else None,
+            )
+            if node_cache.eligible(ir_node, resource, configuration)
+            else None
+        )
+        checkpoint_material = cache_material
+        if checkpoint_material is None and is_agent and profile != PROFILE:
+            checkpoint_material = node_cache.material_key(
+                ir_node, source, resource, configuration, inputs,
+                template_version=(ir.get("template") or {}).get("template_version"),
+                baseline_files=base_files,
+                verification_digest=digest(ir.get("delivery")) if ir.get("delivery") else None,
+            )
         subject = None
         delivery = ir.get("delivery")
         is_build = delivery is not None and node_id == delivery["build_node_id"]
@@ -1110,9 +1671,79 @@ class ExecutionService:
             raise claim
         node, attempt = claim
         workspace = prepare_workspace(run_workspace / "nodes", attempt["id"]) if isolated else run_workspace
+        if cache_material is not None:
+            try:
+                # Source bytes are verified again before a cached result may
+                # substitute for the node.  This prevents reuse from masking a
+                # tampered upstream artifact.
+                for item in inputs:
+                    read_evidence(run_workspace, item, isolated=isolated)
+                with self.store.connect() as conn:
+                    cached = node_cache.lookup(
+                        conn, self.root, run["project_id"], cache_material["cache_key"],
+                    )
+            except Exception:
+                # Cache I/O is an optimization boundary.  Regular execution
+                # below re-validates inputs and will surface any real defect.
+                cached = None
+            if cached is not None:
+                required = {
+                    port["id"] for port in ir_node["output_ports"] if port.get("required")
+                }
+                cached_ids = [item["deliverable_id"] for item in cached["artifacts"]]
+                if len(cached_ids) != len(set(cached_ids)) or set(cached_ids) != required:
+                    cached = None
+            if cached is not None:
+                files = _Workspace(workspace)
+                evidence = []
+                for item in cached["artifacts"]:
+                    suffix = item["suffix"] if item["suffix"] in {
+                        ".py", ".json", ".html", ".tar", ".md", ".txt", ".zip",
+                    } else ".bin"
+                    name = f"{_candidate_stem(node_id, item['deliverable_id'])}.v1{suffix}"
+                    files.write(name, item["data"])
+                    evidence.append({
+                        "id": new_id(),
+                        "deliverable_id": item["deliverable_id"],
+                        "path": f"nodes/{attempt['id']}/{name}" if isolated else name,
+                        "sha256": item["sha256"],
+                        "size_bytes": item["size_bytes"],
+                    })
+                if not matches_outputs(ir_node, evidence):
+                    raise ExecutionFailure("VERIFICATION_MISSING_EVIDENCE")
+                self._finish_node(
+                    run, node, attempt, evidence, source, profile, "reused",
+                    reused_from={
+                        "cache_key": cached["cache_key"],
+                        "source_run_id": cached["source_run_id"],
+                        "source_node_id": cached["source_node_id"],
+                        "source_attempt_id": cached["source_attempt_id"],
+                    },
+                )
+                return evidence, "reused"
+        checkpoint_store, checkpoint_state = None, None
+        if is_agent and profile != PROFILE and checkpoint_material is not None:
+            checkpoint_store = node_checkpoint.NodeCheckpoint(
+                run_workspace, checkpoint_material["cache_key"],
+            )
+            try:
+                checkpoint_state = checkpoint_store.load()
+            except ExecutionFailure:
+                checkpoint_store.path.unlink(missing_ok=True)
+                with self.store._write() as conn:
+                    journal.append(
+                        conn, run, "node.checkpoint.invalid", {"status": "IGNORED"},
+                        node=node, attempt=attempt,
+                    )
+            if checkpoint_state is not None:
+                with self.store._write() as conn:
+                    journal.append(conn, run, "node.checkpoint.restored", {
+                        "candidates": len(checkpoint_state.get("candidates", {})),
+                        "buffered_streams": len(checkpoint_state.get("streams", {})),
+                        "buffered_bundles": len(checkpoint_state.get("bundles", {})),
+                    }, node=node, attempt=attempt)
         if isolated:
             inputs = stage_inputs(run_workspace, workspace, inputs)
-        base_files = baseline.files_for(node_id) if baseline else {}
         if base_files:
             inputs = [*inputs, *baseline.stage(workspace, base_files)]
 
@@ -1155,18 +1786,70 @@ class ExecutionService:
                                    if ref["to_node"] == node_id and ref["type"] == "spec_ref")
             source_tasks = {row["node_id"]: row["source_task_id"] for row in ir["nodes"]}
             inputs = [{**entry, "source_task_id": source_tasks.get(entry.get("node_id"))} for entry in inputs]
-            arguments = {"node": ir_node, "source": source,
+            documentation, documentation_guidance = None, None
+            if (profile != PROFILE
+                    and (ir_node.get("task_context") or {}).get("capability") == "engineering.documentation"):
+                documentation = self._documentation_verification_summary(
+                    run, binding, ir, run_workspace, workspace,
+                    configuration, ir_node,
+                )
+            execution_node = ir_node
+            if previous_failures and ir_node.get("task_context"):
+                context = dict(ir_node["task_context"])
+                contract = dict(context.get("contract") or {})
+                contract["repair_history"] = [
+                    *contract.get("repair_history", ()),
+                    {
+                        "attempt": previous_failures.get("attempt"),
+                        "code": "ASSEMBLY_VERIFICATION_FAILED",
+                        "issues": [
+                            *previous_failures.get("issues", ()),
+                            *previous_failures.get("failures", ()),
+                        ][-8:],
+                    },
+                ][-8:]
+                context["contract"] = contract
+                execution_node = {**ir_node, "task_context": context}
+            arguments = {"node": execution_node, "source": source,
                          "requirements": {key: requirements[key] for key in sorted(requirement_ids)},
                          "input_artifacts": inputs, "emit": emit, "staged_inputs": isolated}
+            if checkpoint_store is not None:
+                arguments.update(
+                    resume_state=checkpoint_state,
+                    on_checkpoint=checkpoint_store.save,
+                )
+            if documentation is not None:
+                summary, artifact = documentation
+                with self.store._write() as conn:
+                    journal.append(conn, run, "verification.manifest.created", {
+                        "status": summary["status"],
+                        "totals": summary["totals"],
+                        "sha256": artifact["sha256"],
+                    }, node=node, attempt=attempt)
+                context = dict(execution_node.get("task_context") or {})
+                context["verification_manifest"] = summary
+                execution_node = {**execution_node, "task_context": context}
+                arguments["node"] = execution_node
+                arguments["input_artifacts"] = [*arguments["input_artifacts"], artifact]
+                documentation_guidance = (
+                    "Read the host verification-manifest input and copy its aggregate test and browser "
+                    "counts into acceptance documentation verbatim; do not invent or recompute totals."
+                )
             if profile == PROFILE:
                 evidence = execute_node(workspace, **arguments)
             else:
                 guidance, checker, port_checks = None, None, None
                 node_check = configuration["check"]
+                if ((ir_node.get("task_context") or {}).get("capability") == "engineering.documentation"
+                        and any(
+                            str(port.get("target_path", "")).casefold().endswith(".json")
+                            for port in ir_node.get("output_ports", ())
+                        )):
+                    node_check = {"kind": "json", "required_names": []}
                 if base_files:
-                    arguments["node"] = {**ir_node, "output_ports": [
+                    arguments["node"] = {**execution_node, "output_ports": [
                         {**port, "description": f"{port.get('description', '')} Git path: {base_files[port['id']]['path']}."}
-                        if port["id"] in base_files else port for port in ir_node["output_ports"]
+                        if port["id"] in base_files else port for port in execution_node["output_ports"]
                     ]}
                     guidance = ("In workspace inputs, git-base identifies the original committed file for "
                                 "the output with the same deliverable ID. Read it using read_content. "
@@ -1218,6 +1901,8 @@ class ExecutionService:
                             "path": filename, "size_bytes": len(source_bytes), "sha256": sha256(source_bytes).hexdigest(),
                         })
                         guidance += " Read the frozen " + filename + " input and preserve its established behavior."
+                if documentation_guidance:
+                    guidance = f"{guidance} {documentation_guidance}" if guidance else documentation_guidance
                 evidence = execute_real_node(workspace, **arguments, provider=self.model, budget=budget,
                                              profile_guidance=guidance, post_verify=checker, port_checks=port_checks,
                                              check=node_check, cancelled=cancelled,
@@ -1247,4 +1932,15 @@ class ExecutionService:
         if isolated:
             evidence = [{**item, "path": f"nodes/{attempt['id']}/{item['path']}"} for item in evidence]
         self._finish_node(run, node, attempt, evidence, source, profile, outcome)
+        if cache_material is not None:
+            try:
+                with self.store._write() as conn:
+                    node_cache.store(
+                        conn, self.root, run, node, attempt, evidence, run_workspace,
+                        cache_material, isolated=isolated,
+                    )
+            except StorageBusy:
+                # Cache publication is best-effort after the verified node fact
+                # has already committed; scheduling must not treat it as a node failure.
+                logger.warning("Node cache publication deferred by storage contention")
         return evidence, outcome

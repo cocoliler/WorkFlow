@@ -1,0 +1,83 @@
+{
+  "project": "霓虹贪吃蛇",
+  "status": "pending_external_acceptance",
+  "note": "生成后待外部验收。以下 FR-01 至 FR-10 记录验收方法，不代表已通过或已执行；真实结果将在外部验收执行测试后由工作流文档任务回填。",
+  "tests": {
+    "command": "node --test tests/game-core.test.mjs",
+    "status": "pending",
+    "node_version": "20+",
+    "note": "待外部验收执行后回填真实结果。"
+  },
+  "files": [
+    "index.html",
+    "styles.css",
+    "src/core.js",
+    "src/input.js",
+    "src/app.js",
+    "tests/game-core.test.mjs",
+    "README.md",
+    "acceptance-report.json"
+  ],
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "浏览器直接打开 index.html 或静态服务器运行的中文单页游戏，不依赖外部图片/字体/音频",
+      "files": ["index.html", "styles.css", "src/app.js"],
+      "verification": "打开 index.html 或 python -m http.server 8000，确认中文界面与开始入口；DevTools Network 无外部请求，Console 无错误"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格中蛇持续移动，吃食物成长并累计分数",
+      "files": ["src/core.js", "src/app.js", "tests/game-core.test.mjs"],
+      "verification": "手动游玩观察移动/成长/计分；node --test 验证 GRID_SIZE=20 与每食物 +10、长度 +1"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "撞墙或撞到自己即游戏结束",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "手动触发撞墙与自撞；测试断言 gameOver=true、status=over、moved=false、queue=[]"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "食物只生成在空格，不覆盖蛇身",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "手动观察；测试检查新食物坐标不在 snake 数组内"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "方向键/WASD 输入，禁止直接 180° 反向，方向缓冲容量 2、每节拍最多消费 1 条、满队列丢弃最新",
+      "files": ["src/core.js", "src/input.js", "tests/game-core.test.mjs"],
+      "verification": "手动快速连按方向键；测试覆盖 duplicate、reversal、容量 2、queue-full、队尾反向、每步消费 1 条"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "空格或 P 暂停/继续、R 重开，开始/暂停/结束界面与重新开始按钮",
+      "files": ["index.html", "src/input.js", "src/app.js"],
+      "verification": "手动点击按钮与按键，检查 #ov-start/#ov-pause/#ov-over 三套 overlay 与状态切换"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "最高分与音效开关存储于 localStorage，支持静音与降级",
+      "files": ["src/app.js"],
+      "verification": "刷新页面检查最高分保留；检查 neon-snake-best 与 neon-snake-mute（1/0）键及 try/catch 降级"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "速度逐级提升并设上限：160ms 起，每食物 -10ms，最低 70ms",
+      "files": ["src/core.js", "tests/game-core.test.mjs"],
+      "verification": "手动连续进食观察加速；测试断言 70ms 封顶后仍成长计分、连续进食至 70ms"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "移动端触控方向键与滑动手势；深色霓虹街机风、扫描线、prefers-reduced-motion、320px 无横向滚动、Web Audio 音效与视觉反馈",
+      "files": ["index.html", "styles.css", "src/input.js", "src/app.js"],
+      "verification": "移动端/窄屏 320px 实测无横向滚动；开启减少动态效果检查动画停止；测试覆盖滑动阈值 ≥24px 与主轴 1.5 倍规则"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "独立 Node.js 逻辑测试与中文 README，使用固定默认参数并覆盖队列与滑动规则",
+      "files": ["README.md", "tests/game-core.test.mjs"],
+      "verification": "Node.js 20+ 执行 node --test tests/game-core.test.mjs 全部通过；核对 README 启动、操作、参数与验收清单"
+    }
+  ]
+}
