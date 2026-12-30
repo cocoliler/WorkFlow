@@ -33,6 +33,7 @@ $env:DISCUSSION_AUTO_ENRICH_INITIAL_DRAFT = '0'
 
 - **想先看讨论**，输入下方需求，打开「查看完整结构」，检查工作草稿后点击「开始完善」。
 - **想离线体验规划和执行**，按 [离线样例](docs/usage.md#离线样例) 启动，使用内置待办项目。
+- **想看完整案例记录**，运行 `.\scripts\start-neon-snake-case.ps1`，在独立案例库中打开「霓虹贪吃蛇 · WorkFlow 全流程案例」；说明见 [可携带案例](workflow-cases/README.md)。
 - **想开发自己的项目**，按 [真实模型配置](docs/usage.md#真实模型配置) 启用在线讨论、规划与执行。
 
 ## 项目流程
