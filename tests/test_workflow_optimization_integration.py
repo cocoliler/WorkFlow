@@ -1,8 +1,12 @@
 """End-to-end reuse proof across two executions of the same verified plan."""
 
+import hashlib
 import json
 from io import BytesIO
 from pathlib import Path
+from time import monotonic, sleep
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
@@ -17,6 +21,10 @@ from test_native_execution import wait_run
 
 ROOT = Path(__file__).resolve().parents[1]
 SNAKE_CORE = ROOT / "snake-game" / "game-core.js"
+SNAKE_CORE_PROFILE = (
+    ROOT / "backend" / "execution" / "profiles" / "packs"
+    / "cases" / "snake-core-v1" / "profile.json"
+)
 
 
 SOURCES = {
@@ -254,7 +262,428 @@ def test_second_run_reuses_verified_node_without_model_call(project, monkeypatch
         assert quality["tags"]["verified"] and quality["tags"]["delivered"]
 
 
-@pytest.mark.skipif(not SNAKE_CORE.is_file(), reason="snake case fixture is unavailable")
+def test_v2_templates_inject_host_baseline_profile_and_render_release(project, monkeypatch):
+    app, frozen = project
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    page = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<link rel='stylesheet' href='styles/template-base.css'></head>"
+        "<body><main><h1>Demo</h1><button id='go'>Start</button></main>"
+        "<script src='src/app.js'></script></body></html>"
+    )
+    script = "document.querySelector('#go').addEventListener('click',()=>document.body.dataset.ready='1');\n"
+    script_test = (
+        "const test=require('node:test');const assert=require('node:assert/strict');"
+        "const fs=require('node:fs');"
+        "test('assembled page exists',()=>assert.equal(fs.existsSync('index.html'),true));\n"
+    )
+    report = "# 模型报告\n\nManifest: `{{manifest_hash}}`\n"
+
+    class StaticWebProvider:
+        model = "static-web-template-model"
+
+        def __init__(self, _key, _model):
+            self.inputs = []
+            self.calls = 0
+            self.calls_by_node = {}
+
+        def complete(self, messages, _tools, **_kwargs):
+            task = json.loads(messages[1]["content"])
+            self.calls += 1
+            self.calls_by_node[task["task_id"]] = (
+                self.calls_by_node.get(task["task_id"], 0) + 1
+            )
+            self.inputs.append(task["workspace"]["inputs"])
+            if task["task_id"] == "T1":
+                calls = (
+                    ToolCall("page", "write_candidate", {
+                        "deliverable_id": "page", "expected_sha256": None,
+                        "content": page,
+                    }),
+                    ToolCall("app", "write_candidate", {
+                        "deliverable_id": "app", "expected_sha256": None,
+                        "content": script,
+                    }),
+                    ToolCall("test", "write_candidate", {
+                        "deliverable_id": "tests", "expected_sha256": None,
+                        "content": script_test,
+                    }),
+                    ToolCall("submit", "submit", {}),
+                )
+            else:
+                calls = (
+                    ToolCall("begin", "begin_stream", {
+                        "deliverable_id": "report", "reset": False,
+                    }),
+                    ToolCall("append", "append_stream", {
+                        "deliverable_id": "report", "chunk": report,
+                    }),
+                    ToolCall("finish", "finish_stream", {
+                        "deliverable_id": "report", "expected_sha256": None,
+                    }),
+                    ToolCall("submit", "submit", {}),
+                )
+            return ModelReply("", calls, 100, 60, 160, "tool_calls")
+
+    def template_plan(record):
+        task, = record["tasks"]
+        task.update(
+            category="implementation",
+            deliverables=[
+                {"id": "page", "text": "实现页面", "target_path": "index.html"},
+                {"id": "app", "text": "实现页面逻辑", "target_path": "src/app.js"},
+                {"id": "tests", "text": "验证组装页面", "target_path": "tests/app.test.js"},
+            ],
+            acceptance_criteria=["页面可通过本地静态 Web 基线"],
+        )
+        record["tasks"].append({
+            **task,
+            "task_id": "T2",
+            "name": "生成项目报告",
+            "category": "documentation",
+            "dependencies": ["T1"],
+            "inputs": [{
+                "kind": "task", "task_id": "T1", "deliverable_id": "page",
+            }],
+            "deliverables": [{
+                "id": "report", "text": "生成报告",
+                "target_path": "docs/report.md",
+            }],
+            "acceptance_criteria": ["报告可由宿主绑定 Manifest"],
+        })
+        return record
+
+    provider = StaticWebProvider(None, "static-web-template-model")
+    with TestClient(app(execution_provider_factory=lambda _key, _model: provider)) as client:
+        base, plan = frozen(client, transform=template_plan)
+        binding = client.post(base + "/execution-bindings", json={
+            "plan_revision_id": plan["id"],
+            "mode": "DEEPSEEK",
+            "check": {"kind": "javascript", "required_names": []},
+            "template_packs": [
+                {
+                    "template_id": "static-web/single-page",
+                    "version": "2.0.0",
+                    "variables": {"product_name": "Demo Site"},
+                },
+                {
+                    "template_id": "docs/acceptance-report",
+                    "version": "2.0.0",
+                    "variables": {"product_name": "Demo Site"},
+                },
+                {
+                    "template_id": "node-test/base",
+                    "version": "2.0.0",
+                    "variables": {},
+                },
+            ],
+        })
+        assert binding.status_code == 200, binding.text
+        payload = binding.json()
+        configuration = payload["configuration"]
+        assert configuration["token_budget_mode"] == "soft"
+        assert configuration["template_binding_version"] == 2
+        assert len(configuration["template_bindings"]) == 3
+        profiles = configuration["template_verification_profiles"]
+        profile = next(
+            row for row in profiles
+            if row["profile_id"] == "verification/browser-baseline"
+        )
+        assert profile["profile_id"] == "verification/browser-baseline"
+        assert profile["entry_path"] == "index.html"
+        projection = payload["ir"]["template_projection"]
+        assert projection["host_files"][0]["path"] == "styles/template-base.css"
+        task_projection = projection["tasks"]["T1"]
+        assert task_projection["baseline_files"][0]["target_path"] == "src/app.js"
+        assert {row["target_path"] for row in task_projection["model_artifacts"]} == {
+            "index.html", "src/app.js",
+        }
+
+        states, paths = [], []
+        for _ in range(2):
+            started = client.post(
+                base + "/execution-runs",
+                json={"binding_id": payload["id"]},
+                headers=key(),
+            )
+            assert started.status_code == 202, started.text
+            run_path = base + "/execution-runs/" + started.json()["id"]
+            deadline = monotonic() + 60
+            while monotonic() < deadline:
+                current = client.get(run_path).json()
+                if current["status"] not in {"QUEUED", "RUNNING"}:
+                    break
+                sleep(0.05)
+            else:
+                raise AssertionError("template v2 run did not finish")
+            paths.append(run_path)
+            states.append(current)
+        state, path = states[1], paths[1]
+        assert state["status"] == "SUCCEEDED", state
+        assert states[1]["nodes"][0]["outcome"] == "reused"
+        assert states[1]["nodes"][1]["outcome"] == "success"
+        assert provider.calls == 3
+        assert provider.calls_by_node == {"T1": 1, "T2": 2}
+        assert any(
+            item["deliverable_id"] == "template-app"
+            and item["sha256"] == task_projection["baseline_files"][0]["sha256"]
+            for item in provider.inputs[0]
+        )
+        delivery = client.get(path + "/delivery").json()
+        assert delivery["assembly"]["status"] == "PASSED"
+        files = {item["target_path"]: item for item in delivery["assembly"]["files"]}
+        assert files["styles/template-base.css"]["asset_origin"] == "HOST_TEMPLATE"
+        assert files["index.html"]["asset_origin"] == "MODEL_ARTIFACT"
+        assert files["src/app.js"]["asset_origin"] == "MODEL_ARTIFACT"
+        assert any(
+            item["case_id"] == "browser:verification/browser-baseline@1.0.0"
+            and item["status"] == "PASS"
+            for item in delivery["verification"]
+        )
+        assert any(
+            item["case_id"] == "command:verification/node-test@1.0.0"
+            and item["status"] == "PASS"
+            for item in delivery["verification"]
+        )
+
+        release = client.post(
+            base + "/execution-releases",
+            json={"name": "template-v2", "source_run_ids": [state["id"]]},
+            headers=key(),
+        )
+        assert release.status_code == 201, release.text
+        manifest = release.json()["manifest"]
+        assert {row["template_id"] for row in manifest["template_refs"]} == {
+            "static-web/single-page", "docs/acceptance-report", "node-test/base",
+        }
+        artifacts = {item["path"]: item for item in manifest["artifacts"]}
+        assert artifacts["styles/template-base.css"]["asset_origin"] == "HOST_TEMPLATE"
+        assert artifacts["ACCEPTANCE_REPORT.md"]["asset_origin"] == "HOST_GENERATED"
+        rendered, = manifest["rendered_documents"]
+        assert rendered["path"] == "ACCEPTANCE_REPORT.md"
+        assert rendered["rendered_sha256"] != rendered["source_sha256"]
+        assert manifest["rendered_artifacts"][0]["path"] == "docs/report.md"
+
+        archive_response = client.get(
+            base + "/execution-releases/" + release.json()["id"] + "/archive",
+        )
+        assert archive_response.status_code == 200
+        with ZipFile(BytesIO(archive_response.content)) as archive:
+            acceptance = archive.read("ACCEPTANCE_REPORT.md").decode("utf-8")
+            assert acceptance.startswith("# Demo Site · 验收报告")
+            assert manifest["manifest_hash"] in acceptance
+            assert "{{" not in acceptance
+            report_file = archive.read("docs/report.md").decode("utf-8")
+            assert manifest["manifest_hash"] in report_file
+            checksums = archive.read("SHA256SUMS").decode("utf-8")
+            manifest_line = next(
+                line for line in checksums.splitlines()
+                if line.endswith("  ACCEPTANCE_REPORT.md")
+            )
+            assert manifest_line.split()[0] == hashlib.sha256(
+                archive.read("ACCEPTANCE_REPORT.md"),
+            ).hexdigest()
+        quality = client.get(base + "/execution-quality").json()
+        assert quality["templates"]["bindings"] == 1
+        assert quality["templates"]["host_files"] >= 1
+        assert quality["templates"]["baseline_files"] == 1
+        assert quality["templates"]["model_artifacts"] >= 3
+        assert quality["templates"]["rendered_documents"] == 1
+
+
+def test_static_web_delivery_policy_auto_releases_and_previews(project, monkeypatch):
+    app, frozen = project
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    page = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<link rel='stylesheet' href='styles/template-base.css'></head>"
+        "<body><main><h1>Auto Delivery</h1><button id='go'>Start</button></main>"
+        "<script src='src/app.js'></script></body></html>"
+    )
+    duplicate_page = page.replace(
+        "</main>", "<span id='go'>duplicate</span></main>",
+    )
+    script = "document.querySelector('#go').addEventListener('click',()=>document.body.dataset.ready='1');\n"
+    script_test = (
+        "const test=require('node:test');const assert=require('node:assert/strict');"
+        "const fs=require('node:fs');"
+        "test('assembled page exists',()=>assert.equal(fs.existsSync('index.html'),true));\n"
+    )
+
+    class Provider:
+        model = "auto-delivery-static-web"
+
+        def __init__(self, _key, _model):
+            self.calls = 0
+
+        def complete(self, messages, _tools, **_kwargs):
+            task = json.loads(messages[1]["content"])
+            assert task["task_id"] == "T1"
+            self.calls += 1
+            if self.calls == 1:
+                calls = (
+                    ToolCall("call-1-page", "write_candidate", {
+                        "deliverable_id": "page", "expected_sha256": None,
+                        "content": duplicate_page,
+                    }),
+                    ToolCall("call-1-app", "write_candidate", {
+                        "deliverable_id": "app", "expected_sha256": None,
+                        "content": script,
+                    }),
+                    ToolCall("call-1-test", "write_candidate", {
+                        "deliverable_id": "tests", "expected_sha256": None,
+                        "content": script_test,
+                    }),
+                    ToolCall("call-1-submit", "submit", {}),
+                )
+            else:
+                page_candidate = next(
+                    row for row in (
+                        task.get("resume_checkpoint") or {}
+                    ).get("candidates", ())
+                    if row["deliverable_id"] == "page"
+                )
+                calls = (
+                    ToolCall("call-2-page", "write_candidate", {
+                        "deliverable_id": "page",
+                        "expected_sha256": page_candidate["sha256"],
+                        "content": page,
+                    }),
+                    ToolCall("call-2-submit", "submit", {}),
+                )
+            return ModelReply("", calls, 100, 60, 160, "tool_calls")
+
+    def static_plan(record):
+        task, = record["tasks"]
+        task.update(
+            category="implementation",
+            deliverables=[
+                {"id": "page", "text": "实现页面", "target_path": "index.html"},
+                {"id": "app", "text": "实现页面逻辑", "target_path": "src/app.js"},
+                {"id": "tests", "text": "验证页面", "target_path": "tests/app.test.js"},
+            ],
+            acceptance_criteria=["页面可通过静态 Web 交付策略"],
+        )
+        return record
+
+    provider = Provider(None, "auto-delivery-static-web")
+    with TestClient(
+        app(execution_provider_factory=lambda _key, _model: provider),
+    ) as client:
+        base, plan = frozen(client, transform=static_plan)
+        incomplete = client.post(base + "/execution-bindings", json={
+            "plan_revision_id": plan["id"],
+            "mode": "DEEPSEEK",
+            "check": {"kind": "javascript", "required_names": []},
+            "delivery_profile": "static-web/v1",
+        })
+        assert incomplete.status_code == 422
+        assert (
+            incomplete.json()["error"]["code"]
+            == "DELIVERY_VERIFICATION_REQUIRED"
+        )
+        binding = client.post(base + "/execution-bindings", json={
+            "plan_revision_id": plan["id"],
+            "mode": "DEEPSEEK",
+            "check": {"kind": "javascript", "required_names": []},
+            "template_packs": [{
+                "template_id": "static-web/single-page",
+                "version": "2.1.0",
+                "variables": {"product_name": "Auto Delivery"},
+            }],
+        })
+        assert binding.status_code == 200, binding.text
+        payload = binding.json()
+        assert payload["configuration"]["delivery_profile"]["profile_id"] == "static-web/v1"
+        assert payload["configuration"]["delivery_profile"]["auto_release"] is True
+        assert payload["ir"]["delivery_profile"]["entry_path"] == "index.html"
+
+        queued = client.post(
+            base + "/execution-runs",
+            json={"binding_id": payload["id"]},
+            headers=key(),
+        )
+        assert queued.status_code == 202, queued.text
+        run_path = base + "/execution-runs/" + queued.json()["id"]
+        deadline = monotonic() + 60
+        while monotonic() < deadline:
+            state = client.get(run_path).json()
+            if state["status"] not in {"QUEUED", "RUNNING"}:
+                break
+            sleep(0.05)
+        else:
+            raise AssertionError("static web delivery run did not finish")
+        assert state["status"] == "SUCCEEDED", state
+        assert state["delivery"]["status"] == "DELIVERED"
+        assert provider.calls == 2
+        assert state["delivery"]["rework_attempts"] == 2
+        release = state["delivery"]["release"]
+        assert release["status"] == "DELIVERED"
+
+        releases = client.get(base + "/execution-releases")
+        assert releases.status_code == 200
+        assert any(
+            item["id"] == release["id"]
+            for item in releases.json()["items"]
+        )
+
+        delivery = client.get(run_path + "/delivery").json()
+        assert delivery["delivery_status"] == "DELIVERED"
+        assert delivery["release"]["id"] == release["id"]
+        first_rework = delivery["rework"][0]
+        assert first_rework["nodes"] == ["T1"]
+        assert any(
+            failure.get("evidence", {}).get("failure", {}).get("code")
+            == "duplicate-id"
+            for failure in first_rework["failures"]["failures"]
+        )
+        assert any(
+            stage["stage"] == "DELIVERED" and stage["passed"]
+            for stage in delivery["delivery_stages"]
+        )
+
+        detail = client.get(
+            base + "/execution-releases/" + release["id"],
+        )
+        assert detail.status_code == 200, detail.text
+        manifest = detail.json()["manifest"]
+        assert manifest["delivery"]["profile_id"] == "static-web/v1"
+        report, = manifest["generated_files"]
+        assert report["path"] == "acceptance-report.json"
+
+        archive_response = client.get(
+            base + "/execution-releases/" + release["id"] + "/archive",
+        )
+        assert archive_response.status_code == 200
+        with ZipFile(BytesIO(archive_response.content)) as archive:
+            acceptance = json.loads(
+                archive.read("acceptance-report.json").decode("utf-8"),
+            )
+            assert acceptance["status"] == "verified"
+            assert acceptance["entrypoint"] == "index.html"
+            assert acceptance["manifest_hash"] == manifest["manifest_hash"]
+            assert "index.html" in archive.namelist()
+            assert "src/app.js" in archive.namelist()
+
+        preview = client.post(run_path + "/preview", json={})
+        assert preview.status_code == 200, preview.text
+        preview_url = preview.json()["url"]
+        opener = build_opener(ProxyHandler({}))
+        with opener.open(preview_url, timeout=5) as response:
+            assert response.status == 200
+            assert b"Auto Delivery" in response.read()
+        stopped = client.delete(run_path + "/preview")
+        assert stopped.status_code == 200
+        with pytest.raises(URLError):
+            opener.open(preview_url, timeout=2)
+
+
+@pytest.mark.skipif(
+    not SNAKE_CORE.is_file() or not SNAKE_CORE_PROFILE.is_file(),
+    reason="snake case fixture or profile pack is unavailable",
+)
 def test_canonical_vectors_are_host_enforced_for_javascript(project, monkeypatch):
     app, frozen = project
     monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")

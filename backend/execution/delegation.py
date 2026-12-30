@@ -52,6 +52,9 @@ class Budget:
 
     def __init__(self, limits, deadline=None):
         self.limits = dict(limits)
+        self.token_budget_mode = limits.get("token_budget_mode", "hard")
+        if self.token_budget_mode not in {"off", "soft", "hard"}:
+            raise ExecutionFailure("BUDGET_POLICY_INVALID")
         self.tokens = limits["total_tokens"]
         self.model_calls = limits["model_calls"]
         self.tool_calls = limits["tool_calls"]
@@ -62,6 +65,8 @@ class Budget:
         self._turn = 0
         self._reserved = set()
         self._overdrawn = Event()
+        self._soft_reported = False
+        self._token_notice_lock = Lock()
 
     @property
     def consumed(self):
@@ -72,7 +77,10 @@ class Budget:
         }
 
     def ensure_solvent(self):
-        if self._overdrawn.is_set() or any(child._overdrawn.is_set() for child in self._reserved):
+        if self.token_budget_mode == "hard" and (
+            self._overdrawn.is_set()
+            or any(child._overdrawn.is_set() for child in self._reserved)
+        ):
             raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
 
     def take_model(self):
@@ -92,24 +100,45 @@ class Budget:
     def charge_tokens(self, amount):
         if type(amount) is not int or amount < 0:
             raise ExecutionFailure("MODEL_USAGE_INVALID")
-        if amount > self.tokens:
+        if self.token_budget_mode == "hard" and amount > self.tokens:
             self.tokens = 0
             self._overdrawn.set()
             raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
         self.tokens -= amount
+
+    def soft_limit_notice(self, reservation):
+        """Return one bounded notice when a soft reservation crosses the node target."""
+        if self.token_budget_mode != "soft":
+            return None
+        with self._token_notice_lock:
+            if self._soft_reported or self.tokens >= reservation:
+                return None
+            self._soft_reported = True
+        return {
+            "mode": "soft",
+            "reason": "RESERVATION_EXCEEDS_NODE_TOKEN_TARGET",
+            "node_limit_tokens": self.limits["total_tokens"],
+            "remaining_tokens": self.tokens,
+            "reservation_tokens": reservation,
+        }
 
     def reserve(self, tokens, *, implementation=False):
         self.ensure_solvent()
         _check_deadline(self.deadline)
         calls = _CHILD_IMPLEMENTATION_CALLS if implementation else _CHILD_MODEL_CALLS
         if (type(tokens) is not int or not CHILD_MIN_TOKENS <= tokens <= CHILD_MAX_TOKENS
-                or self.tokens - tokens < 2500 or self.model_calls <= calls
+                or (
+                    self.token_budget_mode == "hard"
+                    and self.tokens - tokens < 2500
+                )
+                or self.model_calls <= calls
                 or self.tool_calls - _CHILD_TOOL_CALLS < 2):
             raise ExecutionFailure("DELEGATION_BUDGET_EXCEEDED")
         child = Budget({
             "total_tokens": tokens, "model_calls": calls, "tool_calls": _CHILD_TOOL_CALLS,
             "output_tokens": self.output_tokens, "max_repairs": min(self.max_repairs, 1),
             "duration_seconds": _CHILD_SECONDS,
+            "token_budget_mode": self.token_budget_mode,
         }, deadline=self.deadline)
         self.tokens -= tokens
         self.model_calls -= child.model_calls

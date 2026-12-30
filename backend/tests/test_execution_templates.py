@@ -22,7 +22,13 @@ from backend.execution import node_cache, verification_cache  # noqa: E402
 from backend.execution.templates import (  # noqa: E402
     TemplateRegistry, TemplateRegistryError, TemplateRenderError, render,
 )
+from backend.execution.templates.cas import (  # noqa: E402
+    gc, snapshot_bindings, verify_binding_snapshot, write_object,
+)
 from backend.execution.templates.contracts import TemplateVariable  # noqa: E402
+from backend.execution.profile_pack import (  # noqa: E402
+    ProfilePackError, VerificationProfileRegistry,
+)
 from backend.main import create_app  # noqa: E402
 from backend.planning.contracts import compile_task_contract  # noqa: E402
 
@@ -73,8 +79,19 @@ class TemplateRegistryTest(unittest.TestCase):
         ])
         listed = registry.list()
         self.assertEqual(
-            [row["template_id"] for row in listed["packs"]],
-            ["docs/acceptance-report", "verification/static-web-baseline"],
+            [
+                (row["template_id"], row["version"])
+                for row in listed["packs"]
+            ],
+            [
+                ("docs/acceptance-report", "1.0.0"),
+                ("docs/acceptance-report", "2.0.0"),
+                ("node-test/base", "2.0.0"),
+                ("static-web/single-page", "2.0.0"),
+                ("static-web/single-page", "2.1.0"),
+                ("verification/static-web-baseline", "1.0.0"),
+                ("verification/static-web-baseline", "2.0.0"),
+            ],
         )
         frozen = registry.freeze([{
             "template_id": "docs/acceptance-report", "version": "1.0.0",
@@ -138,6 +155,36 @@ class TemplateRegistryTest(unittest.TestCase):
                 caught.exception.code, "TEMPLATE_VERSION_IMMUTABLE",
             )
 
+    def test_persisted_profile_registry_rejects_version_rewrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "profiles"
+            profile_path = root / "custom" / "profile.json"
+            profile_path.parent.mkdir(parents=True)
+            profile = {
+                "schema_version": "verification-profile-pack/v1",
+                "profile_id": "custom/browser",
+                "version": "1.0.0",
+                "description": "first",
+                "runner": "browser",
+                "target_extensions": [".html"],
+                "browser": {
+                    "steps": [], "viewports": None,
+                },
+            }
+            profile["browser"].pop("viewports")
+            profile_path.write_text(json.dumps(profile), encoding="utf-8")
+            database = Path(directory) / "profiles.sqlite3"
+            environment = {"FLOWSTUDIO_PROFILE_ROOTS": str(root)}
+            with patch.dict("os.environ", environment, clear=False):
+                with TestClient(create_app(database)):
+                    pass
+                profile["description"] = "rewritten"
+                profile_path.write_text(json.dumps(profile), encoding="utf-8")
+                with self.assertRaises(ProfilePackError) as caught:
+                    with TestClient(create_app(database)):
+                        pass
+            self.assertEqual(caught.exception.code, "PROFILE_VERSION_IMMUTABLE")
+
     def test_schema_duplicate_version_and_asset_digest_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "packs"
@@ -169,6 +216,79 @@ class TemplateRegistryTest(unittest.TestCase):
             with self.assertRaises(TemplateRegistryError) as caught:
                 TemplateRegistry([root])
             self.assertEqual(caught.exception.code, "TEMPLATE_ASSET_DIGEST_MISMATCH")
+
+    def test_v2_binding_values_are_normalized_and_phase_separated(self):
+        registry = TemplateRegistry([
+            ROOT / "backend" / "execution" / "templates" / "packs",
+        ])
+        bound = registry.bind([{
+            "template_id": "static-web/single-page",
+            "version": "2.0.0",
+            "variables": {"product_name": " Demo "},
+        }])
+        self.assertEqual(bound[0]["variables"], {
+            "entry_path": "index.html", "product_name": " Demo ",
+        })
+        self.assertEqual(bound[0]["schema_version"], "template-pack/v2")
+        self.assertTrue(bound[0]["values_digest"].startswith("sha256:"))
+        with self.assertRaises(TemplateRegistryError) as caught:
+            registry.bind([{
+                "template_id": "static-web/single-page",
+                "version": "2.0.0",
+                "variables": {},
+            }])
+        self.assertEqual(caught.exception.code, "TEMPLATE_VALUE_INVALID")
+        with self.assertRaises(TemplateRegistryError) as caught:
+            registry.bind([{
+                "template_id": "docs/acceptance-report",
+                "version": "2.0.0",
+                "variables": {
+                    "product_name": "Demo",
+                    "manifest_hash": "client cannot set this",
+                },
+            }])
+        self.assertEqual(caught.exception.code, "TEMPLATE_VALUE_INVALID")
+
+    def test_profile_pack_and_snapshot_survive_source_removal(self):
+        profiles = VerificationProfileRegistry([
+            ROOT / "backend" / "execution" / "profiles" / "packs",
+        ])
+        self.assertIn(
+            "verification/browser-baseline",
+            {row["profile_id"] for row in profiles.list()["profiles"]},
+        )
+        profile, = profiles.bind(["verification/browser-baseline@1.0.0"])
+        self.assertTrue(
+            profile["profile"]["baseline_checks"]["accessible_names"],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "packs"
+            copied = root / "copy"
+            shutil.copytree(
+                ROOT / "backend" / "execution" / "templates" / "packs",
+                copied,
+            )
+            registry = TemplateRegistry([root])
+            bindings = registry.bind([{
+                "template_id": "static-web/single-page",
+                "version": "2.0.0",
+                "variables": {"product_name": "Demo"},
+            }])
+            execution_root = Path(directory) / "execution"
+            snapshot_bindings(registry, execution_root, bindings)
+            orphan = write_object(execution_root, b"orphan")
+            collected = gc(execution_root, {
+                item["sha256"]
+                for binding in bindings
+                for item in [*binding["files"], *binding["documents"]]
+                if item.get("source")
+            })
+            self.assertEqual(collected["objects_deleted"], 1)
+            self.assertFalse(
+                (execution_root / "template-objects" / orphan[:2] / orphan).exists(),
+            )
+            shutil.rmtree(copied)
+            verify_binding_snapshot(execution_root, bindings)
 
     def test_path_traversal_absolute_control_and_links_are_rejected(self):
         for bad in ("../outside.md", "/absolute.md", "C:/drive.md", "bad\x00.md"):

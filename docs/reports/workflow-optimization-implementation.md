@@ -33,6 +33,7 @@
 | 失败 attempt 的模型预留持续占用重试预算 | 模型预留增加释放标记；确认结算的回执可在重试前回收，未知用量保留保守占用；质量视图显示回收量、释放调用数及未知预留 | `backend/execution/journal.py`、`ExecutionService._retry` |
 | Release 文档数值与最终 Manifest 脱节 | 源文档保持不变，Release 阶段按 `release-render/v1` 渲染占位符；发布包使用渲染后字节，并记录源 SHA、渲染 SHA、Manifest SHA 和规则版本 | `backend/execution/document_render.py`、`backend/execution/release_manifest.py` |
 | 节点预算只按静态产物数计算 | 真实模型节点读取同节点/同源任务的最近 20 条记录：可恢复失败增加调用/工具/Token/时间，连续稳定简单任务缩减预算并记录来源；工具和门禁节点不进入自适应 | `backend/execution/adaptive_budget.py`、`node.budget.adapted` |
+| 节点累计 Token 过早硬失败 | 真实模型默认采用节点 Token 软预算：超限只写一次提示并继续，Run 级总 Token 仍是硬上限；绑定可选择 `soft`、`off`、`hard`，上下文窗口、单次输出、模型调用、工具调用和时长始终为硬限制 | `token_budget_mode`、`node.budget.soft_exceeded`、`journal.track_model_reservation` |
 | 单 Run 宿主检查串行 | 每个组装的语法/测试、Canonical vectors 与浏览器检查进入最多 4 线程的宿主检查池；临时浏览器启动失败只在 DevTools endpoint 未建立时有限重试一次 | `backend/execution/assembly_verify.py`、`backend/execution/browser_gate.py` |
 | 优化配置和来源主要藏在 API | 执行页可选择 Canonical/浏览器 Profile 与目标路径；运行页显示预算、缓存、GC 事件和语义摘要；任务检查器显示复用、重算、检查点与预算来源；交付页分栏主验证/冷复验、缓存容量并展示 Release 渲染来源和三类 SHA | `frontend/src/execution/ExecutionWorkspace.tsx`、`DeliveryWorkspace.tsx`、`TaskInspector.tsx` |
 
@@ -149,6 +150,19 @@ Release Manifest 先生成 `manifest_hash`，再渲染文本类产物。渲染�
 - `source_kind=WORKFLOW_RENDERED`。
 
 Manifest 完整性摘要排除 `manifest_hash` 和派生记录本身，下载 Release 时重新核对。执行产物中的源文档保持原样，只有不可变 Release 包含最终渲染字节。
+
+### 7.4 节点 Token 预算策略
+
+真实模型绑定默认使用 `token_budget_mode=soft`：
+
+- 节点生成预算仍用于成本目标、自适应和界面解释；
+- 本次预留将超过节点 Token 目标时只记录一次 `node.budget.soft_exceeded`，不阻断模型调用；
+- 模型回报的实际用量超过本地预留估算时，以服务端返回的计费回执为准，避免低估值造成错误失败；
+- Run 级模型调用与 Token 上限仍是硬限制，并在模型开始前和结算后各校验一次；
+- `off` 只取消节点累计 Token 目标，不取消 Run 硬上限和其他硬限制；
+- `hard` 保留旧行为，节点累计 Token 不足时立即返回 `TOKEN_BUDGET_EXCEEDED`。
+
+上下文窗口、单次请求 `max_tokens`、模型调用次数、工具调用次数和节点时长不属于 soft 策略，仍然立即阻止越界调用。
 
 ## 8. 完整贪吃蛇基准
 

@@ -1,0 +1,13 @@
+{
+  "schema_version": "verification-profile-pack/v1",
+  "profile_id": "verification/node-test",
+  "version": "1.0.0",
+  "description": "固定 Node 测试命令、失败退出码、超时与输出上限。",
+  "runner": "command",
+  "target_extensions": [".js", ".mjs", ".cjs"],
+  "command": {
+    "operation": "node-test",
+    "patterns": ["**/*.test.js", "**/*.test.mjs", "**/*.spec.js", "**/*.spec.mjs"],
+    "timeout_ms": 120000
+  }
+}

@@ -6,7 +6,14 @@ import { runStatus, type RunSummary } from './RunActivity';
 import { useRunSelection } from './runSelection';
 import './execution.css';
 
-type Artifact = { id: string; node_id: string; deliverable_id: string; path?: string; sha256: string; size_bytes: number };
+type TemplateRef = { template_id: string; version: string; manifest_hash: string };
+type Artifact = {
+  id?: string; node_id?: string | null; deliverable_id?: string | null;
+  path?: string; sha256: string; size_bytes: number;
+  source_artifact_id?: string;
+  asset_origin?: 'MODEL_ARTIFACT' | 'HOST_TEMPLATE' | 'HOST_GENERATED';
+  template_refs?: TemplateRef[];
+};
 type Manifest = {
   build_profile: string; build_environment: string; generated_at: string; artifacts: Artifact[];
   source?: { plan_revision_id: string }; package_contents?: Record<string, { sha256: string; size_bytes: number }>;
@@ -17,15 +24,43 @@ type Manifest = {
     path: string; source_sha256: string; rendered_sha256: string; manifest_hash: string;
     render_rule_version: string; source_kind: 'WORKFLOW_RENDERED';
   }[];
-  document_binding?: { render_rule_version: string };
+  rendered_documents?: {
+    path: string; source_sha256: string; rendered_sha256: string; manifest_hash: string;
+    render_rule_version: string; template_refs: TemplateRef[];
+  }[];
+  generated_files?: {
+    path: string; sha256: string; size_bytes: number;
+    asset_origin: 'HOST_GENERATED'; kind: string; manifest_hash: string;
+    render_rule_version: string;
+  }[];
+  delivery?: {
+    profile_id: string; entry_path: string; runnable_root: string;
+    preview?: { profile_id: string; protocol: string; bind_host: string; port_policy: string };
+  };
+  template_refs?: TemplateRef[];
+  document_binding?: { render_rule_version: string; template_render_rule_version?: string };
   known_limitations?: string[];
   checks: { case_id: string; status: string; node_id: string; evidence_id: string }[];
   coverage: { requirement_id: string; status: string; checks: string[] }[];
   reproduction_commands: string[];
 };
+type DeliveryRelease = {
+  id: string;
+  status: 'DELIVERED';
+  manifest_hash: string;
+  created_at: string;
+  archive_sha256: string;
+  artifact_count: number;
+  generated_files: NonNullable<Manifest['generated_files']>;
+  delivery?: Manifest['delivery'];
+  tests?: Manifest['tests'];
+};
 type Delivery = {
   status: 'NOT_DELIVERED' | 'AWAITING_ACCEPTANCE' | 'ACCEPTED'; reason?: string | null;
   manifest: Manifest | null; manifest_hash: string | null; accepted_at: string | null;
+  delivery_status?: 'DELIVERED' | 'VERIFIED' | 'RELEASE_FAILED' | 'FAILED' | 'RUNNING'
+    | 'QUEUED' | 'PAUSING' | 'PAUSED' | 'WAITING_USER' | 'EXECUTION_SUCCEEDED' | 'VERIFYING';
+  release?: DeliveryRelease | null;
   acceptance_block?: { code: string; message: string };
   artifacts?: Artifact[];
   assembly?: Assembly | null;
@@ -39,6 +74,7 @@ type Quality = {
     runs: number; succeeded: number; failed: number; fixture_runs: number; real_runs: number;
     automatic_repairs: number; tokens: number; model_calls: number; tool_calls: number;
     budget_recovered_tokens: number; budget_released_calls: number; unknown_reserved_tokens: number;
+    budget_soft_exceeded: number;
   };
   reuse: {
     computed_nodes: number; reused_nodes: number; cache_entries: number; cache_hit_rate: number;
@@ -49,19 +85,30 @@ type Quality = {
     cache: { entries: number; hits: number; misses: number; hit_rate: number };
   };
   delivery: { releases: number; delivered: number };
+  templates: {
+    bindings: number;
+    host_files: number;
+    baseline_files: number;
+    model_artifacts: number;
+    rendered_documents: number;
+    references: { template_id: string; version: string; manifest_hash: string; bindings: number }[];
+  };
   tags: { fixture: boolean; real_model: boolean; verified: boolean; delivered: boolean };
 };
 type ReleaseSummary = {
   id: string; status: 'DELIVERED'; manifest_hash: string; created_at: string; artifact_count: number; name: string | null;
+  delivery?: Manifest['delivery'];
 };
 type ReleaseDetail = {
   id: string; status: 'DELIVERED'; manifest_hash: string; manifest: Manifest & {
     release_id: string; status: 'DELIVERED'; created_at: string;
   };
+  archive_sha256: string;
 };
 type AssemblyFile = {
-  node_id: string; deliverable_id: string; target_path: string; sha256: string; size_bytes: number; inferred?: boolean;
+  node_id: string | null; deliverable_id: string | null; target_path: string; sha256: string; size_bytes: number; inferred?: boolean;
   role?: 'CODE' | 'TEST' | 'DOC' | 'DATA'; self_authored?: boolean;
+  asset_origin?: 'MODEL_ARTIFACT' | 'HOST_TEMPLATE'; template_ref?: string;
 };
 type Assembly = {
   status: 'PASSED' | 'FAILED'; files: AssemblyFile[]; archive: string | null; archive_sha256: string | null;
@@ -70,6 +117,19 @@ type Assembly = {
 type VerificationCase = {
   case_id: string; status: 'PASS' | 'FAIL' | 'NOT_RUN'; exit_code: number | null; duration_ms: number | null;
   stdout_tail: string; stderr_tail: string; origin?: 'HOST' | 'AGENT' | 'COLD';
+  evidence?: {
+    browser_version?: string;
+    affected_paths?: string[];
+    failure?: {
+      code?: string; message?: string; index?: number; action?: string; selector?: string;
+      expected?: unknown; actual?: unknown; duplicate_ids?: { id: string; count: number }[];
+    };
+    console_errors?: string[];
+    external_requests?: string[];
+  };
+};
+type Preview = {
+  running: boolean; url?: string; entry_path?: string; profile_id?: string; read_only?: boolean;
 };
 type AgentVerification = {
   status: 'PASSED' | 'FAILED' | 'ERROR'; route: string | null; attempts: number;
@@ -100,6 +160,9 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
   const [creatingRelease, setCreatingRelease] = useState(false);
   const [collectingCache, setCollectingCache] = useState(false);
   const [cacheError, setCacheError] = useState('');
+  const [preview, setPreview] = useState<Preview>({ running: false });
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState('');
   const acceptance = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -156,14 +219,34 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     };
   }, [base, runId, available, viewRevision]);
 
+  useEffect(() => {
+    if (!runId) return;
+    const controller = new AbortController();
+    setPreview({ running: false });
+    setPreviewError('');
+    void api<Preview>(
+      base + '/' + encodeURIComponent(runId) + '/preview',
+      undefined, undefined, controller.signal,
+    ).then(value => {
+      if (!controller.signal.aborted) setPreview(value);
+    }).catch(() => undefined);
+    return () => controller.abort();
+  }, [base, runId]);
+
   const record = run && delivery?.runId === runId && delivery.revision === viewRevision ? delivery.record : null;
   const manifest = record?.manifest;
   const path = base + '/' + encodeURIComponent(runId);
   const canAccept = record?.status === 'AWAITING_ACCEPTANCE' && !project.archived_at && !record.acceptance_block;
   const error = deliveryError || acceptError || listError;
   const packageFile = manifest?.artifacts.find(item => item.deliverable_id === 'package');
-  const download = (artifact: Artifact) => '/api/v1' + path + '/artifacts/' + encodeURIComponent(artifact.id) + '?download=true';
+  const download = (artifact: Artifact) => {
+    const id = artifact.id ?? artifact.source_artifact_id;
+    return id ? '/api/v1' + path + '/artifacts/' + encodeURIComponent(id) + '?download=true' : '#';
+  };
   const archiveDownload = '/api/v1' + path + '/delivery/archive';
+  const releaseArchiveDownload = record?.release
+    ? '/api/v1' + releaseBase + '/' + encodeURIComponent(record.release.id) + '/archive'
+    : '';
   const agentLabel = (status: AgentVerification['status']) =>
     status === 'PASSED' ? '通过' : status === 'FAILED' ? '未通过' : '执行失败';
   const routeLabel = (route: string) => ({
@@ -189,6 +272,14 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
         {!!(item.stdout_tail || item.stderr_tail) && <details><summary>{item.status === 'PASS' ? '输出尾部' : '失败输出'}</summary>
           {item.stderr_tail && <pre><code>{item.stderr_tail}</code></pre>}
           {item.stdout_tail && <pre><code>{item.stdout_tail}</code></pre>}
+        </details>}
+        {item.evidence?.browser_version && <small>浏览器版本 <code>{item.evidence.browser_version}</code></small>}
+        {item.evidence?.failure && <details><summary>结构化浏览器失败证据</summary>
+          <pre><code>{JSON.stringify(item.evidence.failure, null, 2)}</code></pre>
+          {!!item.evidence.affected_paths?.length && <small>影响路径：
+            {item.evidence.affected_paths.map(path => <code key={path}>{path}</code>)}</small>}
+          {!!item.evidence.console_errors?.length && <pre><code>{item.evidence.console_errors.join('\n')}</code></pre>}
+          {!!item.evidence.external_requests?.length && <pre><code>{item.evidence.external_requests.join('\n')}</code></pre>}
         </details>}
       </li>)}</ul>;
   }
@@ -253,6 +344,36 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     }
   }
 
+  async function startPreview() {
+    if (!runId || previewBusy) return;
+    setPreviewBusy(true);
+    setPreviewError('');
+    try {
+      setPreview(await api<Preview>(
+        path + '/preview', {},
+      ));
+    } catch (cause) {
+      setPreviewError(cause instanceof Error ? cause.message : '本地预览启动失败');
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
+
+  async function stopPreview() {
+    if (!runId || previewBusy) return;
+    setPreviewBusy(true);
+    setPreviewError('');
+    try {
+      setPreview(await api<Preview>(
+        path + '/preview', undefined, undefined, undefined, 'DELETE',
+      ));
+    } catch (cause) {
+      setPreviewError(cause instanceof Error ? cause.message : '本地预览停止失败');
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
+
   async function showRelease(id: string) {
     setReleaseDetailError('');
     try {
@@ -293,8 +414,15 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
           {(quality.reuse.cache_bytes / 1024).toFixed(1)} KiB</dd></div>
       </dl>
       <p>模型调用 {quality.execution.model_calls} 次 · {quality.execution.tokens.toLocaleString('zh-CN')} token
+        {!!quality.execution.budget_soft_exceeded && <> · 软预算超限 {quality.execution.budget_soft_exceeded} 次</>}
         {!!quality.execution.budget_recovered_tokens && <> · 重试回收 {quality.execution.budget_recovered_tokens.toLocaleString('zh-CN')} token</>}
         {!!quality.execution.unknown_reserved_tokens && <> · 未知用量保守保留 {quality.execution.unknown_reserved_tokens.toLocaleString('zh-CN')} token</>}</p>
+      <p>模板绑定 {quality.templates?.bindings ?? 0} 个
+        {quality.templates?.references.map(reference =>
+          <span key={reference.template_id + reference.version}> ·
+            <code>{reference.template_id}@{reference.version}</code>（{reference.bindings}）</span>)}</p>
+      <p>模板文件：宿主 {quality.templates?.host_files ?? 0} · 只读基线 {quality.templates?.baseline_files ?? 0}
+        · 模型 {quality.templates?.model_artifacts ?? 0} · 宿主渲染文档 {quality.templates?.rendered_documents ?? 0}</p>
       <button type="button" disabled={collectingCache || !!project.archived_at} onClick={() => void collectCache()}>
         {collectingCache ? '正在回收执行缓存…' : '回收未引用执行缓存'}</button>
       {cacheError && <p role="alert">{cacheError}</p>}
@@ -330,12 +458,20 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
         <h3>发布来源 · <code>{releaseDetail.id.slice(0, 8)}</code></h3>
         <dl className="execution-meta">
           <dt>Manifest SHA-256</dt><dd><code>{releaseDetail.manifest_hash}</code></dd>
+          <dt>最终 ZIP SHA-256</dt><dd><code>{releaseDetail.archive_sha256}</code></dd>
+          <dt>交付策略</dt><dd><code>{releaseDetail.manifest.delivery?.profile_id ?? '未记录'}</code></dd>
+          <dt>入口 / 可运行目录</dt><dd><code>{releaseDetail.manifest.delivery?.entry_path ?? '未记录'}</code>
+            {' · '}<code>{releaseDetail.manifest.delivery?.runnable_root ?? '.'}</code></dd>
           <dt>来源 Runs</dt><dd>{releaseDetail.manifest.source_runs?.map(item => <div key={item.run_id}>
             <code>{item.run_id}</code></div>) ?? <span>未记录</span>}</dd>
           <dt>验证统计</dt><dd>{releaseDetail.manifest.tests?.passed ?? 0} 通过 ·
             {releaseDetail.manifest.tests?.failed ?? 0} 失败 ·
             {releaseDetail.manifest.tests?.cold_passed ?? 0} 项冷复验通过</dd>
           <dt>渲染规则</dt><dd><code>{releaseDetail.manifest.document_binding?.render_rule_version ?? '未记录'}</code></dd>
+          <dt>模板引用</dt><dd>{releaseDetail.manifest.template_refs?.length
+            ? releaseDetail.manifest.template_refs.map(item => <div key={item.template_id + item.version}>
+              <code>{item.template_id}@{item.version}</code> · <code>{item.manifest_hash}</code>
+            </div>) : '未使用模板'}</dd>
         </dl>
         {releaseDetail.manifest.rendered_artifacts?.length
           ? <details><summary>最终文档渲染 · {releaseDetail.manifest.rendered_artifacts.length} 个</summary>
@@ -347,6 +483,23 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
             </li>)}</ul>
           </details>
           : <p>此发布没有需要替换占位符的最终文档。</p>}
+        {!!releaseDetail.manifest.rendered_documents?.length &&
+          <details><summary>宿主文档模板 · {releaseDetail.manifest.rendered_documents.length} 个</summary>
+            <ul className="execution-list">{releaseDetail.manifest.rendered_documents.map(item => <li key={item.path}>
+              <strong>{item.path}</strong>
+              <small>模板源 SHA-256 <code>{item.source_sha256}</code></small>
+              <small>最终文档 SHA-256 <code>{item.rendered_sha256}</code></small>
+              <small>渲染规则 <code>{item.render_rule_version}</code></small>
+            </li>)}</ul>
+          </details>}
+        {!!releaseDetail.manifest.generated_files?.length &&
+          <details><summary>宿主生成的交付文件 · {releaseDetail.manifest.generated_files.length} 个</summary>
+            <ul className="execution-list">{releaseDetail.manifest.generated_files.map(item => <li key={item.path}>
+              <strong>{item.path}</strong>
+              <small>SHA-256 <code>{item.sha256}</code> · {item.size_bytes.toLocaleString('zh-CN')} B</small>
+              <small>规则 <code>{item.render_rule_version}</code></small>
+            </li>)}</ul>
+          </details>}
       </div>}
     </section>}
     {releaseError && <p role="alert">{releaseError}</p>}
@@ -363,16 +516,27 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     </label>}
     {runs?.length && runId && !run ? <p role="status">这个 Run 暂无可查看的原生交付。请选择已有工程运行。</p> : null}
     {run && !record && !deliveryError && <p role="status">正在读取交付状态…</p>}
-    {record?.status === 'NOT_DELIVERED' && (record.artifacts?.length ? <div className="execution-delivery-body">
+    {record?.status === 'NOT_DELIVERED' && ((record.artifacts?.length || record.release) ? <div className="execution-delivery-body">
       <div className="execution-delivery-result">
-        <div><p role="status">本次运行{run ? ' · ' + runStatus(run.status) : ''}</p>
-          <h2>{project.name} · 运行产物</h2>
-          <p>{record.artifacts.length} 个产物已登记，可直接下载。</p>
+        <div><p role="status" data-tone={record.release ? 'ok' : undefined}>
+          {record.release ? '已正式交付' : '本次运行'}{run ? ' · ' + runStatus(run.status) : ''}</p>
+          <h2>{project.name} · {record.release ? '最终交付包' : '运行产物'}</h2>
+          <p>{record.release
+            ? <>自动发布已冻结 {record.release.artifact_count} 个来源完整的文件，可下载最终 ZIP 并启动只读预览。</>
+            : <>{(record.artifacts?.length ?? 0)} 个产物已登记，可直接下载。</>}</p>
         </div>
         <div className="execution-actions">
+          {record.release && <a className="execution-download" href={releaseArchiveDownload}>下载最终交付包（ZIP）</a>}
+          {preview.running
+            ? <a href={preview.url} target="_blank" rel="noreferrer">打开本地预览</a>
+            : <button type="button" disabled={previewBusy} onClick={() => void startPreview()}>
+              {previewBusy ? '正在启动预览…' : '启动本地预览'}</button>}
+          {preview.running && <button type="button" disabled={previewBusy} onClick={() => void stopPreview()}>
+            {previewBusy ? '正在停止预览…' : '停止预览'}</button>}
           <button type="button" onClick={openExecution}>查看运行详情</button>
         </div>
       </div>
+      {previewError && <p role="alert">{previewError}</p>}
       {record.delivery_stages && <dl className="execution-delivery-stages">
         {record.delivery_stages.map(stage => <div key={stage.stage}>
           <dt>{{ EXECUTION_SUCCEEDED: '执行成功', ARTIFACTS_MATERIALIZED: '产物已物化',
@@ -381,7 +545,7 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
         </div>)}
       </dl>}
       <section className="execution-section"><h2>产物文件</h2>
-        <ul className="execution-list">{record.artifacts.map(item => <li key={item.id}>
+        <ul className="execution-list">{(record.artifacts ?? []).map(item => <li key={item.id}>
           <a href={download(item)}>{item.deliverable_id}</a>
           <small>{item.node_id} · {item.size_bytes.toLocaleString('zh-CN')} B · <code>{item.sha256.slice(0, 12)}</code></small>
         </li>)}</ul>
@@ -400,12 +564,19 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
         </li>)}</ul>}
         <ul className="execution-list">{record.assembly.files.map(file => <li key={file.target_path}>
           <code>{file.target_path}</code>
-          <small>{file.node_id} · {file.size_bytes.toLocaleString('zh-CN')} B
+          <small>{file.asset_origin === 'HOST_TEMPLATE'
+            ? '宿主模板' + (file.template_ref ? ' · ' + file.template_ref : '')
+            : file.node_id ?? '模型产物'} · {file.size_bytes.toLocaleString('zh-CN')} B
             {file.role === 'TEST' ? (file.self_authored ? ' · 实现者自测' : ' · 独立测试') : ''}
             {file.inferred ? ' · 路径由宿主推断' : ''}</small>
         </li>)}</ul>
-        {record.assembly.status === 'PASSED' && record.assembly.archive
-          ? <a className="execution-download" href={archiveDownload}>下载组装包（ZIP）</a>
+        {!!record.release?.generated_files.length && <p>
+          宿主生成的交付文件：{record.release.generated_files.map(file =>
+            <code key={file.path}>{file.path}</code>).reduce((left, right) => <>{left} · {right}</>)}
+        </p>}
+        {record.assembly.status === 'PASSED' && (record.assembly.archive || record.release)
+          ? <a className="execution-download" href={record.release ? releaseArchiveDownload : archiveDownload}>
+            {record.release ? '下载最终交付包（ZIP）' : '下载组装包（ZIP）'}</a>
           : <p><small>验证未通过时不提供组装包下载。</small></p>}
       </section>}
       {!!(record.verification?.length || record.verification_agent) && <section className="execution-section"><h2>验证结果</h2>
@@ -479,6 +650,10 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
           <dt>冻结计划</dt><dd><code>{manifest.source?.plan_revision_id ?? run?.plan_revision_id}</code></dd>
           <dt>生成时间</dt><dd>{formatTime(manifest.generated_at)}</dd>
           <dt>清单 SHA-256</dt><dd><code>{record?.manifest_hash}</code></dd>
+          <dt>模板引用</dt><dd>{manifest.template_refs?.length
+            ? manifest.template_refs.map(item => <div key={item.template_id + item.version}>
+              <code>{item.template_id}@{item.version}</code>
+            </div>) : '未使用模板'}</dd>
         </dl>
         {!!manifest.checks.length && <ul className="execution-list">{manifest.checks.map(check => {
           const evidence = manifest.artifacts.find(item => item.id === check.evidence_id);

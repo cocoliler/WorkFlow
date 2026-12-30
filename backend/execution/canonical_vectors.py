@@ -17,145 +17,7 @@ SCHEMA_VERSION = "canonical-vectors/v1"
 MAX_BINDINGS = 8
 MAX_TARGET_PATH = 200
 
-BUILTIN_PROFILES = {
-    "snake-core-v1": {
-        "schema_version": SCHEMA_VERSION,
-        "profile_id": "snake-core-v1",
-        "language": "javascript",
-        "target_hint": "game-core.js",
-        "cases": [
-            {
-                "id": "initial-state",
-                "steps": [
-                    {
-                        "call": "createInitialState",
-                        "save": "state",
-                        "capture": "result",
-                        "expect": {
-                            "columns": 12,
-                            "rows": 12,
-                            "score": 0,
-                            "status": "running",
-                            "snake": [{"x": 3, "y": 6}, {"x": 2, "y": 6}, {"x": 1, "y": 6}],
-                            "direction": {"x": 1, "y": 0, "name": "right"},
-                            "food": {"x": 4, "y": 6},
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "eat-grows-score-and-food",
-                "steps": [
-                    {"call": "createInitialState", "save": "state", "capture": "result"},
-                    {
-                        "call": "tick",
-                        "args": ["$state"],
-                        "save": "state",
-                        "capture": "result.state",
-                        "expect": {
-                            "event": "ate",
-                            "state": {"score": 1, "food": {"x": 0, "y": 0}},
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "direct-reversal-rejected",
-                "steps": [
-                    {"call": "createInitialState", "save": "state", "capture": "result"},
-                    {
-                        "call": "turn",
-                        "args": ["$state", "left"],
-                        "capture": "result",
-                        "expect": {"ok": False, "reason": "cannot_reverse"},
-                    },
-                ],
-            },
-            {
-                "id": "queued-turn-applied-per-tick",
-                "steps": [
-                    {"call": "createInitialState", "save": "state", "capture": "result"},
-                    {
-                        "call": "turn", "args": ["$state", "up"],
-                        "capture": "result", "expect": {"ok": True, "queued": True},
-                    },
-                    {
-                        "call": "tick", "args": ["$state"],
-                        "save": "state", "capture": "result.state",
-                        "expect": {
-                            "event": "moved",
-                            "state": {
-                                "direction": {"name": "up"},
-                                "snake": [{"x": 3, "y": 5}, {"x": 3, "y": 6}, {"x": 2, "y": 6}],
-                            },
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "wall-boundary-collision",
-                "steps": [
-                    {"call": "createInitialState", "save": "state", "capture": "result"},
-                    {
-                        "set": "state.snake",
-                        "value": [{"x": 11, "y": 6}, {"x": 10, "y": 6}, {"x": 9, "y": 6}],
-                    },
-                    {"set": "state.food", "value": {"x": 0, "y": 0}},
-                    {
-                        "call": "tick", "args": ["$state"],
-                        "save": "state", "capture": "result.state",
-                        "expect": {
-                            "event": "collision",
-                            "collision": "wall",
-                            "state": {"status": "game_over", "collision": "wall"},
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "self-collision",
-                "steps": [
-                    {"call": "createInitialState", "save": "state", "capture": "result"},
-                    {
-                        "set": "state.snake",
-                        "value": [
-                            {"x": 2, "y": 2}, {"x": 1, "y": 2}, {"x": 1, "y": 3},
-                            {"x": 2, "y": 3}, {"x": 3, "y": 3},
-                        ],
-                    },
-                    {"set": "state.direction", "value": {"x": 0, "y": 1, "name": "down"}},
-                    {"set": "state.food", "value": {"x": 10, "y": 10}},
-                    {
-                        "call": "tick", "args": ["$state"],
-                        "save": "state", "capture": "result.state",
-                        "expect": {
-                            "event": "collision",
-                            "collision": "self",
-                            "state": {"status": "game_over", "collision": "self"},
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "reset-restores-initial",
-                "steps": [
-                    {"call": "createInitialState", "save": "state", "capture": "result"},
-                    {"call": "tick", "args": ["$state"], "save": "state", "capture": "result.state"},
-                    {"call": "turn", "args": ["$state", "up"], "capture": "result"},
-                    {
-                        "call": "resetState", "args": ["$state"],
-                        "save": "state", "capture": "result",
-                        "expect": {
-                            "columns": 12, "rows": 12, "score": 0, "status": "running",
-                            "snake": [{"x": 3, "y": 6}, {"x": 2, "y": 6}, {"x": 1, "y": 6}],
-                            "food": {"x": 4, "y": 6},
-                        },
-                    },
-                ],
-            },
-        ],
-    },
-}
+BUILTIN_PROFILES = {}
 
 
 def _profiles():
@@ -168,23 +30,39 @@ def _profiles():
     }
 
 
-def profiles():
+def _registry(profiles=None):
+    if profiles is None:
+        return _profiles()
+    return {
+        profile_id: {
+            **profile,
+            "profile_hash": profile.get("profile_hash") or digest(profile),
+        }
+        for profile_id, profile in profiles.items()
+    }
+
+
+def profiles(registry=None):
     """Return the immutable built-in registry for APIs and diagnostics."""
-    return {"schema_version": SCHEMA_VERSION, "profiles": list(_profiles().values())}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "profiles": list(_registry(registry).values()),
+    }
 
 
-def validate_bindings(values):
+def validate_bindings(values, registry=None):
     """Validate host-selected profiles and their model-artifact target paths."""
     if values in (None, []):
         return []
     if not isinstance(values, list) or len(values) > MAX_BINDINGS:
         raise ExecutionFailure("CANONICAL_VECTOR_PROFILE_INVALID")
     result, pairs, seen_profiles = [], set(), set()
+    registry = _registry(registry)
     for row in values:
         if not isinstance(row, dict) or set(row) - {"profile_id", "target_path"}:
             raise ExecutionFailure("CANONICAL_VECTOR_PROFILE_INVALID")
         profile_id, target = row.get("profile_id"), row.get("target_path")
-        if profile_id not in BUILTIN_PROFILES or not isinstance(target, str):
+        if profile_id not in registry or not isinstance(target, str):
             raise ExecutionFailure("CANONICAL_VECTOR_PROFILE_INVALID")
         if profile_id in seen_profiles:
             raise ExecutionFailure("CANONICAL_VECTOR_PROFILE_INVALID")
@@ -204,8 +82,8 @@ def validate_bindings(values):
     return result
 
 
-def metadata(bindings):
-    registry = _profiles()
+def metadata(bindings, profiles=None):
+    registry = _registry(profiles)
     return [
         {
             "profile_id": binding["profile_id"],
@@ -217,9 +95,10 @@ def metadata(bindings):
     ]
 
 
-def run(workspace, bindings):
+def run(workspace, bindings, profiles=None):
     """Execute every bound host profile inside the assembled workspace."""
-    normalized = validate_bindings(bindings)
+    registry = _registry(profiles)
+    normalized = validate_bindings(bindings, registry)
     if not normalized:
         return []
     node = shutil.which("node")
@@ -228,7 +107,6 @@ def run(workspace, bindings):
             _result(binding, "NOT_RUN", error="NODE_UNAVAILABLE")
             for binding in normalized
         ]
-    registry = _profiles()
     payload = {
         "schema_version": SCHEMA_VERSION,
         "bindings": [

@@ -121,6 +121,15 @@
 .execution-profile-row:last-child { border-block-end: 0; }
 .execution-profile-row .execution-check { margin-block: 0; }
 .execution-profile-row .execution-check span { display: grid; gap: 3px; }
+.execution-template-details {
+  display: grid;
+  gap: 8px;
+  margin-block-start: 8px;
+  border-inline-start: 2px solid var(--home-border);
+  padding-inline-start: 12px;
+}
+.execution-template-details .execution-field { margin-block: 0; }
+.execution-template-details textarea { width: min(100%, 520px); }
 .execution-run-source { margin-block: 10px 15px; color: var(--home-muted); font-size: 13px; }
 .execution-workspace summary { cursor: pointer; overflow-wrap: anywhere; }
 .execution-workspace :is(summary, a, [tabindex]):focus-visible {

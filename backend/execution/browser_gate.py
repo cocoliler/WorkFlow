@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import tempfile
 from time import monotonic, sleep
 
 from .delivery_process import _limited_process
@@ -97,6 +98,13 @@ def validate_profile(profile):
         "viewport": profile.get("viewport") or {"width": 1280, "height": 720},
         "init_scripts": profile.get("init_scripts", []),
         "steps": profile.get("steps", []),
+        "baseline_checks": profile.get("baseline_checks", {}),
+        "affected_paths": profile.get("affected_paths", []),
+    }
+    baseline_checks = result["baseline_checks"]
+    baseline_keys = {
+        "accessible_names", "hidden_elements", "focus_visible",
+        "reduced_motion", "duplicate_ids",
     }
     if (not isinstance(result["profile_id"], str) or len(result["profile_id"]) > 64
             or not _bounded(result["timeout_ms"], MAX_TIMEOUT_MS)
@@ -113,8 +121,27 @@ def validate_profile(profile):
             or any(
                 not _bounded(script, 4000, text=True)
                 for script in result["init_scripts"]
-            )):
+            )
+            or not isinstance(baseline_checks, dict)
+            or any(key not in baseline_keys for key in baseline_checks)
+            or any(type(value) is not bool for value in baseline_checks.values())
+            or not isinstance(result["affected_paths"], list)
+            or len(result["affected_paths"]) > 16):
         raise ExecutionFailure("VERIFICATION_PROFILE_INVALID")
+    normalized_paths = []
+    for value in result["affected_paths"]:
+        if (
+            not _bounded(value, 200, text=True)
+            or any(ord(character) < 32 or ord(character) == 127 for character in value)
+            or value.startswith(("/", "\\"))
+            or ":" in value
+            or "\\" in value
+            or any(part in {"", ".", ".."} for part in value.split("/"))
+        ):
+            raise ExecutionFailure("VERIFICATION_PROFILE_INVALID")
+        if value not in normalized_paths:
+            normalized_paths.append(value)
+    result["affected_paths"] = normalized_paths
     for step in result["steps"]:
         if (not isinstance(step, dict) or step.get("action") not in _ACTIONS
                 or any(key not in _ALLOWED_STEP_KEYS[step["action"]] for key in step)):
@@ -176,215 +203,7 @@ _ALLOWED_STEP_KEYS = {
     "waitFor": {"action", "expression", "timeout_ms"},
 }
 
-_SNAKE_INIT = r"""
-(() => {
-  window.__snakeTurns = [];
-  window.__audioEvents = [];
-  let coreValue;
-  Object.defineProperty(window, "SnakeCore", {
-    configurable: true,
-    get() { return coreValue; },
-    set(api) {
-      const originalTurn = api.turn;
-      coreValue = Object.freeze({
-        ...api,
-        turn(state, input) {
-          const result = originalTurn(state, input);
-          window.__snakeTurns.push({
-            input: typeof input === "string" ? input.toLowerCase() : input?.name,
-            ok: result.ok,
-            reason: result.reason || null,
-          });
-          return result;
-        },
-      });
-    },
-  });
-  function StubAudioContext() {
-    this.currentTime = 0;
-    this.destination = {};
-    this.state = "running";
-    this.createOscillator = () => ({
-      type: "sine",
-      frequency: {
-        setValueAtTime() {},
-        exponentialRampToValueAtTime() {},
-      },
-      connect() {},
-      start() { window.__audioEvents.push("start"); },
-      stop() {},
-    });
-    this.createGain = () => ({
-      gain: {
-        setValueAtTime() {},
-        exponentialRampToValueAtTime() {},
-      },
-      connect() {},
-    });
-    this.resume = () => Promise.resolve();
-  }
-  window.AudioContext = StubAudioContext;
-  window.webkitAudioContext = StubAudioContext;
-})()
-""".strip()
-
-_SNAKE_WEB_PROFILE = {
-    "profile_id": "snake-web-v1",
-    "timeout_ms": 15_000,
-    "console_errors": True,
-    "external_requests": True,
-    "responsive": True,
-    "viewport": {"width": 1280, "height": 900},
-    "init_scripts": [_SNAKE_INIT],
-    "steps": [
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.readyState === 'complete' && window.SnakeCore && "
-                "['#game-canvas','#game-overlay','#overlay-action','#score-value',"
-                "'#best-value','#length-value','#speed-value','#pause-button',"
-                "'#restart-button','#sound-toggle'].every(s => document.querySelector(s))"
-            ),
-        },
-        {
-            "action": "expect",
-            "expression": (
-                "(() => { const e=document.querySelector('#game-overlay'); "
-                "return !e.hidden && getComputedStyle(e).display !== 'none'; })()"
-            ),
-            "expect": True,
-        },
-        {"action": "click", "selector": "#overlay-action"},
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.querySelector('#status-label').textContent === '游戏进行中' && "
-                "document.querySelector('#game-overlay').hidden && "
-                "getComputedStyle(document.querySelector('#game-overlay')).display === 'none'"
-            ),
-        },
-        {"action": "key", "key": "ArrowLeft", "code": "ArrowLeft"},
-        {
-            "action": "expect",
-            "expression": (
-                "(() => { const r=window.__snakeTurns.at(-1); "
-                "return !!r && r.input==='left' && r.ok===false && r.reason==='cannot_reverse'; })()"
-            ),
-            "expect": True,
-        },
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.querySelector('#score-value').textContent !== '00' && "
-                "Number(document.querySelector('#length-value').textContent) >= 4 && "
-                "window.__audioEvents.length > 0"
-            ),
-        },
-        {
-            "action": "expect",
-            "expression": (
-                "(() => { const text=document.querySelector('#game-canvas').getAttribute('aria-label'); "
-                "return text.includes('当前得分 1') && text.includes('蛇身长度 4'); })()"
-            ),
-            "expect": True,
-        },
-        {"action": "click", "selector": "#pause-button"},
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.querySelector('#status-label').textContent === '游戏已暂停' && "
-                "!document.querySelector('#game-overlay').hidden && "
-                "getComputedStyle(document.querySelector('#game-overlay')).display !== 'none'"
-            ),
-        },
-        {"action": "click", "selector": "#overlay-action"},
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.querySelector('#status-label').textContent === '游戏进行中' && "
-                "document.querySelector('#game-overlay').hidden"
-            ),
-        },
-        {"action": "click", "selector": "#restart-button"},
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.querySelector('#status-label').textContent === '游戏进行中' && "
-                "document.querySelector('#score-value').textContent !== '00'"
-            ),
-        },
-        {"action": "evaluate", "expression": "window.__snakeTurns = []"},
-        {"action": "swipe", "selector": "#game-canvas", "dx": 23, "dy": 16},
-        {"action": "swipe", "selector": "#game-canvas", "dx": 24, "dy": 16},
-        {"action": "swipe", "selector": "#game-canvas", "dx": 17, "dy": 24},
-        {
-            "action": "expect",
-            "expression": (
-                "window.__snakeTurns.map(row => row.input + ':' + String(row.ok)).join(',')"
-            ),
-            "expect": "right:true,down:true",
-        },
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.querySelector('#status-label').textContent === '本局结束' && "
-                "document.querySelector('#best-value').textContent !== '00' && "
-                "localStorage.getItem('snake-club-best') === '1'"
-            ),
-            "timeout_ms": 8_000,
-        },
-        {
-            "action": "expect",
-            "expression": (
-                "document.querySelector('#overlay-action-label').textContent === '再来一局' && "
-                "document.querySelector('#overlay-kicker').textContent === 'GAME OVER'"
-            ),
-            "expect": True,
-        },
-        {"action": "reload"},
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.readyState === 'complete' && "
-                "document.querySelector('#best-value').textContent === '01' && "
-                "document.querySelector('#status-label').textContent === '等待开始'"
-            ),
-        },
-        {"action": "click", "selector": "#sound-toggle"},
-        {
-            "action": "expect",
-            "expression": (
-                "document.querySelector('#sound-toggle').getAttribute('aria-pressed') === 'false' && "
-                "document.querySelector('#sound-label').textContent === '音效 关' && "
-                "localStorage.getItem('snake-club-sound') === '0'"
-            ),
-            "expect": True,
-        },
-        {"action": "reload"},
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.readyState === 'complete' && "
-                "document.querySelector('#sound-toggle').getAttribute('aria-pressed') === 'false' && "
-                "document.querySelector('#sound-label').textContent === '音效 关'"
-            ),
-        },
-        {"action": "evaluate", "expression": "window.__audioEvents = []"},
-        {"action": "click", "selector": "#restart-button"},
-        {
-            "action": "waitFor",
-            "expression": (
-                "document.querySelector('#status-label').textContent === '游戏进行中' && "
-                "document.querySelector('#score-value').textContent !== '00' && "
-                "window.__audioEvents.length === 0"
-            ),
-        },
-    ],
-}
-
-BUILTIN_PROFILES = {
-    _SNAKE_WEB_PROFILE["profile_id"]: _SNAKE_WEB_PROFILE,
-}
+BUILTIN_PROFILES = {}
 
 
 def _profiles():
@@ -404,18 +223,19 @@ def profiles():
     return {"schema_version": "browser-profiles/v1", "profiles": list(_profiles().values())}
 
 
-def validate_bindings(values):
+def validate_bindings(values, known_profiles=None):
     if values in (None, []):
         return []
     if not isinstance(values, list) or len(values) > 4:
         raise ExecutionFailure("BROWSER_PROFILE_BINDING_INVALID")
     result, seen = [], set()
+    known = set(BUILTIN_PROFILES if known_profiles is None else known_profiles)
     for row in values:
         if not isinstance(row, dict) or set(row) - {"profile_id", "entry_path"}:
             raise ExecutionFailure("BROWSER_PROFILE_BINDING_INVALID")
         profile_id = row.get("profile_id")
         entry = str(row.get("entry_path", "index.html")).replace("\\", "/")
-        if (profile_id not in BUILTIN_PROFILES or profile_id in seen
+        if (profile_id not in known or profile_id in seen
                 or not entry or len(entry) > 200 or entry.startswith("/")
                 or ":" in entry or any(part in {"", ".", ".."} for part in entry.split("/"))
                 or not entry.casefold().endswith((".html", ".htm"))):
@@ -452,6 +272,22 @@ def run_bindings(workspace, bindings):
     return results
 
 
+def run_template_profiles(workspace, profiles):
+    """Run frozen Profile Pack definitions without consulting a mutable registry."""
+    results = []
+    for row in profiles:
+        result = run(
+            workspace, row["profile"], entry_path=row["entry_path"],
+        )
+        results.append({
+            **result,
+            "case_id": row.get("case_id") or (
+                "browser:" + row["profile_id"] + "@" + row["version"]
+            ),
+        })
+    return results
+
+
 def run(workspace, profile=None, *, entry_path="index.html"):
     """Run one local headless Chromium gate, retrying only startup failures."""
     normalized = validate_profile(profile)
@@ -468,6 +304,7 @@ def run(workspace, profile=None, *, entry_path="index.html"):
     except OSError:
         return _failure("BROWSER_PROFILE_WRITE_FAILED", 0)
     started = monotonic()
+    host_tmp = Path(tempfile.gettempdir()).resolve()
     result = None
     attempts = 0
     try:
@@ -476,6 +313,7 @@ def run(workspace, profile=None, *, entry_path="index.html"):
                 with _limited_process(
                     workspace, [node, str(script), browser, profile_name, entry_path],
                     process_count=24, memory_limit=768 * 1024 * 1024,
+                    temp_dir=host_tmp,
                 ) as process:
                     try:
                         out, err = process.communicate(timeout=60)
@@ -500,15 +338,40 @@ def run(workspace, profile=None, *, entry_path="index.html"):
                     "BROWSER_PROCESS_FAILED", round((monotonic() - started) * 1000),
                 )
                 break
-            stdout = out.decode("utf-8", errors="replace").strip()[-2000:]
+            stdout_text = out.decode("utf-8", errors="replace").strip()
+            stdout = stdout_text[-2000:]
             stderr = err.decode("utf-8", errors="replace").strip()[-2000:]
+            evidence = {}
+            try:
+                parsed = json.loads(stdout_text[-32000:]) if stdout_text else None
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                evidence = parsed
+                failure = evidence.get("failure")
+                if (
+                    isinstance(failure, dict)
+                    and failure.get("code") == "duplicate-id"
+                    and not evidence.get("affected_paths")
+                ):
+                    evidence["affected_paths"] = [entry_path]
+                if normalized["affected_paths"]:
+                    evidence["affected_paths"] = sorted(set([
+                        *evidence.get("affected_paths", []),
+                        *normalized["affected_paths"],
+                    ]))
             result = {
                 "case_id": "browser",
-                "status": "PASS" if code == 0 else "FAIL",
+                "status": (
+                    "PASS"
+                    if code == 0 and evidence.get("status", "PASS") == "PASS"
+                    else "FAIL"
+                ),
                 "exit_code": code,
                 "duration_ms": round((monotonic() - started) * 1000),
                 "stdout_tail": stdout,
                 "stderr_tail": stderr,
+                "evidence": evidence,
             }
             if code == 0 or not any(marker in stderr for marker in _STARTUP_RETRY_MARKERS):
                 break
@@ -524,6 +387,7 @@ def _skipped(reason):
     return {
         "case_id": "browser", "status": "NOT_RUN", "exit_code": None,
         "duration_ms": 0, "stdout_tail": "", "stderr_tail": reason,
+        "evidence": {},
     }
 
 
@@ -531,6 +395,7 @@ def _failure(code, duration_ms):
     return {
         "case_id": "browser", "status": "FAIL", "exit_code": None,
         "duration_ms": duration_ms, "stdout_tail": "", "stderr_tail": code,
+        "evidence": {"failure": {"code": code.lower().replace("_", "-")}},
     }
 
 
@@ -541,6 +406,7 @@ __all__ = [
     "profiles",
     "run",
     "run_bindings",
+    "run_template_profiles",
     "runtime_fingerprint",
     "validate_bindings",
     "validate_profile",

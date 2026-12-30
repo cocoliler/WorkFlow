@@ -1,0 +1,335 @@
+{
+  "schema_version": "verification-profile-pack/v1",
+  "profile_id": "snake-core-v1",
+  "version": "1.0.0",
+  "description": "??????? canonical vector Profile?",
+  "runner": "canonical",
+  "target_extensions": [
+    ".js",
+    ".mjs",
+    ".cjs"
+  ],
+  "canonical": {
+    "schema_version": "canonical-vectors/v1",
+    "profile_id": "snake-core-v1",
+    "language": "javascript",
+    "target_hint": "game-core.js",
+    "cases": [
+      {
+        "id": "initial-state",
+        "steps": [
+          {
+            "call": "createInitialState",
+            "save": "state",
+            "capture": "result",
+            "expect": {
+              "columns": 12,
+              "rows": 12,
+              "score": 0,
+              "status": "running",
+              "snake": [
+                {
+                  "x": 3,
+                  "y": 6
+                },
+                {
+                  "x": 2,
+                  "y": 6
+                },
+                {
+                  "x": 1,
+                  "y": 6
+                }
+              ],
+              "direction": {
+                "x": 1,
+                "y": 0,
+                "name": "right"
+              },
+              "food": {
+                "x": 4,
+                "y": 6
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "eat-grows-score-and-food",
+        "steps": [
+          {
+            "call": "createInitialState",
+            "save": "state",
+            "capture": "result"
+          },
+          {
+            "call": "tick",
+            "args": [
+              "$state"
+            ],
+            "save": "state",
+            "capture": "result.state",
+            "expect": {
+              "event": "ate",
+              "state": {
+                "score": 1,
+                "food": {
+                  "x": 0,
+                  "y": 0
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "direct-reversal-rejected",
+        "steps": [
+          {
+            "call": "createInitialState",
+            "save": "state",
+            "capture": "result"
+          },
+          {
+            "call": "turn",
+            "args": [
+              "$state",
+              "left"
+            ],
+            "capture": "result",
+            "expect": {
+              "ok": false,
+              "reason": "cannot_reverse"
+            }
+          }
+        ]
+      },
+      {
+        "id": "queued-turn-applied-per-tick",
+        "steps": [
+          {
+            "call": "createInitialState",
+            "save": "state",
+            "capture": "result"
+          },
+          {
+            "call": "turn",
+            "args": [
+              "$state",
+              "up"
+            ],
+            "capture": "result",
+            "expect": {
+              "ok": true,
+              "queued": true
+            }
+          },
+          {
+            "call": "tick",
+            "args": [
+              "$state"
+            ],
+            "save": "state",
+            "capture": "result.state",
+            "expect": {
+              "event": "moved",
+              "state": {
+                "direction": {
+                  "name": "up"
+                },
+                "snake": [
+                  {
+                    "x": 3,
+                    "y": 5
+                  },
+                  {
+                    "x": 3,
+                    "y": 6
+                  },
+                  {
+                    "x": 2,
+                    "y": 6
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "wall-boundary-collision",
+        "steps": [
+          {
+            "call": "createInitialState",
+            "save": "state",
+            "capture": "result"
+          },
+          {
+            "set": "state.snake",
+            "value": [
+              {
+                "x": 11,
+                "y": 6
+              },
+              {
+                "x": 10,
+                "y": 6
+              },
+              {
+                "x": 9,
+                "y": 6
+              }
+            ]
+          },
+          {
+            "set": "state.food",
+            "value": {
+              "x": 0,
+              "y": 0
+            }
+          },
+          {
+            "call": "tick",
+            "args": [
+              "$state"
+            ],
+            "save": "state",
+            "capture": "result.state",
+            "expect": {
+              "event": "collision",
+              "collision": "wall",
+              "state": {
+                "status": "game_over",
+                "collision": "wall"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "self-collision",
+        "steps": [
+          {
+            "call": "createInitialState",
+            "save": "state",
+            "capture": "result"
+          },
+          {
+            "set": "state.snake",
+            "value": [
+              {
+                "x": 2,
+                "y": 2
+              },
+              {
+                "x": 1,
+                "y": 2
+              },
+              {
+                "x": 1,
+                "y": 3
+              },
+              {
+                "x": 2,
+                "y": 3
+              },
+              {
+                "x": 3,
+                "y": 3
+              }
+            ]
+          },
+          {
+            "set": "state.direction",
+            "value": {
+              "x": 0,
+              "y": 1,
+              "name": "down"
+            }
+          },
+          {
+            "set": "state.food",
+            "value": {
+              "x": 10,
+              "y": 10
+            }
+          },
+          {
+            "call": "tick",
+            "args": [
+              "$state"
+            ],
+            "save": "state",
+            "capture": "result.state",
+            "expect": {
+              "event": "collision",
+              "collision": "self",
+              "state": {
+                "status": "game_over",
+                "collision": "self"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "reset-restores-initial",
+        "steps": [
+          {
+            "call": "createInitialState",
+            "save": "state",
+            "capture": "result"
+          },
+          {
+            "call": "tick",
+            "args": [
+              "$state"
+            ],
+            "save": "state",
+            "capture": "result.state"
+          },
+          {
+            "call": "turn",
+            "args": [
+              "$state",
+              "up"
+            ],
+            "capture": "result"
+          },
+          {
+            "call": "resetState",
+            "args": [
+              "$state"
+            ],
+            "save": "state",
+            "capture": "result",
+            "expect": {
+              "columns": 12,
+              "rows": 12,
+              "score": 0,
+              "status": "running",
+              "snake": [
+                {
+                  "x": 3,
+                  "y": 6
+                },
+                {
+                  "x": 2,
+                  "y": 6
+                },
+                {
+                  "x": 1,
+                  "y": 6
+                }
+              ],
+              "food": {
+                "x": 4,
+                "y": 6
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

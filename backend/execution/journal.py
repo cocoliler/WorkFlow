@@ -332,6 +332,8 @@ def snapshot(conn, run):
         result["stages"] = ir["stages"]
     if ir.get("template"):
         result["template"] = ir["template"]
+    if ir.get("template_bindings"):
+        result["template_bindings"] = ir["template_bindings"]
     sessions = conn.execute("""SELECT * FROM execution_agent_sessions WHERE run_id=?
                                ORDER BY node_id,parent_agent_id IS NOT NULL,agent_id""", (run["id"],))
     result["agents"] = [
@@ -390,6 +392,18 @@ def track_model_reservation(conn, run, event_type, payload, activity_id, limits=
             (run["id"], activity_id, reservation),
         )
     elif event_type == "model.completed" and type(payload.get("total_tokens")) is int:
+        if limits:
+            current = conn.execute(
+                """SELECT COALESCE(SUM(
+                     CASE WHEN activity_id=? THEN 0
+                          ELSE COALESCE(settled_tokens,reservation_tokens) END
+                   ),0)
+                   FROM execution_model_reservations
+                   WHERE run_id=? AND released=0""",
+                (activity_id, run["id"]),
+            ).fetchone()[0]
+            if current + payload["total_tokens"] > limits["total_tokens"]:
+                raise ExecutionFailure("RUN_MODEL_BUDGET_EXCEEDED")
         conn.execute(
             """UPDATE execution_model_reservations SET settled_tokens=?
                WHERE run_id=? AND activity_id=? AND released=0""",

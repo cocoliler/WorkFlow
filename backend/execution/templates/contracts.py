@@ -28,8 +28,13 @@ class TemplatePackReference(Contract):
     )
 
 
+class TemplatePackSelection(TemplatePackReference):
+    variables: dict[str, JsonValue] = Field(default_factory=dict, max_length=MAX_VARIABLES)
+
+
 class TemplateVariable(Contract):
     type: Literal["text", "identifier", "number", "boolean", "enum", "path", "json"]
+    source: Literal["binding", "release"] = "binding"
     required: bool = True
     max_length: int | None = Field(default=None, ge=1, le=4000)
     values: list[str] | None = Field(default=None, max_length=128)
@@ -60,6 +65,10 @@ class TemplateWorkflow(Contract):
     stages: list[str] = Field(default_factory=list, max_length=24)
     roles: list[str] = Field(default_factory=list, max_length=24)
     verification_profile_refs: list[str] = Field(default_factory=list, max_length=16)
+    delivery_profile_refs: list[str] = Field(default_factory=list, max_length=4)
+    browser_entry_variable: str | None = Field(
+        default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+    )
 
 
 class TemplateFile(Contract):
@@ -86,7 +95,7 @@ class TemplateDocument(Contract):
 
 
 class TemplatePackManifest(Contract):
-    schema_version: Literal["template-pack/v1"]
+    schema_version: Literal["template-pack/v1", "template-pack/v2"]
     template_id: str = Field(
         min_length=1, max_length=120,
         pattern=r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*){0,3}$",
@@ -111,9 +120,26 @@ class TemplatePackManifest(Contract):
             raise ValueError("template kinds must be unique")
         if any(not _VARIABLE_NAME.fullmatch(name) for name in self.variables):
             raise ValueError("template variable names must be identifiers")
-        outputs = [item.path.replace("\\", "/").casefold() for item in (*self.files, *self.documents)]
-        if len(outputs) != len(set(outputs)):
-            raise ValueError("template output paths must be unique")
+        if self.schema_version == "template-pack/v1" and any(
+                "source" in definition.model_fields_set
+                for definition in self.variables.values()):
+            raise ValueError("variable source requires template-pack/v2")
+        if (self.workflow.browser_entry_variable
+                and self.workflow.browser_entry_variable not in self.variables):
+            raise ValueError("browser_entry_variable must name a declared variable")
+        if (self.workflow.browser_entry_variable
+                and self.variables[self.workflow.browser_entry_variable].type != "path"):
+            raise ValueError("browser_entry_variable must be a path variable")
+        owners = {}
+        for item in (*self.files, *self.documents):
+            path = item.path.replace("\\", "/").casefold()
+            role = getattr(item, "role")
+            prior = owners.setdefault(path, set())
+            if role in prior:
+                raise ValueError("template output paths must be unique")
+            prior.add(role)
+            if len(prior) > 1 and prior != {"baseline_file", "model_artifact"}:
+                raise ValueError("template output paths must be unique")
         return self
 
 
@@ -127,6 +153,7 @@ __all__ = [
     "TemplateFile",
     "TemplatePackManifest",
     "TemplatePackReference",
+    "TemplatePackSelection",
     "TemplateVariable",
     "TemplateWorkflow",
 ]

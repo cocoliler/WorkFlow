@@ -31,7 +31,8 @@ DELEGATION_PROFILE = "engineering.native.deepseek.delegation/v1"
 # 调用次数已经授权，token 额度就必须覆盖这些调用，否则节点会在调用次数还没用完时先耗尽额度。
 TOKENS_PER_MODEL_CALL = 12_000
 DEEPSEEK_BUDGET = {"model_calls": 6, "tool_calls": 16, "total_tokens": 6 * TOKENS_PER_MODEL_CALL,
-                   "output_tokens": 8192, "duration_seconds": 90, "max_repairs": 2}
+                   "output_tokens": 8192, "duration_seconds": 90, "max_repairs": 2,
+                   "token_budget_mode": "soft"}
 
 
 DELEGATION_BUDGET = {**DEEPSEEK_BUDGET, "model_calls": 16, "tool_calls": 44,

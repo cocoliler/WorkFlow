@@ -144,11 +144,23 @@ def checks(directory):
     return plan
 
 
-def run(directory, profile=None, canonical=None, browsers=None):
+def run(
+    directory, profile=None, canonical=None, browsers=None, template_profiles=None,
+    canonical_profiles=None,
+):
     """执行全部检查并返回逐项结果；不抛异常，失败交给调用方判定。"""
     plan = checks(directory)
 
     def run_plan(item):
+        if (
+            item["case_id"] == "node-test"
+            and any(
+                row.get("runner") == "command"
+                and (row.get("profile") or {}).get("operation") == "node-test"
+                for row in (template_profiles or ())
+            )
+        ):
+            return None
         if "node_check" in item:
             outcome = _node_syntax(
                 Path(directory), item["node"], item["node_check"], item["timeout"],
@@ -157,7 +169,8 @@ def run(directory, profile=None, canonical=None, browsers=None):
             outcome = _execute(directory, item["argv"], item["timeout"])
         else:
             outcome = {key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}
-        if (canonical and item["case_id"] == "node-test"
+        if ((canonical or browsers or template_profiles)
+                and item["case_id"] == "node-test"
                 and outcome["status"] == "NOT_RUN"
                 and outcome["stderr_tail"] == "NO_NODE_TEST_FILES"):
             return None
@@ -169,7 +182,9 @@ def run(directory, profile=None, canonical=None, browsers=None):
     if canonical:
         jobs.append((
             next_index,
-            lambda: canonical_vectors.run(directory, canonical),
+            lambda: canonical_vectors.run(
+                directory, canonical, canonical_profiles,
+            ),
         ))
         next_index += 1
     if browsers:
@@ -177,10 +192,19 @@ def run(directory, profile=None, canonical=None, browsers=None):
             next_index,
             lambda: browser_gate.run_bindings(directory, browsers),
         ))
-    elif (Path(directory) / "index.html").is_file():
+        next_index += 1
+    elif not template_profiles and (Path(directory) / "index.html").is_file():
         jobs.append((
             next_index,
             lambda: [browser_gate.run(directory, profile)],
+        ))
+        next_index += 1
+    if template_profiles:
+        jobs.append((
+            next_index,
+            lambda: _run_template_profiles(
+                directory, template_profiles,
+            ),
         ))
     collected = {}
     if jobs:
@@ -200,6 +224,87 @@ def run(directory, profile=None, canonical=None, browsers=None):
             results.extend(value)
         elif value is not None:
             results.append(value)
+    return results
+
+
+def _run_template_profiles(directory, profiles):
+    root = Path(directory).resolve()
+    results = []
+    browser_profiles = []
+    for row in profiles:
+        if row.get("runner", "browser") == "browser":
+            browser_profiles.append(row)
+            continue
+        if row.get("runner") != "command":
+            results.append({
+                "case_id": row.get("case_id") or "profile:" + row["profile_id"],
+                "status": "FAIL", "exit_code": None, "duration_ms": 0,
+                "stdout_tail": "", "stderr_tail": "UNSUPPORTED_PROFILE_RUNNER",
+            })
+            continue
+        command = row.get("profile") or {}
+        operation = command.get("operation")
+        timeout = command.get("timeout_ms", 60_000)
+        paths = sorted({
+            path.resolve()
+            for pattern in command.get("patterns", ())
+            for path in root.glob(pattern)
+            if path.is_file()
+            and not path.is_symlink()
+            and path.resolve().is_relative_to(root)
+        })
+        if not paths:
+            result = _skipped(
+                "command:" + row["profile_id"] + "@" + row["version"],
+                "NO_MATCHING_FILES",
+            )
+        else:
+            relative = [path.relative_to(root).as_posix() for path in paths]
+            if operation == "node-test":
+                node = shutil.which("node")
+                argv = (
+                    [node, "--test", "--test-isolation=none", *relative]
+                    if node else None
+                )
+                if argv is None:
+                    result = _skipped(
+                        "command:" + row["profile_id"] + "@" + row["version"],
+                        "NODE_UNAVAILABLE",
+                    )
+                else:
+                    result = {
+                        "case_id": (
+                            row.get("case_id") or
+                            "command:" + row["profile_id"] + "@" + row["version"]
+                        ),
+                        **_execute(root, argv, timeout),
+                    }
+            elif operation == "python-unittest":
+                modules = [
+                    path.removesuffix(".py").replace("/", ".")
+                    for path in relative
+                    if path.endswith(".py")
+                ]
+                argv = [
+                    str(registered_interpreter()), "-m", "unittest", *modules,
+                ]
+                result = {
+                    "case_id": (
+                        row.get("case_id") or
+                        "command:" + row["profile_id"] + "@" + row["version"]
+                    ),
+                    **_execute(root, argv, timeout),
+                }
+            else:
+                result = _skipped(
+                    "command:" + row["profile_id"] + "@" + row["version"],
+                    "UNSUPPORTED_COMMAND_OPERATION",
+                )
+        results.append(result)
+    if browser_profiles:
+        results.extend(
+            browser_gate.run_template_profiles(root, browser_profiles),
+        )
     return results
 
 
@@ -253,12 +358,19 @@ def extract(archive_path, directory):
     return root
 
 
-def cold_run(archive_path, directory, profile=None, canonical=None, browsers=None):
+def cold_run(
+    archive_path, directory, profile=None, canonical=None, browsers=None,
+    template_profiles=None, canonical_profiles=None,
+):
     """交付包复验：在解包后的干净目录重跑同一组检查，含冻结的独立测试。"""
     root = extract(archive_path, directory)
     results = [{"case_id": "cold:" + item["case_id"],
                 **{key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}}
-               for item in run(root, profile, canonical, browsers)]
+               | ({"evidence": item["evidence"]} if item.get("evidence") else {})
+               for item in run(
+                   root, profile, canonical, browsers, template_profiles,
+                   canonical_profiles,
+               )]
     if any(path.is_file() for path in (root / "verification").glob("test_*.py")):
         outcome = _execute(root, [str(registered_interpreter()), "-m", "unittest", "discover", "-s", "verification",
                                   "-p", "test_*.py"], 120)

@@ -248,6 +248,11 @@ def _scenario(app, frozen, monkeypatch, *, disable_reuse):
                 "browser_profiles": [{
                     "profile_id": "snake-web-v1", "entry_path": "index.html",
                 }],
+                "template_packs": [{
+                    "template_id": "docs/acceptance-report",
+                    "version": "2.0.0",
+                    "variables": {"product_name": "Snake Benchmark"},
+                }],
             })
             assert binding.status_code == 200, binding.text
             binding_id = binding.json()["id"]
@@ -294,15 +299,24 @@ def _scenario(app, frozen, monkeypatch, *, disable_reuse):
             total_seconds = perf_counter() - started
 
     public_artifacts = release["artifacts"] if release else []
-    complete_artifacts = [
-        item for item in public_artifacts
-        if item.get("source_kind") == "WORKFLOW"
-        and item.get("manual_modified") is False
-        and item.get("source_run_id")
-        and item.get("source_artifact_id")
-        and item.get("verification_refs")
-    ]
+    complete_artifacts = []
+    for item in public_artifacts:
+        workflow_source = (
+            item.get("source_kind") == "WORKFLOW"
+            and item.get("manual_modified") is False
+            and item.get("source_run_id")
+            and item.get("source_artifact_id")
+            and item.get("verification_refs")
+        )
+        host_source = (
+            item.get("asset_origin") == "HOST_GENERATED"
+            and item.get("manual_modified") is False
+            and item.get("template_refs")
+        )
+        if workflow_source or host_source:
+            complete_artifacts.append(item)
     rendered = release.get("rendered_artifacts", []) if release else []
+    rendered_documents = release.get("rendered_documents", []) if release else []
     node_launches = (
         counters["node_checks"]
         + counters["canonical_runs"]
@@ -366,10 +380,11 @@ def _scenario(app, frozen, monkeypatch, *, disable_reuse):
                 if public_artifacts else None
             ),
             "rendered_artifacts": len(rendered),
-            "rendered_manifest_bound": bool(rendered) and all(
+            "rendered_documents": len(rendered_documents),
+            "rendered_manifest_bound": bool(rendered and rendered_documents) and all(
                 row.get("manifest_hash") == release.get("manifest_hash")
                 and row.get("source_sha256") != row.get("rendered_sha256")
-                for row in rendered
+                for row in [*rendered, *rendered_documents]
             ),
         },
     }
@@ -391,28 +406,33 @@ def test_full_snake_replay_with_and_without_reuse(project, monkeypatch):
         _scenario(app, frozen, monkeypatch, disable_reuse=True)
         if mode != "optimized" else None
     )
-    optimized = _scenario(app, frozen, monkeypatch, disable_reuse=False)
+    optimized = (
+        _scenario(app, frozen, monkeypatch, disable_reuse=False)
+        if mode != "baseline" else None
+    )
 
     if baseline is not None:
         assert baseline["reuse"]["second_run_reused_nodes"] == 0
         assert baseline["resources"]["model_calls"] == 10
-    assert optimized["reuse"]["second_run_reused_nodes"] == 4
-    assert optimized["reuse"]["second_run_rerun_nodes"] == 1
-    assert optimized["resources"]["model_calls"] == 6
-    assert optimized["resources"]["model_calls_by_node"] == {"T1": 1, "T2": 1, "T3": 1, "T4": 1, "T5": 2}
-    assert optimized["reuse"]["verification_cache"]["misses"] == 1
-    assert optimized["reuse"]["verification_cache"]["hits"] == 3
-    assert optimized["resources"]["browser_gates"] == 3
-    assert optimized["resources"]["browser_sessions"] >= 3
-    assert optimized["resources"]["canonical_runner_launches"] == 3
-    assert optimized["delivery"] == {
-        "release_status": "DELIVERED",
-        "release_artifacts": 5,
-        "source_complete_artifacts": 5,
-        "source_completeness_rate": 1.0,
-        "rendered_artifacts": 1,
-        "rendered_manifest_bound": True,
-    }
+    if optimized is not None:
+        assert optimized["reuse"]["second_run_reused_nodes"] == 4
+        assert optimized["reuse"]["second_run_rerun_nodes"] == 1
+        assert optimized["resources"]["model_calls"] == 6
+        assert optimized["resources"]["model_calls_by_node"] == {"T1": 1, "T2": 1, "T3": 1, "T4": 1, "T5": 2}
+        assert optimized["reuse"]["verification_cache"]["misses"] == 1
+        assert optimized["reuse"]["verification_cache"]["hits"] == 3
+        assert optimized["resources"]["browser_gates"] == 3
+        assert optimized["resources"]["browser_sessions"] >= 3
+        assert optimized["resources"]["canonical_runner_launches"] == 3
+        assert optimized["delivery"] == {
+            "release_status": "DELIVERED",
+            "release_artifacts": 6,
+            "source_complete_artifacts": 6,
+            "source_completeness_rate": 1.0,
+            "rendered_artifacts": 1,
+            "rendered_documents": 1,
+            "rendered_manifest_bound": True,
+        }
     if baseline is not None:
         assert baseline["resources"]["browser_gates"] == 6
         assert baseline["resources"]["browser_sessions"] >= 6

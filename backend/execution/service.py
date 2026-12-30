@@ -1,24 +1,26 @@
 """执行绑定、顺序调度和可信本地工作区的应用服务。"""
 import asyncio
 from collections import Counter
+from copy import deepcopy
 from hashlib import sha256
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shutil
 from threading import Event, Lock
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from backend.discussions.errors import ApiError
-from backend.planning.contracts import compile_task_contract
+from backend.planning.contracts import artifact_format, compile_task_contract
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import (assembly, assembly_verify, browser_gate, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
                canonical_vectors as canonical_vector_registry, journal, model_nodes, node_cache,
                adaptive_budget, node_checkpoint, release_manifest, rework, verification_agent,
-               verification_cache)
+               verification_cache, profile_pack, delivery_policy, preview)
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
@@ -29,6 +31,8 @@ from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspa
 from .workflow import workflow_resources
 from .workflow_operations import execute_builtin
 from .templates import TemplateRegistry, TemplateRegistryError
+from .templates import binding as template_binding
+from .templates import cas as template_cas
 
 
 logger = logging.getLogger("flowstudio.execution")
@@ -61,9 +65,19 @@ class ExecutionService:
             if value.strip()
         )
         self.templates = TemplateRegistry(template_roots)
+        profile_roots = [
+            Path(__file__).resolve().parent / "profiles" / "packs",
+        ]
+        profile_roots.extend(
+            Path(value).expanduser()
+            for value in os.getenv("FLOWSTUDIO_PROFILE_ROOTS", "").split(os.pathsep)
+            if value.strip()
+        )
+        self.profiles = profile_pack.VerificationProfileRegistry(profile_roots)
         self._active = {}
         self._active_lock = Lock()
         self._dispatch_lock = Lock()
+        self.previews = preview.StaticPreviewManager()
         db = store.db_path.resolve()
         self.root = db.with_name(db.name + ".execution")
         self.configuration = {"profile_revision": PROFILE, "workspace_root": self.root.name,
@@ -75,6 +89,7 @@ class ExecutionService:
     def start_worker(self):
         initialize(self.store)
         self._register_template_versions()
+        self._register_profile_versions()
         with self.store._write() as conn:
             self._recover(conn, startup=True)
         self.stopping = False
@@ -108,6 +123,32 @@ class ExecutionService:
                     ),
                 )
 
+    def _register_profile_versions(self):
+        profiles = self.profiles.list()["profiles"]
+        with self.store._write() as conn:
+            for profile in profiles:
+                prior = conn.execute(
+                    """SELECT manifest_hash FROM execution_profile_versions
+                       WHERE profile_id=? AND version=?""",
+                    (profile["profile_id"], profile["version"]),
+                ).fetchone()
+                if prior is not None:
+                    if prior["manifest_hash"] != profile["manifest_hash"]:
+                        raise profile_pack.ProfilePackError(
+                            "PROFILE_VERSION_IMMUTABLE",
+                            f"{profile['profile_id']}@{profile['version']}",
+                        )
+                    continue
+                conn.execute(
+                    """INSERT INTO execution_profile_versions
+                       (profile_id,version,manifest_hash,registered_at)
+                       VALUES (?,?,?,?)""",
+                    (
+                        profile["profile_id"], profile["version"],
+                        profile["manifest_hash"], timestamp(),
+                    ),
+                )
+
     async def stop_worker(self):
         with self._active_lock:
             self.stopping = True
@@ -116,6 +157,7 @@ class ExecutionService:
         if self.worker is not None:
             await self.worker
             self.worker = None
+        self.previews.stop_all()
 
     def _profile(self, mode, check=None, allow_delegation=False):
         if mode == "FIXTURE":
@@ -174,22 +216,84 @@ class ExecutionService:
             bound = conn.execute("""SELECT 1 FROM execution_bindings WHERE project_id=? AND plan_revision_id=?
                 AND json_extract(binding_json,'$.ir.source.package_hash')=? LIMIT 1""",
                                  (pid, plan_id, package.package_hash)).fetchone()
+        language_by_suffix = {
+            ".py": "python", ".js": "javascript", ".mjs": "javascript",
+            ".cjs": "javascript", ".jsx": "javascript", ".ts": "typescript",
+            ".tsx": "typescript", ".html": "html", ".htm": "html",
+            ".css": "css",
+        }
+        compatibility = {
+            "languages": sorted({
+                language_by_suffix[Path(str(item.target_path)).suffix.casefold()]
+                for task in content.tasks
+                for item in task.deliverables
+                if item.target_path
+                and Path(str(item.target_path)).suffix.casefold() in language_by_suffix
+            }),
+            "capabilities": sorted({
+                row.capability
+                for row in content.capability_requirements.engineering
+            }),
+            "artifact_formats": sorted({
+                artifact_format(item.model_dump(mode="json"))
+                for task in content.tasks
+                for item in task.deliverables
+            }),
+        }
         return {"plan_revision_id": plan_id, "package_hash": package.package_hash,
                 "status": package.handoff.status, "reasons": package.handoff.reasons,
                 "registered": package.handoff.registered, "bound": bound is not None,
                 "task_count": len(content.tasks),
                 "work_package_count": sum(row.kind == "WORK_PACKAGE" for row in content.modules),
+                "compatibility": compatibility,
                 "real_issues": issues}
 
     def canonical_vectors(self, pid):
         with self.store.connect() as conn:
             self.services.projects.require_in(conn, pid)
-        return canonical_vector_registry.profiles()
+        profiles = []
+        for row in self.profiles.list()["profiles"]:
+            if row["runner"] != "canonical":
+                continue
+            profile = self.profiles.bind([{
+                "profile_id": row["profile_id"], "version": row["version"],
+            }])[0]
+            profiles.append({
+                **profile["profile"],
+                "profile_hash": digest(profile["profile"]),
+                "version": profile["version"],
+                "manifest_hash": profile["manifest_hash"],
+            })
+        return {
+            "schema_version": canonical_vector_registry.SCHEMA_VERSION,
+            "profiles": sorted(
+                profiles, key=lambda row: row["profile_id"],
+            ),
+        }
 
     def browser_profiles(self, pid):
         with self.store.connect() as conn:
             self.services.projects.require_in(conn, pid)
-        return browser_gate.profiles()
+        profiles = []
+        for row in self.profiles.list()["profiles"]:
+            if row["runner"] != "browser":
+                continue
+            profile = self.profiles.bind([{
+                "profile_id": row["profile_id"], "version": row["version"],
+            }])[0]
+            profiles.append({
+                "profile_id": profile["profile_id"],
+                "profile_hash": digest(profile["profile"]),
+                "version": profile["version"],
+                "manifest_hash": profile["manifest_hash"],
+                "steps": profile["profile"].get("steps", []),
+            })
+        return {
+            "schema_version": "browser-profiles/v1",
+            "profiles": sorted(
+                profiles, key=lambda row: row["profile_id"],
+            ),
+        }
 
     def template_packs(self, pid):
         with self.store.connect() as conn:
@@ -204,6 +308,11 @@ class ExecutionService:
         except TemplateRegistryError as error:
             raise ApiError(error.code, "找不到指定版本的宿主模板", status=404) from None
 
+    def verification_profiles(self, pid):
+        with self.store.connect() as conn:
+            self.services.projects.require_in(conn, pid)
+        return self.profiles.list()
+
     def _freeze_templates(self, references):
         try:
             return self.templates.freeze(references)
@@ -212,16 +321,214 @@ class ExecutionService:
                 error.code, "模板引用、版本或完整性校验失败", status=422,
             ) from None
 
+    def _bind_templates(self, selections):
+        try:
+            bound = self.templates.bind(selections)
+            for kind in ("scaffold", "documentation"):
+                if sum(kind in row.get("kind", ()) for row in bound) > 1:
+                    raise TemplateRegistryError("TEMPLATE_BINDING_CONFLICT")
+            return bound
+        except TemplateRegistryError as error:
+            raise ApiError(
+                error.code, "模板引用、变量、版本或完整性校验失败", status=422,
+            ) from None
+
+    def _bind_canonical_vectors(self, values):
+        if values in (None, []):
+            return [], [], []
+        profiles, runs = {}, {}
+        try:
+            for row in values:
+                profile_id = row.get("profile_id") if isinstance(row, dict) else None
+                if not isinstance(profile_id, str):
+                    raise ExecutionFailure("CANONICAL_VECTOR_PROFILE_INVALID")
+                resolved = self.profiles.latest(profile_id, "canonical")
+                profiles[profile_id] = resolved["profile"]
+                runs[(profile_id, resolved["version"])] = resolved
+            normalized = canonical_vector_registry.validate_bindings(
+                values, profiles,
+            )
+        except (ExecutionFailure, profile_pack.ProfilePackError):
+            raise ApiError(
+                "CANONICAL_VECTOR_PROFILE_INVALID",
+                "canonical vectors 配置或目标路径无效",
+                status=422,
+            ) from None
+        metadata = canonical_vector_registry.metadata(normalized, profiles)
+        resolved_runs = []
+        for binding, item in zip(normalized, metadata):
+            profile = runs[
+                (binding["profile_id"], self.profiles.latest(
+                    binding["profile_id"], "canonical",
+                )["version"])
+            ]
+            resolved_runs.append({
+                "profile_id": profile["profile_id"],
+                "version": profile["version"],
+                "manifest_hash": profile["manifest_hash"],
+                "target_path": binding["target_path"],
+                "profile": profile["profile"],
+            })
+            item["version"] = profile["version"]
+            item["manifest_hash"] = profile["manifest_hash"]
+        return normalized, metadata, resolved_runs
+
+    def _bind_browser_profiles(self, values):
+        if values in (None, []):
+            return [], [], []
+        known = {
+            row["profile_id"]
+            for row in self.profiles.list()["profiles"]
+            if row["runner"] == "browser"
+        }
+        try:
+            normalized = browser_gate.validate_bindings(values, known)
+            runs, metadata = [], []
+            for binding in normalized:
+                profile = self.profiles.latest(
+                    binding["profile_id"], "browser",
+                )
+                metadata.append({
+                    "profile_id": binding["profile_id"],
+                    "profile_hash": digest(profile["profile"]),
+                    "version": profile["version"],
+                    "manifest_hash": profile["manifest_hash"],
+                    "entry_path": binding["entry_path"],
+                })
+                runs.append({
+                    "profile_id": profile["profile_id"],
+                    "version": profile["version"],
+                    "manifest_hash": profile["manifest_hash"],
+                    "runner": "browser",
+                    "entry_path": binding["entry_path"],
+                    "profile": profile["profile"],
+                    "case_id": "browser:" + binding["profile_id"],
+                })
+        except (
+            ExecutionFailure, profile_pack.ProfilePackError,
+        ):
+            raise ApiError(
+                "BROWSER_PROFILE_BINDING_INVALID",
+                "浏览器宿主 Profile 或入口路径无效",
+                status=422,
+            ) from None
+        return normalized, metadata, runs
+
+    def _resolve_template_profiles(self, projection, bindings, ir):
+        try:
+            profiles = self.profiles.bind(
+                projection.get("verification_profile_refs") or (),
+            )
+        except profile_pack.ProfilePackError as error:
+            raise ApiError(
+                error.code,
+                "模板引用的验证 Profile 无效或完整性发生变化",
+                status=422,
+            ) from None
+        targets = [
+            str(port.get("target_path") or "").replace("\\", "/")
+            for node in ir.get("nodes", ())
+            for port in node.get("output_ports", ())
+            if port.get("target_path")
+        ]
+        result = []
+        for profile in profiles:
+            if profile["runner"] == "command":
+                result.append({
+                    "profile_id": profile["profile_id"],
+                    "version": profile["version"],
+                    "manifest_hash": profile["manifest_hash"],
+                    "runner": profile["runner"],
+                    "profile": profile["profile"],
+                    "case_id": (
+                        "command:" + profile["profile_id"] + "@"
+                        + profile["version"]
+                    ),
+                })
+                continue
+            if profile["runner"] != "browser":
+                raise ApiError(
+                    "TEMPLATE_PROFILE_RUNNER_UNSUPPORTED",
+                    "模板引用了当前入口不支持的 Profile runner",
+                    status=422,
+                )
+            reference = f"{profile['profile_id']}@{profile['version']}"
+            owners = [
+                binding for binding in bindings
+                if reference in (
+                    binding.get("workflow", {}).get(
+                        "verification_profile_refs", (),
+                    )
+                )
+            ]
+            candidates = []
+            for binding in owners:
+                variable = binding.get("workflow", {}).get(
+                    "browser_entry_variable",
+                )
+                if variable and binding.get("variables", {}).get(variable):
+                    candidates.append(binding["variables"][variable])
+            if candidates:
+                normalized = {
+                    str(path).replace("\\", "/")
+                    for path in candidates
+                }
+                if len(normalized) != 1:
+                    raise ApiError(
+                        "TEMPLATE_PROFILE_TARGET_CONFLICT",
+                        "模板验证 Profile 的入口变量不一致",
+                        status=422,
+                    )
+                entry_path = next(iter(normalized))
+            else:
+                matching = {
+                    path for path in targets
+                    if Path(path).suffix.casefold() in set(profile["target_extensions"])
+                }
+                if len(matching) != 1:
+                    raise ApiError(
+                        "TEMPLATE_PROFILE_TARGET_MISSING",
+                        "无法为模板验证 Profile 唯一确定浏览器入口",
+                        status=422,
+                    )
+                entry_path = next(iter(matching))
+            if entry_path not in targets:
+                raise ApiError(
+                    "TEMPLATE_PROFILE_TARGET_MISSING",
+                    "模板验证 Profile 入口未匹配冻结 HTML 产物",
+                    status=422,
+                )
+            result.append({
+                "profile_id": profile["profile_id"],
+                "version": profile["version"],
+                "manifest_hash": profile["manifest_hash"],
+                "runner": profile["runner"],
+                "entry_path": entry_path,
+                "profile": profile["profile"],
+            })
+        return result
+
     def bind(self, pid, plan_id, executor, request_id, *, mode="FIXTURE", check=None, allow_delegation=False,
              workflow=None, git_source=None, expected_package_hash=None, verification_profile=None,
-             canonical_vectors=None, browser_profiles=None, template_packs=None):
+             canonical_vectors=None, browser_profiles=None, template_packs=None,
+             token_budget_mode="soft", delivery_profile=None):
         validate_executor(executor)
+        if token_budget_mode not in {"off", "soft", "hard"}:
+            raise ApiError(
+                "BUDGET_POLICY_INVALID",
+                "节点 Token 预算策略必须是 off、soft 或 hard",
+                status=422,
+            )
         if git_source is not None:
             if workflow is None or mode != "DEEPSEEK" or check is None:
                 raise ApiError("GIT_BASE_MODE_UNSUPPORTED", "Git 源码修改需要显式工作流和 DeepSeek 静态验收", status=422)
             if workflow.delivery is not None:
                 raise ApiError("GIT_BASE_BUILD_UNSUPPORTED", "Git 源码修改支持静态验收，当前构建配置无法执行该源码", status=422)
         configuration, resource = self._profile(mode, check, allow_delegation)
+        configuration = {
+            **configuration,
+            "token_budget_mode": token_budget_mode,
+        }
         if verification_profile is not None:
             try:
                 normalized_profile = browser_gate.validate_profile(verification_profile)
@@ -232,41 +539,57 @@ class ExecutionService:
             configuration = {**configuration, "verification_profile": normalized_profile}
         normalized_vectors = []
         if canonical_vectors is not None:
-            try:
-                normalized_vectors = canonical_vector_registry.validate_bindings(canonical_vectors)
-            except ExecutionFailure:
-                raise ApiError(
-                    "CANONICAL_VECTOR_PROFILE_INVALID", "canonical vectors 配置或目标路径无效", status=422,
-                ) from None
+            normalized_vectors, vector_metadata, vector_runs = (
+                self._bind_canonical_vectors(canonical_vectors)
+            )
             if _private(dump(normalized_vectors), self.model_secret):
                 raise ApiError("VALIDATION_FAILED", "canonical vectors 配置不能包含密钥", status=422)
             if normalized_vectors:
                 configuration = {
                     **configuration,
                     "canonical_vectors": normalized_vectors,
-                    "canonical_vector_metadata": canonical_vector_registry.metadata(normalized_vectors),
+                    "canonical_vector_metadata": vector_metadata,
+                    "canonical_profile_runs": vector_runs,
                 }
         normalized_browsers = []
         if browser_profiles is not None:
-            try:
-                normalized_browsers = browser_gate.validate_bindings(browser_profiles)
-            except ExecutionFailure:
-                raise ApiError(
-                    "BROWSER_PROFILE_BINDING_INVALID", "浏览器宿主 Profile 或入口路径无效", status=422,
-                ) from None
+            normalized_browsers, browser_metadata, browser_runs = (
+                self._bind_browser_profiles(browser_profiles)
+            )
             if _private(dump(normalized_browsers), self.model_secret):
                 raise ApiError("VALIDATION_FAILED", "浏览器宿主 Profile 配置不能包含密钥", status=422)
             if normalized_browsers:
                 configuration = {
                     **configuration,
                     "browser_profiles": normalized_browsers,
-                    "browser_profile_metadata": browser_gate.metadata(normalized_browsers),
+                    "browser_profile_metadata": browser_metadata,
+                    "browser_profile_runs": browser_runs,
                 }
-        frozen_templates = self._freeze_templates(template_packs)
-        if frozen_templates:
+        resolved_templates = self._bind_templates(template_packs or ())
+        if resolved_templates and _private(
+            dump(resolved_templates), self.model_secret,
+        ):
+            raise ApiError(
+                "VALIDATION_FAILED",
+                "模板绑定变量不能包含密钥",
+                status=422,
+            )
+        template_refs = [
+            {
+                "template_id": row["template_id"],
+                "version": row["version"],
+                "manifest_hash": row["manifest_hash"],
+            }
+            for row in resolved_templates
+        ]
+        v2_templates = [
+            row for row in resolved_templates
+            if row["schema_version"] == "template-pack/v2"
+        ]
+        if template_refs:
             configuration = {
                 **configuration,
-                "template_refs": frozen_templates,
+                "template_refs": template_refs,
             }
         package = self.packages.get(pid, plan_id, request_id)
         if expected_package_hash is not None and package.package_hash != expected_package_hash:
@@ -276,11 +599,192 @@ class ExecutionService:
         if mode == "DEEPSEEK" and len(package.content.tasks) > MAX_DEEPSEEK_NODES:
             raise ApiError("EXECUTION_PLAN_LIMIT", f"真实执行最多支持 {MAX_DEEPSEEK_NODES} 个节点", status=422)
         ir = compile_package(package, resource, workflow=workflow)
-        if frozen_templates:
-            self._validate_template_compatibility(frozen_templates, ir, check)
+        template_projection = None
+        template_profile_runs = []
+        if template_refs:
+            self._validate_template_compatibility(template_refs, ir, check)
             if not ir.get("template"):
                 ir["template"] = {}
-            ir["template"]["packs"] = frozen_templates
+            ir["template"]["packs"] = template_refs
+        if v2_templates:
+            try:
+                template_projection = template_binding.project(v2_templates, ir)
+                template_profile_runs = self._resolve_template_profiles(
+                    template_projection, v2_templates, ir,
+                )
+                template_product = [
+                    {
+                        key: profile[key]
+                        for key in (
+                            "profile_id", "version", "manifest_hash",
+                            "runner",
+                        )
+                    } | (
+                        {"entry_path": profile["entry_path"]}
+                        if "entry_path" in profile else {}
+                    )
+                    for profile in template_profile_runs
+                ]
+                template_projection["verification_profiles"] = template_product
+                template_projection["projection_digest"] = (
+                    "sha256:" + digest(template_projection)
+                )
+                template_cas.snapshot_bindings(
+                    self.templates, self.root, v2_templates,
+                )
+            except template_binding.TemplateProjectionError as error:
+                raise ApiError(
+                    error.code,
+                    "宿主模板投影或路径校验失败",
+                    status=422,
+                ) from None
+            except template_cas.TemplateAssetError:
+                raise ApiError(
+                    "TEMPLATE_SNAPSHOT_UNAVAILABLE",
+                    "模板资产无法冻结到执行仓库",
+                    status=422,
+                ) from None
+            configuration = {
+                **configuration,
+                "template_binding_version": 2,
+                "template_bindings": v2_templates,
+                "template_projection_digest": template_projection["projection_digest"],
+                "template_verification_profiles": template_profile_runs,
+            }
+            ir["template_binding_version"] = 2
+            ir["template_bindings"] = [
+                {
+                    "template_id": row["template_id"],
+                    "version": row["version"],
+                    "manifest_hash": row["manifest_hash"],
+                    "values_digest": row["values_digest"],
+                    "projection_digest": row["projection_digest"],
+                }
+                for row in v2_templates
+            ]
+            ir["template_projection"] = template_projection
+        delivery_refs = list(
+            (template_projection or {}).get("delivery_profile_refs", ())
+        )
+        if delivery_profile is not None:
+            if delivery_refs and delivery_refs != [delivery_profile]:
+                raise ApiError(
+                    "DELIVERY_POLICY_CONFLICT",
+                    "显式交付策略与模板冻结的交付策略不一致",
+                    status=422,
+                )
+            delivery_refs = [delivery_profile]
+        if delivery_refs:
+            entry_paths = {
+                row["entry_path"]
+                for row in (
+                    *template_profile_runs,
+                    *normalized_browsers,
+                )
+                if row.get("runner", "browser") == "browser"
+                and row.get("entry_path")
+            }
+            if len(entry_paths) > 1:
+                raise ApiError(
+                    "DELIVERY_ENTRY_CONFLICT",
+                    "交付策略无法在多个浏览器入口之间确定唯一入口",
+                    status=422,
+                )
+            try:
+                resolved_delivery = delivery_policy.resolve(
+                    delivery_refs,
+                    ir,
+                    entry_path=next(iter(entry_paths), None),
+                )
+            except ExecutionFailure as error:
+                messages = {
+                    "DELIVERY_POLICY_INVALID": "交付策略无效或包含多个策略",
+                    "DELIVERY_POLICY_REQUIRED": "交付策略引用不能为空",
+                    "DELIVERY_ENTRY_MISSING": "交付入口未匹配冻结的 HTML 产物",
+                    "DELIVERY_ENTRY_INVALID": "交付入口必须是 HTML 文件",
+                    "DELIVERY_PATH_RESERVED": "模型产物占用了宿主交付文件路径",
+                }
+                raise ApiError(
+                    error.code,
+                    messages.get(error.code, "交付策略校验失败"),
+                    status=422,
+                ) from None
+            available_profiles = {
+                f"{row['profile_id']}@{row['version']}"
+                for row in template_profile_runs
+            }
+            missing_profiles = [
+                reference
+                for reference in resolved_delivery.get(
+                    "verification_profile_refs", (),
+                )
+                if reference not in available_profiles
+            ]
+            if missing_profiles:
+                raise ApiError(
+                    "DELIVERY_VERIFICATION_REQUIRED",
+                    "静态 Web 交付策略缺少冻结验证 Profile："
+                    + "、".join(missing_profiles),
+                    status=422,
+                )
+            reserved = {
+                path.casefold()
+                for path in resolved_delivery.get("reserved_paths", ())
+            }
+            occupied = {
+                str(path).replace("\\", "/").casefold()
+                for path in [
+                    *(
+                        row.get("path")
+                        for row in (template_projection or {}).get(
+                            "host_files", (),
+                        )
+                    ),
+                    *(
+                        row.get("path")
+                        for row in (template_projection or {}).get(
+                            "documents", (),
+                        )
+                    ),
+                    *(
+                        port.get("target_path")
+                        for node in ir.get("nodes", ())
+                        for port in node.get("output_ports", ())
+                    ),
+                ]
+                if path
+            }
+            if reserved & occupied:
+                raise ApiError(
+                    "DELIVERY_PATH_RESERVED",
+                    "模板或模型产物占用了宿主交付文件路径",
+                    status=422,
+                )
+            if _private(dump(resolved_delivery), self.model_secret):
+                raise ApiError(
+                    "VALIDATION_FAILED",
+                    "交付策略不能包含模型凭据",
+                    status=422,
+                )
+            configuration = {
+                **configuration,
+                "delivery_profile": resolved_delivery,
+            }
+            ir["delivery_profile"] = resolved_delivery
+        v2_reference_keys = {
+            (
+                row["template_id"], row["version"], row["manifest_hash"],
+            )
+            for row in v2_templates
+        }
+        legacy_template_refs = [
+            reference for reference in template_refs
+            if (
+                reference["template_id"],
+                reference["version"],
+                reference["manifest_hash"],
+            ) not in v2_reference_keys
+        ]
         parent_plan_id = package.content.frozen_plan.parent_plan_id
         if parent_plan_id and ir.get("template"):
             try:
@@ -308,6 +812,17 @@ class ExecutionService:
             context = node.get("task_context")
             task = tasks_by_id.get(node.get("source_task_id"))
             if context is not None and task is not None:
+                node_templates = (
+                    template_projection.get("tasks", {})
+                    .get(node["node_id"], {})
+                    .get("template_refs", [])
+                    if template_projection is not None else template_refs
+                )
+                if template_projection is not None:
+                    node_templates = [
+                        *node_templates,
+                        *legacy_template_refs,
+                    ]
                 context["contract"] = compile_task_contract(
                     task.model_dump(mode="json"),
                     package.content.source_spec.content,
@@ -315,7 +830,7 @@ class ExecutionService:
                     verification_profile=resource.get("verification_profile_ref"),
                     canonical_vectors=configuration.get("canonical_vector_metadata", ()),
                     browser_profiles=configuration.get("browser_profile_metadata", ()),
-                    template_packs=frozen_templates,
+                    template_packs=node_templates,
                 )
         if normalized_vectors:
             artifact_targets = {
@@ -425,6 +940,11 @@ class ExecutionService:
             raise ApiError("EXECUTION_BINDING_CHANGED", "执行配置版本已停用，请重新绑定", status=409)
         mode = "FIXTURE" if profile == PROFILE else "DEEPSEEK"
         configuration, resource = self._profile(mode, stored.get("check"), profile == DELEGATION_PROFILE)
+        if "token_budget_mode" in stored:
+            configuration = {
+                **configuration,
+                "token_budget_mode": stored["token_budget_mode"],
+            }
         ir = binding["ir"]
         if "delivery" in ir:
             configuration = {**configuration, "delivery_environment": delivery_build.profile_fingerprint(self.delivery_enabled)}
@@ -433,28 +953,150 @@ class ExecutionService:
         if stored.get("verification_profile") is not None:
             configuration = {**configuration, "verification_profile": stored["verification_profile"]}
         if stored.get("canonical_vectors"):
-            try:
-                normalized = canonical_vector_registry.validate_bindings(stored["canonical_vectors"])
-            except ExecutionFailure:
-                raise ApiError("EXECUTION_BINDING_CHANGED", "canonical vectors 配置已失效，请重新绑定", status=409) from None
+            if stored.get("canonical_profile_runs"):
+                profiles = {
+                    row["profile_id"]: row["profile"]
+                    for row in stored["canonical_profile_runs"]
+                }
+                try:
+                    normalized = canonical_vector_registry.validate_bindings(
+                        stored["canonical_vectors"], profiles,
+                    )
+                except ExecutionFailure:
+                    normalized = None
+                metadata = stored.get("canonical_vector_metadata")
+                runs = stored["canonical_profile_runs"]
+            else:
+                normalized, metadata, runs = self._bind_canonical_vectors(
+                    stored["canonical_vectors"],
+                )
+                if metadata != stored.get("canonical_vector_metadata"):
+                    normalized = None
+            if normalized != stored["canonical_vectors"]:
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED",
+                    "canonical vectors 配置已失效，请重新绑定",
+                    status=409,
+                )
             configuration = {
                 **configuration,
                 "canonical_vectors": normalized,
-                "canonical_vector_metadata": canonical_vector_registry.metadata(normalized),
+                "canonical_vector_metadata": metadata,
+                **(
+                    {"canonical_profile_runs": runs}
+                    if stored.get("canonical_profile_runs") is not None else {}
+                ),
             }
         if stored.get("browser_profiles"):
-            try:
-                normalized = browser_gate.validate_bindings(stored["browser_profiles"])
-            except ExecutionFailure:
+            if stored.get("browser_profile_runs"):
+                runs = stored["browser_profile_runs"]
+                normalized, metadata = stored["browser_profiles"], stored.get(
+                    "browser_profile_metadata",
+                )
+                try:
+                    frozen_valid = all(
+                        browser_gate.validate_profile(row["profile"])
+                        == row["profile"]
+                        for row in runs
+                    )
+                except ExecutionFailure:
+                    frozen_valid = False
+                if not frozen_valid:
+                    normalized = None
+            else:
+                normalized, metadata, runs = self._bind_browser_profiles(
+                    stored["browser_profiles"],
+                )
+                if metadata != stored.get("browser_profile_metadata"):
+                    normalized = None
+            if normalized != stored["browser_profiles"]:
                 raise ApiError(
-                    "EXECUTION_BINDING_CHANGED", "浏览器宿主 Profile 配置已失效，请重新绑定", status=409,
-                ) from None
+                    "EXECUTION_BINDING_CHANGED",
+                    "浏览器宿主 Profile 配置已失效，请重新绑定",
+                    status=409,
+                )
             configuration = {
                 **configuration,
                 "browser_profiles": normalized,
-                "browser_profile_metadata": browser_gate.metadata(normalized),
+                "browser_profile_metadata": metadata,
+                **(
+                    {"browser_profile_runs": runs}
+                    if stored.get("browser_profile_runs") is not None else {}
+                ),
             }
-        if stored.get("template_refs"):
+        if stored.get("template_binding_version") == 2:
+            try:
+                normalized_bindings = deepcopy(
+                    stored.get("template_bindings", []),
+                )
+                for row in normalized_bindings:
+                    row.pop("projection_digest", None)
+                projection = template_binding.project(normalized_bindings, ir)
+                profile_runs = deepcopy(
+                    stored.get("template_verification_profiles", []),
+                )
+                for profile_run in profile_runs:
+                    if profile_run.get("runner") == "browser" and (
+                        browser_gate.validate_profile(profile_run["profile"])
+                        != profile_run["profile"]
+                    ):
+                        raise ExecutionFailure(
+                            "VERIFICATION_PROFILE_INVALID",
+                        )
+                projection["verification_profiles"] = [
+                    {
+                        key: profile[key]
+                        for key in (
+                            "profile_id", "version", "manifest_hash",
+                            "runner",
+                        )
+                    } | (
+                        {"entry_path": profile["entry_path"]}
+                        if "entry_path" in profile else {}
+                    )
+                    for profile in profile_runs
+                ]
+                projection_digest = "sha256:" + digest(projection)
+                projection["projection_digest"] = projection_digest
+                template_cas.verify_binding_snapshot(
+                    self.root, normalized_bindings,
+                )
+            except (
+                ApiError, ExecutionFailure, TemplateRegistryError,
+                template_binding.TemplateProjectionError,
+                template_cas.TemplateAssetError,
+            ):
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED",
+                    "宿主模板版本、变量、资产或验证 Profile 已变化，请重新绑定",
+                    status=409,
+                ) from None
+            if (
+                normalized_bindings != stored.get("template_bindings")
+                or profile_runs != stored.get("template_verification_profiles")
+                or projection_digest != stored.get("template_projection_digest")
+            ):
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED",
+                    "宿主模板冻结内容已变化，请重新绑定",
+                    status=409,
+                )
+            configuration = {
+                **configuration,
+                "template_refs": [
+                    {
+                        "template_id": row["template_id"],
+                        "version": row["version"],
+                        "manifest_hash": row["manifest_hash"],
+                    }
+                    for row in normalized_bindings
+                ],
+                "template_binding_version": 2,
+                "template_bindings": normalized_bindings,
+                "template_projection_digest": projection_digest,
+                "template_verification_profiles": profile_runs,
+            }
+        elif stored.get("template_refs"):
             try:
                 normalized_templates = self.templates.freeze([
                     {"template_id": row["template_id"], "version": row["version"]}
@@ -475,6 +1117,33 @@ class ExecutionService:
             configuration = {
                 **configuration,
                 "template_refs": normalized_templates,
+            }
+        if stored.get("delivery_profile") is not None:
+            frozen_delivery = stored["delivery_profile"]
+            try:
+                resolved_delivery = delivery_policy.resolve(
+                    [frozen_delivery["profile_id"]],
+                    ir,
+                    entry_path=frozen_delivery["entry_path"],
+                )
+            except (ExecutionFailure, KeyError, TypeError):
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED",
+                    "冻结交付策略已不可用，请重新绑定",
+                    status=409,
+                ) from None
+            if (
+                resolved_delivery != frozen_delivery
+                or ir.get("delivery_profile") != frozen_delivery
+            ):
+                raise ApiError(
+                    "EXECUTION_BINDING_CHANGED",
+                    "冻结交付策略已经变化，请重新绑定",
+                    status=409,
+                )
+            configuration = {
+                **configuration,
+                "delivery_profile": frozen_delivery,
             }
         if ir["source"]["workflow_revision_id"]:
             kinds = {node["kind"] for node in ir["nodes"]}
@@ -554,7 +1223,10 @@ class ExecutionService:
     def get(self, pid, run_id):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
-            return journal.snapshot(conn, journal.require_run(conn, pid, run_id))
+            run = journal.require_run(conn, pid, run_id)
+            result = journal.snapshot(conn, run)
+            result["delivery"] = self._delivery_summary(conn, run)
+            return result
 
     def _cancel(self, conn, run):
         """先提交停止意图，空闲运行可直接结束，活动工具由执行线程负责停下。"""
@@ -700,6 +1372,9 @@ class ExecutionService:
             conn.execute("BEGIN")
             run = journal.require_run(conn, pid, run_id)
             record = delivery_manifest.status(conn, run)
+            release = release_manifest.for_run(
+                conn, pid, run_id,
+            )
             isolated = parallel_limit(self._binding(conn, pid, run["binding_id"])["ir"]) > 1
             if record["status"] == "AWAITING_ACCEPTANCE":
                 try:
@@ -714,7 +1389,13 @@ class ExecutionService:
                 record["verification"] = self._verification(conn, run_id)
                 record["verification_agent"] = self._agent(conn, run_id)
                 record["rework"] = self._rework(conn, run_id)
-            record["delivery_stages"] = self._delivery_stages(conn, run, record)
+            record["release"] = release
+            record["delivery_status"] = self._delivery_summary(
+                conn, run, release=release,
+            )["status"]
+            record["delivery_stages"] = self._delivery_stages(
+                conn, run, record, release,
+            )
         if record["manifest"] is not None:
             try:
                 for item in record["manifest"]["artifacts"]:
@@ -725,7 +1406,7 @@ class ExecutionService:
         return record
 
     @staticmethod
-    def _delivery_stages(conn, run, record):
+    def _delivery_stages(conn, run, record, release=None):
         """Expose the four independent release gates without changing legacy status strings."""
         artifacts = conn.execute(
             "SELECT COUNT(*) FROM execution_evidence WHERE run_id=?",
@@ -779,7 +1460,10 @@ class ExecutionService:
             or assembly is not None
             or artifacts
         )
-        delivered = record.get("status") == "ACCEPTED"
+        delivered = (
+            release is not None
+            or record.get("status") == "ACCEPTED"
+        )
         values = [
             ("EXECUTION_SUCCEEDED", run["status"] == "SUCCEEDED"),
             ("ARTIFACTS_MATERIALIZED", materialized),
@@ -787,6 +1471,88 @@ class ExecutionService:
             ("DELIVERED", delivered),
         ]
         return [{"stage": stage, "passed": passed} for stage, passed in values]
+
+    @staticmethod
+    def _delivery_summary(conn, run, *, release=None):
+        """Project legacy execution evidence and generic Releases into one status."""
+        if release is None:
+            release = release_manifest.for_run(
+                conn, run["project_id"], run["id"],
+            )
+        assembly = conn.execute(
+            """SELECT status,entries_json,archive_sha256
+               FROM execution_assemblies WHERE run_id=?""",
+            (run["id"],),
+        ).fetchone()
+        binding = conn.execute(
+            "SELECT binding_json FROM execution_bindings WHERE id=?",
+            (run["binding_id"],),
+        ).fetchone()
+        configuration = (
+            json.loads(binding["binding_json"]).get("configuration", {})
+            if binding is not None else {}
+        )
+        policy = configuration.get("delivery_profile")
+        if release is not None:
+            status = "DELIVERED"
+        elif run["status"] in {"QUEUED", "RUNNING", "PAUSING", "PAUSED", "WAITING_USER"}:
+            status = "RUNNING" if run["status"] == "RUNNING" else run["status"]
+        elif assembly is None:
+            status = "EXECUTION_SUCCEEDED"
+        elif assembly["status"] == "FAILED":
+            status = "FAILED"
+        elif run["status"] == "SUCCEEDED":
+            status = (
+                "RELEASE_FAILED"
+                if (policy or {}).get("auto_release")
+                else "VERIFIED"
+            )
+        else:
+            status = "VERIFYING"
+        checks = [
+            {"case_id": row["case_id"], "status": row["status"]}
+            for row in conn.execute(
+                "SELECT case_id,status FROM execution_verifications WHERE run_id=?",
+                (run["id"],),
+            )
+        ]
+        files = json.loads(assembly["entries_json"]) if assembly is not None else []
+        delivery = (
+            release.get("delivery")
+            if release is not None else policy
+        ) or {}
+        return {
+            "status": status,
+            "release": release,
+            "entry_path": delivery.get("entry_path"),
+            "runnable_root": delivery.get("runnable_root"),
+            "files": [
+                {
+                    key: row[key]
+                    for key in (
+                        "node_id", "deliverable_id", "target_path",
+                        "sha256", "size_bytes", "asset_origin",
+                        "template_ref",
+                    )
+                    if key in row
+                }
+                for row in files
+            ],
+            "verification": {
+                "passed": sum(row["status"] == "PASS" for row in checks),
+                "failed": sum(row["status"] == "FAIL" for row in checks),
+                "not_run": sum(row["status"] == "NOT_RUN" for row in checks),
+            },
+            "archive_sha256": (
+                release.get("archive_sha256")
+                if release is not None
+                else assembly["archive_sha256"] if assembly is not None else None
+            ),
+            "rework_attempts": conn.execute(
+                "SELECT COUNT(*) FROM execution_rework WHERE run_id=?",
+                (run["id"],),
+            ).fetchone()[0],
+        }
 
     def _require_delivery_source(self, conn, pid, run):
         binding = self._binding(conn, pid, run["binding_id"])
@@ -813,16 +1579,27 @@ class ExecutionService:
 
     @staticmethod
     def _verification(conn, run_id):
-        return [{"case_id": row["case_id"], "status": row["status"], "exit_code": row["exit_code"],
-                 "duration_ms": row["duration_ms"], "stdout_tail": row["stdout_tail"],
-                 "stderr_tail": row["stderr_tail"], "origin": row["origin"]}
-                for row in conn.execute(
-                    """SELECT * FROM execution_verifications WHERE run_id=?
-                       ORDER BY CASE case_id WHEN 'compile' THEN 0 WHEN 'unittest' THEN 1 WHEN 'entry' THEN 2
-                                             WHEN 'agent:compile' THEN 3 WHEN 'agent:unittest' THEN 4
-                                             WHEN 'cold:compile' THEN 5 WHEN 'cold:unittest' THEN 6
-                                             WHEN 'cold:entry' THEN 7 WHEN 'cold:agent' THEN 8 ELSE 9 END""",
-                    (run_id,))]
+        result = []
+        for row in conn.execute(
+            """SELECT * FROM execution_verifications WHERE run_id=?
+               ORDER BY CASE case_id WHEN 'compile' THEN 0 WHEN 'unittest' THEN 1 WHEN 'entry' THEN 2
+                                     WHEN 'agent:compile' THEN 3 WHEN 'agent:unittest' THEN 4
+                                     WHEN 'cold:compile' THEN 5 WHEN 'cold:unittest' THEN 6
+                                     WHEN 'cold:entry' THEN 7 WHEN 'cold:agent' THEN 8 ELSE 9 END""",
+            (run_id,),
+        ):
+            try:
+                evidence = json.loads(row["evidence_json"] or "{}")
+            except (TypeError, ValueError):
+                evidence = {}
+            result.append({
+                "case_id": row["case_id"], "status": row["status"],
+                "exit_code": row["exit_code"], "duration_ms": row["duration_ms"],
+                "stdout_tail": row["stdout_tail"], "stderr_tail": row["stderr_tail"],
+                "origin": row["origin"],
+                "evidence": evidence if isinstance(evidence, dict) else {},
+            })
+        return result
 
     @staticmethod
     def _agent(conn, run_id):
@@ -867,7 +1644,10 @@ class ExecutionService:
                                             lambda item: read_evidence(self.root / run_id, item,
                                                                        isolated=isolated))
 
-    def create_release(self, pid, sources, name, idempotency_key, request_id):
+    def create_release(
+        self, pid, sources, name, idempotency_key, request_id,
+        *, allow_running=False,
+    ):
         """Compose verified artifact sets into one immutable active release."""
         request_digest = release_manifest.request_hash(pid, sources, name)
         isolated_by_run = {}
@@ -897,6 +1677,7 @@ class ExecutionService:
                     idempotency_key=idempotency_key,
                     request_digest=request_digest,
                     name=name, read=read, request_id=request_id,
+                    allow_running=allow_running,
                 )
         except ExecutionFailure as error:
             messages = {
@@ -909,6 +1690,11 @@ class ExecutionService:
                 "RELEASE_PATH_CONFLICT": ("RELEASE_PATH_CONFLICT", "不同来源包含同一路径的不同内容", 409),
                 "RELEASE_PATH_INVALID": ("RELEASE_PATH_INVALID", "发布文件路径无效", 422),
                 "RELEASE_PATH_RESERVED": ("RELEASE_PATH_RESERVED", "发布文件与保留清单名称冲突", 422),
+                "RELEASE_DELIVERY_POLICY_CONFLICT": (
+                    "RELEASE_DELIVERY_POLICY_CONFLICT",
+                    "组合发布的运行使用了不同交付策略",
+                    409,
+                ),
                 "RELEASE_ARTIFACT_REQUIRED": ("RESULT_NOT_READY", "所选来源没有可发布的已验证工件", 409),
                 "RELEASE_ARTIFACT_UNAVAILABLE": ("ARTIFACT_INTEGRITY_FAILED", "发布来源工件缺失或无法读取", 409),
                 "RELEASE_ARTIFACT_INTEGRITY": ("ARTIFACT_INTEGRITY_FAILED", "发布来源工件摘要已变化", 409),
@@ -926,6 +1712,55 @@ class ExecutionService:
             "manifest_hash": manifest["manifest_hash"],
             "manifest": manifest,
         }
+
+    def _auto_release_run(self, run):
+        """Publish one verified Run without rewriting its execution facts on failure."""
+        try:
+            released = self.create_release(
+                run["project_id"],
+                [{"run_id": run["id"]}],
+                f"Run {run['id'][:8]}",
+                run["id"],
+                run["correlation_id"] or "auto-release",
+                allow_running=True,
+            )
+        except (ApiError, ExecutionFailure) as error:
+            code = getattr(error, "code", "AUTO_RELEASE_FAILED")
+            logger.warning(
+                "automatic release failed run_id=%s code=%s",
+                run["id"], code,
+            )
+            try:
+                with self.store._write() as conn:
+                    current = journal.require_run(
+                        conn, run["project_id"], run["id"],
+                    )
+                    journal.append(
+                        conn, current, "delivery.auto_release.failed",
+                        {"status": "FAILED", "code": code},
+                    )
+            except (ApiError, ExecutionFailure, StorageBusy):
+                pass
+            return None
+        try:
+            with self.store._write() as conn:
+                current = journal.require_run(
+                    conn, run["project_id"], run["id"],
+                )
+                journal.append(
+                    conn, current, "delivery.released",
+                    {
+                        "status": "DELIVERED",
+                        "release_id": released["id"],
+                        "manifest_hash": released["manifest_hash"],
+                    },
+                )
+        except (ApiError, ExecutionFailure, StorageBusy):
+            logger.warning(
+                "automatic release event deferred run_id=%s",
+                run["id"],
+            )
+        return released
 
     def releases(self, pid, limit):
         with self.store.connect() as conn:
@@ -958,6 +1793,142 @@ class ExecutionService:
                 raise ApiError(
                     "ARTIFACT_INTEGRITY_FAILED", "正式发布压缩包缺失或摘要已变化", status=409,
                 ) from None
+
+    def preview_status(self, pid, run_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.services.projects.require_in(conn, pid)
+            journal.require_run(conn, pid, run_id)
+        return self.previews.status(pid, run_id) or {"running": False}
+
+    def start_preview(self, pid, run_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.services.projects.require_in(conn, pid)
+            run = journal.require_run(conn, pid, run_id)
+            release = release_manifest.for_run(conn, pid, run_id)
+            if release is not None:
+                record = release_manifest.get_release(
+                    conn, pid, release["id"],
+                )
+                delivery = record["manifest"].get("delivery")
+                source = self.root / "releases" / release["id"] / "generated_release"
+                if not isinstance(delivery, dict):
+                    raise ApiError(
+                        "PREVIEW_UNAVAILABLE",
+                        "当前正式发布没有冻结预览策略",
+                        status=409,
+                    )
+                self._verify_preview_tree(source)
+            else:
+                binding = self._binding(conn, pid, run["binding_id"])
+                delivery = binding["configuration"].get("delivery_profile")
+                assembly_row = conn.execute(
+                    "SELECT status,entries_json FROM execution_assemblies WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if (
+                    not isinstance(delivery, dict)
+                    or assembly_row is None
+                    or assembly_row["status"] != "PASSED"
+                ):
+                    raise ApiError(
+                        "PREVIEW_UNAVAILABLE",
+                        "只有通过验证且采用交付策略的运行可以启动预览",
+                        status=409,
+                    )
+                source = self.root / run_id / assembly.ASSEMBLY_DIR
+                if not source.is_dir():
+                    raise ApiError(
+                        "PREVIEW_UNAVAILABLE",
+                        "运行组装目录不存在，请重新执行或发布",
+                        status=409,
+                    )
+                try:
+                    created_files = json.loads(assembly_row["entries_json"])
+                except (TypeError, ValueError):
+                    raise ApiError(
+                        "PREVIEW_UNAVAILABLE",
+                        "组装文件清单损坏，无法启动预览",
+                        status=409,
+                    ) from None
+                for item in created_files:
+                    target = (source / item["target_path"]).resolve()
+                    try:
+                        data = target.read_bytes()
+                    except OSError:
+                        raise ApiError(
+                            "PREVIEW_UNAVAILABLE",
+                            "组装目录文件缺失，无法启动预览",
+                            status=409,
+                        ) from None
+                    if (
+                        not target.is_relative_to(source.resolve())
+                        or len(data) != item.get("size_bytes")
+                        or sha256(data).hexdigest() != item.get("sha256")
+                    ):
+                        raise ApiError(
+                            "PREVIEW_UNAVAILABLE",
+                            "组装目录完整性已变化，无法启动预览",
+                            status=409,
+                        )
+        try:
+            return self.previews.start(
+                pid,
+                run_id,
+                source,
+                entry_path=delivery["entry_path"],
+                runnable_root=delivery.get("runnable_root", "."),
+                profile_id=(delivery.get("preview") or {}).get(
+                    "profile_id", "static-http/v1",
+                ),
+            )
+        except ExecutionFailure as error:
+            raise ApiError(
+                "PREVIEW_UNAVAILABLE",
+                "预览入口不存在、越过可运行目录或目录完整性检查失败",
+                status=409,
+            ) from None
+
+    def stop_preview(self, pid, run_id):
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            self.services.projects.require_in(conn, pid)
+            journal.require_run(conn, pid, run_id)
+        return self.previews.stop(pid, run_id)
+
+    @staticmethod
+    def _verify_preview_tree(root):
+        base = Path(root).resolve()
+        checksum_path = base / "SHA256SUMS"
+        try:
+            lines = checksum_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            raise ExecutionFailure("PREVIEW_INTEGRITY_FAILED") from None
+        if not lines:
+            raise ExecutionFailure("PREVIEW_INTEGRITY_FAILED")
+        for line in lines:
+            digest_value, separator, relative = line.partition("  ")
+            normalized = PurePosixPath(relative)
+            if (
+                not separator
+                or len(digest_value) != 64
+                or normalized.is_absolute()
+                or any(part in {"", ".", ".."} for part in normalized.parts)
+            ):
+                raise ExecutionFailure("PREVIEW_INTEGRITY_FAILED")
+            target = base.joinpath(*normalized.parts)
+            try:
+                resolved = target.resolve(strict=True)
+                data = resolved.read_bytes()
+            except OSError:
+                raise ExecutionFailure("PREVIEW_INTEGRITY_FAILED") from None
+            if (
+                not resolved.is_relative_to(base)
+                or target.is_symlink()
+                or sha256(data).hexdigest() != digest_value
+            ):
+                raise ExecutionFailure("PREVIEW_INTEGRITY_FAILED")
 
     def quality(self, pid):
         """Project-level quality view backed only by the execution journal."""
@@ -1043,6 +2014,13 @@ class ExecutionService:
                    WHERE r.project_id=? AND m.released=0 AND m.settled_tokens IS NULL""",
                 (pid,),
             ).fetchone()
+            soft_budget_events = conn.execute(
+                """SELECT COUNT(*) FROM run_events e
+                   JOIN execution_runs r ON r.id=e.run_id
+                   WHERE r.project_id=?
+                     AND json_extract(e.body_json,'$.type')='node.budget.soft_exceeded'""",
+                (pid,),
+            ).fetchone()[0]
             releases = conn.execute(
                 "SELECT COUNT(*) FROM execution_releases WHERE project_id=?",
                 (pid,),
@@ -1077,6 +2055,18 @@ class ExecutionService:
                      )""",
                 (pid,),
             ).fetchall()
+            assembly_entries = conn.execute(
+                """SELECT a.entries_json
+                   FROM execution_assemblies a
+                   JOIN execution_runs r ON r.id=a.run_id
+                   WHERE r.project_id=?""",
+                (pid,),
+            ).fetchall()
+            release_manifests = conn.execute(
+                """SELECT manifest_json FROM execution_releases
+                   WHERE project_id=?""",
+                (pid,),
+            ).fetchall()
             delivered_runs = conn.execute(
                 """SELECT COUNT(*) FROM execution_deliveries d
                    JOIN execution_runs r ON r.id=d.run_id WHERE r.project_id=?""",
@@ -1106,18 +2096,37 @@ class ExecutionService:
         verification_counts = {row["status"]: row["count"] for row in verification}
         template_usage = Counter()
         template_bindings = 0
+        template_baselines = 0
         for row in binding_rows:
-            references = json.loads(row["binding_json"]).get(
+            binding_json = json.loads(row["binding_json"])
+            references = binding_json.get(
                 "configuration", {},
             ).get("template_refs") or ()
             if references:
                 template_bindings += 1
+            tasks = (
+                (binding_json.get("ir") or {}).get("template_projection") or {}
+            ).get("tasks") or {}
+            template_baselines += sum(
+                len(task.get("baseline_files", ()))
+                for task in tasks.values()
+            )
             for reference in references:
                 template_usage[(
                     reference.get("template_id"),
                     reference.get("version"),
                     reference.get("manifest_hash"),
                 )] += 1
+        file_origins = Counter()
+        for row in assembly_entries:
+            for item in json.loads(row["entries_json"]):
+                file_origins[
+                    item.get("asset_origin") or "MODEL_ARTIFACT"
+                ] += 1
+        rendered_documents = sum(
+            len(json.loads(row["manifest_json"]).get("rendered_documents", ()))
+            for row in release_manifests
+        )
         return {
             "project_id": pid,
             "planning": {
@@ -1138,6 +2147,7 @@ class ExecutionService:
                 "budget_recovered_tokens": recovered_budget["tokens"],
                 "budget_released_calls": recovered_budget["calls"],
                 "unknown_reserved_tokens": unknown_budget["tokens"],
+                "budget_soft_exceeded": soft_budget_events,
             },
             "reuse": {
                 "computed_nodes": computed_nodes,
@@ -1171,6 +2181,10 @@ class ExecutionService:
             },
             "templates": {
                 "bindings": template_bindings,
+                "host_files": file_origins["HOST_TEMPLATE"],
+                "baseline_files": template_baselines,
+                "model_artifacts": file_origins["MODEL_ARTIFACT"],
+                "rendered_documents": rendered_documents,
                 "references": [
                     {
                         "template_id": template_id,
@@ -1190,12 +2204,37 @@ class ExecutionService:
             },
         }
 
+    @staticmethod
+    def _template_object_refs(conn):
+        references = set()
+        for row in conn.execute(
+            "SELECT binding_json FROM execution_bindings",
+        ).fetchall():
+            configuration = json.loads(row["binding_json"]).get(
+                "configuration", {},
+            )
+            for binding in configuration.get("template_bindings", ()):
+                for item in [
+                    *binding.get("files", ()),
+                    *binding.get("documents", ()),
+                ]:
+                    if item.get("source") and item.get("sha256"):
+                        references.add(item["sha256"])
+        return references
+
     def collect_cache(self, pid, max_bytes=None):
         with self.store._write() as conn:
             self.services.projects.require_in(conn, pid)
-            return node_cache.gc(
+            node_collected = node_cache.gc(
                 conn, self.root, project_id=pid, max_bytes=max_bytes,
             )
+            template_collected = template_cas.gc(
+                self.root, self._template_object_refs(conn),
+            )
+            return {
+                **node_collected,
+                "template_cache": template_collected,
+            }
 
     def agent(self, pid, run_id, agent_id):
         with self.store.connect() as conn:
@@ -1464,6 +2503,8 @@ class ExecutionService:
                 return journal.require_run(conn, run["project_id"], run["id"])["status"] == "PAUSING"
 
         attempt = self._next_attempt(run["id"])
+        final_outcome = None
+        decision = None
         while attempt is not None:
             if attempt > attempts:
                 with self.store._write() as conn:
@@ -1503,6 +2544,7 @@ class ExecutionService:
                                              lambda item: read_evidence(run_workspace, item, isolated=isolated))
                 break
             outcome = self._assemble_and_verify(run, binding, run_workspace, isolated)
+            final_outcome = outcome
             decision = rework.decide(passed=outcome["status"] == "PASSED", attempt=attempt,
                                      attempts=attempts, current=outcome["signature"],
                                      previous=self._previous_signature(run["id"], attempt))
@@ -1530,6 +2572,15 @@ class ExecutionService:
                 )
         except StorageBusy:
             logger.warning("Execution cache collection deferred by storage contention")
+        if (
+            decision == "passed"
+            and final_outcome is not None
+            and final_outcome.get("status") == "PASSED"
+            and (configuration.get("delivery_profile") or {}).get(
+                "auto_release",
+            )
+        ):
+            self._auto_release_run(run)
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
@@ -1676,10 +2727,129 @@ class ExecutionService:
             for row in reversed(rows)
         ]
 
+    @staticmethod
+    def _template_verification_material(configuration):
+        if configuration.get("template_binding_version") != 2:
+            return configuration.get("template_refs")
+        return {
+            "version": 2,
+            "refs": configuration.get("template_refs", []),
+            "bindings": [
+                {
+                    key: row[key]
+                    for key in (
+                        "template_id", "version", "manifest_hash",
+                        "values_digest", "projection_digest",
+                    )
+                }
+                for row in configuration.get("template_bindings", ())
+            ],
+            "projection_digest": configuration.get(
+                "template_projection_digest",
+            ),
+            "profiles": [
+                {
+                    key: row[key]
+                    for key in (
+                        "profile_id", "version", "manifest_hash",
+                        "runner",
+                    )
+                } | (
+                    {"entry_path": row["entry_path"]}
+                    if "entry_path" in row else {}
+                )
+                for row in configuration.get(
+                    "template_verification_profiles", (),
+                )
+            ],
+        }
+
+    def _resolved_verification_profiles(self, configuration):
+        canonical_runs = configuration.get("canonical_profile_runs")
+        if canonical_runs is None and configuration.get("canonical_vectors"):
+            canonical_runs = self._bind_canonical_vectors(
+                configuration.get("canonical_vectors"),
+            )[2]
+        browser_runs = configuration.get("browser_profile_runs")
+        if browser_runs is None and configuration.get("browser_profiles"):
+            browser_runs = self._bind_browser_profiles(
+                configuration.get("browser_profiles"),
+            )[2]
+        runs = [
+            *configuration.get("template_verification_profiles", ()),
+            *(browser_runs or ()),
+        ]
+        return {
+            "runs": runs,
+            "canonical": {
+                row["profile_id"]: row["profile"]
+                for row in (canonical_runs or ())
+            },
+            "browser_only": len(configuration.get(
+                "template_verification_profiles", (),
+            )) == 0 and browser_runs is None,
+        }
+
+    def _read_assembly_item(self, run_workspace, item, isolated):
+        if item.get("asset_origin") == "HOST_TEMPLATE":
+            try:
+                return template_cas.read_object(
+                    self.root, item["sha256"], item["size_bytes"],
+                )
+            except template_cas.TemplateAssetError:
+                raise ExecutionFailure("TEMPLATE_SNAPSHOT_UNAVAILABLE") from None
+        return read_evidence(run_workspace, item, isolated=isolated)
+
+    @staticmethod
+    def _annotate_template_entries(entries, ir):
+        projection = ir.get("template_projection") or {}
+        tasks = projection.get("tasks") or {}
+        for item in entries:
+            if item.get("asset_origin") != "MODEL_ARTIFACT":
+                continue
+            row = tasks.get(item.get("node_id"), {})
+            references = row.get("template_refs", ())
+            if references:
+                item["template_refs"] = references
+                item["template_ref"] = (
+                    references[0]["template_id"] + "@" + references[0]["version"]
+                )
+        return entries
+
+    @staticmethod
+    def _failed_rework_nodes(entries, checks):
+        """Map structured failure paths to owners; widen safely when evidence is partial."""
+        all_nodes = sorted({
+            entry["node_id"] for entry in entries
+            if entry.get("node_id") is not None
+        })
+        owners = {
+            entry["target_path"].replace("\\", "/").casefold(): entry["node_id"]
+            for entry in entries
+            if entry.get("node_id") is not None
+        }
+        mapped, unresolved = set(), False
+        for check in checks:
+            if check.get("status") == "PASS":
+                continue
+            paths = (check.get("evidence") or {}).get("affected_paths") or []
+            if not paths:
+                unresolved = True
+                continue
+            for path in paths:
+                owner = owners.get(str(path).replace("\\", "/").casefold())
+                if owner is None:
+                    unresolved = True
+                else:
+                    mapped.add(owner)
+        if unresolved or not mapped:
+            return all_nodes
+        return sorted(mapped)
+
     def _primary_verification(
         self, run, root, entries, profile=None, canonical=None,
         canonical_metadata=None, browsers=None, browser_metadata=None,
-        templates=None,
+        templates=None, template_profiles=None, canonical_profiles=None,
     ):
         key, material = verification_cache.cache_key(
             entries, profile=profile,
@@ -1706,7 +2876,10 @@ class ExecutionService:
             except StorageBusy:
                 logger.warning("Verification cache hit event deferred by storage contention")
             return cached
-        results = assembly_verify.run(root, profile, canonical, browsers)
+        results = assembly_verify.run(
+            root, profile, canonical, browsers, template_profiles,
+            canonical_profiles,
+        )
         try:
             with self.store._write() as conn:
                 stored = verification_cache.store(
@@ -1727,10 +2900,20 @@ class ExecutionService:
             items = journal.artifacts(conn, run["id"])
         if not items:
             return {"status": "PASSED", "checks": [], "issues": [], "node_ids": [], "agent": None}
+        projection = binding.get("ir", {}).get("template_projection") or {}
         entries, issues = assembly.plan(
             items, assembly.port_paths(binding), assembly.port_formats(binding),
+            projection.get("host_files", ()),
         )
-        root = run_workspace / assembly.ASSEMBLY_DIR
+        entries = self._annotate_template_entries(
+            entries, binding.get("ir", {}),
+        )
+        final_root = run_workspace / assembly.ASSEMBLY_DIR
+        for stale in run_workspace.glob(assembly.ASSEMBLY_DIR + ".tmp-*"):
+            shutil.rmtree(stale, ignore_errors=True)
+        root = final_root.with_name(
+            assembly.ASSEMBLY_DIR + ".tmp-" + new_id(),
+        )
         if issues:
             with self.store._write() as conn:
                 self._record_assembly(conn, run, "FAILED", [], issues, None, None)
@@ -1738,20 +2921,28 @@ class ExecutionService:
             return {"status": "FAILED", "checks": [], "issues": issues, "node_ids": [], "agent": None}
         self._progress(run, "assembly.started", {"files": len(entries)})
         # 组装目录必须是本次产物的完整快照，避免恢复运行时残留旧文件进入交付包。
-        if root.exists():
-            shutil.rmtree(root)
         entries = assembly.materialize(
-            root, entries, lambda item: read_evidence(run_workspace, item, isolated=isolated),
+            root, entries,
+            lambda item: self._read_assembly_item(
+                run_workspace, item, isolated,
+            ),
         )
         verification_profile = binding.get("configuration", {}).get("verification_profile")
         vector_bindings = binding.get("configuration", {}).get("canonical_vectors")
         vector_metadata = binding.get("configuration", {}).get("canonical_vector_metadata")
         browser_bindings = binding.get("configuration", {}).get("browser_profiles")
         browser_metadata = binding.get("configuration", {}).get("browser_profile_metadata")
-        template_refs = binding.get("configuration", {}).get("template_refs")
+        configuration = binding.get("configuration", {})
+        template_material = self._template_verification_material(configuration)
+        resolved_profiles = self._resolved_verification_profiles(configuration)
+        template_profiles = resolved_profiles["runs"]
+        if template_profiles:
+            browser_bindings = None
         results = self._primary_verification(
             run, root, entries, verification_profile, vector_bindings,
-            vector_metadata, browser_bindings, browser_metadata, template_refs,
+            vector_metadata, browser_bindings, browser_metadata,
+            template_material, template_profiles,
+            resolved_profiles["canonical"],
         )
         host_passed = all(item["status"] == "PASS" for item in results)
         self._progress(run, "assembly.host.completed", _checklist(results))
@@ -1771,9 +2962,16 @@ class ExecutionService:
         archive, archive_sha = self._archive(root, paths)
         cold = self._cold_verify(
             run, archive, run_workspace, verification_profile,
-            vector_bindings, browser_bindings,
+            vector_bindings, browser_bindings, template_profiles,
+            resolved_profiles["canonical"],
         ) if archive else []
         passed = host_passed and agent_passed and all(item["status"] == "PASS" for item in cold)
+        if passed:
+            if final_root.exists():
+                shutil.rmtree(final_root)
+            os.replace(root, final_root)
+        else:
+            shutil.rmtree(root, ignore_errors=True)
         with self.store._write() as conn:
             self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
             for item in results:
@@ -1797,16 +2995,20 @@ class ExecutionService:
             checks.extend(agent["checks"])
         checks.extend(cold)
         return {"status": "PASSED" if passed else "FAILED", "checks": checks, "issues": [],
-                "node_ids": sorted({entry["node_id"] for entry in entries}),
+                "node_ids": self._failed_rework_nodes(entries, checks),
                 "agent": None if agent is None else agent["status"]}
 
-    def _cold_verify(self, run, archive, run_workspace, profile=None, canonical=None, browsers=None):
+    def _cold_verify(
+        self, run, archive, run_workspace, profile=None, canonical=None,
+        browsers=None, template_profiles=None, canonical_profiles=None,
+    ):
         """把刚封好的 ZIP 解到干净目录重跑，证明交付包本身可复现。"""
         directory = run_workspace / "cold-verify"
         self._progress(run, "assembly.cold.started", {})
         try:
             results = assembly_verify.cold_run(
                 run_workspace / archive, directory, profile, canonical, browsers,
+                template_profiles, canonical_profiles,
             )
         except (ExecutionFailure, OSError) as error:
             results = [{"case_id": "cold:archive", "status": "FAIL", "exit_code": None, "duration_ms": 0,
@@ -1857,7 +3059,9 @@ class ExecutionService:
             return None
         entries, issues = assembly.plan(
             items, assembly.port_paths(binding), assembly.port_formats(binding),
+            (ir.get("template_projection") or {}).get("host_files", ()),
         )
+        entries = self._annotate_template_entries(entries, ir)
         if not entries:
             return None
         root = run_workspace / "pre-documentation-verification"
@@ -1866,17 +3070,28 @@ class ExecutionService:
         try:
             entries = assembly.materialize(
                 root, entries,
-                lambda item: read_evidence(run_workspace, item, isolated=parallel_limit(ir) > 1),
+                lambda item: self._read_assembly_item(
+                    run_workspace, item, parallel_limit(ir) > 1,
+                ),
             )
             profile = configuration.get("verification_profile")
             vectors = configuration.get("canonical_vectors")
             vector_metadata = configuration.get("canonical_vector_metadata")
             browsers = configuration.get("browser_profiles")
             browser_metadata = configuration.get("browser_profile_metadata")
-            template_refs = configuration.get("template_refs")
+            template_material = self._template_verification_material(
+                configuration,
+            )
+            resolved_profiles = self._resolved_verification_profiles(
+                configuration,
+            )
+            template_profiles = resolved_profiles["runs"]
+            if template_profiles:
+                browsers = None
             results = self._primary_verification(
                 run, root, entries, profile, vectors, vector_metadata,
-                browsers, browser_metadata, template_refs,
+                browsers, browser_metadata, template_material,
+                template_profiles, resolved_profiles["canonical"],
             )
         except (ExecutionFailure, OSError) as error:
             results = [{
@@ -1943,12 +3158,14 @@ class ExecutionService:
     @staticmethod
     def _record_check(conn, run_id, item, origin):
         conn.execute("""INSERT INTO execution_verifications
-            (run_id,case_id,status,exit_code,duration_ms,stdout_tail,stderr_tail,origin) VALUES (?,?,?,?,?,?,?,?)
+            (run_id,case_id,status,exit_code,duration_ms,stdout_tail,stderr_tail,origin,evidence_json)
+            VALUES (?,?,?,?,?,?,?,?,?)
             ON CONFLICT(run_id,case_id) DO UPDATE SET status=excluded.status, exit_code=excluded.exit_code,
             duration_ms=excluded.duration_ms, stdout_tail=excluded.stdout_tail, stderr_tail=excluded.stderr_tail,
-            origin=excluded.origin""",
+            origin=excluded.origin, evidence_json=excluded.evidence_json""",
                      (run_id, item["case_id"], item["status"], item.get("exit_code"),
-                      item.get("duration_ms"), item.get("stdout_tail", ""), item.get("stderr_tail", ""), origin))
+                      item.get("duration_ms"), item.get("stdout_tail", ""), item.get("stderr_tail", ""),
+                      origin, dump(item.get("evidence") or {})))
 
     @staticmethod
     def _record_agent(conn, run, agent, host_passed):
@@ -1968,7 +3185,10 @@ class ExecutionService:
         files = [{"node_id": row["node_id"], "deliverable_id": row["deliverable_id"],
                   "target_path": row["target_path"], "sha256": row["sha256"], "size_bytes": row["size_bytes"],
                   "inferred": row.get("target_path_inferred", False),
-                  "role": row.get("role", "CODE"), "self_authored": bool(row.get("self_authored"))}
+                  "role": row.get("role", "CODE"), "self_authored": bool(row.get("self_authored")),
+                  "asset_origin": row.get("asset_origin", "MODEL_ARTIFACT"),
+                  **({"template_ref": row["template_ref"]} if row.get("template_ref") else {}),
+                  **({"template_refs": row["template_refs"]} if row.get("template_refs") else {})}
                  for row in entries]
         conn.execute("""INSERT INTO execution_assemblies
             (run_id,status,entries_json,issues_json,archive_path,archive_sha256,created_at) VALUES (?,?,?,?,?,?,?)
@@ -1983,7 +3203,11 @@ class ExecutionService:
         path = root.parent / "assembly.zip"
         with ZipFile(path, "w", ZIP_DEFLATED) as archive:
             for item in sorted(set(paths)):
-                archive.write(root / item, item)
+                info = ZipInfo(item, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = ZIP_DEFLATED
+                info.create_system = 0
+                info.external_attr = 0o100644 << 16
+                archive.writestr(info, (root / item).read_bytes())
         return path.name, sha256(path.read_bytes()).hexdigest()
 
     def _execute_node(self, run, ir_node, ir, resources, configuration, requirements, run_workspace, inputs, *,
@@ -1991,6 +3215,11 @@ class ExecutionService:
                       binding=None):
         source = ir["source"]
         node_id = ir_node["node_id"]
+        template_baselines = (
+            (ir.get("template_projection") or {})
+            .get("tasks", {}).get(node_id, {})
+            .get("baseline_files", [])
+        )
         is_agent = ir_node["kind"] == "agent"
         artifact_formats = {
             (node["node_id"], port["id"]): port.get("format", "bundle/json")
@@ -2018,7 +3247,15 @@ class ExecutionService:
             raise ExecutionFailure(CANCELED)
         resource = resources[ir_node["resource_binding_id"]]
         profile = resource["profile_revision"]
-        static_budget = ir_node.get("model_budget", resource["budget"])
+        static_budget = {
+            **ir_node.get("model_budget", resource["budget"]),
+            "token_budget_mode": configuration.get(
+                "token_budget_mode",
+                ir_node.get("model_budget", resource["budget"]).get(
+                    "token_budget_mode", "soft",
+                ),
+            ),
+        }
         budget = static_budget
         adaptation = {"reason": "BASE", "sample_size": 0}
         if profile != PROFILE and adaptive_budget.eligible(ir_node):
@@ -2152,6 +3389,41 @@ class ExecutionService:
                     }, node=node, attempt=attempt)
         if isolated:
             inputs = stage_inputs(run_workspace, workspace, inputs)
+        template_inputs = []
+        for baseline in template_baselines:
+            try:
+                data = template_cas.read_object(
+                    self.root, baseline["sha256"], baseline["size_bytes"],
+                )
+            except template_cas.TemplateAssetError:
+                raise ExecutionFailure("TEMPLATE_SNAPSHOT_UNAVAILABLE") from None
+            suffix = Path(baseline["target_path"]).suffix.casefold()
+            if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+                suffix = ".bin"
+            stem = sha256(
+                baseline["target_path"].encode("utf-8"),
+            ).hexdigest()[:12]
+            name = f"template-baseline-{stem}-{baseline['sha256'][:16]}{suffix}"
+            files = _Workspace(workspace)
+            files.discard(name)
+            files.write(name, data)
+            template_inputs.append({
+                "id": new_id(),
+                "node_id": "template-baseline",
+                "source_task_id": None,
+                "input_port": "template-baseline",
+                "deliverable_id": "template-" + baseline["deliverable_id"],
+                "path": name,
+                "size_bytes": len(data),
+                "sha256": baseline["sha256"],
+                "format": "bundle/json",
+                "suffix": suffix,
+                "host_input": True,
+                "template_ref": baseline.get("template_ref"),
+                "template_refs": baseline.get("template_refs", []),
+                "target_path": baseline["target_path"],
+            })
+        inputs = [*inputs, *template_inputs]
         if base_files:
             inputs = [*inputs, *baseline.stage(workspace, base_files)]
 
@@ -2202,6 +3474,18 @@ class ExecutionService:
                     configuration, ir_node,
                 )
             execution_node = ir_node
+            if template_baselines:
+                context = dict(execution_node.get("task_context") or {})
+                context["template_baseline_files"] = [
+                    {
+                        "deliverable_id": row["deliverable_id"],
+                        "target_path": row["target_path"],
+                        "sha256": row["sha256"],
+                        "template_refs": row.get("template_refs", []),
+                    }
+                    for row in template_baselines
+                ]
+                execution_node = {**execution_node, "task_context": context}
             if previous_failures and ir_node.get("task_context"):
                 context = dict(ir_node["task_context"])
                 contract = dict(context.get("contract") or {})

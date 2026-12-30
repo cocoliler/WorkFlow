@@ -4,7 +4,7 @@ export type AgentSession = {
   node_id: string;
   status: string;
   profile: string;
-  budget?: { total_tokens?: number } | null;
+  budget?: { total_tokens?: number; token_budget_mode?: 'off' | 'soft' | 'hard' } | null;
   usage?: { total_tokens?: number; model_calls?: number; unknown_model_calls?: number } | null;
   error_code?: string | null;
 };

@@ -1,0 +1,20 @@
+{
+  "schema_version": "template-pack/v2",
+  "template_id": "node-test/base",
+  "version": "2.0.0",
+  "kind": ["verification"],
+  "description": "固定 Node 测试门禁模板；测试文件与实现文件必须独立，执行命令由宿主 Profile 提供。",
+  "compatibility": {
+    "languages": ["javascript"],
+    "capabilities": ["engineering.implementation"],
+    "artifact_formats": ["bundle/json"]
+  },
+  "variables": {},
+  "workflow": {
+    "stages": ["verification"],
+    "roles": ["verification"],
+    "verification_profile_refs": ["verification/node-test@1.0.0"]
+  },
+  "files": [],
+  "documents": []
+}

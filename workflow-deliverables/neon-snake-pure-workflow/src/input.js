@@ -1,179 +1,186 @@
-import { queueDirection, togglePause, resetGame } from "./core.js";
+import {queueDirection, togglePause, resetGame} from "./core.js";
 
 export const SWIPE_MIN = 24;
 export const SWIPE_RATIO = 1.5;
+export const TICK_BASE_MS = 160;
+export const TICK_MIN_MS = 70;
 
-const KEY_DIRS = {
-  arrowup: "up",
-  arrowdown: "down",
-  arrowleft: "left",
-  arrowright: "right",
-  w: "up",
-  s: "down",
-  a: "left",
-  d: "right"
+const DIRS = ["up", "down", "left", "right"];
+const KEY_DIR = {
+  ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+  w: "up", W: "up", s: "down", S: "down", a: "left", A: "left",
+  d: "right", D: "right"
 };
 
-const DIRS = { up: true, down: true, left: true, right: true };
-
-export function classifySwipe(dx, dy) {
-  const ax = Math.abs(dx);
-  const ay = Math.abs(dy);
-  const total = ax + ay;
-  const major = Math.max(ax, ay);
-  const minor = Math.min(ax, ay);
-  if (!Number.isFinite(total) || total < SWIPE_MIN) return null;
-  if (major < SWIPE_RATIO * minor) return null;
-  if (ax >= ay) return dx > 0 ? "right" : "left";
-  return dy > 0 ? "down" : "up";
+function normDir(d) {
+  const s = String(d == null ? "" : d).trim().toLowerCase();
+  if (s === "arrowup" || s === "arrowdown" || s === "arrowleft" || s === "arrowright") {
+    return s.slice(5);
+  }
+  return DIRS.includes(s) ? s : null;
 }
 
-export function createTickScheduler(stepFn, intervalFn) {
-  let pending = false;
-  let timing = 0;
-  const nextInterval = () => {
-    const i = intervalFn();
-    return Number.isFinite(i) && i > 0 ? i : 160;
-  };
-  const tick = () => {
-    pending = false;
-    const started = Date.now();
-    stepFn();
-    const spent = Date.now() - started;
-    timing = setTimeout(tick, Math.max(nextInterval() - spent, 0));
-  };
+export function classifySwipe(dx, dy) {
+  const ax = Math.abs(Number(dx) || 0);
+  const ay = Math.abs(Number(dy) || 0);
+  const major = Math.max(ax, ay);
+  const minor = Math.min(ax, ay);
+  if (ax + ay < SWIPE_MIN) return null;
+  if (major < SWIPE_RATIO * minor) return null;
+  if (ax > ay) return dx > 0 ? "right" : "left";
+  if (ay > ax) return dy > 0 ? "down" : "up";
+  return null;
+}
+
+export function createTickScheduler(step, getInterval) {
+  let raf = 0, acc = 0, last = 0, running = false, timer = 0;
+  const now = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now());
+  function frame(ts) {
+    if (!running) return;
+    const dt = Math.min(250, Math.max(0, ts - last));
+    last = ts;
+    acc += dt;
+    let guard = 0;
+    const interval = Math.max(TICK_MIN_MS, Number(getInterval && getInterval()) || TICK_BASE_MS);
+    while (acc >= interval && guard++ < 4) { acc -= interval; step && step(); }
+    if (typeof requestAnimationFrame === "function") raf = requestAnimationFrame(frame);
+    else timer = setTimeout(() => frame(now()), interval);
+  }
   return {
     start() {
-      if (pending) return;
-      pending = true;
-      timing = setTimeout(tick, nextInterval());
+      if (running) return;
+      running = true; acc = 0; last = now();
+      if (typeof requestAnimationFrame === "function") raf = requestAnimationFrame(frame);
+      else timer = setTimeout(() => frame(now()), 16);
     },
     stop() {
-      pending = false;
-      clearTimeout(timing);
+      running = false;
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      if (timer) clearTimeout(timer);
+      raf = 0; timer = 0; acc = 0;
     },
-    reset() {
-      if (!pending) return;
-      clearTimeout(timing);
-      timing = setTimeout(tick, nextInterval());
-    },
-    get running() {
-      return pending;
-    }
+    reset() { acc = 0; }
   };
 }
 
 export function mountInput(game, opts = {}) {
-  const {
-    target = typeof window !== "undefined" ? window : null,
-    root = null,
-    touchRoot = null,
-    onChange = null,
-    onStatus = null
-  } = opts;
+  const g = game || {};
+  const target = opts.target || (typeof window !== "undefined" ? window : null);
+  const root = opts.root || null;
+  const touchRoot = opts.touchRoot || null;
+  const onChange = typeof opts.onChange === "function" ? opts.onChange : function () {};
+  const onStatus = typeof opts.onStatus === "function" ? opts.onStatus : function () {};
+  const cleanups = [];
+  let swipe = null;
 
-  const notifyChange = (dir) => {
-    if (typeof onChange === "function") onChange(dir);
-  };
-  const notifyStatus = () => {
-    if (typeof onStatus === "function") onStatus(game.status);
-  };
+  function on(list, type, fn, o) {
+    if (!list || !list.addEventListener) return;
+    list.addEventListener(type, fn, o);
+    cleanups.push(() => list.removeEventListener(type, fn, o));
+  }
 
-  const sendDirection = (dir, source) => {
-    if (!DIRS[dir]) return false;
-    const res = queueDirection(game, dir);
-    const queued = res === "queued" || (res && res.reason === "queued");
-    if (queued) notifyChange(dir, source);
-    return queued;
-  };
+  function submit(dir) {
+    const d = normDir(dir);
+    if (!d) return {ok: false, reason: "invalid"};
+    const r = queueDirection(g, d);
+    if (r && r.queued) onChange(g, d, r);
+    return r || {ok: false};
+  }
 
-  const handleKey = (event) => {
-    if (!event || event.repeat) return;
-    const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
-    const dir = KEY_DIRS[key];
+  function handleTouchButton(dir) { return submit(dir); }
+
+  function handleKey(e) {
+    if (!e || e.repeat) return;
+    const key = e.key;
+    if (key === " " || key === "Spacebar" || key === "p" || key === "P") {
+      togglePause(g);
+      onStatus(g.status, g);
+      if (e.preventDefault) e.preventDefault();
+      return;
+    }
+    if (key === "r" || key === "R") {
+      resetGame(g);
+      onStatus(g.status, g);
+      if (e.preventDefault) e.preventDefault();
+      return;
+    }
+    const dir = KEY_DIR[key];
     if (dir) {
-      if (event.preventDefault) event.preventDefault();
-      sendDirection(dir, "key");
-      return;
+      if (e.preventDefault) e.preventDefault();
+      submit(dir);
     }
-    if (key === " " || key === "spacebar" || key === "p") {
-      if (event.preventDefault) event.preventDefault();
-      togglePause(game);
-      notifyStatus();
-      return;
-    }
-    if (key === "r") {
-      if (event.preventDefault) event.preventDefault();
-      resetGame(game);
-      notifyStatus();
-    }
-  };
+  }
 
-  const handleTouchButton = (event) => {
-    const node = event && event.currentTarget ? event.currentTarget : event && event.target;
-    if (!node || !node.getAttribute) return false;
-    const raw = node.getAttribute("data-dir");
-    const dir = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-    if (!DIRS[dir]) return false;
-    if (event && event.preventDefault) event.preventDefault();
-    return sendDirection(dir, "touch");
-  };
+  function pt(e) {
+    if (!e) return null;
+    const t = e.changedTouches && e.changedTouches[0];
+    const src = t || e;
+    return {x: Number(src.clientX) || 0, y: Number(src.clientY) || 0};
+  }
 
-  let swift = null;
-  const pointerDown = (event) => {
-    if (!event) return;
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    swift = { id: event.pointerId, x: event.clientX || 0, y: event.clientY || 0, fired: false };
-  };
-  const pointerMove = (event) => {
-    if (!swift || swift.fired) return;
-    if (event && swift.id != null && event.pointerId != null && event.pointerId !== swift.id) return;
-    const dx = (event.clientX || 0) - swift.x;
-    const dy = (event.clientY || 0) - swift.y;
-    const dir = classifySwipe(dx, dy);
+  function pointerDown(e) {
+    const p = pt(e);
+    if (!p) return;
+    swipe = {x0: p.x, y0: p.y, fired: false, id: (e.pointerId != null ? e.pointerId : null)};
+  }
+
+  function pointerMove(e) {
+    if (!swipe || swipe.fired) return;
+    const p = pt(e);
+    if (!p) return;
+    const dir = classifySwipe(p.x - swipe.x0, p.y - swipe.y0);
     if (!dir) return;
-    swift.fired = true;
-    sendDirection(dir, "swipe");
-  };
-  const pointerUp = () => {
-    swift = null;
-  };
-
-  const listeners = [];
-  const listen = (el, type, fn, options) => {
-    if (!el || !el.addEventListener) return;
-    el.addEventListener(type, fn, options);
-    listeners.push([el, type, fn, options]);
-  };
-
-  listen(target, "keydown", handleKey);
-  if (root) {
-    listen(root, "pointerdown", pointerDown);
-    listen(root, "pointermove", pointerMove);
-    listen(root, "pointerup", pointerUp);
-    listen(root, "pointercancel", pointerUp);
+    swipe.fired = true;
+    submit(dir);
   }
 
-  const buttons = [];
-  if (touchRoot) {
-    const all = touchRoot.querySelectorAll
-      ? touchRoot.querySelectorAll("[data-dir]")
-      : [touchRoot];
-    for (let i = 0; i < all.length; i += 1) {
-      const btn = all[i];
-      buttons.push(btn);
-      listen(btn, "click", handleTouchButton);
+  function pointerUp(e) {
+    if (!swipe || !swipe.fired) {
+      const p = pt(e);
+      if (swipe && p) {
+        const dir = classifySwipe(p.x - swipe.x0, p.y - swipe.y0);
+        if (dir) { swipe.fired = true; submit(dir); }
+      }
     }
+    swipe = null;
   }
 
-  const destroy = () => {
-    while (listeners.length) {
-      const [el, type, fn, options] = listeners.pop();
-      if (el && el.removeEventListener) el.removeEventListener(type, fn, options);
-    }
-    buttons.length = 0;
-    swift = null;
-  };
+  function pointerCancel() { swipe = null; }
 
-  return { handleKey, handleTouchButton, pointerDown, pointerMove, pointerUp, destroy };
+  on(target, "keydown", handleKey);
+  on(root, "pointerdown", pointerDown);
+  on(root, "pointermove", pointerMove);
+  on(root, "pointerup", pointerUp);
+  on(root, "pointercancel", pointerCancel);
+  on(root, "touchstart", pointerDown);
+  on(root, "touchmove", pointerMove);
+  on(root, "touchend", pointerUp);
+  on(root, "touchcancel", pointerCancel);
+
+  if (touchRoot && touchRoot.querySelectorAll) {
+    Array.prototype.forEach.call(touchRoot.querySelectorAll("[data-dir]"), function (btn) {
+      const dir = normDir(btn.getAttribute("data-dir"));
+      if (!dir) return;
+      on(btn, "click", function (e) {
+        if (e && e.preventDefault) e.preventDefault();
+        submit(dir);
+      });
+    });
+  } else if (touchRoot && touchRoot.addEventListener) {
+    on(touchRoot, "click", function (e) {
+      const btn = e && e.target && e.target.closest ? e.target.closest("[data-dir]") : null;
+      if (btn) { if (e.preventDefault) e.preventDefault(); submit(btn.getAttribute("data-dir")); }
+    });
+  }
+
+  function destroy() {
+    while (cleanups.length) {
+      try { cleanups.pop()(); } catch (err) { /* ignore */ }
+    }
+    swipe = null;
+  }
+
+  return {handleKey, handleTouchButton, pointerDown, pointerMove, pointerUp, classifySwipe, submit, destroy};
 }
+
+export default {SWIPE_MIN, SWIPE_RATIO, classifySwipe, createTickScheduler, mountInput};

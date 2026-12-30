@@ -178,6 +178,7 @@ CREATE TABLE IF NOT EXISTS execution_verifications (
     stdout_tail TEXT NOT NULL DEFAULT '',
     stderr_tail TEXT NOT NULL DEFAULT '',
     origin TEXT NOT NULL DEFAULT 'HOST',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY(run_id, case_id)
 );
 CREATE TABLE IF NOT EXISTS execution_verification_agent (
@@ -250,4 +251,11 @@ CREATE TABLE IF NOT EXISTS execution_template_versions (
     manifest_hash TEXT NOT NULL,
     registered_at TEXT NOT NULL,
     PRIMARY KEY(template_id, version)
+);
+CREATE TABLE IF NOT EXISTS execution_profile_versions (
+    profile_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    manifest_hash TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    PRIMARY KEY(profile_id, version)
 );

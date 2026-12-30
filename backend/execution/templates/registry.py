@@ -11,7 +11,11 @@ import stat
 
 from pydantic import ValidationError
 
-from .contracts import SCHEMA_VERSION, TemplatePackManifest, TemplatePackReference
+from .contracts import (
+    SCHEMA_VERSION, TemplatePackManifest, TemplatePackReference,
+    TemplatePackSelection,
+)
+from .renderer import TemplateRenderError, validate_binding_values
 
 
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -114,7 +118,19 @@ class LoadedPack:
             **self.reference(),
             "kind": list(self.manifest.kind),
             "description": self.manifest.description,
+            "schema_version": self.manifest.schema_version,
             "compatibility": self.manifest.compatibility.model_dump(mode="json"),
+            "variables": {
+                name: definition.model_dump(mode="json")
+                for name, definition in sorted(self.manifest.variables.items())
+            },
+            "workflow": self.manifest.workflow.model_dump(mode="json"),
+            "files": [
+                item.model_dump(mode="json") for item in self.manifest.files
+            ],
+            "documents": [
+                item.model_dump(mode="json") for item in self.manifest.documents
+            ],
         }
 
     def detail(self):
@@ -284,6 +300,92 @@ class TemplateRegistry:
                 raise TemplateRegistryError("TEMPLATE_REFERENCE_DUPLICATE")
             seen.add(key)
             normalized.append(self._resolve(*key).reference())
+        return normalized
+
+    def bind(self, selections):
+        """Resolve selections, validate binding slots and return frozen metadata."""
+        normalized = []
+        seen = set()
+        for value in selections or ():
+            try:
+                selection = (
+                    value if isinstance(value, TemplatePackSelection)
+                    else TemplatePackSelection.model_validate(value)
+                )
+            except ValidationError:
+                raise TemplateRegistryError("TEMPLATE_REFERENCE_INVALID") from None
+            key = (selection.template_id, selection.version)
+            if key in seen:
+                raise TemplateRegistryError("TEMPLATE_REFERENCE_DUPLICATE")
+            seen.add(key)
+            pack = self._resolve(*key)
+            if pack.manifest.schema_version == "template-pack/v1" and selection.variables:
+                raise TemplateRegistryError("TEMPLATE_VALUE_INVALID")
+            try:
+                variables = (
+                    validate_binding_values(
+                        pack.manifest.variables, selection.variables,
+                    )
+                    if pack.manifest.schema_version == "template-pack/v2" else {}
+                )
+            except TemplateRenderError:
+                raise TemplateRegistryError("TEMPLATE_VALUE_INVALID") from None
+            reference = pack.reference()
+            assets = {item["path"]: item for item in pack.assets}
+            files = []
+            for item in pack.manifest.files:
+                source = item.source
+                asset = assets.get(source) if source else None
+                files.append({
+                    "path": item.path.replace("\\", "/"),
+                    "role": item.role,
+                    "required": item.required,
+                    **(
+                        {
+                            "source": source,
+                            "sha256": asset["sha256"],
+                            "size_bytes": asset["size_bytes"],
+                            "template_ref": (
+                                f"{reference['template_id']}@{reference['version']}"
+                            ),
+                        }
+                        if asset is not None else {}
+                    ),
+                })
+            documents = []
+            for item in pack.manifest.documents:
+                asset = assets[item.template]
+                documents.append({
+                    "path": item.path.replace("\\", "/"),
+                    "source": item.template,
+                    "role": item.role,
+                    "sha256": asset["sha256"],
+                    "size_bytes": asset["size_bytes"],
+                    "template_ref": (
+                        f"{reference['template_id']}@{reference['version']}"
+                    ),
+                })
+            normalized.append({
+                **reference,
+                "schema_version": pack.manifest.schema_version,
+                "variables": variables,
+                "values_digest": "sha256:" + sha256(
+                    _dump(variables).encode("utf-8"),
+                ).hexdigest(),
+                "variable_definitions": {
+                    name: definition.model_dump(mode="json")
+                    for name, definition in sorted(
+                        pack.manifest.variables.items(),
+                    )
+                },
+                "kind": list(pack.manifest.kind),
+                "compatibility": pack.manifest.compatibility.model_dump(
+                    mode="json",
+                ),
+                "workflow": pack.manifest.workflow.model_dump(mode="json"),
+                "files": files,
+                "documents": documents,
+            })
         return normalized
 
     def read_asset(self, template_id, version, source):

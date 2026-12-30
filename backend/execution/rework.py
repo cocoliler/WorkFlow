@@ -73,7 +73,8 @@ def evidence(checks, issues, attempt):
         failures.append({"case_id": item["case_id"], "status": item["status"],
                          "exit_code": item.get("exit_code"),
                          "stderr_tail": _clip(item.get("stderr_tail")),
-                         "stdout_tail": _clip(item.get("stdout_tail"))})
+                         "stdout_tail": _clip(item.get("stdout_tail")),
+                         "evidence": item.get("evidence") or {}})
         if len(failures) >= MAX_FAILURES:
             break
     return {"attempt": attempt,

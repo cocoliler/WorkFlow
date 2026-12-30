@@ -29,6 +29,22 @@ export type RunSnapshot = RunSummary & {
   nodes: WorkflowNode[];
   stages?: WorkflowStage[];
   artifacts: { id: string; node_id: string; deliverable_id: string; path: string; sha256: string; size_bytes: number }[];
+  template_bindings?: {
+    template_id: string; version: string; manifest_hash: string;
+    values_digest: string; projection_digest: string;
+  }[];
+  template?: {
+    packs?: { template_id: string; version: string; manifest_hash: string }[];
+  };
+  delivery?: {
+    status: string;
+    release?: { id: string; status: string; manifest_hash: string; artifact_count: number; archive_sha256: string } | null;
+    entry_path?: string | null;
+    runnable_root?: string | null;
+    files?: { target_path: string; sha256: string; size_bytes: number }[];
+    verification?: { passed: number; failed: number; not_run: number };
+    rework_attempts?: number;
+  } | null;
 };
 
 const names: Record<string, string> = {
@@ -44,12 +60,14 @@ const names: Record<string, string> = {
   'task.reused': '复用已验证工件',
   'node.checkpoint.restored': '恢复节点候选检查点', 'node.checkpoint.invalid': '忽略损坏的节点检查点',
   'node.budget.adapted': '调整节点模型预算',
+  'node.budget.soft_exceeded': '节点 Token 软预算已超出',
   'node.failed': '任务失败', 'node.blocked': '任务阻塞', 'node.skipped': '已跳过任务',
   'condition.selected': '已选择分支', 'condition.resolved': '已选择分支',
   'workflow.check.completed': '工作流校验完成',
   'workflow.package.completed': '工作流打包完成', 'review.completed': '评审完成',
   'delivery.verification.completed': '软件构建验证通过', 'delivery.manifest.created': '已生成交付清单',
   'delivery.accepted': '用户已验收', 'tool.output': '工具输出', 'tool.output.delta': '工具输出',
+  'delivery.released': '自动创建正式 Release', 'delivery.auto_release.failed': '自动发布未完成',
   'attempt.started': '开始尝试', 'attempt.completed': '尝试结束',
   'agent.started': '开始 Agent', 'agent.completed': 'Agent 完成', 'agent.failed': 'Agent 失败',
   'agent.model.retrying': '模型输出截断，有限重试', 'agent.repair.requested': '请求修复', 'agent.message': 'Agent 说明',
@@ -63,6 +81,7 @@ const names: Record<string, string> = {
   'verification.cache.hit': '复用宿主验证缓存', 'verification.cache.miss': '执行宿主验证并写入缓存',
   'budget.recovered': '重试前回收已释放的模型预算',
   'cache.gc.completed': '回收执行缓存对象',
+  'template.cache.gc.completed': '回收未引用模板资产',
   'artifact.diff': '候选文件变更',
   'assembly.started': '开始组装产物', 'assembly.host.completed': '宿主检查完成',
   'assembly.agent.started': '开始独立验证', 'assembly.agent.completed': '独立验证结束',
@@ -87,6 +106,8 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
   const [refresh, setRefresh] = useState(0);
   const [sendingCancel, setSendingCancel] = useState(false);
   const [cancelError, setCancelError] = useState('');
+  const [preview, setPreview] = useState<{ running: boolean; url?: string; error?: string }>({ running: false });
+  const [previewBusy, setPreviewBusy] = useState(false);
   const cancelRequest = useRef<AbortController | null>(null);
   const cursorRef = useRef(0);
   const [tasksOpen, setTasksOpen] = useWorkspaceState('execution.tasks.open', () => true);
@@ -96,8 +117,24 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
   const cancellation = snapshot && cancelState(snapshot.status, snapshot.error_code,
     !!snapshot.cancel_requested || events.some(event => event.type === 'run.cancel_requested'));
   const phase = snapshot?.status === 'RUNNING' ? assemblyPhase(events) : null;
+  const templateReferences = snapshot?.template_bindings ?? snapshot?.template?.packs ?? [];
+  const releaseUrl = snapshot?.delivery?.release
+    ? '/api/v1/projects/' + encodeURIComponent(projectId) + '/execution-releases/'
+      + encodeURIComponent(snapshot.delivery.release.id) + '/archive'
+    : null;
 
   useEffect(() => () => cancelRequest.current?.abort(), [path]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setPreview({ running: false });
+    void api<{ running: boolean; url?: string }>(
+      path + '/preview', undefined, undefined, controller.signal,
+    ).then(value => {
+      if (!controller.signal.aborted) setPreview(value);
+    }).catch(() => undefined);
+    return () => controller.abort();
+  }, [path]);
 
   function updateSnapshot(value: RunSnapshot) {
     const current = acceptSnapshot(latestSnapshot.current, value);
@@ -122,6 +159,32 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
     } finally {
       if (cancelRequest.current === controller) cancelRequest.current = null;
       if (!controller.signal.aborted) setSendingCancel(false);
+    }
+  }
+
+  async function startPreview() {
+    if (previewBusy) return;
+    setPreviewBusy(true);
+    try {
+      setPreview(await api<{ running: boolean; url?: string }>(path + '/preview', {}));
+    } catch (cause) {
+      setPreview({ running: false, error: cause instanceof Error ? cause.message : '本地预览启动失败' });
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
+
+  async function stopPreview() {
+    if (previewBusy) return;
+    setPreviewBusy(true);
+    try {
+      setPreview(await api<{ running: boolean }>(
+        path + '/preview', undefined, undefined, undefined, 'DELETE',
+      ));
+    } catch (cause) {
+      setPreview({ running: false, error: cause instanceof Error ? cause.message : '本地预览停止失败' });
+    } finally {
+      setPreviewBusy(false);
     }
   }
 
@@ -249,6 +312,10 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
           {cancellation === 'canceled' ? '已取消' : runStatus(snapshot.status)}
           {cancellation === 'requested' && ' · 正在取消'}
           {phase && cancellation !== 'requested' && <> · {phase}</>}
+          {snapshot.delivery && <> · 交付 {snapshot.delivery.status === 'DELIVERED' ? '已发布'
+            : snapshot.delivery.status === 'RELEASE_FAILED' ? '发布未完成'
+              : snapshot.delivery.status === 'FAILED' ? '验证未通过'
+                : snapshot.delivery.status === 'VERIFIED' ? '已验证' : snapshot.delivery.status}</>}
           {snapshot.error_code && cancellation !== 'canceled' && <> · <ErrorCode code={snapshot.error_code} /></>}
         </p>}
       </div>
@@ -259,11 +326,20 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
           disabled={sendingCancel || cancellation === 'requested'} onClick={() => void requestCancel()}>
           {sendingCancel ? '发送取消请求…' : cancellation === 'requested' ? '已请求取消' : '取消运行'}
         </button>}
+        {releaseUrl && <a className="execution-download" href={releaseUrl}>下载最终交付包</a>}
+        {snapshot?.delivery?.status === 'DELIVERED' && (preview.running
+          ? <>
+            <a href={preview.url} target="_blank" rel="noreferrer">打开本地预览</a>
+            <button type="button" disabled={previewBusy} onClick={() => void stopPreview()}>停止预览</button>
+          </>
+          : <button type="button" disabled={previewBusy} onClick={() => void startPreview()}>
+            {previewBusy ? '正在启动预览…' : '启动本地预览'}</button>)}
         <button type="button" onClick={() => setRefresh(value => value + 1)}>重新同步</button>
       </div>
     </header>
     {error && <p role="alert">{error}</p>}
     {cancelError && <p role="alert">{cancelError}</p>}
+    {preview.error && <p role="alert">{preview.error}</p>}
     {!snapshot && !error && <p role="status">正在读取运行详情…</p>}
     {snapshot && <>
       <details className="execution-run-source"><summary>运行来源</summary>
@@ -271,8 +347,31 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
           <dt>运行</dt><dd><code>{snapshot.id}</code></dd>
           <dt>冻结计划</dt><dd><code>{snapshot.plan_revision_id}</code></dd>
           <dt>创建于</dt><dd>{formatTime(snapshot.created_at)}</dd>
+          <dt>模板版本</dt><dd>{templateReferences.length
+            ? templateReferences.map(item => <div key={item.template_id + item.version}>
+              <code>{item.template_id}@{item.version}</code> · <code>{item.manifest_hash}</code>
+            </div>)
+            : '未使用版本化模板'}</dd>
         </dl>
       </details>
+      {snapshot.delivery && <section className="execution-section" aria-labelledby="run-delivery-title">
+        <h3 id="run-delivery-title">交付结果</h3>
+        <dl className="execution-meta">
+          <dt>交付状态</dt><dd data-tone={snapshot.delivery.status === 'DELIVERED' ? 'ok' : undefined}>
+            {snapshot.delivery.status}</dd>
+          <dt>入口</dt><dd><code>{snapshot.delivery.entry_path ?? '未生成'}</code></dd>
+          <dt>验证</dt><dd>{snapshot.delivery.verification?.passed ?? 0} 通过 ·
+            {snapshot.delivery.verification?.failed ?? 0} 失败 ·
+            {snapshot.delivery.verification?.not_run ?? 0} 未执行</dd>
+          <dt>返工</dt><dd>{snapshot.delivery.rework_attempts ?? 0} 轮</dd>
+        </dl>
+        {!!snapshot.delivery.files?.length && <details><summary>可运行文件树 · {snapshot.delivery.files.length} 个</summary>
+          <ul className="execution-list">{snapshot.delivery.files.map(file => <li key={file.target_path}>
+            <code>{file.target_path}</code>
+            <small>{file.size_bytes.toLocaleString('zh-CN')} B · <code>{file.sha256.slice(0, 12)}</code></small>
+          </li>)}</ul>
+        </details>}
+      </section>}
       <RunControls path={path} snapshot={snapshot} refresh={() => setRefresh(value => value + 1)}
         update={updateSnapshot} />
     </>}

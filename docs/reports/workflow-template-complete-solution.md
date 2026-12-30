@@ -2,8 +2,32 @@
 
 > 设计来源：`workflow-template-system-design.md`  
 > 当前基线：`workflow-template-core-implementation.md`  
-> 状态：待实施  
+> 状态：已实施
 > 范围：从现有模板核心继续完成宿主文件、基线输入、验证模板、最终文档、前端、Profile Pack 和案例基准
+
+## 0. 实施结果
+
+六个阶段已经落地：
+
+1. `template-pack/v2` 支持 binding/release 变量，绑定冻结投影并以 CAS 保存模板资产；
+2. `static-web/single-page@2.0.0` 注入宿主 CSS，并提供只读 JS 基线；
+3. `docs/acceptance-report@2.0.0` 由 Release Manifest 渲染，SHA256SUMS 使用最终字节；
+4. `verification/browser-baseline@1.0.0` 执行通用浏览器基线，`verification/node-test@1.0.0` 通过结构化命令白名单执行固定 Node 测试；
+5. 执行页可选模板和填写变量，运行页显示冻结版本，交付页显示模板引用、制品来源、主验证/冷复验和渲染来源；
+6. `snake-core-v1`、`snake-web-v1` 已迁入独立 Profile Pack，平台执行核心不再包含案例选择器、棋盘尺寸或业务函数名。
+
+最终离线贪吃蛇基准（脚本化模型，不是在线模型耗时）结果：
+
+| 指标 | 关闭复用 | 完整模板/Profile 链路 |
+| --- | ---: | ---: |
+| 总墙钟 | 32.217 秒 | 17.833 秒 |
+| 模型调用 | 10 | 6 |
+| 第二次 Run 复用/重跑节点 | 0 / 5 | 4 / 1 |
+| Node 校验启动 | 12 | 6 |
+| 浏览器进程启动 | 6 | 3 |
+| Release | 对照未创建 | 6 个来源完整文件，含模型渲染与宿主文档渲染，`DELIVERED` |
+
+完整数据见 `workflow-optimization-benchmark.md`。
 
 ## 1. 结论与推荐路径
 
@@ -316,20 +340,20 @@ Template Pack 只声明需要哪个验证 Profile，不内嵌可执行脚本：
 {
   "workflow": {
     "verification_profile_refs": [
-      "verification/static-web-baseline@2.0.0"
+      "verification/browser-baseline@1.0.0"
     ]
   }
 }
 ```
 
-Profile Pack 提供宿主冻结的浏览器步骤、命令白名单、超时和资源限制。目前内置的 `snake-core-v1`、`snake-web-v1` 是平台硬编码特例，后续迁入独立根目录。
+Profile Pack 提供宿主冻结的浏览器步骤、命令白名单、超时和资源限制。`snake-core-v1`、`snake-web-v1` 已迁入 `profiles/packs/cases/`，平台执行模块不再包含案例选择器或棋盘规则。
 
 建议的通用 Profile Pack：
 
 ```json
 {
   "schema_version": "verification-profile-pack/v1",
-  "profile_id": "verification/static-web-baseline",
+  "profile_id": "verification/browser-baseline",
   "version": "1.0.0",
   "runner": "browser",
   "browser": {

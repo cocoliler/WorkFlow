@@ -73,7 +73,7 @@ def classify(target_path):
     return "CODE"
 
 
-def plan(items, paths, formats=None):
+def plan(items, paths, formats=None, host_files=()):
     """把证据行映射成组装条目，返回 (entries, issues)。"""
     formats = formats or {}
     entries, issues, seen = [], [], {}
@@ -101,7 +101,39 @@ def plan(items, paths, formats=None):
         seen[normalized.casefold()] = (row["node_id"], row["deliverable_id"])
         entries.append({
             **row, "target_path": normalized, "target_path_inferred": inferred,
+            "asset_origin": "MODEL_ARTIFACT",
             "format": formats.get(key, row.get("format", "bundle/json")),
+        })
+    for host in host_files:
+        target = str(host.get("path") or "").replace("\\", "/")
+        problem = path_issue(target)
+        if problem:
+            issues.append({
+                "code": "ASSEMBLY_PATH_INVALID",
+                "target_path": target,
+                "message": problem,
+            })
+            continue
+        previous = seen.get(target.casefold())
+        if previous is not None:
+            issues.append({
+                "code": "ASSEMBLY_PATH_DUPLICATE",
+                "target_path": target,
+                "message": "路径与模型或宿主模板产物冲突",
+            })
+            continue
+        seen[target.casefold()] = ("HOST_TEMPLATE", host.get("template_ref"))
+        entries.append({
+            "node_id": None,
+            "deliverable_id": None,
+            "target_path": target,
+            "target_path_inferred": False,
+            "format": "bundle/json",
+            "sha256": host["sha256"],
+            "size_bytes": host["size_bytes"],
+            "asset_origin": "HOST_TEMPLATE",
+            "template_ref": host.get("template_ref"),
+            "template_refs": host.get("template_refs", ()),
         })
     roles = {}
     for entry in entries:

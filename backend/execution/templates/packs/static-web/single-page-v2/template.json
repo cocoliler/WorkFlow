@@ -1,0 +1,59 @@
+{
+  "schema_version": "template-pack/v2",
+  "template_id": "static-web/single-page",
+  "version": "2.0.0",
+  "kind": ["scaffold", "verification"],
+  "description": "通用单页静态 Web 宿主样式与浏览器基线，不包含业务逻辑或项目选择器。",
+  "compatibility": {
+    "languages": ["html", "css", "javascript"],
+    "capabilities": ["engineering.implementation"],
+    "artifact_formats": ["bundle/json"]
+  },
+  "variables": {
+    "product_name": {
+      "type": "text",
+      "source": "binding",
+      "required": true,
+      "max_length": 120
+    },
+    "entry_path": {
+      "type": "path",
+      "source": "binding",
+      "required": true,
+      "default": "index.html"
+    }
+  },
+  "workflow": {
+    "stages": ["implementation", "verification", "delivery"],
+    "roles": ["implementation", "verification"],
+    "verification_profile_refs": ["verification/browser-baseline@1.0.0"],
+    "browser_entry_variable": "entry_path"
+  },
+  "files": [
+    {
+      "path": "styles/template-base.css",
+      "role": "host_file",
+      "source": "assets/base.css",
+      "sha256": "4f787ea13bf025a029a06d5c05e7c080e641ec23b3d3908d8b8c90adf714e86b",
+      "required": true
+    },
+    {
+      "path": "index.html",
+      "role": "model_artifact",
+      "required": true
+    },
+    {
+      "path": "src/app.js",
+      "role": "baseline_file",
+      "source": "assets/app-baseline.js",
+      "sha256": "60944e51f7d7bdde9fcd08af4c11e886f8c01eae8677a910a47ad6fc91dc1920",
+      "required": true
+    },
+    {
+      "path": "src/app.js",
+      "role": "model_artifact",
+      "required": true
+    }
+  ],
+  "documents": []
+}

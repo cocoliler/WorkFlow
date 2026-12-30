@@ -246,6 +246,7 @@ class NodeBudgetTest(unittest.TestCase):
 
     def test_single_output_uses_base_budget(self):
         self.assertEqual(node_budget(1), DEEPSEEK_BUDGET)
+        self.assertEqual(node_budget(1)["token_budget_mode"], "soft")
         self.assertEqual(node_budget(1, allow_delegation=True), DELEGATION_BUDGET)
 
     def test_extra_outputs_raise_calls_and_tokens(self):
@@ -407,6 +408,22 @@ class RunReservationCeilingTest(unittest.TestCase):
             self._start(f"a{index}", 1, limits)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM execution_model_reservations").fetchone()[0],
                          budget["model_calls"])
+
+    def test_settled_usage_cannot_exceed_the_run_token_ceiling(self):
+        self._start("a1", 1, {
+            "model_calls": 4,
+            "total_tokens": 1_000,
+        })
+        with self.assertRaises(ExecutionFailure) as caught:
+            journal.track_model_reservation(
+                self.conn,
+                {"id": "run-1", "project_id": "p1"},
+                "model.completed",
+                {"total_tokens": 1_001},
+                "a1",
+                {"model_calls": 4, "total_tokens": 1_000},
+            )
+        self.assertEqual(caught.exception.code, "RUN_MODEL_BUDGET_EXCEEDED")
 
 
 class ChildBudgetTest(unittest.TestCase):

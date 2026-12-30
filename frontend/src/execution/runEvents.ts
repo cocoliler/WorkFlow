@@ -104,6 +104,12 @@ export function optimizationEventDetail(event: RunEvent) {
     return reason + (calls === null ? '' : ` · ${calls} 次模型调用`)
       + (tokens === null ? '' : ` · ${tokens} token 上限`);
   }
+  if (type === 'node.budget.soft_exceeded') {
+    const limit = count(payload.node_limit_tokens);
+    const reservation = count(payload.reservation_tokens);
+    return '继续执行' + (limit === null ? '' : ` · 节点目标 ${limit} token`)
+      + (reservation === null ? '' : ` · 本次预留 ${reservation} token`);
+  }
   if (type === 'budget.recovered') {
     const calls = count(payload.released_calls);
     const tokens = count(payload.recovered_tokens);

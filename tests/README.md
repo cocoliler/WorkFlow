@@ -21,6 +21,7 @@ node --test frontend/tests/*.test.mjs
 | [全生命周期优化](test_workflow_optimization_integration.py)、[组件回归](../backend/tests/test_workflow_optimization.py) | 规格门禁、任务契约、跨修订复用、节点检查点续跑、流式文档、canonical vectors、多文件工件、Node/浏览器门禁、Release 与质量视图 |
 | [完整贪吃蛇基准](test_workflow_optimization_benchmark.py)、[基准脚本](../scripts/benchmark_workflow_optimization.py) | 真实本地 Node/Chromium 的 T1–T4 复用、T5 文档重跑、验证缓存、冷复验、Release 来源完整性与关闭复用对照 |
 | [模板核心](../backend/tests/test_execution_templates.py) | Template Pack Schema、可信加载、摘要冻结、路径/链接防护、受限渲染、任务契约与节点/验证缓存失效 |
+| [模板与 Profile UI](../frontend/tests/templatePackages.test.mjs) | binding 变量默认值、release 变量隔离、路径/JSON 校验和仅发送允许字段 |
 | [讨论 API](../backend/discussions/README.md#测试)、[规格交付](../spec_handoff/README.md#10-测试)、[前端](../frontend/README.md#本地开发) | 持久化、交付校验、阅读模式、输入框和需求差异 |
 
 自适应初稿包含 pytest 用例。需要同时运行 unittest 与 pytest 用例时，可在本地开发环境中执行。

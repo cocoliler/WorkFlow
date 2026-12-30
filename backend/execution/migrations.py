@@ -21,6 +21,10 @@ def initialize(store):
             verifications = {row["name"] for row in conn.execute("PRAGMA table_info(execution_verifications)")}
             if "origin" not in verifications:
                 conn.execute("ALTER TABLE execution_verifications ADD COLUMN origin TEXT NOT NULL DEFAULT 'HOST'")
+            if "evidence_json" not in verifications:
+                conn.execute(
+                    "ALTER TABLE execution_verifications ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'"
+                )
             node_cache_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(execution_node_cache)")
             }

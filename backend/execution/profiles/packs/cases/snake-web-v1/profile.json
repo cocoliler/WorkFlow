@@ -1,0 +1,158 @@
+{
+  "schema_version": "verification-profile-pack/v1",
+  "profile_id": "snake-web-v1",
+  "version": "1.0.0",
+  "description": "???????????? Profile?",
+  "runner": "browser",
+  "target_extensions": [
+    ".html",
+    ".htm"
+  ],
+  "browser": {
+    "timeout_ms": 15000,
+    "console_errors": true,
+    "external_requests": true,
+    "responsive": true,
+    "viewport": {
+      "width": 1280,
+      "height": 900
+    },
+    "init_scripts": [
+      "(() => {\n  window.__snakeTurns = [];\n  window.__audioEvents = [];\n  let coreValue;\n  Object.defineProperty(window, \"SnakeCore\", {\n    configurable: true,\n    get() { return coreValue; },\n    set(api) {\n      const originalTurn = api.turn;\n      coreValue = Object.freeze({\n        ...api,\n        turn(state, input) {\n          const result = originalTurn(state, input);\n          window.__snakeTurns.push({\n            input: typeof input === \"string\" ? input.toLowerCase() : input?.name,\n            ok: result.ok,\n            reason: result.reason || null,\n          });\n          return result;\n        },\n      });\n    },\n  });\n  function StubAudioContext() {\n    this.currentTime = 0;\n    this.destination = {};\n    this.state = \"running\";\n    this.createOscillator = () => ({\n      type: \"sine\",\n      frequency: {\n        setValueAtTime() {},\n        exponentialRampToValueAtTime() {},\n      },\n      connect() {},\n      start() { window.__audioEvents.push(\"start\"); },\n      stop() {},\n    });\n    this.createGain = () => ({\n      gain: {\n        setValueAtTime() {},\n        exponentialRampToValueAtTime() {},\n      },\n      connect() {},\n    });\n    this.resume = () => Promise.resolve();\n  }\n  window.AudioContext = StubAudioContext;\n  window.webkitAudioContext = StubAudioContext;\n})()"
+    ],
+    "steps": [
+      {
+        "action": "waitFor",
+        "expression": "document.readyState === 'complete' && window.SnakeCore && ['#game-canvas','#game-overlay','#overlay-action','#score-value','#best-value','#length-value','#speed-value','#pause-button','#restart-button','#sound-toggle'].every(s => document.querySelector(s))"
+      },
+      {
+        "action": "expect",
+        "expression": "(() => { const e=document.querySelector('#game-overlay'); return !e.hidden && getComputedStyle(e).display !== 'none'; })()",
+        "expect": true
+      },
+      {
+        "action": "click",
+        "selector": "#overlay-action"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.querySelector('#status-label').textContent === '游戏进行中' && document.querySelector('#game-overlay').hidden && getComputedStyle(document.querySelector('#game-overlay')).display === 'none'"
+      },
+      {
+        "action": "key",
+        "key": "ArrowLeft",
+        "code": "ArrowLeft"
+      },
+      {
+        "action": "expect",
+        "expression": "(() => { const r=window.__snakeTurns.at(-1); return !!r && r.input==='left' && r.ok===false && r.reason==='cannot_reverse'; })()",
+        "expect": true
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.querySelector('#score-value').textContent !== '00' && Number(document.querySelector('#length-value').textContent) >= 4 && window.__audioEvents.length > 0"
+      },
+      {
+        "action": "expect",
+        "expression": "(() => { const text=document.querySelector('#game-canvas').getAttribute('aria-label'); return text.includes('当前得分 1') && text.includes('蛇身长度 4'); })()",
+        "expect": true
+      },
+      {
+        "action": "click",
+        "selector": "#pause-button"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.querySelector('#status-label').textContent === '游戏已暂停' && !document.querySelector('#game-overlay').hidden && getComputedStyle(document.querySelector('#game-overlay')).display !== 'none'"
+      },
+      {
+        "action": "click",
+        "selector": "#overlay-action"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.querySelector('#status-label').textContent === '游戏进行中' && document.querySelector('#game-overlay').hidden"
+      },
+      {
+        "action": "click",
+        "selector": "#restart-button"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.querySelector('#status-label').textContent === '游戏进行中' && document.querySelector('#score-value').textContent !== '00'"
+      },
+      {
+        "action": "evaluate",
+        "expression": "window.__snakeTurns = []"
+      },
+      {
+        "action": "swipe",
+        "selector": "#game-canvas",
+        "dx": 23,
+        "dy": 16
+      },
+      {
+        "action": "swipe",
+        "selector": "#game-canvas",
+        "dx": 24,
+        "dy": 16
+      },
+      {
+        "action": "swipe",
+        "selector": "#game-canvas",
+        "dx": 17,
+        "dy": 24
+      },
+      {
+        "action": "expect",
+        "expression": "window.__snakeTurns.map(row => row.input + ':' + String(row.ok)).join(',')",
+        "expect": "right:true,down:true"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.querySelector('#status-label').textContent === '本局结束' && document.querySelector('#best-value').textContent !== '00' && localStorage.getItem('snake-club-best') === '1'",
+        "timeout_ms": 8000
+      },
+      {
+        "action": "expect",
+        "expression": "document.querySelector('#overlay-action-label').textContent === '再来一局' && document.querySelector('#overlay-kicker').textContent === 'GAME OVER'",
+        "expect": true
+      },
+      {
+        "action": "reload"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.readyState === 'complete' && document.querySelector('#best-value').textContent === '01' && document.querySelector('#status-label').textContent === '等待开始'"
+      },
+      {
+        "action": "click",
+        "selector": "#sound-toggle"
+      },
+      {
+        "action": "expect",
+        "expression": "document.querySelector('#sound-toggle').getAttribute('aria-pressed') === 'false' && document.querySelector('#sound-label').textContent === '音效 关' && localStorage.getItem('snake-club-sound') === '0'",
+        "expect": true
+      },
+      {
+        "action": "reload"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.readyState === 'complete' && document.querySelector('#sound-toggle').getAttribute('aria-pressed') === 'false' && document.querySelector('#sound-label').textContent === '音效 关'"
+      },
+      {
+        "action": "evaluate",
+        "expression": "window.__audioEvents = []"
+      },
+      {
+        "action": "click",
+        "selector": "#restart-button"
+      },
+      {
+        "action": "waitFor",
+        "expression": "document.querySelector('#status-label').textContent === '游戏进行中' && document.querySelector('#score-value').textContent !== '00' && window.__audioEvents.length === 0"
+      }
+    ]
+  }
+}

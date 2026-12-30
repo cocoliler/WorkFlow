@@ -165,6 +165,27 @@ class ReworkLedgerTest(unittest.TestCase):
         self.assertEqual(self.service._rework_scope(IR, ["n1"]), ["n1", "n2"])
         self.assertEqual(self.service._rework_scope(IR, ["n2"]), ["n2"])
 
+    def test_browser_path_evidence_narrows_rework_and_unmapped_failure_widens(self):
+        entries = [
+            {"node_id": "T1", "target_path": "src/app.js"},
+            {"node_id": "T2", "target_path": "index.html"},
+        ]
+        mapped = [{
+            "case_id": "browser:baseline", "status": "FAIL",
+            "evidence": {"affected_paths": ["index.html"]},
+        }]
+        self.assertEqual(
+            self.service._failed_rework_nodes(entries, mapped),
+            ["T2"],
+        )
+        self.assertEqual(
+            self.service._failed_rework_nodes(
+                entries,
+                [{"case_id": "node-test", "status": "FAIL", "evidence": {}}],
+            ),
+            ["T1", "T2"],
+        )
+
     def test_prepare_attempt_retracts_evidence_and_resets_nodes(self):
         outcome = {"signature": "sig-1", "checks": [_check("unittest", "FAIL", 1)], "issues": [],
                    "node_ids": ["n1"]}

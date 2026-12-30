@@ -1,0 +1,111 @@
+{
+  "project": "霓虹贪吃蛇",
+  "status": "verified",
+  "delivery": {
+    "assembly_archive": "assembly.zip",
+    "runnable_root": "site/",
+    "direct_site_files": 8,
+    "requires_json_extraction": false,
+    "start": "cd site && python -m http.server 8000"
+  },
+  "tests": {
+    "status": "passed",
+    "runtime": "Node.js v26.13.0",
+    "command": "node --test tests/game-core.test.mjs",
+    "total": 23,
+    "passed": 23,
+    "failed": 0
+  },
+  "browser": {
+    "engine": "Edge 159 headless CDP",
+    "duplicate_ids": 0,
+    "hud_score": "10",
+    "final_score_hud": "10",
+    "overlay_score_text": "10",
+    "console_errors": 0,
+    "external_requests": 0,
+    "mobile_320_overflow": false
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "中文单页游戏，可通过静态服务器运行，无外部图片/字体/音频依赖",
+      "files": ["site/index.html", "site/styles.css", "site/src/app.js"],
+      "verification": "Edge 159 headless CDP 加载 http://localhost:8000/：中文界面与开始入口显示，console errors=0，external requests=0",
+      "status": "passed",
+      "result": "控制台错误 0，外部请求 0"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格持续移动，吃食物成长并计分",
+      "files": ["site/src/core.js", "site/tests/game-core.test.mjs"],
+      "verification": "node --test 覆盖网格 20×20、每步移动一格、进食 score+10/length+1；浏览器实测 score=10,length=4",
+      "status": "passed",
+      "result": "23/23 测试通过"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "撞墙或撞到自己即结束",
+      "files": ["site/src/core.js", "site/tests/game-core.test.mjs"],
+      "verification": "node --test 撞墙/自撞用例 status=over、moved=false、queue 清空",
+      "status": "passed",
+      "result": "结束用例通过"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "食物只生成在空格",
+      "files": ["site/src/core.js", "site/tests/game-core.test.mjs"],
+      "verification": "node --test 生成食物不与蛇身重叠",
+      "status": "passed",
+      "result": "空格生成用例通过"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "方向键/WASD、禁止直接 180° 反向、方向输入缓冲",
+      "files": ["site/src/core.js", "site/src/input.js", "site/tests/game-core.test.mjs"],
+      "verification": "node --test 反向拒绝 reversal、队列容量 2、队尾反向判定、每步消费 1 条；浏览器键盘输入实测通过",
+      "status": "passed",
+      "result": "方向队列用例与键盘实测通过"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "空格或 P 暂停/继续，R 重新开始",
+      "files": ["site/src/input.js", "site/src/app.js", "site/src/core.js"],
+      "verification": "node --test 暂停清队列、重开清空全部状态；浏览器暂停恢复与重开实测",
+      "status": "passed",
+      "result": "暂停/重开实测通过"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "开始/暂停/结束界面与重新开始按钮",
+      "files": ["site/index.html", "site/styles.css", "site/src/app.js"],
+      "verification": "Edge CDP 检查 #ov-start/#ov-pause/#ov-over 与 #btn-start/#btn-resume/#btn-restart/#btn-new；结束弹窗分数 10",
+      "status": "passed",
+      "result": "三个 overlay 与按钮均正常"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "最高分与音效开关保存于 localStorage，Web Audio 合成音效可静音",
+      "files": ["site/src/app.js"],
+      "verification": "Edge CDP 实测最高分持久化，mute 键值 1/0 写入/读取，无外部音频请求",
+      "status": "passed",
+      "result": "持久化与静音开关通过"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "速度逐级提升并设上限，深色霓虹视觉，320px 无横向溢出，支持 prefers-reduced-motion",
+      "files": ["site/styles.css", "site/src/app.js", "site/src/core.js", "site/tests/game-core.test.mjs"],
+      "verification": "node --test 间隔 -10ms/最低 70ms 用例；Edge CDP 320px clientWidth===scrollWidth；CSS 含 prefers-reduced-motion 与 focus-visible",
+      "status": "passed",
+      "result": "320px 无溢出，速度上限 70ms 通过"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "Node.js 独立逻辑测试与中文 README（启动、操作、默认参数、验收清单）",
+      "files": ["site/tests/game-core.test.mjs", "site/README.md", "site/acceptance-report.json"],
+      "verification": "cd site && node --test tests/game-core.test.mjs 真实输出 23 tests / 23 pass / 0 fail；README 记录 160ms/-10ms/70ms 与滑动阈值 ≥24px",
+      "status": "passed",
+      "result": "23/23 通过，0 失败"
+    }
+  ]
+}

@@ -36,18 +36,22 @@ _PROGRESS_STAGES = {
 }
 
 
-def _environment(workspace):
-    result = {"PYTHONIOENCODING": "utf-8", "TEMP": str(workspace), "TMP": str(workspace), "TMPDIR": str(workspace)}
+def _environment(workspace, temp_dir=None):
+    temporary = str(temp_dir or workspace)
+    result = {"PYTHONIOENCODING": "utf-8", "TEMP": temporary, "TMP": temporary, "TMPDIR": temporary}
     if os.name == "nt":
         result["SystemRoot"] = os.environ["SystemRoot"]
     return result
 
 
 @contextmanager
-def _limited_process(workspace, argv, *, process_count=1, memory_limit=MEMORY_LIMIT):
+def _limited_process(
+    workspace, argv, *, process_count=1, memory_limit=MEMORY_LIMIT,
+    temp_dir=None,
+):
     flags = 0x00000004 if os.name == "nt" else 0  # CREATE_SUSPENDED：先安装作业限制，再启动。
     with subprocess.Popen(argv, cwd=_io_path(workspace), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, env=_environment(workspace), shell=False, creationflags=flags,
+                          stderr=subprocess.PIPE, env=_environment(workspace, temp_dir), shell=False, creationflags=flags,
                           start_new_session=(os.name != "nt")) as process:
         close_job = None
         try:

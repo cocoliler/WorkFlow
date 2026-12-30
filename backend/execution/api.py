@@ -13,7 +13,7 @@ from backend.planning.api import require_key
 from backend.platform.contracts import Contract
 from .compiler import EXECUTOR, dump
 from .git_base import GitBase
-from .templates import TemplatePackReference
+from .templates import TemplatePackSelection
 from .workflow import WorkflowDefinition
 
 
@@ -39,12 +39,14 @@ class BindRequest(Contract):
     mode: Literal["FIXTURE", "DEEPSEEK"] = "FIXTURE"
     check: StaticCheck | None = None
     allow_delegation: bool = Field(default=False, strict=True)
+    token_budget_mode: Literal["off", "soft", "hard"] = "soft"
     workflow: WorkflowDefinition | None = None
     git_base: GitBase | None = None
     verification_profile: dict[str, JsonValue] | None = None
     canonical_vectors: list[dict[str, JsonValue]] | None = Field(default=None, max_length=8)
     browser_profiles: list[dict[str, JsonValue]] | None = Field(default=None, max_length=4)
-    template_packs: list[TemplatePackReference] | None = Field(default=None, max_length=8)
+    template_packs: list[TemplatePackSelection] | None = Field(default=None, max_length=8)
+    delivery_profile: Literal["static-web/v1"] | None = None
 
     @model_validator(mode="after")
     def validate_mode(self):
@@ -152,16 +154,22 @@ def create_router(execution):
             scope(request, project_id), template_id, version,
         )
 
+    @router.get("/verification-profiles")
+    def verification_profiles(project_id: UUID, request: Request):
+        return execution.verification_profiles(scope(request, project_id))
+
     @router.post("/execution-bindings")
     def bind(project_id: UUID, body: BindRequest, request: Request):
         return execution.bind(scope(request, project_id), str(body.plan_revision_id), body.executor,
                               request.state.request_id, mode=body.mode,
                               check=body.check.model_dump() if body.check else None,
                               allow_delegation=body.allow_delegation, workflow=body.workflow,
+                              token_budget_mode=body.token_budget_mode,
                               git_source=body.git_base, expected_package_hash=body.expected_package_hash,
                               verification_profile=body.verification_profile,
                               canonical_vectors=body.canonical_vectors,
                               browser_profiles=body.browser_profiles,
+                              delivery_profile=body.delivery_profile,
                               template_packs=(
                                   [row.model_dump(mode="json") for row in body.template_packs]
                                   if body.template_packs is not None else None
@@ -211,6 +219,24 @@ def create_router(execution):
     @router.get("/execution-runs/{run_id}/delivery")
     def delivery(project_id: UUID, run_id: UUID, request: Request):
         return execution.delivery(scope(request, project_id), str(run_id))
+
+    @router.get("/execution-runs/{run_id}/preview")
+    def preview(project_id: UUID, run_id: UUID, request: Request):
+        return execution.preview_status(
+            scope(request, project_id), str(run_id),
+        )
+
+    @router.post("/execution-runs/{run_id}/preview")
+    def start_preview(project_id: UUID, run_id: UUID, request: Request):
+        return execution.start_preview(
+            scope(request, project_id), str(run_id),
+        )
+
+    @router.delete("/execution-runs/{run_id}/preview")
+    def stop_preview(project_id: UUID, run_id: UUID, request: Request):
+        return execution.stop_preview(
+            scope(request, project_id), str(run_id),
+        )
 
     @router.get("/execution-runs/{run_id}/delivery/archive")
     def delivery_archive(project_id: UUID, run_id: UUID, request: Request):

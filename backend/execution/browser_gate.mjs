@@ -223,6 +223,12 @@ let browser;
 let cdp;
 let profileDirectory;
 let port;
+const consoleErrors = [];
+const externalRequests = [];
+let browserVersion = null;
+let currentStep = null;
+let lastActual;
+let failureDetail = {};
 try {
   const httpPort = await listen();
   profileDirectory = await mkdtemp(join(tmpdir(), 'flowstudio-browser-'));
@@ -257,8 +263,6 @@ try {
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source });
   }
 
-  const consoleErrors = [];
-  const externalRequests = [];
   cdp.on(message => {
     if (message.method === 'Runtime.exceptionThrown') {
       consoleErrors.push(message.params?.exceptionDetails?.text || 'uncaught exception');
@@ -294,12 +298,21 @@ try {
   if (await evaluate(cdp, 'Boolean(document.body)') !== true) {
     throw new Error('page has no body');
   }
+  browserVersion = await evaluate(cdp, 'navigator.userAgent');
 
   for (const [index, step] of (profile.steps || []).entries()) {
     const action = step.action;
     let actual;
+    currentStep = {
+      index: index + 1,
+      action,
+      ...(step.selector ? { selector: step.selector } : {}),
+      ...('expect' in step ? { expected: step.expect } : {}),
+    };
+    lastActual = undefined;
     if (action === 'evaluate' || action === 'expect') {
       actual = await evaluate(cdp, step.expression);
+      lastActual = actual;
       if ('expect' in step && !equal(actual, step.expect)) {
         throw new Error(`step ${index + 1} expected ${JSON.stringify(step.expect)} but got ${JSON.stringify(actual)}`);
       }
@@ -394,6 +407,81 @@ try {
       throw new Error(`320px viewport overflows horizontally (${overflow?.scroll} > ${overflow?.width})`);
     }
   }
+  const baseline = profile.baseline_checks || {};
+  if (baseline.duplicate_ids) {
+    const duplicates = await evaluate(cdp, `(() => {
+      const counts = new Map();
+      for (const element of document.querySelectorAll('[id]')) {
+        const id = element.id;
+        counts.set(id, (counts.get(id) || 0) + 1);
+      }
+      return [...counts.entries()]
+        .filter(([, count]) => count > 1)
+        .map(([id, count]) => ({id, count}));
+    })()`);
+    if (!Array.isArray(duplicates) || duplicates.length) {
+      failureDetail = {duplicate_ids: (duplicates || []).slice(0, 32)};
+      throw new Error(
+        `duplicate DOM ids: ${(duplicates || []).map(row => row.id).slice(0, 8).join(', ')}`,
+      );
+    }
+  }
+  if (baseline.hidden_elements) {
+    const visibleHidden = await evaluate(cdp, `(() => {
+      return [...document.querySelectorAll('[hidden]')].filter(element => {
+        const style = getComputedStyle(element);
+        const rect = element.getBoundingClientRect();
+        return style.display !== 'none' && style.visibility !== 'hidden'
+          && rect.width > 0 && rect.height > 0;
+      }).map(element => element.id || element.tagName.toLowerCase());
+    })()`);
+    if (!Array.isArray(visibleHidden) || visibleHidden.length) {
+      throw new Error(`hidden elements remain visible: ${(visibleHidden || []).slice(0, 3).join(', ')}`);
+    }
+  }
+  if (baseline.accessible_names) {
+    const unnamed = await evaluate(cdp, `(() => {
+      const candidates = [...document.querySelectorAll(
+        'button, a[href], input:not([type="hidden"]), select, textarea'
+      )];
+      return candidates.filter(element => {
+        if (element.getAttribute('aria-hidden') === 'true') return false;
+        const rect = element.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const labelledby = element.getAttribute('aria-labelledby');
+        const referenced = labelledby
+          ? labelledby.split(/\\s+/).map(id => document.getElementById(id)?.textContent || '').join(' ')
+          : '';
+        const name = element.getAttribute('aria-label') || referenced
+          || element.getAttribute('title') || element.textContent
+          || element.getAttribute('alt') || element.getAttribute('placeholder') || '';
+        return !name.trim();
+      }).map(element => element.id || element.tagName.toLowerCase());
+    })()`);
+    if (!Array.isArray(unnamed) || unnamed.length) {
+      throw new Error(`controls without accessible names: ${(unnamed || []).slice(0, 3).join(', ')}`);
+    }
+  }
+  if (baseline.focus_visible || baseline.reduced_motion) {
+    const baselineStyles = await evaluate(cdp, `(() => {
+      const parts = [...document.querySelectorAll('style')]
+        .map(node => node.textContent || '');
+      for (const sheet of document.styleSheets) {
+        try {
+          parts.push(...[...sheet.cssRules].map(rule => rule.cssText || ''));
+        } catch {}
+      }
+      return { css: parts.join('\\n') };
+    })()`);
+    if (baseline.focus_visible && !/:focus-visible/.test(baselineStyles?.css || '')) {
+      throw new Error('focus-visible baseline rule is missing');
+    }
+    if (baseline.reduced_motion
+        && (!/prefers-reduced-motion/.test(baselineStyles?.css || '')
+            || !/@media/.test(baselineStyles?.css || ''))) {
+      throw new Error('prefers-reduced-motion baseline rule is missing');
+    }
+  }
   if (profile.console_errors !== false && consoleErrors.length) {
     throw new Error(`console errors: ${consoleErrors.slice(0, 3).join('; ')}`);
   }
@@ -402,10 +490,40 @@ try {
   }
   process.stdout.write(JSON.stringify({
     status: 'PASS', steps: (profile.steps || []).length + 1,
+    browser_version: browserVersion,
     console_errors: consoleErrors.length, external_requests: externalRequests.length,
+    baseline_checks: Object.keys(profile.baseline_checks || {}).sort(),
   }));
 } catch (error) {
-  process.stderr.write((error instanceof Error ? error.message : 'browser gate failed').slice(0, 1000));
+  const message = (error instanceof Error ? error.message : 'browser gate failed').slice(0, 1000);
+  let actual = lastActual;
+  try {
+    const encoded = JSON.stringify(actual);
+    if (encoded && encoded.length > 1000) actual = encoded.slice(0, 1000) + '…';
+  } catch {
+    actual = String(actual).slice(0, 1000);
+  }
+  const code = /^duplicate DOM ids/.test(message) ? 'duplicate-id'
+    : /^console errors/.test(message) ? 'console-error'
+    : /^external requests/.test(message) ? 'external-request'
+    : /viewport overflows/.test(message) ? 'responsive-overflow'
+    : /waitFor timed out|timed out waiting/.test(message) ? 'wait-timeout'
+    : currentStep && 'expected' in currentStep ? 'assertion'
+    : 'browser-check';
+  process.stdout.write(JSON.stringify({
+    status: 'FAIL',
+    browser_version: browserVersion,
+    failure: {
+      code,
+      message,
+      ...(currentStep || {}),
+      ...(lastActual !== undefined ? {actual} : {}),
+      ...failureDetail,
+    },
+    console_errors: consoleErrors.slice(0, 8),
+    external_requests: externalRequests.slice(0, 8),
+  }));
+  process.stderr.write(message);
   process.exitCode = 1;
 } finally {
   try { cdp?.close(); } catch {}

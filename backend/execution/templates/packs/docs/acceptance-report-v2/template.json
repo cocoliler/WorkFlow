@@ -1,0 +1,81 @@
+{
+  "schema_version": "template-pack/v2",
+  "template_id": "docs/acceptance-report",
+  "version": "2.0.0",
+  "kind": ["documentation"],
+  "description": "由冻结绑定变量和宿主 Release Manifest 填充的验收报告版式。",
+  "compatibility": {
+    "languages": [],
+    "capabilities": ["engineering.documentation"],
+    "artifact_formats": ["artifact/stream"]
+  },
+  "variables": {
+    "product_name": {
+      "type": "text",
+      "source": "binding",
+      "required": true,
+      "max_length": 120
+    },
+    "manifest_hash": {
+      "type": "text",
+      "source": "release",
+      "required": true,
+      "max_length": 80
+    },
+    "tests_passed": {
+      "type": "number",
+      "source": "release",
+      "required": true,
+      "minimum": 0
+    },
+    "tests_failed": {
+      "type": "number",
+      "source": "release",
+      "required": true,
+      "minimum": 0
+    },
+    "tests_not_run": {
+      "type": "number",
+      "source": "release",
+      "required": true,
+      "minimum": 0
+    },
+    "cold_passed": {
+      "type": "number",
+      "source": "release",
+      "required": true,
+      "minimum": 0
+    },
+    "browser_passed": {
+      "type": "number",
+      "source": "release",
+      "required": true,
+      "minimum": 0
+    },
+    "source_runs": {
+      "type": "number",
+      "source": "release",
+      "required": true,
+      "minimum": 0
+    },
+    "artifact_count": {
+      "type": "number",
+      "source": "release",
+      "required": true,
+      "minimum": 0
+    }
+  },
+  "workflow": {
+    "stages": ["documentation"],
+    "roles": ["documentation"],
+    "verification_profile_refs": []
+  },
+  "files": [],
+  "documents": [
+    {
+      "path": "ACCEPTANCE_REPORT.md",
+      "template": "assets/acceptance-report.md",
+      "role": "rendered_document"
+    }
+  ]
+}

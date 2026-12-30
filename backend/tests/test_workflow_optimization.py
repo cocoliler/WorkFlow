@@ -31,6 +31,7 @@ from backend.execution.runtime import ExecutionFailure, _Workspace, prepare_work
 from backend.planning.contracts import (  # noqa: E402
     change_classification, compile_task_contract, verify_spec,
 )
+from backend.execution.profile_pack import VerificationProfileRegistry  # noqa: E402
 
 
 def _json_conn():
@@ -614,23 +615,42 @@ class StreamRuntimeTest(unittest.TestCase):
             self.assertGreater(len(written.encode("utf-8")), 16_384)
 
 
+SNAKE_CORE_PROFILE = (
+    ROOT / "backend" / "execution" / "profiles" / "packs"
+    / "cases" / "snake-core-v1" / "profile.json"
+)
+SNAKE_WEB_PROFILE = (
+    ROOT / "backend" / "execution" / "profiles" / "packs"
+    / "cases" / "snake-web-v1" / "profile.json"
+)
+
+
+@unittest.skipUnless(SNAKE_CORE_PROFILE.is_file(), "snake profile pack is absent")
 class CanonicalVectorTest(unittest.TestCase):
     def test_registry_is_host_owned_and_rejects_bad_profile_targets(self):
-        registry = canonical_vectors.profiles()
-        profile, = registry["profiles"]
+        profiles = VerificationProfileRegistry([
+            ROOT / "backend" / "execution" / "profiles" / "packs",
+        ])
+        bound, = profiles.bind(["snake-core-v1@1.0.0"])
+        profile = bound["profile"]
         self.assertEqual(profile["profile_id"], "snake-core-v1")
-        self.assertEqual(len(profile["profile_hash"]), 64)
+        self.assertEqual(len(bound["manifest_hash"]), 71)
         with self.assertRaises(ExecutionFailure) as caught:
             canonical_vectors.validate_bindings([{
                 "profile_id": "snake-core-v1", "target_path": "../outside.js",
-            }])
+            }], {"snake-core-v1": profile})
         self.assertEqual(caught.exception.code, "CANONICAL_VECTOR_PROFILE_INVALID")
 
     @unittest.skipUnless((ROOT / "snake-game" / "game-core.js").is_file(), "snake case fixture missing")
     def test_named_case_passes_builtin_vectors_and_bad_module_fails(self):
+        profiles = VerificationProfileRegistry([
+            ROOT / "backend" / "execution" / "profiles" / "packs",
+        ])
+        profile, = profiles.bind(["snake-core-v1@1.0.0"])
         passed = canonical_vectors.run(
             ROOT / "snake-game",
             [{"profile_id": "snake-core-v1", "target_path": "game-core.js"}],
+            {profile["profile_id"]: profile["profile"]},
         )
         self.assertEqual(passed[0]["status"], "PASS", passed)
         with tempfile.TemporaryDirectory() as directory:
@@ -641,6 +661,7 @@ class CanonicalVectorTest(unittest.TestCase):
             )
             failed = canonical_vectors.run(
                 root, [{"profile_id": "snake-core-v1", "target_path": "game-core.js"}],
+                {profile["profile_id"]: profile["profile"]},
             )
             self.assertEqual(failed[0]["status"], "FAIL")
 
@@ -672,7 +693,8 @@ class ReleaseManifestTest(unittest.TestCase):
               path TEXT, sha256 TEXT, size_bytes INTEGER
             );
             CREATE TABLE execution_verifications(
-              run_id TEXT, case_id TEXT, status TEXT, exit_code INTEGER, duration_ms INTEGER, origin TEXT
+              run_id TEXT, case_id TEXT, status TEXT, exit_code INTEGER, duration_ms INTEGER, origin TEXT,
+              evidence_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE execution_assemblies(
               run_id TEXT PRIMARY KEY, status TEXT, entries_json TEXT, issues_json TEXT,
@@ -712,10 +734,10 @@ class ReleaseManifestTest(unittest.TestCase):
             (run_id, sha, len(content)),
         )
         connection.execute(
-            "INSERT INTO execution_verifications VALUES (?,'compile','PASS',0,10,'HOST')", (run_id,),
+            "INSERT INTO execution_verifications VALUES (?,'compile','PASS',0,10,'HOST','{}')", (run_id,),
         )
         connection.execute(
-            "INSERT INTO execution_verifications VALUES (?,'unittest','PASS',0,10,'HOST')", (run_id,),
+            "INSERT INTO execution_verifications VALUES (?,'unittest','PASS',0,10,'HOST','{}')", (run_id,),
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -823,10 +845,35 @@ class BrowserGateTest(unittest.TestCase):
             }
             outcome = browser_gate.run(root, profile)
             self.assertEqual(outcome["status"], "PASS", outcome)
+            self.assertTrue(outcome["evidence"]["browser_version"])
             statuses = {
                 row["case_id"]: row["status"] for row in assembly_verify.run(root, profile)
             }
             self.assertEqual(statuses["browser"], "PASS")
+
+    def test_duplicate_dom_ids_return_structured_failure_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text(
+                "<!doctype html><meta name='viewport' content='width=device-width'>"
+                "<span id='score'>0</span><span id='score'>0</span>",
+                encoding="utf-8",
+            )
+            outcome = browser_gate.run(root, {
+                "profile_id": "duplicate-id-test",
+                "baseline_checks": {"duplicate_ids": True},
+            })
+            self.assertEqual(outcome["status"], "FAIL", outcome)
+            evidence = outcome["evidence"]
+            self.assertEqual(
+                evidence["failure"]["code"], "duplicate-id",
+            )
+            self.assertEqual(
+                evidence["failure"]["duplicate_ids"],
+                [{"id": "score", "count": 2}],
+            )
+            self.assertEqual(evidence["affected_paths"], ["index.html"])
+            self.assertTrue(evidence["browser_version"])
 
 
 class BrowserRetryTest(unittest.TestCase):
@@ -861,15 +908,18 @@ class BrowserRetryTest(unittest.TestCase):
 
 @unittest.skipUnless(
     shutil.which("node") and browser_gate.executable()
-    and (ROOT / "snake-game" / "index.html").is_file(),
+    and (ROOT / "snake-game" / "index.html").is_file()
+    and SNAKE_WEB_PROFILE.is_file(),
     "Node.js, Chromium and snake fixture are required",
 )
 class SnakeWebProfileTest(unittest.TestCase):
     def test_builtin_profile_enforces_dom_hud_swipe_persistence_and_audio(self):
-        registry = browser_gate.profiles()["profiles"]
-        profile, = registry
+        registry = VerificationProfileRegistry([
+            ROOT / "backend" / "execution" / "profiles" / "packs",
+        ])
+        profile, = registry.bind(["snake-web-v1@1.0.0"])
         self.assertEqual(profile["profile_id"], "snake-web-v1")
-        self.assertEqual(len(profile["profile_hash"]), 64)
+        self.assertEqual(len(profile["manifest_hash"]), 71)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "snake"
             shutil.copytree(ROOT / "snake-game", root)
@@ -903,11 +953,11 @@ class SnakeWebProfileTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            result, = browser_gate.run_bindings(root, [{
-                "profile_id": "snake-web-v1", "entry_path": "index.html",
+            result, = browser_gate.run_template_profiles(root, [{
+                **profile, "entry_path": "index.html",
             }])
             self.assertEqual(result["status"], "PASS", result)
-            self.assertEqual(result["case_id"], "browser:snake-web-v1")
+            self.assertEqual(result["case_id"], "browser:snake-web-v1@1.0.0")
 
 
 class ApiSurfaceTest(unittest.TestCase):
@@ -932,19 +982,29 @@ class ApiSurfaceTest(unittest.TestCase):
                 self.assertEqual(releases.json()["items"], [])
                 vectors = client.get(base + "/canonical-vectors")
                 self.assertEqual(vectors.status_code, 200, vectors.text)
-                self.assertEqual(
-                    vectors.json()["profiles"][0]["profile_id"], "snake-core-v1",
-                )
+                self.assertEqual(vectors.json()["schema_version"], "canonical-vectors/v1")
                 browsers = client.get(base + "/browser-profiles")
                 self.assertEqual(browsers.status_code, 200, browsers.text)
-                self.assertEqual(
-                    browsers.json()["profiles"][0]["profile_id"], "snake-web-v1",
+                self.assertIn(
+                    "verification/browser-baseline",
+                    {row["profile_id"] for row in browsers.json()["profiles"]},
                 )
                 templates = client.get(base + "/template-packs")
                 self.assertEqual(templates.status_code, 200, templates.text)
                 self.assertEqual(
-                    [row["template_id"] for row in templates.json()["packs"]],
-                    ["docs/acceptance-report", "verification/static-web-baseline"],
+                    [
+                        (row["template_id"], row["version"])
+                        for row in templates.json()["packs"]
+                    ],
+                    [
+                        ("docs/acceptance-report", "1.0.0"),
+                        ("docs/acceptance-report", "2.0.0"),
+                        ("node-test/base", "2.0.0"),
+                        ("static-web/single-page", "2.0.0"),
+                        ("static-web/single-page", "2.1.0"),
+                        ("verification/static-web-baseline", "1.0.0"),
+                        ("verification/static-web-baseline", "2.0.0"),
+                    ],
                 )
                 detail = client.get(
                     base + "/template-packs/docs/acceptance-report/1.0.0",
@@ -953,6 +1013,12 @@ class ApiSurfaceTest(unittest.TestCase):
                 self.assertEqual(
                     detail.json()["manifest_hash"],
                     templates.json()["packs"][0]["manifest_hash"],
+                )
+                profiles = client.get(base + "/verification-profiles")
+                self.assertEqual(profiles.status_code, 200, profiles.text)
+                self.assertIn(
+                    "verification/browser-baseline",
+                    {row["profile_id"] for row in profiles.json()["profiles"]},
                 )
                 missing = client.get(
                     base + "/template-packs/docs/acceptance-report/9.9.9",

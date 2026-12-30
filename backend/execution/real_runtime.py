@@ -36,8 +36,12 @@ def _context_tokens(context_bytes):
 CONTEXT_LIMIT_TOKENS = _context_tokens(MAX_CONTEXT_BYTES) - TOKEN_ENVELOPE_RESERVE
 
 
-def _output_token_cap(context_bytes, tokens, output_tokens):
+def _output_token_cap(
+    context_bytes, tokens, output_tokens, token_budget_mode="hard",
+):
     """本次调用可用的输出上限；余额不足时返回非正数，由调用方报告预算耗尽。"""
+    if token_budget_mode != "hard":
+        return output_tokens
     return min(output_tokens, tokens - _context_tokens(context_bytes) - TOKEN_ENVELOPE_RESERVE)
 
 
@@ -680,15 +684,22 @@ def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
         raise ExecutionFailure("MODEL_CONTEXT_INVALID") from None
     if context_size > MAX_CONTEXT_BYTES:
         raise ExecutionFailure("MODEL_CONTEXT_BUDGET_EXCEEDED")
-    max_tokens = _output_token_cap(context_size, budget.tokens, budget.output_tokens)
+    max_tokens = _output_token_cap(
+        context_size, budget.tokens, budget.output_tokens,
+        budget.token_budget_mode,
+    )
     if max_tokens <= 0:
         raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
     activity_id = new_id()
     start = monotonic()
+    reservation = _context_tokens(context_size) + TOKEN_ENVELOPE_RESERVE + max_tokens
     identity = {"model": provider.model, "turn": budget.take_model(), "max_tokens": max_tokens,
                 "prompt_bytes": context_size,
-                "reservation_tokens": _context_tokens(context_size) + TOKEN_ENVELOPE_RESERVE + max_tokens}
+                "reservation_tokens": reservation}
+    notice = budget.soft_limit_notice(reservation)
     emit("model.started", identity, activity_id)
+    if notice is not None:
+        emit("node.budget.soft_exceeded", notice)
     usage = {}
     sent = False
     try:
@@ -704,8 +715,6 @@ def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
         if type(hit) is int and type(miss) is int and min(hit, miss) >= 0 and hit + miss == result.input_tokens:
             usage.update(cache_hit_tokens=hit, cache_miss_tokens=miss)
         budget.charge_tokens(result.total_tokens)
-        if result.total_tokens > identity["reservation_tokens"]:
-            raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
         guard()
         if result.output_tokens > max_tokens:
             raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
@@ -762,15 +771,21 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
     if handler is None:
         return _reject_tool(payload, activity_id, emit, start, "TOOL_UNKNOWN",
                             {"tool": call.name, "available": sorted(handlers)})
-    if not isinstance(call.arguments, dict) or call.arguments.keys() != parameters[call.name]:
+    missing_expected_sha = (
+        target_id is not None
+        and isinstance(call.arguments, dict)
+        and call.arguments.keys() == parameters[call.name] - {"expected_sha256"}
+        and isinstance(call.arguments.get("content"), str)
+        and not _private(call.arguments["content"], tools.secret)
+    )
+    if (not isinstance(call.arguments, dict)
+            or (call.arguments.keys() != parameters[call.name] and not missing_expected_sha)):
         return _reject_tool(payload, activity_id, emit, start, "TOOL_ARGUMENTS_INVALID", {
             "tool": call.name, "expected": sorted(parameters[call.name]),
             "received": sorted(call.arguments) if isinstance(call.arguments, dict) else None})
     try:
         guard()
-        if (target_id is not None and call.arguments.keys() == parameters[call.name] - {"expected_sha256"}
-                and isinstance(call.arguments.get("content"), str)
-                and not _private(call.arguments["content"], tools.secret)):
+        if missing_expected_sha:
             raise ExecutionFailure("CANDIDATE_CONFLICT")
         result = handler(**call.arguments)
         guard()

@@ -128,6 +128,8 @@ function AgentSessionSummary({ session }: { session: AgentSession }) {
     </div>
     {(budget !== null || used !== null || hasUnknownUsage) && <small className="execution-agent-tokens">
       {budget !== null && <span>{session.parent_agent_id ? '预留' : '总额度'} {budget.toLocaleString('zh-CN')} token</span>}
+      {session.budget?.token_budget_mode && <span>策略 {session.budget.token_budget_mode === 'soft'
+        ? '软预算' : session.budget.token_budget_mode === 'off' ? '不设目标' : '硬预算'}</span>}
       {used !== null && <span>{hasUnknownUsage ? '已确认用量' : '实际用量'} {used.toLocaleString('zh-CN')} token</span>}
       {hasUnknownUsage && <span>{unknownCalls.toLocaleString('zh-CN')} 次模型调用的用量未知</span>}
     </small>}

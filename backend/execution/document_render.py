@@ -74,7 +74,12 @@ def render_documents(files, manifest):
             rendered_files.append(item)
             continue
         rendered_sha256 = sha256(data).hexdigest()
-        rendered_files.append({**item, "data": data})
+        rendered_files.append({
+            **item,
+            "data": data,
+            "sha256": rendered_sha256,
+            "size_bytes": len(data),
+        })
         records.append({
             "path": item["path"],
             "source_sha256": item["sha256"],
@@ -91,7 +96,10 @@ def digest_payload(manifest):
     """Manifest identity excludes the hash and derived render records."""
     return {
         key: value for key, value in manifest.items()
-        if key not in {"manifest_hash", "rendered_artifacts"}
+        if key not in {
+            "manifest_hash", "rendered_artifacts", "rendered_documents",
+            "generated_files",
+        }
     }
 
 

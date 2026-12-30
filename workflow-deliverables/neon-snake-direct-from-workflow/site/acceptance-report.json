@@ -1,0 +1,119 @@
+{
+  "project": "霓虹贪吃蛇",
+  "status": "verified",
+  "tests": {
+    "status": "passed",
+    "runtime": "Node.js v26.13.0",
+    "command": "node --test tests/game-core.test.mjs",
+    "total": 24,
+    "passed": 24,
+    "failed": 0,
+    "syntax_checks": "node --check src/core.js, src/input.js, src/app.js 全部通过"
+  },
+  "browser": {
+    "engine": "Edge 159 headless CDP",
+    "duplicate_ids": 0,
+    "overlay_score": "10",
+    "hud_score": 10,
+    "final_score_element": 10,
+    "final_score_inline_element": 10,
+    "console_errors": 0,
+    "external_requests": 0,
+    "mobile_320_overflow": false,
+    "start_button_starts_and_moves": true,
+    "pause_resume_ok": true,
+    "keyboard_ok": true,
+    "touch_ok": true,
+    "pointer_swipe_down_ok": true,
+    "restart_ok": true,
+    "record_persisted": true,
+    "mute_localstorage_and_aria_sync": true
+  },
+  "audio": {
+    "eat_oscillators": 2,
+    "over_oscillators": 7,
+    "muted_after_eat": 7
+  },
+  "requirements": [
+    {
+      "requirement_id": "FR-01",
+      "summary": "中文单页游戏，经静态服务器运行，无外部资源、控制台零错误",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP",
+      "status": "passed",
+      "result": "console_errors=0, external_requests=0"
+    },
+    {
+      "requirement_id": "FR-02",
+      "summary": "20×20 网格、方向键/WASD、禁止反向、方向队列容量 2 每步消费 1 条、满队列丢弃最新输入",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP + node --test tests/game-core.test.mjs",
+      "status": "passed",
+      "result": "24/24 tests passed"
+    },
+    {
+      "requirement_id": "FR-03",
+      "summary": "食物只生成在空格，吃食物分数 +10、长度 +1",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP + node --test tests/game-core.test.mjs",
+      "status": "passed",
+      "result": "score=10,length=4"
+    },
+    {
+      "requirement_id": "FR-04",
+      "summary": "撞墙或自撞结束，显示结束弹窗与实际得分 10",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP + node --test tests/game-core.test.mjs",
+      "status": "passed",
+      "result": "HUD #final-score=10, #final-score-inline=10"
+    },
+    {
+      "requirement_id": "FR-05",
+      "summary": "空格/P 暂停继续并清队列，R 重开清空全部状态",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP + node --test tests/game-core.test.mjs",
+      "status": "passed",
+      "result": "pause_resume_ok=true, restart_ok=true"
+    },
+    {
+      "requirement_id": "FR-06",
+      "summary": "开始、暂停、结束界面及重新开始按钮",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP",
+      "status": "passed",
+      "result": "#btn-start 可启动并移动"
+    },
+    {
+      "requirement_id": "FR-07",
+      "summary": "速度逐级提升 -10ms 最低 70ms，最高分与静音 localStorage 持久化",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP + node --test tests/game-core.test.mjs",
+      "status": "passed",
+      "result": "score=10,speedLevel=2,intervalMs=150; record_persisted=true"
+    },
+    {
+      "requirement_id": "FR-08",
+      "summary": "触控方向键与滑动、320px 无横向溢出、深色霓虹视觉",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP + node --test tests/game-core.test.mjs",
+      "status": "passed",
+      "result": "mobile_320_overflow=false, pointer_swipe_down_ok=true"
+    },
+    {
+      "requirement_id": "FR-09",
+      "summary": "语义化按钮、focus-visible、reduced-motion、Web Audio 音效且可静音",
+      "files": ["README.md"],
+      "verification": "Edge 159 headless CDP",
+      "status": "passed",
+      "result": "eatOsc=2, overOsc=7, muted_after_eat=7"
+    },
+    {
+      "requirement_id": "FR-10",
+      "summary": "Node.js 逻辑测试 24/24 通过，README 与测试覆盖默认参数、方向队列与滑动阈值规则",
+      "files": ["README.md", "acceptance-report.json"],
+      "verification": "node --test tests/game-core.test.mjs",
+      "status": "passed",
+      "result": "24 passed / 0 failed"
+    }
+  ]
+}

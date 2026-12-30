@@ -141,7 +141,7 @@ def _report(bundle):
 > 自动生成入口：`scripts/benchmark_workflow_optimization.py`  
 > 测试入口：`tests/test_workflow_optimization_benchmark.py`  
 > 样本数：{len(samples)}  
-> 模式：离线、确定性、脚本化模型提供方；启用真实本地 Node、Headless Chromium、Canonical Vector 与冷复验
+> 模式：离线、确定性、脚本化模型提供方；启用 Template Pack v2、Profile Pack、真实本地 Node、Headless Chromium、Canonical Vector、宿主文档渲染与冷复验
 
 ## 1. 结论范围
 
@@ -170,7 +170,7 @@ def _report(bundle):
 - 第一次 Run 收尾复用刚生成的 primary 结果，但仍从 ZIP 独立执行冷复验。
 - 第二次 Run 的 T1–T4 全部命中节点缓存；只有 T5 文档节点调用脚本模型。
 - 第二次 Run 的文档预验证与最终 primary 验证命中结果缓存；冷复验仍真实启动 Node、Canonical runner 和 Chromium。
-- 最终 Release 包含 {optimized_delivery['release_artifacts']} 个来源完整的文件，其中 {optimized_delivery['rendered_artifacts']} 个文档按 Manifest 完成最终渲染，状态为 `{optimized_delivery['release_status']}`。
+- 最终 Release 包含 {optimized_delivery['release_artifacts']} 个来源完整的文件，其中 {optimized_delivery['rendered_artifacts']} 个模型源文档和 {optimized_delivery.get('rendered_documents', 0)} 个宿主模板文档按 Manifest 完成最终渲染，状态为 `{optimized_delivery['release_status']}`。
 - 本场景不人为制造节点超时，因此检查点恢复数为 {optimized_reuse['checkpoint_restores']}；候选和流式检查点在跨工作区恢复的专项测试中验证。
 
 ## 4. 与历史 32 版案例的边界对照

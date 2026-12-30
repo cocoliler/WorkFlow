@@ -1,0 +1,23 @@
+{
+  "schema_version": "verification-profile-pack/v1",
+  "profile_id": "verification/browser-baseline",
+  "version": "1.0.0",
+  "description": "通用静态 Web 浏览器基线，不包含具体业务选择器或断言。",
+  "runner": "browser",
+  "target_extensions": [".html", ".htm"],
+  "browser": {
+    "timeout_ms": 30000,
+    "viewport": {"width": 1280, "height": 720},
+    "console_errors": true,
+    "external_requests": true,
+    "responsive": true,
+    "baseline_checks": {
+      "accessible_names": true,
+      "hidden_elements": true,
+      "focus_visible": true,
+      "reduced_motion": true
+    },
+    "init_scripts": [],
+    "steps": []
+  }
+}

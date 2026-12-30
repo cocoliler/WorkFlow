@@ -109,10 +109,11 @@ def test_unchanged_static_failure_is_rechecked_for_integrity_but_stops_repair(tm
 
 def test_compaction_preserves_complete_validation_and_frozen_messages():
     frozen = [{"role": "system", "content": "permissions"}, {"role": "user", "content": "signed constraints"}]
-    messages = [*frozen, {"role": "assistant", "content": "stale" * 1500}]
+    oversized_history = "stale" * (real_runtime.MAX_CONTEXT_BYTES // len("stale") + 1)
+    messages = [*frozen, {"role": "assistant", "content": oversized_history}]
     issue = {"issues": [{"deliverable_id": "script", "code": "INVALID_SOURCE", "detail": "x" * 700}]}
     tools = SimpleNamespace(list_workspace=lambda: {"candidates": [{"sha256": "verified-hash"}]})
-    budget = SimpleNamespace(tokens=2700, output_tokens=512)
+    budget = SimpleNamespace(tokens=10, output_tokens=512)
     assert real_runtime._compact_context(messages, [], budget, tools, None, [], [], issue, lambda *_: None)
     assert messages[:2] == frozen
     current = json.loads(messages[-1]["content"].removeprefix("Current work state: "))
@@ -135,15 +136,15 @@ def test_unexpected_provider_failure_keeps_a_correlated_failed_model_receipt(tmp
     assert 'total_tokens' not in stopped[1] and 'private transport detail' not in str(events)
 
 
-def test_observed_token_overrun_of_reservation_blocks_mutation_even_with_local_balance(tmp_path):
+def test_actual_usage_above_local_estimate_is_accepted_within_the_node_budget(tmp_path):
     events = []
     workspace = setup(tmp_path)
     provider = Provider(reply(write(GOOD), call("submit"), total_tokens=9000))
-    with pytest.raises(ExecutionFailure, match="TOKEN_BUDGET_EXCEEDED"):
-        run(workspace, provider, events=events)
-    started, stopped = events
-    assert started[1]["reservation_tokens"] < stopped[1]["total_tokens"] < BUDGET["total_tokens"]
-    assert stopped[1]["status"] == "FAILED" and not list(workspace.iterdir())
+    [artifact] = run(workspace, provider, events=events)
+    started = next(event[1] for event in events if event[0] == "model.started")
+    completed = next(event[1] for event in events if event[0] == "model.completed")
+    assert started["reservation_tokens"] < completed["total_tokens"] < BUDGET["total_tokens"]
+    assert artifact["deliverable_id"] == "script"
 
 
 @pytest.mark.parametrize("bad", ["def title(:\n    pass\n", "def title():\n    continue\n"])
@@ -201,13 +202,21 @@ def test_reuse_verified_predecessor_and_reject_forged_or_tampered_input(tmp_path
 ])
 def test_tool_denial_at_local_boundary(tmp_path, bad_call):
     workspace = setup(tmp_path)
-    provider = Provider(reply(bad_call))
+    provider = Provider(reply(bad_call), reply(write(GOOD), call("submit")))
     events = []
-    with pytest.raises(ExecutionFailure, match="(TOOL_CALL_DENIED|CANDIDATE_CONFLICT)"):
-        run(workspace, provider, events=events)
-    assert not list(workspace.iterdir())
+    [artifact] = run(workspace, provider, events=events)
+    assert artifact["sha256"] == sha256(GOOD.encode()).hexdigest()
+    assert (workspace / artifact["path"]).read_bytes() == GOOD.encode()
     assert not (workspace.parent/"outside.py").exists()
-    assert any(kind == "tool.completed" and data["status"] == "FAILED" for kind, data, _ in events)
+    assert not (workspace/"outside.py").exists()
+    assert any(
+        kind == "tool.completed" and data["status"] == "FAILED"
+        for kind, data, _ in events
+    )
+    assert any(
+        kind == "tool.completed" and data["status"] == "SUCCEEDED"
+        for kind, data, _ in events
+    )
 
 
 def test_first_write_with_an_old_attempts_sha_can_refresh_to_a_new_candidate(tmp_path):
@@ -269,6 +278,59 @@ def test_budget_reserves_input_and_never_spends_overflow_on_a_mutation(tmp_path)
     with pytest.raises(ExecutionFailure, match="TOOL_BUDGET_EXCEEDED"):
         run(workspace, Provider(reply(write(GOOD), call("submit"))), budget={**BUDGET, "tool_calls": 1})
     assert not list(workspace.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["soft", "off"])
+def test_non_hard_node_token_target_keeps_other_hard_limits(tmp_path, mode):
+    events = []
+    [artifact] = run(
+        setup(tmp_path),
+        Provider(reply(write(GOOD), call("submit"), total_tokens=170)),
+        budget={
+            **BUDGET,
+            "total_tokens": 2,
+            "token_budget_mode": mode,
+        },
+        events=events,
+    )
+    assert artifact["deliverable_id"] == "script"
+    notices = [
+        event[1] for event in events
+        if event[0] == "node.budget.soft_exceeded"
+    ]
+    assert len(notices) == (1 if mode == "soft" else 0)
+    if notices:
+        assert notices[0]["node_limit_tokens"] == 2
+        assert notices[0]["reservation_tokens"] > 2
+
+    with pytest.raises(ExecutionFailure, match="MODEL_CALL_BUDGET_EXCEEDED"):
+        run(
+            setup(tmp_path / "calls"),
+            Provider(reply(write(GOOD), call("submit"))),
+            budget={
+                **BUDGET, "model_calls": 0,
+                "token_budget_mode": mode,
+            },
+        )
+    with pytest.raises(ExecutionFailure, match="TOOL_BUDGET_EXCEEDED"):
+        run(
+            setup(tmp_path / "tools"),
+            Provider(reply(write(GOOD), call("submit"))),
+            budget={**BUDGET, "tool_calls": 1, "token_budget_mode": mode},
+        )
+
+
+def test_hard_node_token_mode_remains_available(tmp_path):
+    with pytest.raises(ExecutionFailure, match="TOKEN_BUDGET_EXCEEDED"):
+        run(
+            setup(tmp_path),
+            Provider(reply(write(GOOD), call("submit"))),
+            budget={
+                **BUDGET,
+                "total_tokens": 2,
+                "token_budget_mode": "hard",
+            },
+        )
 
 
 def test_truncated_model_turn_never_executes_partial_calls_and_retries_once(tmp_path):
@@ -361,22 +423,21 @@ def test_cancellation_after_tool_intent_leaves_no_file(tmp_path):
         )
     assert not list(workspace.iterdir())
 
-def test_child_context_compacts_before_refusing_an_admissible_turn(tmp_path):
+def test_child_context_does_not_compact_for_a_soft_token_target(tmp_path):
     events = []
     provider = Provider(reply(call("list_workspace"), text="x" * 1500, total_tokens=1250), reply(write(GOOD), call("submit")))
     [artifact] = execute_real_node(
         setup(tmp_path), source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
-        emit=lambda *event: events.append(event), provider=provider, budget={**BUDGET, "total_tokens": 5000},
+        emit=lambda *event: events.append(event), provider=provider,
+        budget={**BUDGET, "total_tokens": 500, "token_budget_mode": "soft"},
         check=CHECK, cancelled=lambda: False, skill_profile="implementation",
         node={"node_id": "T1", "objective": "Implement title", "requirement_refs": ["R-1"],
               "acceptance_criteria": ["Declare title"], "output_ports": [{"id": "script"}]},
     )
     assert artifact["sha256"] == sha256(GOOD.encode()).hexdigest()
-    assert [name for name, _, _ in events].count("agent.context.compacted") == 1
-    request = provider.requests[-1][0]
-    assert request[1] == provider.requests[0][0][1]
-    assert "workspace_now" in request[-1]["content"]
-    assert "x" * 200 not in request[-1]["content"]
+    assert [event[0] for event in events].count("agent.context.compacted") == 0
+    assert [event[0] for event in events].count("node.budget.soft_exceeded") == 1
+    assert len(provider.requests) == 2
 
 
 def test_native_repair_reserves_inside_remaining_budget_with_full_provenance(tmp_path):

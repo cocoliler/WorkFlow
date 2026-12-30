@@ -9,6 +9,11 @@ import { parseRequiredNames, type CheckKind } from './runOptions';
 import {
   canonicalProfileProblem, profileBindings, profileTargetProblem, type ProfileSelections,
 } from './profileBindings';
+import { TemplatePackSelector } from './TemplatePackSelector';
+import {
+  selectedTemplateBindings, templateCompatibilityProblem, templateSelectionProblem,
+  type HostTemplatePack, type TemplatePackSelections,
+} from './templatePackages';
 import { MAX_WORKFLOW_BYTES, parseWorkflow } from './workflowOptions';
 import './execution.css';
 
@@ -23,6 +28,11 @@ type PackageCompatibility = {
   task_count: number;
   work_package_count: number;
   real_issues: { message: string }[];
+  compatibility?: {
+    languages: string[];
+    capabilities: string[];
+    artifact_formats: string[];
+  };
 };
 const handoffReasons: Record<string, string> = {
   TEST_PLAN: '模拟规划仅供预览',
@@ -40,6 +50,7 @@ type RunList = {
 };
 type GitFile = { node_id: string; output_port: string; path: string };
 type RunMode = 'FIXTURE' | 'DEEPSEEK';
+type TokenBudgetMode = 'off' | 'soft' | 'hard';
 type HostProfile = {
   profile_id: string;
   profile_hash: string;
@@ -49,6 +60,7 @@ type HostProfile = {
   steps?: unknown[];
 };
 type HostProfileRegistry = { profiles: HostProfile[] };
+type HostTemplateRegistry = { packs: HostTemplatePack[] };
 const views = [['launch', '新建运行'], ['history', '运行历史']] as const;
 
 function parseGitFiles(text: string): GitFile[] | null {
@@ -74,8 +86,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [plans, setPlans] = useState<Plan[]>([]);
   const [canonicalProfiles, setCanonicalProfiles] = useState<HostProfile[]>([]);
   const [browserProfiles, setBrowserProfiles] = useState<HostProfile[]>([]);
+  const [templatePacks, setTemplatePacks] = useState<HostTemplatePack[]>([]);
   const [canonicalSelections, setCanonicalSelections] = useState<ProfileSelections>({});
   const [browserSelections, setBrowserSelections] = useState<ProfileSelections>({});
+  const [templateSelections, setTemplateSelections] = useState<TemplatePackSelections>({});
   const [requestedPlan] = useState(() => new URLSearchParams(location.search).get('plan') ?? '');
   const [planId, setPlanId] = useState(requestedPlan);
   const [compatibility, setCompatibility] = useState<PackageCompatibility | null>(null);
@@ -85,6 +99,7 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
   const [names, setNames] = useState('');
   const [allowOnline, setAllowOnline] = useState(false);
   const [allowDelegation, setAllowDelegation] = useState(false);
+  const [tokenBudgetMode, setTokenBudgetMode] = useState<TokenBudgetMode>('soft');
   const [workflowText, setWorkflowText] = useState('');
   const [workflowConfirmed, setWorkflowConfirmed] = useState(false);
   const [workflowLoading, setWorkflowLoading] = useState(false);
@@ -116,12 +131,14 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
       api<Plan[]>(root + '/planning-plans?mode=REAL', undefined, undefined, controller.signal),
       api<HostProfileRegistry>(root + '/canonical-vectors', undefined, undefined, controller.signal),
       api<HostProfileRegistry>(root + '/browser-profiles', undefined, undefined, controller.signal),
-    ]).then(([list, versions, canonical, browsers]) => {
+      api<HostTemplateRegistry>(root + '/template-packs', undefined, undefined, controller.signal),
+    ]).then(([list, versions, canonical, browsers, templates]) => {
       if (controller.signal.aborted) return;
       setRuns(list);
       setPlans(versions);
       setCanonicalProfiles(canonical.profiles);
       setBrowserProfiles(browsers.profiles);
+      setTemplatePacks(templates.packs);
       setPlanId(selected => selected || versions[0]?.id || '');
       setAllowOnline(false);
       setWorkflowConfirmed(false);
@@ -176,9 +193,23 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
     return problem ? [profile.profile_id + '：' + problem] : [];
   })[0] ?? '' : '';
   const profileError = canonicalProfileError || browserProfileError;
+  const templateSelectionIssue = templateSelectionProblem(templatePacks, templateSelections);
+  const templateCompatibilityIssue = compatible?.compatibility
+    ? templatePacks.flatMap(pack => {
+      const selected = templateSelections[pack.template_id + '@' + pack.version]?.selected;
+      const problem = selected
+        ? templateCompatibilityProblem(pack, compatible.compatibility!) : '';
+      return problem ? [pack.template_id + '@' + pack.version + '：' + problem] : [];
+    })[0] ?? ''
+    : '';
+  const templateError = templateSelectionIssue || templateCompatibilityIssue;
+  const availableTemplatePacks = useMemo(() => templatePacks.filter(pack => (
+    !compatible?.compatibility
+    || !templateCompatibilityProblem(pack, compatible.compatibility)
+  )), [compatible?.compatibility, templatePacks]);
   const canStart = enabled && !project.archived_at && compatible?.status === 'AWAITING_EXECUTION_BINDING'
     && (!online || (allowOnline && requiredNames !== null && !compatible.real_issues.length))
-    && !workflowLoading && !workflowError && !gitError && !profileError
+    && !workflowLoading && !workflowError && !gitError && !profileError && !templateError
     && (workflow.status === 'empty' || workflowConfirmed);
 
   function toggleProfile(
@@ -254,8 +285,12 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
         executor: 'engineering.native',
         ...(workflow.status === 'ready' && { workflow: workflow.workflow }),
         ...(gitRepository && gitFiles && { git_base: { repository_id: gitRepository, files: gitFiles } }),
+        ...(selectedTemplateBindings(templatePacks, templateSelections).length && {
+          template_packs: selectedTemplateBindings(templatePacks, templateSelections),
+        }),
         ...(online && {
           mode: 'DEEPSEEK', check: { kind: checkKind, required_names: requiredNames },
+          token_budget_mode: tokenBudgetMode,
           ...(allowDelegation && { allow_delegation: true }),
           ...(Object.keys(canonicalSelections).length && {
             canonical_vectors: profileBindings(canonicalSelections, 'canonical'),
@@ -385,6 +420,10 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
               <option value="DEEPSEEK" disabled={!runs.real_enabled}>DeepSeek{!runs.real_enabled && '（未开启）'}</option>
             </select>
           </label>
+          <TemplatePackSelector packs={availableTemplatePacks} selections={templateSelections}
+            busy={busy} error={templateError} onChange={value => {
+              setTemplateSelections(value); setAllowOnline(false); setStartError('');
+            }} />
           {online ? <>
             <label className="execution-field">静态校验
               <select disabled={busy} value={checkKind} onChange={event => {
@@ -401,6 +440,17 @@ export function ExecutionWorkspace({ openPlanning }: { openPlanning: () => void 
                 onChange={event => { setNames(event.target.value); setAllowOnline(false); }} />
             </label>
             {requiredNames === null && <p role="alert">请填写至多 16 个不同名称，每个名称以字母或下划线开头，最长 64 字符。</p>}
+            <label className="execution-field">节点累计 Token 策略
+              <select disabled={busy} value={tokenBudgetMode} onChange={event => {
+                setTokenBudgetMode(event.target.value as TokenBudgetMode);
+                setAllowOnline(false); setStartError('');
+              }}>
+                <option value="soft">软预算（默认，超限提示但继续）</option>
+                <option value="off">不设节点 Token 目标</option>
+                <option value="hard">硬预算（旧行为，立即停止）</option>
+              </select>
+            </label>
+            <p>上下文窗口、单次输出、模型调用、工具调用和时长始终受限；Run 级总 Token 安全上限始终生效。</p>
             <details className="execution-workflow-input">
               <summary>宿主验收 Profile（可选）</summary>
               <p>Profile 和断言由宿主冻结，模型不能修改。目标必须与冻结任务的最终产物路径一致。</p>

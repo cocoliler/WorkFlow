@@ -182,4 +182,7 @@ test('optimization events expose cache, budget and reclamation evidence', () => 
   assert.match(optimizationEventDetail({ ...event, type: 'budget.recovered', payload: {
     released_calls: 1, recovered_tokens: 1200, unknown_tokens_reserved: 3000,
   } }) ?? '', /回收 1,200 token.*保守保留 3,000/);
+  assert.match(optimizationEventDetail({ ...event, type: 'node.budget.soft_exceeded', payload: {
+    node_limit_tokens: 72000, reservation_tokens: 9000,
+  } }) ?? '', /节点目标 72,000 token.*本次预留 9,000 token/);
 });

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>霓虹贪吃蛇 · NEON SNAKE</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23050812'/%3E%3Cpath d='M6 22h10v-6h6v-6' stroke='%2322f0ff' stroke-width='4' fill='none'/%3E%3Ccircle cx='24' cy='10' r='3' fill='%23ff3fd8'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main class="wrap">
+<header class="top">
+<h1 class="logo">霓虹贪吃蛇 <span>NEON SNAKE</span></h1>
+</header>
+<section class="hud" aria-label="游戏数据">
+<div class="card"><span class="k">分数</span><b id="score">0</b></div>
+<div class="card"><span class="k">最高分</span><b id="best">0</b></div>
+<div class="card"><span class="k">长度</span><b id="len">3</b></div>
+<div class="card"><span class="k">速度</span><b id="speed">1</b></div>
+<div class="card"><span class="k">本局结束</span><b id="final-score">0</b></div>
+<div class="card wide"><span class="k">状态</span><b id="tip">按开始键发车</b></div>
+<div class="card wide"><span class="k">纪录</span><b id="record" hidden>★ 新纪录</b></div>
+</section>
+<section id="board-area" class="board-area">
+<canvas id="board" width="640" height="640" role="img" aria-label="20×20 霓虹贪吃蛇棋盘"></canvas>
+<div id="ov-start" class="overlay">
+<h2>准备开始</h2>
+<p>方向键 / WASD 操控，空格或 P 暂停</p>
+<button id="btn-start" type="button">开始游戏</button>
+</div>
+<div id="ov-pause" class="overlay" hidden>
+<h2>已暂停</h2>
+<p>按空格或 P 继续</p>
+<button id="btn-resume" type="button">继续游戏</button>
+</div>
+<div id="ov-over" class="overlay" hidden>
+<h2>游戏结束</h2>
+<p>本局得分 <span id="final-score-inline">0</span></p>
+<button id="btn-restart" type="button">再来一局</button>
+</div>
+</section>
+<section class="bar">
+<button id="btn-pause" type="button">暂停</button>
+<button id="btn-new" type="button">重新开始</button>
+<button id="btn-mute" type="button" aria-pressed="false">静音</button>
+</section>
+<section id="pad" class="pad" aria-label="触控方向键">
+<button type="button" data-dir="up" aria-label="向上">▲</button>
+<button type="button" data-dir="left" aria-label="向左">◀</button>
+<button type="button" data-dir="down" aria-label="向下">▼</button>
+<button type="button" data-dir="right" aria-label="向右">▶</button>
+</section>
+</main>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

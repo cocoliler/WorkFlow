@@ -13,11 +13,13 @@ from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
 from uuid import UUID
-from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.services import append_event
 from . import assembly, assembly_verify, document_render, journal
+from .templates import TemplateVariable, cas as template_cas
+from .templates import renderer as template_renderer
 from .compiler import digest, dump
 from .runtime import ExecutionFailure
 
@@ -57,15 +59,22 @@ def _binding_contracts(binding):
 
 
 def _checks(conn, run_id):
-    return [
-        dict(row)
-        for row in conn.execute(
-            """SELECT case_id,status,exit_code,duration_ms,origin
-               FROM execution_verifications WHERE run_id=?
-               ORDER BY case_id""",
-            (run_id,),
-        )
-    ]
+    result = []
+    for row in conn.execute(
+        """SELECT case_id,status,exit_code,duration_ms,origin,evidence_json
+           FROM execution_verifications WHERE run_id=?
+           ORDER BY case_id""",
+        (run_id,),
+    ):
+        item = dict(row)
+        raw = item.pop("evidence_json", "{}")
+        try:
+            evidence = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            evidence = {}
+        item["evidence"] = evidence if isinstance(evidence, dict) else {}
+        result.append(item)
+    return result
 
 
 def _behavior_proved(checks):
@@ -202,7 +211,22 @@ def _assembly_files(conn, root, run, source, contracts, targets, refs):
                     "source_artifact_id": artifact_id,
                     "task_contract_hash": contracts.get(entry["node_id"]),
                     "verification_refs": refs,
-                    "source_kind": "WORKFLOW",
+                    "asset_origin": entry.get(
+                        "asset_origin", "MODEL_ARTIFACT",
+                    ),
+                    **(
+                        {"template_ref": entry["template_ref"]}
+                        if entry.get("template_ref") else {}
+                    ),
+                    **(
+                        {"template_refs": entry["template_refs"]}
+                        if entry.get("template_refs") else {}
+                    ),
+                    "source_kind": (
+                        "HOST_TEMPLATE"
+                        if entry.get("asset_origin") == "HOST_TEMPLATE"
+                        else "WORKFLOW"
+                    ),
                     "manual_modified": False,
                     "data": data,
                 })
@@ -253,6 +277,7 @@ def _evidence_files(conn, run, source, contracts, targets, refs, read):
             "source_artifact_id": item["id"],
             "task_contract_hash": contracts.get(item["node_id"]),
             "verification_refs": refs,
+            "asset_origin": "MODEL_ARTIFACT",
             "source_kind": "WORKFLOW",
             "manual_modified": False,
             "data": data,
@@ -286,6 +311,165 @@ def _template_refs(binding):
     )
 
 
+def _template_documents(binding):
+    configuration = binding.get("configuration", {})
+    result = []
+    for binding_row in configuration.get("template_bindings", ()):
+        for document in binding_row.get("documents", ()):
+            reference = {
+                "template_id": binding_row["template_id"],
+                "version": binding_row["version"],
+                "manifest_hash": binding_row["manifest_hash"],
+            }
+            result.append({
+                **document,
+                "template_refs": document.get("template_refs") or [reference],
+                "variables": binding_row.get("variables", {}),
+                "variable_definitions": binding_row.get(
+                    "variable_definitions", {},
+                ),
+                "binding_ref": reference,
+            })
+    return result
+
+
+def _render_document_path(value):
+    if not isinstance(value, str) or len(value) > 200:
+        raise ExecutionFailure("RELEASE_TEMPLATE_RENDER_FAILED")
+    normalized = value.replace("\\", "/")
+    if assembly.path_issue(normalized):
+        raise ExecutionFailure("RELEASE_TEMPLATE_RENDER_FAILED")
+    reserved = {
+        "release_manifest.json", "sha256sums", "release_readme.md",
+    }
+    if normalized.casefold() in reserved:
+        raise ExecutionFailure("RELEASE_TEMPLATE_RENDER_FAILED")
+    return normalized
+
+
+def _release_variables(manifest):
+    cases = manifest["tests"]["cases"]
+    browser_passed = sum(
+        assembly_verify.is_browser_check(row.get("case_id"))
+        and row.get("status") == "PASS"
+        for row in cases
+    )
+    return {
+        "manifest_hash": manifest["manifest_hash"],
+        "tests_passed": manifest["tests"]["passed"],
+        "tests_failed": manifest["tests"]["failed"],
+        "tests_not_run": manifest["tests"]["not_run"],
+        "cold_passed": manifest["tests"]["cold_passed"],
+        "browser_passed": browser_passed,
+        "source_runs": len(manifest["source_runs"]),
+        "artifact_count": len(manifest["artifacts"]),
+    }
+
+
+def _render_template_document(item, manifest):
+    document = item["_template_document"]
+    definitions = {
+        name: TemplateVariable.model_validate(value)
+        for name, value in document["variable_definitions"].items()
+    }
+    release_values = _release_variables(manifest)
+    values = dict(document.get("variables", {}))
+    for name, definition in definitions.items():
+        if definition.source == "release" and name in release_values:
+            values[name] = release_values[name]
+        elif definition.source == "release":
+            raise ExecutionFailure("RELEASE_TEMPLATE_RENDER_FAILED")
+    try:
+        text = item["data"].decode("utf-8")
+        rendered = template_renderer.render(text, definitions, values)
+    except (UnicodeError, template_renderer.TemplateRenderError):
+        raise ExecutionFailure("RELEASE_TEMPLATE_RENDER_FAILED") from None
+    data = rendered["content"].encode("utf-8")
+    record = {
+        "path": item["path"],
+        "source_sha256": item["sha256"],
+        "rendered_sha256": rendered["sha256"],
+        "size_bytes": rendered["size_bytes"],
+        "manifest_hash": manifest["manifest_hash"],
+        "render_rule_version": "template-render/v1",
+        "template_refs": document["template_refs"],
+        "source_kind": "WORKFLOW_TEMPLATE_RENDERED",
+    }
+    return {
+        **item,
+        "data": data,
+        "sha256": rendered["sha256"],
+        "size_bytes": rendered["size_bytes"],
+    }, record
+
+
+def _acceptance_report(manifest, files, checks):
+    browser = [
+        row for row in checks
+        if assembly_verify.is_browser_check(row.get("case_id"))
+    ]
+    browser_passed = sum(row.get("status") == "PASS" for row in browser)
+    return {
+        "schema_version": "acceptance-report/v1",
+        "status": "verified",
+        "manifest_hash": manifest["manifest_hash"],
+        "run_ids": [row["run_id"] for row in manifest["source_runs"]],
+        "plan_revision_ids": sorted({
+            row["plan_revision_id"] for row in manifest["source_runs"]
+        }),
+        "delivery": manifest.get("delivery"),
+        "entrypoint": (
+            manifest.get("delivery") or {}
+        ).get("entry_path"),
+        "runnable_root": (
+            manifest.get("delivery") or {}
+        ).get("runnable_root"),
+        "tests": {
+            "passed": manifest["tests"]["passed"],
+            "failed": manifest["tests"]["failed"],
+            "not_run": manifest["tests"]["not_run"],
+            "cold_passed": manifest["tests"]["cold_passed"],
+            "cold_failed": manifest["tests"]["cold_failed"],
+            "cases": checks,
+        },
+        "browser": {
+            "status": (
+                "PASS" if browser and browser_passed == len(browser)
+                else "FAIL" if browser else "NOT_RUN"
+            ),
+            "passed": browser_passed,
+            "cases": browser,
+        },
+        "artifacts": [
+            {
+                key: item[key]
+                for key in (
+                    "path", "sha256", "size_bytes", "asset_origin",
+                    "source_run_id", "source_node_id",
+                    "source_deliverable_id", "source_artifact_id",
+                )
+                if key in item
+            }
+            for item in files
+        ],
+    }
+
+
+def _write_deterministic_zip(archive, directory):
+    with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file():
+                continue
+            info = ZipInfo(
+                path.relative_to(directory).as_posix(),
+                date_time=(1980, 1, 1, 0, 0, 0),
+            )
+            info.compress_type = ZIP_DEFLATED
+            info.create_system = 0
+            info.external_attr = 0o100644 << 16
+            bundle.writestr(info, path.read_bytes())
+
+
 def create(
     conn,
     root,
@@ -297,6 +481,7 @@ def create(
     name=None,
     read=None,
     request_id="",
+    allow_running=False,
 ):
     """Create an immutable directory and ZIP for one composed release."""
     prior = conn.execute(
@@ -312,7 +497,9 @@ def create(
         raise ExecutionFailure("RELEASE_SOURCE_REQUIRED")
 
     files, seen, runs, checks_summary, cold_checks = [], {}, [], [], []
+    delivery_profile = None
     template_refs = {}
+    template_documents = {}
     total_bytes = 0
     for source in sources:
         run = conn.execute(
@@ -321,14 +508,47 @@ def create(
         ).fetchone()
         if run is None:
             raise ExecutionFailure("RELEASE_RUN_NOT_FOUND")
-        if run["status"] != "SUCCEEDED":
+        if run["status"] != "SUCCEEDED" and not (
+            allow_running and run["status"] == "RUNNING"
+        ):
             raise ExecutionFailure("RELEASE_EXECUTION_INCOMPLETE")
         binding_row = conn.execute(
             "SELECT binding_json FROM execution_bindings WHERE project_id=? AND id=?",
             (project_id, run["binding_id"]),
         ).fetchone()
         binding = json.loads(binding_row["binding_json"])
+        candidate_delivery = binding.get("configuration", {}).get(
+            "delivery_profile",
+        )
+        if candidate_delivery is not None:
+            if delivery_profile is None:
+                delivery_profile = candidate_delivery
+            elif dump(delivery_profile) != dump(candidate_delivery):
+                raise ExecutionFailure("RELEASE_DELIVERY_POLICY_CONFLICT")
         run_templates = _template_refs(binding)
+        for document in _template_documents(binding):
+            path = _render_document_path(document["path"])
+            previous = template_documents.get(path.casefold())
+            comparable = {
+                "path": path,
+                "source": document["source"],
+                "sha256": document["sha256"],
+                "size_bytes": document["size_bytes"],
+                "template_refs": document["template_refs"],
+                "variables": document["variables"],
+                "variable_definitions": document["variable_definitions"],
+            }
+            if previous is not None and previous["comparable"] != comparable:
+                raise ExecutionFailure("RELEASE_TEMPLATE_CONFLICT")
+            template_documents[path.casefold()] = {
+                **document,
+                "path": path,
+                "comparable": comparable,
+                "source_run_ids": sorted(set([
+                    *(previous.get("source_run_ids", ()) if previous else ()),
+                    run["id"],
+                ])),
+            }
         for reference in run_templates:
             key = (reference["template_id"], reference["version"])
             previous = template_refs.get(key)
@@ -352,8 +572,8 @@ def create(
         if not candidates:
             raise ExecutionFailure("RELEASE_ARTIFACT_REQUIRED")
         for item in candidates:
-            item["asset_origin"] = "MODEL_ARTIFACT"
-            item["template_refs"] = run_templates
+            item.setdefault("asset_origin", "MODEL_ARTIFACT")
+            item.setdefault("template_refs", run_templates)
         candidate_roles = {assembly.classify(item["path"]) for item in candidates}
         if (delivery is None and "CODE" in candidate_roles
                 and not _behavior_proved(checks)):
@@ -395,9 +615,41 @@ def create(
             "template_refs": run_templates,
         })
 
+    for document in template_documents.values():
+        try:
+            data = template_cas.read_object(
+                root, document["sha256"], document["size_bytes"],
+            )
+        except template_cas.TemplateAssetError:
+            raise ExecutionFailure("RELEASE_TEMPLATE_SNAPSHOT_UNAVAILABLE") from None
+        key = document["path"].casefold()
+        if key in seen:
+            raise ExecutionFailure("RELEASE_PATH_CONFLICT")
+        if len(files) >= MAX_RELEASE_FILES or total_bytes + len(data) > MAX_RELEASE_BYTES:
+            raise ExecutionFailure("RELEASE_LIMIT_EXCEEDED")
+        item = {
+            "path": document["path"],
+            "sha256": document["sha256"],
+            "size_bytes": document["size_bytes"],
+            "source_run_ids": document["source_run_ids"],
+            "verification_refs": [],
+            "asset_origin": "HOST_GENERATED",
+            "template_refs": document["template_refs"],
+            "source_kind": "HOST_TEMPLATE",
+            "manual_modified": False,
+            "data": data,
+            "_template_document": document,
+        }
+        seen[key] = item
+        files.append(item)
+        total_bytes += len(data)
+
     release_id, now = new_id(), timestamp()
     public_files = [
-        {key: value for key, value in item.items() if key != "data"}
+        {
+            key: value for key, value in item.items()
+            if key != "data" and not key.startswith("_")
+        }
         for item in sorted(files, key=lambda row: row["path"])
     ]
     manifest = {
@@ -417,6 +669,7 @@ def create(
             "manifest_file": "RELEASE_MANIFEST.json",
             "acceptance_report": "ACCEPTANCE_REPORT.md",
             "render_rule_version": document_render.RULE_VERSION,
+            "template_render_rule_version": "template-render/v1",
             "paths": [
                 item["path"] for item in public_files
                 if PurePosixPath(item["path"]).suffix.casefold() in {".md", ".txt"}
@@ -443,13 +696,25 @@ def create(
             "manual_scratch_included": False,
         },
     }
+    if delivery_profile is not None:
+        manifest["delivery"] = delivery_profile
     manifest_hash = "sha256:" + digest(manifest)
     manifest["manifest_hash"] = manifest_hash
+    prepared_files, rendered_documents = [], []
+    for item in files:
+        if "_template_document" in item:
+            rendered, record = _render_template_document(item, manifest)
+            prepared_files.append(rendered)
+            rendered_documents.append(record)
+        else:
+            prepared_files.append(item)
     delivery_files, rendered_artifacts = document_render.render_documents(
-        files, manifest,
+        prepared_files, manifest,
     )
     if rendered_artifacts:
         manifest["rendered_artifacts"] = rendered_artifacts
+    if rendered_documents:
+        manifest["rendered_documents"] = rendered_documents
 
     release_root = Path(root) / "releases" / release_id
     release_root.parent.mkdir(parents=True, exist_ok=True)
@@ -461,11 +726,35 @@ def create(
             target = materialized.joinpath(*PurePosixPath(item["path"]).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(item["data"])
+        generated_files = []
+        if delivery_profile is not None:
+            if any(
+                item["path"].casefold() == "acceptance-report.json"
+                for item in delivery_files
+            ):
+                raise ExecutionFailure("RELEASE_PATH_RESERVED")
+            report = _acceptance_report(
+                manifest, public_files, checks_summary,
+            )
+            report_data = json.dumps(
+                report, ensure_ascii=False, sort_keys=True, indent=2,
+            ).encode("utf-8")
+            (materialized / "acceptance-report.json").write_bytes(report_data)
+            generated_files.append({
+                "path": "acceptance-report.json",
+                "sha256": sha256(report_data).hexdigest(),
+                "size_bytes": len(report_data),
+                "asset_origin": "HOST_GENERATED",
+                "kind": "host_acceptance_report",
+                "manifest_hash": manifest_hash,
+                "render_rule_version": "acceptance-report/v1",
+            })
+            manifest["generated_files"] = generated_files
         manifest_bytes = dump(manifest).encode("utf-8")
         (materialized / "RELEASE_MANIFEST.json").write_bytes(manifest_bytes)
         checksums = "".join(
             f"{item['sha256']}  {item['path']}\n"
-            for item in delivery_files
+            for item in [*delivery_files, *generated_files]
         )
         (materialized / "SHA256SUMS").write_text(checksums, encoding="utf-8")
         readme = (
@@ -493,14 +782,20 @@ def create(
             f"## Verification Cases\n\n{case_lines}\n\n"
             "This report is generated by the host from frozen verification evidence.\n"
         )
-        (materialized / "ACCEPTANCE_REPORT.md").write_text(acceptance, encoding="utf-8")
+        if not any(
+            item["path"].casefold() == "acceptance_report.md"
+            for item in delivery_files
+        ):
+            (materialized / "ACCEPTANCE_REPORT.md").write_text(
+                acceptance, encoding="utf-8",
+            )
         archive = temporary / "release.zip"
-        with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
-            for path in sorted(materialized.rglob("*")):
-                if path.is_file():
-                    bundle.write(path, path.relative_to(materialized).as_posix())
+        _write_deterministic_zip(archive, materialized)
         archive_sha = sha256(archive.read_bytes()).hexdigest()
         os.replace(temporary, release_root)
+    except ExecutionFailure:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
     except OSError:
         shutil.rmtree(temporary, ignore_errors=True)
         raise ExecutionFailure("RELEASE_WRITE_FAILED") from None
@@ -538,17 +833,46 @@ def list_releases(conn, project_id, limit=20):
            ORDER BY created_at DESC,id DESC LIMIT ?""",
         (project_id, limit),
     )
-    return [
-        {
+    result = []
+    for row in rows:
+        manifest = json.loads(row["manifest_json"])
+        result.append({
             "id": row["id"],
             "status": row["status"],
             "manifest_hash": row["manifest_hash"],
             "created_at": row["created_at"],
-            "artifact_count": len(json.loads(row["manifest_json"]).get("artifacts", ())),
-            "name": json.loads(row["manifest_json"]).get("name"),
-        }
-        for row in rows
-    ]
+            "artifact_count": len(manifest.get("artifacts", ())),
+            "name": manifest.get("name"),
+            "delivery": manifest.get("delivery"),
+        })
+    return result
+
+
+def for_run(conn, project_id, run_id):
+    """Return the newest immutable delivery linked to one execution run."""
+    rows = conn.execute(
+        """SELECT id FROM execution_releases
+           WHERE project_id=? ORDER BY created_at DESC,id DESC""",
+        (project_id,),
+    ).fetchall()
+    for row in rows:
+        record = get_release(conn, project_id, row["id"])
+        if any(
+            source.get("run_id") == run_id
+            for source in record["manifest"].get("source_runs", ())
+        ):
+            return {
+                "id": record["id"],
+                "status": record["status"],
+                "manifest_hash": record["manifest_hash"],
+                "created_at": record["created_at"],
+                "archive_sha256": record["archive_sha256"],
+                "artifact_count": len(record["manifest"].get("artifacts", ())),
+                "generated_files": record["manifest"].get("generated_files", []),
+                "delivery": record["manifest"].get("delivery"),
+                "tests": record["manifest"].get("tests"),
+            }
+    return None
 
 
 def get_release(conn, project_id, release_id):
@@ -594,6 +918,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "archive_bytes",
     "create",
+    "for_run",
     "get_release",
     "list_releases",
     "request_hash",

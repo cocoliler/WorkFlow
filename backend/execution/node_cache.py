@@ -125,6 +125,36 @@ def material_key(
     }
     if configuration.get("template_refs"):
         material["template_packs"] = configuration["template_refs"]
+    if configuration.get("template_binding_version") == 2:
+        material["template_binding_version"] = 2
+        material["template_binding_digests"] = [
+            {
+                key: row[key]
+                for key in (
+                    "template_id", "version", "manifest_hash",
+                    "values_digest", "projection_digest",
+                )
+            }
+            for row in configuration.get("template_bindings", ())
+        ]
+        material["template_projection_digest"] = configuration.get(
+            "template_projection_digest",
+        )
+        material["template_verification_profiles"] = [
+            {
+                key: row[key]
+                for key in (
+                    "profile_id", "version", "manifest_hash",
+                    "runner",
+                )
+            } | (
+                {"entry_path": row["entry_path"]}
+                if "entry_path" in row else {}
+            )
+            for row in configuration.get("template_verification_profiles", ())
+        ]
+    if configuration.get("delivery_profile"):
+        material["delivery_policy"] = configuration["delivery_profile"]
     material["cache_key"] = digest(material)
     return material
 
