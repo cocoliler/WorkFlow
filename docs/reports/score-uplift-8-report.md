@@ -44,6 +44,21 @@
   - 执行运行时契约与前端相关用例：**4 passed**
   - 交付目标配置回归：**通过**
 
+### 6. 多文件前端工程与宿主虚拟资产（补齐前端工程缺口）
+- 新增 `backend/execution/frontend_assets.py`：统一设计令牌（浅/深主题）、可访问组件样式与安全 DOM/轮播/对话框/网格助手 `window.FS`。
+- 新增 `backend/execution/frontend_contract.py`：从冻结工程契约生成 action 目录与 `frontend/api-client.js` 虚拟客户端（`window.FS_API.call/list/describe`，统一走 `POST /api/action` 并校验必填字段）。
+- 新增 `backend/execution/frontend_project.py`：支持 `frontend.html` 引用 `frontend/**/*.css|js|svg` 伴随源文件或虚拟资产，宿主内联打包为单页自包含 HTML（单文件 64KB、打包后 192KB 上限），校验路径/大小/外部引用/保留资产/SVG 安全/未使用资产警告。
+- 执行工具提交、规划产物规则、交付配置与构建链路全部接入多文件打包与契约客户端注入；交付配置与规划校验允许同一前端节点交付伴随文件，拒绝混入 Python 产物或跨节点伴随文件。
+- 新增 `tests/test_frontend_project.py`：多文件打包、虚拟资产与 API 客户端、缺失/外部/保留/未使用资产诊断、契约 action 目录、执行节点多文件提交、多文件交付构建与 HTTP 冒烟、交付配置与规划规则约束；前端/契约/返工回归 **36 passed**。
+
+### 7. 真实无头浏览器验收与前端 E2E 场景闭环
+- 新增 `backend/execution/browser_verify.py`、`backend/execution/frontend_e2e.py` 与 `scripts/browser_probe.mjs` / `browser_audit.js`：通过 Node 内置 WebSocket 驱动系统 Chrome/Edge DevTools 协议，无需 npm 依赖。
+- 浏览器验收覆盖：控制台与未捕获异常、外部网络请求、375/768/1440 视口布局溢出、触控尺寸、对比度、可访问性、键盘焦点、能力交互探针、性能预算、截图与视觉基线差异（纯 Python PNG 解析）。
+- 前端 E2E 场景为纯数据 JSON（`*.e2e.json`，schema `frontend-e2e/v1`），限制动作与字段白名单、可按 action 配置 mock，在真实浏览器逐条执行并把失败映射回前端与 E2E 节点。
+- 执行工具提交校验 E2E 场景 schema；组装验收、交付检查与构建阶段接入浏览器门禁；组装失败节点定位包含浏览器失败产物归属。
+- 修复探针移动视口模拟会扩张布局视口导致横向溢出漏报的问题（固定桌面式视口模拟）。
+- 新增 `tests/test_frontend_browser.py`（真实浏览器正反验收、E2E 通过/失败/非法 schema、节点归因、交付门禁、运行时 E2E 提交校验），6 项全部通过。
+
 ## 仍存在的限制（离稳定 8 分的距离）
 
 1. 前端仍为单文件内联 HTML（64KB 上限），尚未支持独立 CSS/JS 文件、组件工程、真实无头浏览器交互与视觉回归；Node 语法检查只覆盖语法，不执行交互。

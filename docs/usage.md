@@ -74,7 +74,11 @@ $env:DISCUSSION_AGENT_MODE = 'real'
 
 交付检查、候选修复与构建阶段同样执行冻结契约生成的跨模块接口测试，契约不通过会直接阻止交付包生成。失败后的返工会尽量根据编译输出、测试回溯与契约失败包信息只重跑受影响节点及下游；无法可靠定位时自动回退全量返工。前端页面在结构校验之外还会检查内联 CSS 花括号与 JavaScript 语法（宿主机有 Node.js 时调用 `node --check`），并拒绝 `eval`/`new Function`/`document.write` 等不安全内联脚本。工作包规模上限提升到 16 个、每包 24 个任务，可通过环境变量 `FLOWSTUDIO_PLANNING_PARALLELISM` 在 1..4 间调整分阶段并行生成度。
 
-如果签收需求包含界面、页面或 Web 前端要求，规划阶段会识别通用界面能力（主题视觉、首页/主视觉、轮播、搜索筛选、可视化选择网格、多步流程、票据/记录、管理后台、数据看板、移动端适配），要求安排独立的 `frontend.html` 任务，通过 `inputs` 绑定业务逻辑产物，并在验收条件中逐条覆盖这些能力；业务逻辑任务同时要写明 `POST /api/action` 的 action、请求字段与返回结构。执行阶段会按识别出的能力注入对应设计手册（如深色主题、可访问轮播、座位图/选择网格、管理表格、内联 SVG 图表、移动端断点），并允许富页面以 `write_candidate` 首块 + `append_candidate` 追加的方式分块写入，单页上限为 64KB（普通产物仍为 16KB），避免模型单次输出长度和工具调用次数限制截断页面。页面必须使用内联样式与脚本、`<form id="app">`、视口声明、可访问标签，通过 `POST /api/action` 调用真实业务字段；[静态验收](../backend/execution/frontend_source.py) 会拦住 Markdown 包裹、缺失标题、外部资源、缺少上述能力实现信号或使用原始 JSON 控制台的页面。需求明确不使用自定义页面时才回退到通用操作工作台。结构检查不能代替浏览器中的交互验收。
+如果签收需求包含界面、页面或 Web 前端要求，规划阶段会识别通用界面能力（主题视觉、首页/主视觉、轮播、搜索筛选、可视化选择网格、多步流程、票据/记录、管理后台、数据看板、移动端适配），要求安排独立的 `frontend.html` 任务，通过 `inputs` 绑定业务逻辑产物，并在验收条件中逐条覆盖这些能力；业务逻辑任务同时要写明 `POST /api/action` 的 action、请求字段与返回结构。前端任务除入口 `frontend.html` 外，还可交付可选的 `frontend/**/*.css`、`frontend/**/*.js`、`frontend/**/*.svg` 伴随源文件，在入口页用本地相对路径引用；宿主与交付构建器会把伴随文件内联打包为单个自包含 HTML（脚本需为经典脚本，不能用 `type=module`、`defer`、`async`）。宿主还提供可直接引用的虚拟资产：`frontend/design-tokens.css`（统一设计令牌与浅/深主题）、`frontend/design-components.css`（可访问组件样式）、`frontend/design-components.js`（`window.FS` 安全 DOM/轮播/对话框/网格助手）以及 `frontend/api-client.js`（按冻结工程契约生成 `window.FS_API.call(action, payload)`，统一发起 `POST /api/action` 并校验必填字段）。伴随文件会被静态校验路径、大小、CSS/JS/SVG 语法与外部引用，多文件合计打包后不超过 192KB。
+
+执行与交付验收会在宿主机存在 Node.js 与 Chrome/Edge 时自动运行无头浏览器验收：检查控制台/页面错误、外部网络请求、375/768/1440 视口横向溢出、触控尺寸、文本对比度、可访问性结构与键盘焦点，并针对轮播/搜索筛选/选择网格/图表等能力执行交互探针；浏览器不可用时明确跳过而不伪装通过。前端 E2E 任务可交付 `tests/frontend_e2e.e2e.json` 这类纯数据场景（schema `frontend-e2e/v1`，步骤仅允许 `click/fill/select/press/reload/wait/expect_*`，可按 action 配置 mock 响应），组装与交付检查阶段会在真实浏览器中逐条运行。
+
+执行阶段会按识别出的能力注入对应设计手册（如深色主题、可访问轮播、座位图/选择网格、管理表格、内联 SVG 图表、移动端断点），并允许富页面以 `write_candidate` 首块 + `append_candidate` 追加的方式分块写入，单页上限为 64KB（普通产物仍为 16KB），避免模型单次输出长度和工具调用次数限制截断页面。页面必须使用内联样式与脚本、`<form id="app">`、视口声明、可访问标签，通过 `POST /api/action` 调用真实业务字段；[静态验收](../backend/execution/frontend_source.py) 会拦住 Markdown 包裹、缺失标题、外部资源、缺少上述能力实现信号或使用原始 JSON 控制台的页面。需求明确不使用自定义页面时才回退到通用操作工作台。结构检查不能代替浏览器中的交互验收。
 
 解压到独立目录，使用 CPython 3.11+ 在该目录执行以下命令。
 

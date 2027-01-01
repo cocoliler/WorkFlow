@@ -14,6 +14,8 @@ from backend.platform.contracts import new_id
 from . import delivery_process
 from .compiler import digest
 from .delivery_profile import BUILD_TOOL, CHECK_TOOL, REPRODUCE
+from . import browser_verify, frontend_e2e
+from .frontend_project import FRONTEND_ENTRY, is_companion_path
 from .real_runtime import _private
 from .runtime import ExecutionFailure, _Workspace, _file_name, _json_bytes, prepare_workspace
 from .workflow_operations import _read_input, _save, _zip_member
@@ -154,15 +156,62 @@ def _archive(entries):
     return output.getvalue()
 
 
-def _app(sources):
-    frontend = sources.get("frontend.html")
-    logic = validate_sources({name: data for name, data in sources.items() if name != "frontend.html"})
+def _browser_issues(sources, config):
+    """对前端交付包运行真实无头浏览器验收；不可用时跳过，静态与契约门禁仍生效。"""
+    frontend_files = {}
+    for name, data in sources.items():
+        if name == FRONTEND_ENTRY or is_companion_path(name):
+            try:
+                frontend_files[name] = data.decode("utf-8")
+            except UnicodeError:
+                return [{"code": "DELIVERY_FRONTEND_INVALID", "message": f"{name} 不是 UTF-8 文本"}]
+    if FRONTEND_ENTRY not in frontend_files:
+        return []
+    e2e_documents = {}
+    for name, data in sources.items():
+        if frontend_e2e.is_spec_path(name):
+            try:
+                e2e_documents[name] = data.decode("utf-8")
+            except UnicodeError:
+                return [{"code": "FRONTEND_E2E_SCHEMA", "message": f"{name} 不是 UTF-8 JSON"}]
+    capabilities = config.get("ui_capabilities") if isinstance(config, dict) else ()
+    outcome = browser_verify.verify_project(frontend_files, contract=_contract_projection(config),
+                                            capabilities=capabilities or (), e2e_documents=e2e_documents)
+    if outcome.get("status") in {"passed", "skipped"}:
+        return []
+    failures = outcome.get("failures") or []
+    return [{"code": item.get("code", "FRONTEND_BROWSER_VERIFICATION_FAILED"),
+             "message": item.get("message", "无头浏览器验收未通过")} for item in failures[:8]]
+
+
+def _contract_projection(config):
+    contract = config.get("interface_contract") if isinstance(config, dict) else None
+    return contract.get("projection") if isinstance(contract, dict) else None
+
+
+def _app(sources, *, contract=None):
+    frontend_names = {name for name in sources if name == FRONTEND_ENTRY or is_companion_path(name)}
+    frontend_files = {}
+    for name in frontend_names:
+        try:
+            frontend_files[name] = sources[name].decode("utf-8")
+        except UnicodeError:
+            raise ExecutionFailure("DELIVERY_FRONTEND_INVALID") from None
+    e2e_names = {name for name in sources if frontend_e2e.is_spec_path(name)}
+    logic = validate_sources({name: data for name, data in sources.items()
+                              if name not in frontend_names and name not in e2e_names})
     launcher = Path(__file__).with_name("web_entry.py").read_bytes()
     entries = {"__main__.py": launcher, "logic.py": logic}
-    if frontend is not None:
+    if frontend_files:
         from .frontend_lint import check_html
+        from .frontend_project import bundle_from_files
         from .frontend_source import inspect_html
-        page = frontend.decode("utf-8")
+        if FRONTEND_ENTRY not in frontend_files:
+            raise ExecutionFailure("DELIVERY_FRONTEND_INVALID")
+        bundle = bundle_from_files(frontend_files, contract=contract)
+        if bundle is None or bundle["issues"]:
+            raise ExecutionFailure("DELIVERY_FRONTEND_INVALID")
+        page = bundle["html"]
         if inspect_html(page) or check_html(page):
             raise ExecutionFailure("DELIVERY_FRONTEND_INVALID")
         entries.update({
@@ -180,7 +229,8 @@ def _evidence_source(files, mapping, inputs, secret):
         if input_port not in mapping:
             continue
         name = mapping[input_port]
-        data, _ = _read_input(files, item, secret, html=name == "frontend.html")
+        data, _ = _read_input(files, item, secret,
+                              html=name == "frontend.html" or is_companion_path(name))
         if input_port in handled or (name in sources and data != sources[name]):
             raise ExecutionFailure("INTEGRATION_SOURCE_CONFLICT")
         sources[name] = data
@@ -263,7 +313,10 @@ def candidate_checker(workspace, delivery, mapped_ports, emit, canceled, secret)
             sources, _ = _evidence_source(_Workspace(workspace), delivery["sources"], staged, secret)
             if contract := _contract_issues(workspace, sources, delivery):
                 return contract
-            result, code = _run(workspace, CHECK_TOOL, _app(sources), delivery["cases"], emit, canceled, secret)
+            if browser := _browser_issues(sources, delivery):
+                return browser
+            result, code = _run(workspace, CHECK_TOOL, _app(sources, contract=_contract_projection(delivery)),
+                                delivery["cases"], emit, canceled, secret)
         except _SourcePolicyViolation as error:
             return [error.issue]
         except ExecutionFailure as error:
@@ -300,7 +353,9 @@ def execute_check(workspace, node, inputs, config, emit, canceled, secret):
     sources, bindings = _evidence_source(files, config["sources"], inputs, secret)
     if contract := _contract_issues(workspace, sources, config):
         raise ExecutionFailure("CONTRACT_TESTS_FAILED")
-    app = _app(sources)
+    if _browser_issues(sources, config):
+        raise ExecutionFailure("FRONTEND_BROWSER_VERIFICATION_FAILED")
+    app = _app(sources, contract=_contract_projection(config))
     results, status = _run(workspace, CHECK_TOOL, app, config["cases"], emit, canceled, secret)
     if status or not _valid_checks(results.get("checks"), config):
         raise ExecutionFailure("PYTHON_FUNCTIONAL_TEST_FAILED")
@@ -335,7 +390,9 @@ def execute_build(workspace, node, inputs, config, emit, canceled, secret):
         raise ExecutionFailure("DELIVERY_VERIFICATION_INVALID") from None
     if _contract_issues(workspace, sources, config):
         raise ExecutionFailure("CONTRACT_TESTS_FAILED")
-    app = _app(sources)
+    if _browser_issues(sources, config):
+        raise ExecutionFailure("FRONTEND_BROWSER_VERIFICATION_FAILED")
+    app = _app(sources, contract=_contract_projection(config))
     if (not isinstance(verification, dict) or verification.get("schema_version") != CHECK_SCHEMA
             or verification.get("sources") != bindings or not _valid_checks(verification.get("cases"), config)
             or verification.get("suite_hash") != digest(config["cases"])

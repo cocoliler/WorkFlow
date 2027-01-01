@@ -61,7 +61,8 @@ _SYSTEM = (
     "不要使用 design、review、integration、documentation、delivery、release 等当前原生执行器无法承接的类别/阶段，"
     "这类工作直接作为实现任务产出具体文件。"
     "测试任务只有在全部交付物都是 Python 测试源码（文件名含 test 的 .py 文件）时才归为 testing。"
-    "若 ui_design.required=true，必须安排一个独立前端任务：它只产出一个 target_path=frontend.html 的交付物，"
+    "若 ui_design.required=true，必须安排一个独立前端任务：它产出 target_path=frontend.html 的入口交付物，"
+    "可同时产出可选的 frontend/**/*.css|js|svg 伴随源文件（不能混入 Python 逻辑产物），"
     "通过 dependencies/inputs 消费业务逻辑任务产物；任务描述与验收条件必须逐条覆盖 ui_design.capabilities 中的需求能力"
     "（例如主题视觉、首页/主视觉、横幅轮播、搜索筛选、可视化选择网格、多步流程、票据/记录详情、管理后台、数据看板、移动端适配），"
     "并写明页面分区、导航/视图切换、业务控件及其标签、结果展示、加载/成功/失败/空状态、响应式与可访问性。"
@@ -70,6 +71,9 @@ _SYSTEM = (
     "frontend.html 必须是完整的单页应用（内联 CSS/JS、form id=app、通过 POST /api/action 提交业务请求），"
     "把请求字段映射成用户可理解的业务控件和结果，不得只交付原始 JSON 文本域或 JSON 文本输出的开发者控制台；"
     "富交互页面可在执行阶段分块写入，但最终交付物仍必须是完整可运行的单个 HTML 文件。"
+    "前端任务可同时交付 frontend/**/*.css|js|svg 伴随源文件；还可安排独立前端 E2E 任务：只产出一个 target_path 以 .e2e.json 结尾的纯数据 JSON"
+    "（schema frontend-e2e/v1，不写 JavaScript，步骤只用 click/fill/select/press/reload/wait/expect_*），"
+    "通过 inputs 绑定 frontend.html 与所需业务逻辑产物，覆盖关键交互与加载/空/错误状态。"
 )
 _REPAIR = "如有 repair 字段，请依据反馈修复结构，保留输入的原需求，并返回完整 JSON 提案。"
 _GRAPH_REPAIR = (

@@ -1,0 +1,334 @@
+"""Host-provided frontend engineering project support.
+
+A frontend deliverable is normally one self-contained ``frontend.html``.  For
+larger products the same task may additionally deliver plain source files under
+the reserved ``frontend/`` namespace (``frontend/styles.css``,
+``frontend/components/seat-grid.js``, ``frontend/assets/logo.svg`` ...) while
+the entry page references them with relative local paths.  The host resolves
+and inlines those files into one self-contained page (``bundle_project``) so the
+existing offline/CSP delivery profile keeps working unchanged.
+
+The host also provides a small set of *virtual* assets that model output may
+reference but never has to write itself:
+
+* ``frontend/design-tokens.css``  - shared colour/space/radius tokens + themes
+* ``frontend/design-components.css`` - accessible component baseline styles
+* ``frontend/design-components.js``  - safe DOM/carousel/dialog/grid helpers
+* ``frontend/api-client.js`` - contract-driven ``FS_API`` client for POST /api/action
+
+Everything here is pure static analysis/transform: no model-authored code is
+executed and no external resource is ever allowed into a bundle.
+"""
+
+from __future__ import annotations
+
+import base64
+from hashlib import sha256
+import re
+
+from . import frontend_assets
+from .frontend_contract import action_catalog, render_api_client
+
+FRONTEND_ENTRY = "frontend.html"
+COMPANION_PREFIX = "frontend/"
+EXTENSIONS = (".css", ".js", ".svg")
+#: 单个前端源文件（含伴随文件）允许的大小上限，与单页 HTML 产物上限一致。
+FRONTEND_SOURCE_BYTES = 64 * 1024
+#: 宿主内联打包后允许的总大小；多文件工程合计可超过单文件上限但仍受总预算约束。
+FRONTEND_BUNDLE_BYTES = 192 * 1024
+_SVG_BYTES = 24 * 1024
+_JS_BYTES = 144 * 1024
+_CSS_BYTES = 48 * 1024
+
+_SEGMENT = re.compile(r"[a-z0-9_][a-z0-9_-]{0,40}\Z")
+_FULL_NAME = re.compile(r"[a-z0-9_][a-z0-9_-]{0,40}\.(?:css|js|svg)\Z")
+
+#: 宿主虚拟资产：路径 -> (内容, 类别)。模型不需要也不能自行交付这些路径。
+VIRTUAL_ASSETS = {
+    frontend_assets.DESIGN_TOKENS_PATH: ("css", frontend_assets.DESIGN_TOKENS_CSS),
+    frontend_assets.DESIGN_COMPONENTS_CSS_PATH: ("css", frontend_assets.DESIGN_COMPONENTS_CSS),
+    frontend_assets.DESIGN_COMPONENTS_JS_PATH: ("js", frontend_assets.DESIGN_COMPONENTS_JS),
+}
+API_CLIENT_PATH = "frontend/api-client.js"
+
+_TAG = re.compile(r"<(link|script|img)\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_ATTR = re.compile(r"([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))")
+_TAG_NAME = re.compile(r"<\s*/?\s*([a-zA-Z][a-zA-Z0-9-]*)")
+
+
+class BundleIssue(dict):
+    """兼容宿主现有的 dict 报文约定。"""
+
+
+def _issue(code, message, **extra):
+    return {"code": code, "message": message, **extra}
+
+
+def normalize_path(path):
+    """把引用路径归一为项目相对路径；越界或非法的相对路径返回 None。"""
+    if not isinstance(path, str):
+        return None
+    value = path.strip()
+    if not value or "\\" in value or "\x00" in value or ":" in value:
+        return None
+    if value.startswith("/"):
+        value = value.lstrip("/")
+    while value.startswith("./"):
+        value = value[2:]
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def is_entry_path(path) -> bool:
+    return isinstance(path, str) and path.replace("\\", "/").casefold() == FRONTEND_ENTRY
+
+
+def is_companion_path(path) -> bool:
+    """合法的伴随源码路径：``frontend/<dirs?>/<name>.(css|js|svg)``。"""
+    if not isinstance(path, str):
+        return False
+    value = path.replace("\\", "/")
+    if not value.startswith(COMPANION_PREFIX) or ".." in value.split("/"):
+        return False
+    segments = value.split("/")[1:]
+    if not segments or not _FULL_NAME.fullmatch(segments[-1]):
+        return False
+    return all(_SEGMENT.fullmatch(segment) for segment in segments[:-1])
+
+
+def is_virtual_path(path) -> bool:
+    return isinstance(path, str) and (path in VIRTUAL_ASSETS or path == API_CLIENT_PATH)
+
+
+def is_frontend_path(path) -> bool:
+    return is_entry_path(path) or is_companion_path(path)
+
+
+def companion_kind(path):
+    suffix = path.replace("\\", "/").rsplit(".", 1)[-1].casefold()
+    return {"css": "css", "js": "js", "svg": "svg"}.get(suffix)
+
+
+def _attrs(open_tag):
+    return {match.group(1).casefold(): next(group for group in match.groups()[1:] if group is not None)
+            for match in _ATTR.finditer(open_tag)}
+
+
+def _refs(entry_html):
+    """提取页面里的本地/外部资源引用（link[stylesheet]、script[src]、img[src]）。"""
+    refs = []
+    for match in _TAG.finditer(entry_html):
+        tag = match.group(1).casefold()
+        open_tag = match.group(0)
+        attrs = _attrs(open_tag)
+        if tag == "link":
+            if attrs.get("rel", "").casefold().split() and "stylesheet" not in attrs.get("rel", "").casefold().split():
+                refs.append({"tag": "link", "kind": "unsupported", "raw": open_tag, "url": attrs.get("href", "")})
+                continue
+            if not attrs.get("href"):
+                continue
+            refs.append({"tag": "link", "kind": "style", "raw": open_tag, "url": attrs["href"]})
+        elif tag == "script":
+            if "src" not in attrs:
+                continue
+            refs.append({"tag": "script", "kind": "script", "raw": open_tag, "url": attrs["src"],
+                         "attrs": attrs})
+        elif tag == "img":
+            if "src" not in attrs:
+                continue
+            refs.append({"tag": "img", "kind": "asset", "raw": open_tag, "url": attrs["src"]})
+    return refs
+
+
+def _classify(url):
+    value = (url or "").strip()
+    if not value:
+        return "empty", None
+    if value.casefold().startswith("data:"):
+        return "data", None
+    if value.startswith("//") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", value):
+        return "external", None
+    normalized = normalize_path(value)
+    if normalized is None:
+        return "invalid", None
+    return "local", normalized
+
+
+def inspect_companion(path, content):
+    """校验一个伴随源码文件；返回首个问题或 None。"""
+    from .frontend_lint import css_source_issue, js_source_issue, svg_source_issue
+
+    if not is_companion_path(path):
+        return _issue("FRONTEND_ASSET_PATH", f"不支持的伴随文件路径 {path}；只允许 frontend/**/*.css|js|svg", file=str(path))
+    if is_virtual_path(path):
+        return _issue("FRONTEND_RESERVED_ASSET",
+                      f"{path} 是宿主内置资产，不能作为交付物提交；页面可直接引用它，宿主会在打包时注入", file=path)
+    if not isinstance(content, str) or not content.strip():
+        return _issue("FRONTEND_ASSET_EMPTY", f"{path} 内容为空", file=path)
+    size = len(content.encode("utf-8"))
+    if size > FRONTEND_SOURCE_BYTES:
+        return _issue("FRONTEND_SIZE_BUDGET", f"{path} 超过单文件上限 {FRONTEND_SOURCE_BYTES} 字节", file=path)
+    kind = companion_kind(path)
+    if kind == "css":
+        return css_source_issue(path, content)
+    if kind == "js":
+        return js_source_issue(path, content)
+    if kind == "svg":
+        if len(content.encode("utf-8")) > _SVG_BYTES:
+            return _issue("FRONTEND_SIZE_BUDGET", f"{path} 超过 SVG 资产大小上限 {_SVG_BYTES} 字节", file=path)
+        return svg_source_issue(path, content)
+    return _issue("FRONTEND_ASSET_PATH", f"不支持的伴随文件类型 {path}", file=path)
+
+
+def virtual_sources(contract=None):
+    """返回本次打包可用的宿主虚拟资产：path -> 内容。api-client 按冻结契约生成。"""
+    assets = {path: content for path, (_, content) in VIRTUAL_ASSETS.items()}
+    assets[API_CLIENT_PATH] = render_api_client(action_catalog(contract))
+    return assets
+
+
+def bundle_project(entry_html, companions=None, *, contract=None, capabilities=()):
+    """把入口页与其伴随/虚拟文件打包为单个自包含 HTML。
+
+    返回 ``{"html", "issues", "warnings", "inlined", "bytes"}``；``issues`` 非空时
+    ``html`` 为原始入口页，调用方必须先阻断。
+    """
+    companions = dict(companions or {})
+    issues, warnings, inlined = [], [], []
+    virtual = virtual_sources(contract)
+    available = {**companions, **virtual}
+    # 伴随文件本身先校验（路径、大小、语法、安全），即使未被引用也拒绝非法文件。
+    for path in sorted(companions):
+        issue = inspect_companion(path, companions[path])
+        if issue:
+            issues.append(issue)
+    if issues:
+        return {"html": entry_html, "issues": issues, "warnings": warnings, "inlined": inlined,
+                "bytes": len(entry_html.encode("utf-8"))}
+
+    replacements = []
+    referenced = set()
+    for ref in _refs(entry_html):
+        kind, value = _classify(ref["url"])
+        if kind == "data":
+            continue
+        if kind == "empty":
+            continue
+        if kind == "external":
+            issues.append(_issue("FRONTEND_EXTERNAL_REF",
+                                 f"页面引用了外部资源 {ref['url'][:120]}；离线产物只允许本地伴随文件或宿主资产",
+                                 reference=ref["url"][:160]))
+            continue
+        if kind == "invalid":
+            issues.append(_issue("FRONTEND_ASSET_PATH", f"页面引用了非法资源路径 {ref['url'][:120]}"))
+            continue
+        name = value
+        if ref["kind"] == "unsupported" and name not in available:
+            issues.append(_issue("FRONTEND_ASSET_UNSUPPORTED",
+                                 f"不支持的 <link> 引用 {name}；除样式表外不要链接外部/本地资源"))
+            continue
+        if name not in available:
+            issues.append(_issue("FRONTEND_ASSET_MISSING",
+                                 f"页面引用的本地文件 {name} 不在本任务交付物中；请同时交付 {name}"
+                                 f"（或改用宿主资产 {', '.join(sorted(VIRTUAL_ASSETS))}）",
+                                 reference=name))
+            continue
+        if ref["kind"] == "unsupported":
+            issues.append(_issue("FRONTEND_ASSET_UNSUPPORTED", f"不支持的 <link> 引用 {name}"))
+            continue
+        expected_kind = {"style": "css", "script": "js", "asset": "svg"}[ref["kind"]]
+        if companion_kind(name) != expected_kind:
+            issues.append(_issue("FRONTEND_ASSET_KIND",
+                                 f"{name} 被当作 {expected_kind} 引用，但文件类型不匹配；"
+                                 "样式表用 .css、脚本用 .js、图片用 .svg"))
+            continue
+        content = available[name]
+        if ref["kind"] == "script":
+            attrs = ref.get("attrs") or {}
+            script_type = attrs.get("type", "").casefold().strip()
+            if script_type == "module":
+                issues.append(_issue("FRONTEND_MODULE_UNSUPPORTED",
+                                     f"{name} 以 type=module 引入；宿主内联打包只支持经典脚本"
+                                     "（共享全局作用域、按引用顺序执行），请去掉 type=module 并用 IIFE/命名空间组织"))
+                continue
+            if attrs.get("defer") is not None or attrs.get("async") is not None:
+                issues.append(_issue("FRONTEND_SCRIPT_ATTR",
+                                     f"本地脚本 {name} 不要使用 defer/async；把 <script src> 放在 </body> 前即可按顺序内联执行"))
+                continue
+            replacement = f'<script data-source="{name}">\n{content}\n</script>'
+        elif ref["kind"] == "style":
+            replacement = f'<style data-source="{name}">\n{content}\n</style>'
+        else:
+            encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+            replacement = ref["raw"].replace(ref["url"], f"data:image/svg+xml;base64,{encoded}")
+        replacements.append((ref["raw"], replacement))
+        referenced.add(name)
+        if name not in inlined:
+            inlined.append(name)
+
+    for path in sorted(companions):
+        if path not in referenced:
+            warnings.append(_issue("FRONTEND_ASSET_UNUSED",
+                                   f"伴随文件 {path} 未被 frontend.html 引用，不会进入打包结果", file=path))
+
+    bundled = entry_html
+    for raw, replacement in replacements:
+        if raw not in bundled:
+            issues.append(_issue("FRONTEND_ASSET_MISSING", "页面结构在打包前发生变化，请重新提交"))
+            break
+        bundled = bundled.replace(raw, replacement, 1)
+
+    size = len(bundled.encode("utf-8"))
+    if size > FRONTEND_BUNDLE_BYTES:
+        issues.append(_issue("FRONTEND_SIZE_BUDGET",
+                             f"内联打包后共 {size} 字节，超过总预算 {FRONTEND_BUNDLE_BYTES} 字节；请精简代码或拆分资源"))
+    if issues:
+        return {"html": entry_html, "issues": issues, "warnings": warnings, "inlined": inlined,
+                "bytes": len(entry_html.encode("utf-8"))}
+    return {"html": bundled, "issues": [], "warnings": warnings, "inlined": inlined, "bytes": size}
+
+
+def bundle_from_files(files, *, contract=None, capabilities=()):
+    """从 ``{target_path: text}`` 的交付物集合里取出入口页和伴随文件并打包。"""
+    files = {str(path).replace("\\", "/"): content for path, content in files.items()}
+    entry = files.get(FRONTEND_ENTRY)
+    if not isinstance(entry, str):
+        return None
+    companions = {path: content for path, content in files.items()
+                  if path != FRONTEND_ENTRY and is_companion_path(path)}
+    return bundle_project(entry, companions, contract=contract, capabilities=capabilities)
+
+
+def usage_digest(paths):
+    return sha256("\n".join(sorted(paths)).encode("utf-8")).hexdigest()[:16]
+
+
+_CLIENT_MARKER = 'data-source="frontend/api-client.js"'
+_CALL_LITERAL = re.compile(r"""FS_API\s*\.\s*call\s*\(\s*(['"])([A-Za-z0-9_]+)\1""")
+
+
+def contract_usage_issue(bundled_html, contract=None):
+    """打包后的页面与冻结契约一致性：必须真正引入客户端，字面量 action 必须在导出目录内。"""
+    from .frontend_contract import action_catalog
+
+    text = bundled_html or ""
+    scanned = re.sub(r'<script data-source="frontend/api-client\.js">.*?</script>', "", text, flags=re.S)
+    if re.search(r"\bFS_API\b", scanned) and _CLIENT_MARKER not in text:
+        return {"code": "FRONTEND_API_CLIENT_MISSING",
+                "message": f"页面使用了 FS_API，但没有引入宿主契约客户端；请在 </body> 前添加 "
+                           f'<script src="{API_CLIENT_PATH}"></script>（由宿主按冻结契约生成）'}
+    try:
+        catalog = action_catalog(contract) if contract else []
+    except Exception:  # 契约投影缺失/异常时退化为仅做客户端存在性检查
+        catalog = []
+    names = {item.get("name") for item in catalog if isinstance(item, dict) and isinstance(item.get("name"), str)}
+    if not names:
+        return None
+    for match in _CALL_LITERAL.finditer(scanned):
+        if match.group(2) not in names:
+            return {"code": "FRONTEND_CONTRACT_ACTION_UNKNOWN", "action": match.group(2),
+                    "message": f"FS_API.call('{match.group(2)}') 不在冻结契约导出的操作目录中；"
+                               f"可用操作: {'、'.join(sorted(names))}"}
+    return None

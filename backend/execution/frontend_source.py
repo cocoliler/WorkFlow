@@ -8,9 +8,18 @@ import re
 from backend.planning.ui_requirements import CAPABILITY_SPECS
 
 
+#: 不安全 DOM/脚本写法：直接写 HTML 或执行字符串代码会绕过转义，静态门禁一律拒绝。
+UNSAFE_SCRIPT = re.compile(
+    r"\beval\s*\(|\bnew\s+Function\s*\(|\bdocument\.write\s*\("
+    r"|\.innerHTML\s*=|\.outerHTML\s*=|\binsertAdjacentHTML\s*\("
+)
+_CONTROL_TAGS = {"input", "select", "textarea"}
+_NON_TEXT_INPUTS = {"hidden", "submit", "button", "reset", "image"}
+
+
 class EntryPage(HTMLParser):
     def __init__(self):
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.tags = set()
         self.form_ids = set()
         self.external_asset = False
@@ -20,29 +29,56 @@ class EntryPage(HTMLParser):
         self.title_parts = []
         self.script_parts = []
         self.style_parts = []
+        self.ids = []
+        self.images = []
+        self.controls = []
+        self.labels_for = set()
+        self._label_depth = 0
         self._current = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         self.tags.add(tag)
+        if attrs.get("id"):
+            self.ids.append(attrs["id"])
         if tag == "form":
             self.form_ids.add(attrs.get("id"))
         if tag in {"input", "select", "textarea", "button"}:
             self.interactive.add(tag)
+        if tag == "label":
+            self._label_depth += 1
+            if attrs.get("for"):
+                self.labels_for.add(attrs["for"])
         if tag == "label" or any(name in attrs for name in ("aria-label", "aria-labelledby")):
             self.has_label = True
         if tag == "meta" and str(attrs.get("name", "")).casefold() == "viewport":
             self.has_viewport = True
-        if (tag in {"iframe", "object", "embed", "base", "link"}
-                or "src" in attrs or "srcset" in attrs
-                or tag == "meta" and (attrs.get("http-equiv") or "").casefold() == "refresh"):
+        if tag in _CONTROL_TAGS:
+            kind = str(attrs.get("type", "")).casefold()
+            if not (tag == "input" and kind in _NON_TEXT_INPUTS):
+                self.controls.append({
+                    "tag": tag, "id": attrs.get("id") or "",
+                    "aria": bool(attrs.get("aria-label") or attrs.get("aria-labelledby") or attrs.get("title")),
+                    "wrapped": self._label_depth > 0,
+                })
+        if tag == "img":
+            self.images.append({"alt": "alt" in attrs})
+        if tag in {"iframe", "object", "embed", "base", "link"} or "srcset" in attrs or (
+                tag == "meta" and str(attrs.get("http-equiv", "")).casefold() == "refresh"):
             self.external_asset = True
+        if "src" in attrs:
+            value = str(attrs.get("src") or "").strip().casefold()
+            # 打包后的内联图片使用 data:image/...，仍属于自包含资源；其余 src 一律视为外部引用。
+            if not (tag == "img" and value.startswith("data:image/")):
+                self.external_asset = True
         if tag in {"script", "style", "title"}:
             self._current = tag
 
     handle_startendtag = handle_starttag
 
     def handle_endtag(self, tag):
+        if tag == "label" and self._label_depth > 0:
+            self._label_depth -= 1
         if tag in {"script", "style", "title"} and self._current == tag:
             self._current = None
 
@@ -53,6 +89,23 @@ class EntryPage(HTMLParser):
             self.style_parts.append(data)
         elif self._current == "title":
             self.title_parts.append(data)
+
+    def unlabeled_controls(self):
+        missing = []
+        for control in self.controls:
+            labelled = control["aria"] or control["wrapped"] or (
+                control["id"] and control["id"] in self.labels_for)
+            if not labelled:
+                missing.append(control)
+        return missing
+
+    def duplicate_ids(self):
+        seen, duplicates = set(), []
+        for value in self.ids:
+            if value in seen and value not in duplicates:
+                duplicates.append(value)
+            seen.add(value)
+        return duplicates
 
 
 _SIGNAL_PATTERNS = {
@@ -108,7 +161,8 @@ def inspect_html(content, required_capabilities=()):
     except (ValueError, RecursionError):
         return {"code": "HTML_SYNTAX"}
     if page.external_asset:
-        return {"code": "HTML_EXTERNAL_ASSET"}
+        return {"code": "HTML_EXTERNAL_ASSET",
+                "message": "The page must stay self-contained: no external scripts/styles/images or <link> tags."}
     if not {"html", "title", "main", "script", "style"} <= page.tags or "app" not in page.form_ids:
         return {"code": "HTML_ENTRYPOINT_MISSING",
                 "message": "Supply a complete HTML page with inline style/script and a form with id=app."}
@@ -116,9 +170,10 @@ def inspect_html(content, required_capabilities=()):
     if "/api/action" not in script:
         return {"code": "HTML_ACTION_ENDPOINT_MISSING",
                 "message": "The inline script must call POST /api/action for every business action."}
-    if re.search(r"\beval\s*\(|\bnew\s+Function\s*\(|\bdocument\.write\s*\(", script):
+    if UNSAFE_SCRIPT.search(script):
         return {"code": "HTML_UNSAFE_SCRIPT",
-                "message": "Do not use eval, new Function or document.write in inline script; build DOM nodes safely."}
+                "message": "Do not use eval, new Function, document.write, innerHTML/outerHTML assignment or "
+                           "insertAdjacentHTML; build DOM nodes safely with textContent/createElement."}
     if not page.interactive:
         return {"code": "HTML_INTERACTIVE_MISSING",
                 "message": "The page must provide visible user controls inside the form (input, select, textarea or button)."}
@@ -128,6 +183,22 @@ def inspect_html(content, required_capabilities=()):
     if not page.has_label:
         return {"code": "HTML_ACCESSIBILITY_MISSING",
                 "message": "Provide visible <label> elements or aria-labels for user controls."}
+    missing = page.unlabeled_controls()
+    if missing:
+        control = missing[0]
+        name = f"<{control['tag']}" + (f" id={control['id']}" if control["id"] else "") + ">"
+        return {"code": "HTML_LABEL_MISSING",
+                "message": f"Form control {name} has no accessible label; add <label for=id>, a wrapping <label>, "
+                           "aria-label or aria-labelledby."}
+    bad_images = [index for index, image in enumerate(page.images, 1) if not image["alt"]]
+    if bad_images:
+        return {"code": "HTML_IMAGE_ALT_MISSING",
+                "message": f"Image #{bad_images[0]} is missing an alt attribute; describe the image or use alt='' "
+                           "for decorative graphics."}
+    duplicates = page.duplicate_ids()
+    if duplicates:
+        return {"code": "HTML_DUPLICATE_ID",
+                "message": f"Duplicate id '{duplicates[0]}' breaks labels and accessibility references."}
     if not "".join(page.style_parts).strip():
         return {"code": "HTML_STYLE_MISSING",
                 "message": "Provide inline CSS for a complete product interface instead of browser defaults."}

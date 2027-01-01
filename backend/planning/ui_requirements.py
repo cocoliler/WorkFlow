@@ -102,6 +102,16 @@ CAPABILITY_SPECS = {
     ),
 }
 # 保持确定顺序，便于提示词与测试稳定。
+_FRONTEND_COMPANION = re.compile(
+    r"frontend/(?:[a-z0-9_][a-z0-9_-]{0,40}/)*[a-z0-9_][a-z0-9_-]{0,40}\.(?:css|js|svg)\Z")
+
+
+def is_frontend_deliverable_path(path):
+    """前端任务的合法产物路径：入口页或 frontend/ 下的静态伴随源文件。"""
+    value = str(path or "").replace("\\", "/")
+    return value == "frontend.html" or bool(_FRONTEND_COMPANION.fullmatch(value))
+
+
 CAPABILITY_IDS = tuple(CAPABILITY_SPECS)
 
 
@@ -178,14 +188,16 @@ def frontend_task_issues(proposal, spec_content) -> list[dict]:
         }]
     issues = []
     for task in frontend:
-        paths = [(item.target_path or "").casefold() for item in task.deliverables]
-        if paths != ["frontend.html"]:
+        paths = [str(item.target_path or "").replace("\\", "/") for item in task.deliverables]
+        if "frontend.html" not in paths or any(not is_frontend_deliverable_path(path) for path in paths):
             issues.append({
                 "code": "FRONTEND_TASK_MIXED", "path": "/tasks",
                 "severity": "error",
-                "message": f"任务 {task.task_id} 混入了其他产物；frontend.html 必须由独立前端任务单独交付",
+                "message": f"任务 {task.task_id} 混入了非前端产物；前端任务只能交付 frontend.html "
+                           "以及可选 frontend/**/*.css|js|svg 伴随源文件",
                 "task_ids": [task.task_id], "edges": [],
-                "suggestion": "把其他产物移到业务任务，前端任务只保留 target_path=frontend.html 的单个产物",
+                "suggestion": "把其他产物移到业务任务；如需拆分样式或脚本，可额外产出 frontend/*.css、frontend/**/*.js、"
+                              "frontend/**/*.svg，由宿主内联打包进单页",
             })
         wired = any(
             (item.get("kind") if isinstance(item, dict) else getattr(item, "kind", None)) == "task"

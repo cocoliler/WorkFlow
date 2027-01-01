@@ -15,6 +15,7 @@ from backend.planning.se_contracts.constants import MAX_ARTIFACT_BYTES, MAX_TASK
 from backend.platform.contracts import new_id
 from .contract_check import violations as contract_violations
 from .frontend_design import FRONTEND_ARTIFACT_BYTES, FRONTEND_DESIGN_GUIDANCE, frontend_design_guidance
+from .frontend_e2e import is_spec_path as is_e2e_spec_path
 from .delegation import (CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, OBJECTIVE_MAX_BYTES, Budget, DelegationManager)
 from .runtime import ExecutionFailure, _Workspace, _check_deadline, _file_name, _json_bytes, prepare_workspace
 
@@ -48,7 +49,8 @@ def _over_context_limit(context_bytes):
     return _context_tokens(context_bytes) > CONTEXT_LIMIT_TOKENS
 
 
-CHECK_EXTENSIONS = {"python": "py", "json": "json", "html": "html"}
+CHECK_EXTENSIONS = {"python": "py", "json": "json", "html": "html", "css": "css", "js": "js", "svg": "svg",
+                    "frontend-e2e": "json"}
 CREDENTIAL = re.compile(
     r"(?i)\bsk-[a-z0-9_-]{16,}|\bbearer\s+[a-z0-9_.-]{20,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"
 )
@@ -60,7 +62,12 @@ CONTRACT_GUIDANCE = (
     "by exactly one package; implement your package's exported functions with the contract's declared parameter names "
     "in order and expose the declared error codes, and reuse upstream modules through their exports instead of "
     "recreating their tables, statuses, routes or business logic. Never add tables or exported symbols outside the "
-    "contract. Only own and modify the outputs assigned to your package."
+    "contract. Only own and modify the outputs assigned to your package. "
+    "Frontend actions use POST /api/action and the same contract-derived names: take the last non-parameter path "
+    "segment of the endpoint (dropping leading api/v1), then <segment> for POST, list_<segment> for GET collection, "
+    "get_<segment> for GET with a path parameter, update_<segment> for PUT/PATCH and delete_<segment> for DELETE; "
+    "request field names are the endpoint's request_fields. Business handlers and the browser page must both follow "
+    "this rule so FS_API.call(action, payload) matches what handle(state, request) accepts."
 )
 _DELEGATION_HINTS = {
     "DELEGATION_TEXT_INVALID": f"objective must be non-empty and within {OBJECTIVE_MAX_BYTES} UTF-8 bytes.",
@@ -207,15 +214,39 @@ def _finite_float(value):
     return number
 
 
-def _inspect_content(content, check):
+def _inspect_content(content, check, contract=None):
     """静态验证磁盘正文，模型不执行源码，也无权声明检查已通过。"""
-    if check["kind"] == "html":
+    kind = check["kind"]
+    if kind == "html":
         from .frontend_lint import check_html
+        from .frontend_project import bundle_project, contract_usage_issue
         from .frontend_source import inspect_html
-        issue = inspect_html(content, check.get("capabilities", ()))
-        return issue or check_html(content)
+        capabilities = check.get("capabilities", ())
+        companions = check.get("companions") or {}
+        # 多文件工程：先按伴随文件与宿主虚拟资产打包，再对最终单页做完整静态验收。
+        if companions or "frontend/" in content:
+            bundled = bundle_project(content, companions, contract=contract)
+            if bundled["issues"]:
+                return bundled["issues"][0]
+            page = bundled["html"]
+        else:
+            page = content
+        issue = inspect_html(page, capabilities)
+        return issue or check_html(page) or contract_usage_issue(page, contract)
+    if kind == "css":
+        from .frontend_lint import css_source_issue
+        return css_source_issue(check.get("file", "style.css"), content)
+    if kind == "js":
+        from .frontend_lint import js_source_issue
+        return js_source_issue(check.get("file", "script.js"), content)
+    if kind == "svg":
+        from .frontend_lint import svg_source_issue
+        return svg_source_issue(check.get("file", "asset.svg"), content)
+    if kind == "frontend-e2e":
+        from .frontend_e2e import inspect_e2e
+        return inspect_e2e(content)
     required = set(check["required_names"])
-    if check["kind"] == "python":
+    if kind == "python":
         try:
             tree = ast.parse(content)
             # 编译 AST 只检查语言规则，产物代码不执行或导入。
@@ -250,7 +281,7 @@ class WorkspaceTools:
     """以冻结产物端口为唯一写入范围，保留经过 CAS 校验的独占新修订。"""
 
     def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=(), port_checks=None,
-                 contract=None, package_id=None):
+                 contract=None, package_id=None, deliverable_paths=None):
         self.files = files
         self.node_id = node_id
         self.deliverables = deliverables
@@ -261,6 +292,7 @@ class WorkspaceTools:
         self.secret = secret
         self.contract = contract
         self.package_id = package_id
+        self.deliverable_paths = dict(deliverable_paths or {})
         self.max_bytes = int(check.get("max_bytes") or MAX_ARTIFACT_BYTES)
         self.candidates = {}
         self._static_failures = {}
@@ -357,9 +389,52 @@ class WorkspaceTools:
                                       lineterm=""))
         return evidence, diff
 
+    def _submit_frontend(self, entry):
+        """把 frontend.html 与可选 frontend/** 伴随文件作为同一工程打包后验收。"""
+        from .frontend_project import FRONTEND_ENTRY, bundle_from_files, is_frontend_path
+
+        issues, artifacts, contents, owners = [], [], {}, {}
+        for deliverable in sorted(self.deliverables):
+            candidate = self.candidates.get(deliverable)
+            if candidate is None:
+                issues.append({"deliverable_id": deliverable, "code": "REQUIRED_OUTPUT_MISSING"})
+                continue
+            path = str(self.deliverable_paths.get(deliverable) or "").replace("\\", "/")
+            if not is_frontend_path(path):
+                issues.append({"deliverable_id": deliverable, "code": "FRONTEND_ASSET_PATH",
+                               "message": f"前端任务只能交付 {FRONTEND_ENTRY} 或 frontend/**/*.css|js|svg，收到 {path or deliverable}"})
+                continue
+            content = _read_verified(self.files, candidate.artifact, self.secret,
+                                     error_code="CANDIDATE_CHANGED", max_bytes=self.max_bytes)
+            contents[path] = content
+            owners[path] = deliverable
+            artifacts.append(candidate.artifact)
+        if issues:
+            return artifacts, issues
+        bundle = bundle_from_files(contents, contract=self.contract,
+                                   capabilities=self.check.get("capabilities", ()))
+        if bundle is None:
+            return artifacts, [{"deliverable_id": entry, "code": "FRONTEND_ENTRY_MISSING",
+                                "message": f"缺少入口文件 {FRONTEND_ENTRY}"}]
+        if bundle["issues"]:
+            formatted = []
+            for issue in bundle["issues"]:
+                name = str(issue.get("file") or issue.get("reference") or "").replace("\\", "/")
+                formatted.append({"deliverable_id": owners.get(name, entry), **issue})
+            return artifacts, formatted
+        issue = _inspect_content(bundle["html"], self.check)
+        if issue:
+            return artifacts, [{"deliverable_id": entry, **issue}]
+        return artifacts, []
+
     def submit(self):
         issues = []
         artifacts = []
+        entry = next((deliverable for deliverable, path in self.deliverable_paths.items()
+                      if str(path or "").replace("\\", "/").casefold() == "frontend.html"
+                      and deliverable in self.deliverables), None)
+        if entry is not None and self.check.get("kind") == "html":
+            return self._submit_frontend(entry)
         for deliverable in sorted(self.deliverables):
             candidate = self.candidates.get(deliverable)
             if candidate is None:
@@ -372,7 +447,14 @@ class WorkspaceTools:
             }
             digest = candidate.artifact["sha256"]
             previous = self._static_failures.get(deliverable)
-            issue = previous[1] if previous and previous[0] == digest else _inspect_content(content, check)
+            path = str(self.deliverable_paths.get(deliverable) or "").replace("\\", "/")
+            if previous and previous[0] == digest:
+                issue = previous[1]
+            elif is_e2e_spec_path(path):
+                from . import frontend_e2e as e2e_module
+                issue = e2e_module.inspect_e2e(content)
+            else:
+                issue = _inspect_content(content, check)
             if issue is None and self.contract:
                 issue = contract_violations(content, check, self.contract, self.package_id)
             if issue:
@@ -648,8 +730,11 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     task_context = node.get("task_context")
     engineering_contract = task_context.get("engineering_contract") if task_context else None
     package_id = task_context.get("package_id") if task_context else None
+    deliverable_paths = {port["id"]: port["target_path"] for port in node["output_ports"]
+                         if port.get("target_path")}
     tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret, input_bindings, port_checks,
-                           contract=engineering_contract, package_id=package_id)
+                           contract=engineering_contract, package_id=package_id,
+                           deliverable_paths=deliverable_paths)
     # 完整的来源摘要仍由宿主绑定和归档。模型只需任务的相关版本引用。
     versions = {key: source[key] for key in ("spec_revision_id", "plan_revision_id", "package_hash") if key in source}
     task = {"task_id": node["node_id"], "versions": versions, "objective": node["objective"],

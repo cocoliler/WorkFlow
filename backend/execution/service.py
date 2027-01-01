@@ -12,8 +12,9 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import (assembly, assembly_verify, contract_verify, controls, delivery_build, delivery_manifest,
-               delivery_profile, git_base, journal, model_nodes, rework, verification_agent)
+from . import (assembly, assembly_verify, browser_verify, contract_verify, controls, delivery_build, delivery_manifest,
+               delivery_profile, frontend_e2e, frontend_project, git_base, journal, model_nodes, rework,
+               verification_agent)
 from .frontend_design import FRONTEND_ARTIFACT_BYTES, frontend_design_guidance
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
@@ -976,7 +977,11 @@ class ExecutionService:
         contract_checks, contract_file = contract_verify.verify(root, binding)
         if contract_checks:
             self._progress(run, "assembly.contract.completed", _checklist(contract_checks))
-        host_passed = host_passed and all(item["status"] == "PASS" for item in contract_checks)
+        browser_checks = self._browser_verification(binding, root, entries)
+        if browser_checks:
+            self._progress(run, "assembly.browser.completed", _checklist(browser_checks))
+        host_passed = (host_passed and all(item["status"] == "PASS" for item in contract_checks)
+                       and all(item["status"] == "PASS" for item in browser_checks))
         if agent is not None:
             self._progress(run, "assembly.agent.completed", {
                 "status": agent["status"], "attempts": agent["attempts"], "files": len(agent["files"]),
@@ -998,6 +1003,8 @@ class ExecutionService:
                 self._record_check(conn, run["id"], item, "HOST")
             for item in contract_checks:
                 self._record_check(conn, run["id"], item, "CONTRACT")
+            for item in browser_checks:
+                self._record_check(conn, run["id"], item, "BROWSER")
             if agent is not None:
                 self._record_agent(conn, run, agent, host_passed)
                 for item in agent["checks"]:
@@ -1011,10 +1018,12 @@ class ExecutionService:
                     "status": agent["status"], "route": verification_agent.route(host_passed, agent),
                     "files": len(agent["files"])},
                 "contract": [{"case_id": item["case_id"], "status": item["status"]} for item in contract_checks],
+                "browser": [{"case_id": item["case_id"], "status": item["status"]} for item in browser_checks],
                 "cold": [{"case_id": item["case_id"], "status": item["status"]} for item in cold],
                 "archive_sha256": archive_sha})
         checks = list(results)
         checks.extend(contract_checks)
+        checks.extend(browser_checks)
         if agent is not None and agent["status"] != "ERROR":
             checks.extend(agent["checks"])
         checks.extend(cold)
@@ -1022,6 +1031,71 @@ class ExecutionService:
         return {"status": "PASSED" if passed else "FAILED", "checks": checks, "issues": [],
                 "node_ids": targeted or sorted({entry["node_id"] for entry in entries}),
                 "agent": None if agent is None else agent["status"]}
+
+    @staticmethod
+    def _browser_verification(binding, root, entries):
+        """对组装后的前端页面执行真实无头浏览器验收；不可用时返回空列表（静态门禁仍生效）。"""
+        frontend_files, e2e_documents = {}, {}
+        frontend_nodes, e2e_nodes = set(), set()
+        for entry in entries:
+            path = str(entry.get("target_path") or "").replace("\\", "/")
+            source = root / path
+            if not source.is_file():
+                continue
+            node_id = entry.get("node_id")
+            if path == frontend_project.FRONTEND_ENTRY or frontend_project.is_companion_path(path):
+                try:
+                    frontend_files[path] = source.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    return [{"case_id": "browser:frontend", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+                             "stdout_tail": "", "stderr_tail": "FRONTEND_SOURCE_UNREADABLE",
+                             "node_ids": [node_id] if node_id else []}], None
+                if node_id:
+                    frontend_nodes.add(node_id)
+            elif frontend_e2e.is_spec_path(path):
+                try:
+                    e2e_documents[path] = source.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    return [{"case_id": "browser:frontend", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+                             "stdout_tail": "", "stderr_tail": "FRONTEND_E2E_UNREADABLE",
+                             "node_ids": [node_id] if node_id else []}], None
+                if node_id:
+                    e2e_nodes.add(node_id)
+        if frontend_project.FRONTEND_ENTRY not in frontend_files:
+            return [], None
+        projection, capabilities = None, set()
+        for node in (binding.get("ir") or {}).get("nodes") or ():
+            context = node.get("task_context") if isinstance(node, dict) else None
+            if not isinstance(context, dict):
+                continue
+            if projection is None and isinstance(context.get("engineering_contract"), dict):
+                projection = context["engineering_contract"]
+            ui_design = context.get("ui_design") if isinstance(context.get("ui_design"), dict) else {}
+            capabilities.update(item.get("id") for item in ui_design.get("capabilities") or ()
+                                if isinstance(item, dict) and isinstance(item.get("id"), str))
+        try:
+            outcome = browser_verify.verify_project(
+                frontend_files, contract=projection, capabilities=sorted(capabilities),
+                e2e_documents=e2e_documents)
+        except Exception as error:  # 浏览器探针属于附加宿主验收，环境异常不能伪装成通过
+            return [{"case_id": "browser:frontend", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+                     "stdout_tail": "", "stderr_tail": f"BROWSER_VERIFY_ERROR: {type(error).__name__}",
+                     "node_ids": sorted(frontend_nodes)}], None
+        status = outcome.get("status")
+        if status == "skipped":
+            return [], None
+        if status == "passed":
+            return [{"case_id": "browser:frontend", "status": "PASS", "exit_code": 0, "duration_ms": 0,
+                     "stdout_tail": "", "stderr_tail": "", "node_ids": []}], outcome
+        failures = outcome.get("failures") or []
+        categories = {item.get("category") for item in failures}
+        nodes = set(frontend_nodes)
+        if "e2e" in categories:
+            nodes |= e2e_nodes
+        message = "；".join(f"{item.get('code')}: {item.get('message')}" for item in failures[:6])[:2000]
+        return [{"case_id": "browser:frontend", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+                 "stdout_tail": "", "stderr_tail": message or "BROWSER_VERIFY_FAILED",
+                 "node_ids": sorted(node for node in nodes if node)}], outcome
 
     def _cold_verify(self, run, archive, run_workspace):
         """把刚封好的 ZIP 解到干净目录重跑，证明交付包本身可复现。"""
@@ -1186,9 +1260,16 @@ class ExecutionService:
                     return {"kind": "html", "required_names": [], "max_bytes": FRONTEND_ARTIFACT_BYTES,
                             "capabilities": ui_capabilities}
 
-                frontend_output = (len(ir_node["output_ports"]) == 1 and
-                                   str(ir_node["output_ports"][0].get("target_path") or "").casefold() == "frontend.html")
-                if frontend_output:
+                e2e_output = any(
+                    frontend_e2e.is_spec_path(str(port.get("target_path") or "").replace("\\", "/"))
+                    for port in ir_node["output_ports"])
+                frontend_output = any(
+                    str(port.get("target_path") or "").replace("\\", "/").casefold() == "frontend.html"
+                    for port in ir_node["output_ports"])
+                if e2e_output:
+                    node_check = {"kind": "json", "required_names": []}
+                    guidance = frontend_e2e.GUIDANCE
+                elif frontend_output:
                     node_check = html_check()
                     guidance = html_guidance
                 if base_files:
@@ -1209,7 +1290,9 @@ class ExecutionService:
                 if delivery is not None:
                     mapped_ports = {row["from_port"]: row["to_port"] for row in ir["data_bindings"]
                                     if row["to_node"] == delivery["check_node_id"] and row.get("from_node") == node_id}
-                    if "frontend.html" in (delivery["sources"][name] for name in mapped_ports.values()):
+                    if e2e_output:
+                        pass
+                    elif "frontend.html" in (delivery["sources"][name] for name in mapped_ports.values()):
                         node_check = html_check()
                         guidance = html_guidance
                     elif mapped_ports:
