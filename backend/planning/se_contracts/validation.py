@@ -46,6 +46,7 @@ class Issue(StrictModel):
             IssueCode.ORPHAN,
             IssueCode.TARGET_PATH_MISSING,
             IssueCode.TEST_AUTHOR_NOT_INDEPENDENT,
+            IssueCode.FRONTEND_PAGE_MISSING,
         }
         if self.code in advisory and self.severity is not IssueSeverity.WARNING:
             raise ValueError(f"{self.code} 只能是 warning，不能作为硬错误")

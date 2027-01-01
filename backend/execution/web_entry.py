@@ -13,21 +13,118 @@ from urllib.request import ProxyHandler, Request, build_opener
 MAX_BYTES = 64 * 1024
 PROGRESS_PREFIX = "flowstudio-progress/1"
 PAGE = """<!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>本地应用</title><body><main><h1>本地应用</h1>
-<form id="app"><label>操作参数（JSON） <textarea id="request" rows="6" required>{}</textarea></label>
-<button>执行操作</button></form><pre id="result" role="status"></pre></main>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地应用工作台</title>
+<style>
+:root { color-scheme: light; --bg: #f4f6fb; --surface: #ffffff; --ink: #172033; --muted: #667085;
+  --line: #e3e8f0; --accent: #2563eb; --accent-hover: #1d4ed8; --ok: #067647; --bad: #b42318;
+  --radius: 14px; --shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 12px 28px rgba(16, 24, 40, .06); }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: radial-gradient(circle at 12% 0%, #e8efff 0, transparent 34%), var(--bg);
+  color: var(--ink); font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  line-height: 1.55; }
+.shell { width: min(100% - 32px, 980px); margin: 0 auto; padding: 32px 0 48px; }
+.hero { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 24px; align-items: end; margin-bottom: 22px; }
+.eyebrow { margin: 0 0 6px; color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: .12em; }
+h1 { margin: 0; font-size: clamp(24px, 4vw, 32px); letter-spacing: -.02em; }
+.subtitle { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+.badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 12px; }
+.badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+.grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 18px; align-items: start; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 20px; }
+.panel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+h2 { margin: 0; font-size: 16px; }
+.hint { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 650; }
+textarea { display: block; width: 100%; min-height: 190px; resize: vertical; padding: 12px 14px; border: 1px solid #cfd8e6;
+  border-radius: 10px; background: #fbfcfe; color: var(--ink); font: 13px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
+textarea:focus-visible, button:focus-visible { outline: 3px solid rgba(37, 99, 235, .22); outline-offset: 2px; border-color: var(--accent); }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+button { border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; background: var(--surface); color: var(--ink);
+  font: inherit; font-weight: 650; cursor: pointer; transition: background .15s, border-color .15s, transform .05s; }
+button:hover { border-color: #c3cfe3; }
+button:active { transform: translateY(1px); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover { background: var(--accent-hover); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+.status { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.status[data-tone="ok"] { color: var(--ok); }
+.status[data-tone="busy"] { color: var(--accent); }
+.status[data-tone="bad"] { color: var(--bad); }
+#result { margin: 0; min-height: 160px; max-height: 420px; overflow: auto; padding: 14px; border: 1px solid var(--line);
+  border-radius: 10px; background: #f8fafc; color: #334155; font: 13px/1.65 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .grid { grid-template-columns: 1fr; } .shell { padding-top: 20px; } .panel { padding: 16px; } }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="hero">
+    <div><p class="eyebrow">本地应用</p><h1>操作工作台</h1>
+      <p class="subtitle">输入请求参数，查看应用处理结果。</p></div>
+    <span class="badge">离线运行 · 本机数据</span>
+  </header>
+  <main class="grid">
+    <form id="app" class="panel" aria-labelledby="request-title">
+      <div class="panel-head"><h2 id="request-title">请求参数</h2></div>
+      <p class="hint" id="request-hint">填写 JSON 对象后执行操作，例如 <code>{"action": "list"}</code>。</p>
+      <label for="request">操作参数（JSON）</label>
+      <textarea id="request" rows="9" required spellcheck="false" aria-describedby="request-hint">{}</textarea>
+      <div class="actions">
+        <button class="primary" id="run" type="submit">执行操作</button>
+        <button id="clear" type="button">清空</button>
+      </div>
+    </form>
+    <section class="panel" aria-labelledby="result-title">
+      <div class="panel-head"><h2 id="result-title">处理结果</h2>
+        <span id="status" class="status" role="status" aria-live="polite">等待操作</span></div>
+      <pre id="result" role="status" aria-live="polite">尚未执行操作。</pre>
+    </section>
+  </main>
+</div>
 <script>
-document.getElementById('app').onsubmit = async event => {
+const form = document.getElementById('app');
+const request = document.getElementById('request');
+const result = document.getElementById('result');
+const status = document.getElementById('status');
+const run = document.getElementById('run');
+function setStatus(text, tone) { status.textContent = text; status.dataset.tone = tone || ''; }
+document.getElementById('clear').onclick = () => { request.value = ''; setStatus('等待操作', ''); result.textContent = '尚未执行操作。'; request.focus(); };
+request.addEventListener('input', () => setStatus('待提交', ''));
+form.onsubmit = async event => {
   event.preventDefault();
-  const result = document.getElementById('result');
+  let input;
   try {
-    const input = JSON.parse(document.getElementById('request').value);
-    const response = await fetch('/api/action', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input)});
-    result.textContent = JSON.stringify(await response.json(), null, 2);
-  } catch (error) { result.textContent = error.message; }
+    input = JSON.parse(request.value || '{}');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('请输入 JSON 对象');
+  } catch (error) {
+    setStatus('参数格式错误', 'bad');
+    result.textContent = error.message;
+    request.focus();
+    return;
+  }
+  run.disabled = true;
+  setStatus('正在处理…', 'busy');
+  try {
+    const response = await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+    const body = await response.json().catch(() => null);
+    if (!response.ok || body === null) throw new Error((body && body.error) || ('请求失败（HTTP ' + response.status + '）'));
+    result.textContent = JSON.stringify(body, null, 2);
+    setStatus('处理完成', 'ok');
+  } catch (error) {
+    setStatus('处理失败', 'bad');
+    result.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    run.disabled = false;
+  }
 };
-</script></body></html>"""
+</script>
+</body>
+</html>"""
 
 
 def encode(value):

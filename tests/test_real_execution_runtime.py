@@ -453,3 +453,22 @@ def test_frozen_contract_guidance_is_injected_and_duplicate_interface_is_rejecte
     assert any(kind == "verification.completed" and data.get("issues") and
                data["issues"][0].get("code") == "CONTRACT_INTERFACE_DUPLICATE"
                for kind, data, _ in events)
+
+
+def test_frontend_html_task_receives_product_design_guidance(tmp_path):
+    from backend.execution.frontend_design import FRONTEND_DESIGN_GUIDANCE
+    from backend.execution.web_entry import PAGE
+
+    provider = Provider(reply(write(PAGE), call("submit")), reply(call("submit")))
+    workspace = setup(tmp_path)
+    node = {
+        "node_id": "T1", "title": "实现预约页面", "objective": "交付可用的预约界面", "requirement_refs": ["R-1"],
+        "acceptance_criteria": ["界面可操作"], "source_task_id": "T1",
+        "output_ports": [{"id": "script", "required": True, "description": "预约页面", "target_path": "frontend.html"}],
+    }
+    [artifact] = execute_real_node(
+        workspace, source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
+        emit=lambda *_: None, provider=provider, budget=BUDGET, check={"kind": "html", "required_names": []},
+        cancelled=lambda: False, secret="", node=node)
+    assert artifact["deliverable_id"] == "script"
+    assert FRONTEND_DESIGN_GUIDANCE in provider.requests[0][0][0]["content"]

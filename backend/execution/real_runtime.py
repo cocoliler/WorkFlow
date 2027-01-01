@@ -13,6 +13,7 @@ from time import monotonic
 from backend.planning.se_contracts.constants import MAX_ARTIFACT_BYTES, MAX_TASK_DELIVERABLES, MAX_TASK_INPUTS
 from backend.platform.contracts import new_id
 from .contract_check import violations as contract_violations
+from .frontend_design import FRONTEND_DESIGN_GUIDANCE
 from .delegation import (CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, OBJECTIVE_MAX_BYTES, Budget, DelegationManager)
 from .runtime import ExecutionFailure, _Workspace, _check_deadline, _file_name, _json_bytes, prepare_workspace
 
@@ -650,6 +651,10 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     if _private(task_content, secret):
         raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
     prompt = SYSTEM_PROMPT
+    frontend_task = (len(node["output_ports"]) == 1 and
+                     str(node["output_ports"][0].get("target_path") or "").casefold() == "frontend.html")
+    if frontend_task and FRONTEND_DESIGN_GUIDANCE not in prompt:
+        prompt += " " + FRONTEND_DESIGN_GUIDANCE
     if engineering_contract:
         prompt += " " + CONTRACT_GUIDANCE
     if len(deliverables) > 1 or len(inputs) > 1:

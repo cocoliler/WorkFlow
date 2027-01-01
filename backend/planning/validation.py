@@ -11,6 +11,7 @@ from .runtime_workflow import RuntimeSource, compile_runtime
 from .se_contracts import canonical_json, sha256_hex
 from .pm.staged_contracts import EngineeringContract, StageIssue, contract_projection
 from .task_capabilities import RECOMMENDED_CATEGORIES, RECOMMENDED_STAGES, unsupported_capability
+from .ui_requirements import frontend_task_issues
 from .workflow_checks import inspect
 from .workflow_compiler import compile_frozen_plan
 
@@ -29,7 +30,8 @@ def derive(proposal, spec, policy):
             "code": "REQUIREMENT_COVERAGE", "path": "/tasks", "severity": "error",
             "message": "未覆盖需求：" + "、".join(report["coverage"]["uncovered_ids"]),
         })
-    findings = [*_target_path_findings(proposal), *_test_independence_findings(proposal)]
+    findings = [*_target_path_findings(proposal), *_test_independence_findings(proposal),
+                *frontend_task_issues(proposal, spec.content)]
     for item in findings:
         if item["severity"] == "error":
             report["valid"] = False
@@ -88,7 +90,8 @@ def _target_path_findings(proposal):
 
 _SEMANTIC = {"REQUIRED_UNCOVERED", "REQUIREMENT_COVERAGE", "REQUIRED_CATEGORY", "ORPHAN"}
 _CONTRACT = {"INPUT_NOT_DEPENDENCY", "MISSING_INPUT"}
-_DELIVERY = {"UNCONFIRMED_ASSUMPTION", "CRITICAL_ASSUMPTION", "SOURCE_MISMATCH"}
+_DELIVERY = {"UNCONFIRMED_ASSUMPTION", "CRITICAL_ASSUMPTION", "SOURCE_MISMATCH",
+             "FRONTEND_PAGE_MISSING", "FRONTEND_TASK_MIXED"}
 _LAYER_IDS = ("structure", "engineering_semantics", "engineering_contract", "delivery")
 
 

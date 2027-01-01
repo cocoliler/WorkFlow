@@ -14,6 +14,7 @@ from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
                journal, model_nodes, rework, verification_agent)
+from .frontend_design import FRONTEND_DESIGN_GUIDANCE
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
@@ -1163,6 +1164,11 @@ class ExecutionService:
             else:
                 guidance, checker, port_checks = None, None, None
                 node_check = configuration["check"]
+                frontend_output = (len(ir_node["output_ports"]) == 1 and
+                                   str(ir_node["output_ports"][0].get("target_path") or "").casefold() == "frontend.html")
+                if frontend_output:
+                    node_check = {"kind": "html", "required_names": []}
+                    guidance = FRONTEND_DESIGN_GUIDANCE
                 if base_files:
                     arguments["node"] = {**ir_node, "output_ports": [
                         {**port, "description": f"{port.get('description', '')} Git path: {base_files[port['id']]['path']}."}
@@ -1182,13 +1188,7 @@ class ExecutionService:
                                     if row["to_node"] == delivery["check_node_id"] and row.get("from_node") == node_id}
                     if "frontend.html" in (delivery["sources"][name] for name in mapped_ports.values()):
                         node_check = {"kind": "html", "required_names": []}
-                        guidance = (
-                            "Return a complete self-contained HTML document, with inline CSS and JavaScript and a "
-                            "registration form with id=app. Use existing POST /api/action for all data. Do not use "
-                            "external assets. Read the frozen prior-frontend.html input if present and retain the "
-                            "existing interface, accessibility and behavior while implementing the signed scope. "
-                            "Use write_and_submit for the HTML deliverable."
-                        )
+                        guidance = FRONTEND_DESIGN_GUIDANCE
                     elif mapped_ports:
                         entry_ports = sorted(port for port, name in mapped_ports.items()
                                              if delivery["sources"][name] == "logic.py")

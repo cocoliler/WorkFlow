@@ -24,6 +24,7 @@ from backend.planning.se_contracts.constants import (
     MAX_TASKS,
 )
 from backend.planning.task_capabilities import RECOMMENDED_CATEGORIES, RECOMMENDED_STAGES
+from backend.planning.ui_requirements import ui_design_context
 
 from .parser import ProposalError
 from .types import Message, ProviderResponse
@@ -60,6 +61,10 @@ _SYSTEM = (
     "不要使用 design、review、integration、documentation、delivery、release 等当前原生执行器无法承接的类别/阶段，"
     "这类工作直接作为实现任务产出具体文件。"
     "测试任务只有在全部交付物都是 Python 测试源码（文件名含 test 的 .py 文件）时才归为 testing。"
+    "若 ui_design.required=true，必须安排一个独立前端任务：它只产出一个 target_path=frontend.html 的交付物并依赖业务逻辑任务；"
+    "描述与验收条件要写明页面布局、输入控件及其标签、结果展示、加载/成功/失败/空状态、响应式与可访问性。"
+    "frontend.html 必须是完整的单页应用（内联 CSS/JS、form id=app、通过 POST /api/action 提交业务请求），"
+    "把请求字段映射成用户可理解的业务控件和结果，不得只交付原始 JSON 文本域或 JSON 文本输出的开发者控制台。"
 )
 _REPAIR = "如有 repair 字段，请依据反馈修复结构，保留输入的原需求，并返回完整 JSON 提案。"
 _GRAPH_REPAIR = (
@@ -146,6 +151,7 @@ def build_prompt(
     """编码规格快照和可选修复反馈；上次回复作为有限的普通 JSON 字符串。"""
     material = {
         "spec": spec.content.model_dump(mode="json", by_alias=True),
+        "ui_design": ui_design_context(spec.content),
         "planning_constraints": config.planning_constraints,
         "granularity": config.granularity.value,
         "policy": config.policy.model_dump(mode="json", by_alias=True) if config.policy else None,
