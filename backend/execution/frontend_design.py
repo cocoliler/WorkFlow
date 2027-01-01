@@ -43,8 +43,9 @@ _BASE_GUIDANCE = (
     "<script src='frontend/components/grid.js'></script>, <img src='frontend/assets/logo.svg' alt=''>); the host "
     "inlines them into one self-contained page. Prefer classic scripts (no type=module, defer or async). The host "
     "also provides virtual assets you can reference without writing them yourself: frontend/design-tokens.css "
-    "(--fs-* colour/space/radius tokens, light and [data-theme='dark'] theme), frontend/design-components.css "
-    "(.fs-* component classes), frontend/design-components.js (window.FS DOM/carousel/dialog/grid helpers) and "
+    "(--fs-* colour/space/radius/chart tokens rendered for this project's theme preset, light or dark), "
+    "frontend/design-components.css (.fs-* component template classes), frontend/design-components.js "
+    "(window.FS helpers: DOM, carousel, dialog, grid, table, chart, kpi, empty state, toast, busy state) and "
     "frontend/api-client.js (window.FS_API generated from the frozen engineering contract: FS_API.list(), "
     "FS_API.describe(name), FS_API.call(name, payload) posting {action, ...payload} to /api/action with required-field "
     "validation). Never reference external URLs; total bundled HTML must stay within the artifact budget. "
@@ -55,10 +56,11 @@ _BASE_GUIDANCE = (
 #: 各能力的设计手册片段：id 与 backend.planning.ui_requirements.CAPABILITY_SPECS 对齐。
 CAPABILITY_PLAYBOOK = {
     "theme_styling": (
-        "Theme and visual identity: define a complete token set in :root (surface, card, ink, muted, line, accent, "
-        "success, danger, radius, shadow, spacing) and use them consistently; honour dark/brand theme requirements "
-        "with sufficient contrast. Since external images are forbidden, create visual interest with layered CSS "
-        "gradients, geometric shapes, subtle patterns and inline SVG artwork; never rely on default browser styling."
+        "Theme and visual identity: the host renders frontend/design-tokens.css for this project's theme preset "
+        "(light or dark, brand keywords or deterministic project seed); consume its var(--fs-*) tokens instead of "
+        "redefining :root colours, and keep success/warning/danger semantics accessible. Add visual interest with "
+        "layered CSS gradients, geometric shapes, subtle patterns and inline SVG artwork; never rely on default "
+        "browser styling or hardcoded palette values."
     ),
     "landing_hero": (
         "Landing hero: lead with a compact brand header, a strong hero/overview section that states the product "
@@ -126,9 +128,30 @@ _COMPOSITION_GUIDANCE = (
 )
 
 
+_THEME_AND_TEMPLATES_GUIDANCE = (
+    "Theme and template library: the host renders frontend/design-tokens.css for this project's theme "
+    "(selected from ui_design.theme, requirement keywords or a deterministic project seed) from presets "
+    "slate, terracotta, forest, ocean, plum, paper, blossom (light) and cinema, midnight, noir (dark); do not "
+    "hardcode palette colors, consume var(--fs-bg|surface|surface-alt|ink|muted|line|accent|accent-ink|success|"
+    "warning|danger|danger-ink|chart-1..4|radius|radius-sm|shadow|font|touch). To pin a preset or brand accent, "
+    "declare <html data-fs-theme='<preset>' data-fs-accent='#rrggbb'> or <meta name='fs-theme' content='...'> / "
+    "<meta name='fs-accent' content='#rrggbb'>; the accent foreground is recomputed for contrast and unknown "
+    "themes are rejected. Reusable component templates (prefer them over ad-hoc markup): "
+    "FS.table(el, {caption, columns, rows, emptyText}); FS.chart(el, {type: 'bar'|'line'|'donut', title, "
+    "labels, values}) with accessible legend and data-table fallback; FS.kpi(el, [{label, value, hint}]); "
+    "FS.empty(el, {title, message, actionLabel, onAction}); FS.carousel(root); FS.bindDialogs() with "
+    "FS.openDialog/FS.closeDialog; FS.rovingGrid(root) with .fs-seat-grid/.fs-seat; FS.toast(message, tone); "
+    "FS.setBusy(button, true|false, label) for loading states."
+)
+
+
 def frontend_design_guidance(ui_design=None) -> str:
     """按签收需求识别出的能力拼装前端设计指导；无上下文时返回基础指导 + 组合指导。"""
     parts = [_BASE_GUIDANCE]
+    theme = ui_design.get("theme") if isinstance(ui_design, dict) else None
+    if isinstance(theme, dict) and theme.get("id"):
+        parts.append(f"Resolved project theme: {theme['id']} ({theme.get('label', '')}, {theme.get('scheme', '')}); "
+                     "reference frontend/design-tokens.css and style with its var(--fs-*) tokens.")
     if isinstance(ui_design, dict):
         capabilities = ui_design.get("capabilities") or []
         if isinstance(capabilities, str):
@@ -142,6 +165,7 @@ def frontend_design_guidance(ui_design=None) -> str:
             parts.append("Apply these capability playbooks from the signed requirements: " +
                          " ".join(CAPABILITY_PLAYBOOK[key] for key in seen))
     parts.append(_COMPOSITION_GUIDANCE)
+    parts.append(_THEME_AND_TEMPLATES_GUIDANCE)
     return " ".join(parts)
 
 

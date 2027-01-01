@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 from hashlib import sha256
+import json
 import re
 
 from . import frontend_assets
@@ -183,22 +184,99 @@ def inspect_companion(path, content):
     return _issue("FRONTEND_ASSET_PATH", f"不支持的伴随文件类型 {path}", file=path)
 
 
-def virtual_sources(contract=None):
-    """返回本次打包可用的宿主虚拟资产：path -> 内容。api-client 按冻结契约生成。"""
+_HEX = re.compile(r"#[0-9a-fA-F]{6}\Z")
+
+
+def _page_theme_declarations(entry_html):
+    """读取页面里的主题声明：<html data-fs-theme/data-fs-accent> 或 <meta name=fs-theme/fs-accent>。"""
+    theme_id, accent = None, None
+    opened = re.search(r"<html\b[^>]*>", entry_html or "", re.I)
+    if opened:
+        attrs = _attrs(opened.group(0))
+        theme_id = attrs.get("data-fs-theme") or None
+        accent = attrs.get("data-fs-accent") or None
+    for meta in re.finditer(r"<meta\b[^>]*>", entry_html or "", re.I):
+        attrs = _attrs(meta.group(0))
+        name = attrs.get("name", "").casefold()
+        if name == "fs-theme" and attrs.get("content"):
+            theme_id = attrs["content"]
+        elif name == "fs-accent" and attrs.get("content"):
+            accent = attrs["content"]
+    return theme_id, accent
+
+
+def resolve_theme(entry_html, theme=None, contract=None):
+    """按「页面声明 > 显式上下文 > 契约/需求关键词 > 项目种子」解析主题与强调色覆盖。"""
+    issues, source, explicit = [], None, ""
+    declared_id, declared_accent = _page_theme_declarations(entry_html)
+    chosen = None
+    if declared_id:
+        candidate = declared_id.strip().casefold()
+        if candidate in frontend_assets.THEME_PRESETS:
+            chosen, source, explicit = candidate, "page", declared_id
+        else:
+            issues.append(_issue("FRONTEND_THEME_UNKNOWN",
+                                 f"页面声明的主题 {declared_id} 不存在；可用主题: {', '.join(frontend_assets.THEME_IDS)}"))
+    if chosen is None and theme:
+        candidate = theme.get("id") if isinstance(theme, dict) else str(theme)
+        candidate = str(candidate or "").strip().casefold()
+        if candidate in frontend_assets.THEME_PRESETS:
+            chosen, source = candidate, "context"
+        elif candidate:
+            issues.append(_issue("FRONTEND_THEME_UNKNOWN",
+                                 f"上下文中指定的主题 {candidate} 不存在；可用主题: {', '.join(frontend_assets.THEME_IDS)}"))
+    if chosen is None:
+        evidence, seed = "", ""
+        if contract:
+            evidence = json.dumps(contract, ensure_ascii=False, sort_keys=True)
+            seed = evidence
+        picked = frontend_assets.select_theme(evidence, seed)
+        chosen, source, explicit = picked["id"], picked["source"], picked.get("reason", "")
+    accent_override = None
+    if declared_accent:
+        normalized = declared_accent.strip()
+        if not _HEX.fullmatch(normalized):
+            issues.append(_issue("FRONTEND_THEME_INVALID",
+                                 f"强调色声明 {declared_accent[:20]} 不是 #rrggbb 格式的十六进制颜色"))
+        else:
+            normalized = normalized.casefold()
+            ink, ratio = frontend_assets.accent_ink_for(normalized)
+            if ratio < 4.5:
+                issues.append(_issue("FRONTEND_THEME_INVALID",
+                                     f"强调色 {normalized} 与自动前景色 {ink} 对比度仅 {ratio:.2f}，低于 4.5:1，请换更深/更浅的强调色"))
+            else:
+                accent_override = normalized
+    resolved = frontend_assets.theme_tokens({"id": chosen, "source": source, "reason": explicit}, accent_override)
+    resolved["accent_override"] = accent_override
+    return resolved, issues
+
+
+def virtual_sources(contract=None, theme=None, accent=None):
+    """返回本次打包可用的宿主虚拟资产：path -> 内容；令牌样式按项目主题渲染。"""
+    if isinstance(theme, dict) and "tokens" in theme:
+        tokens_css = frontend_assets.render_tokens_css(theme.get("id"), accent or theme.get("accent_override"))
+    else:
+        tokens_css = frontend_assets.render_tokens_css(theme, accent)
     assets = {path: content for path, (_, content) in VIRTUAL_ASSETS.items()}
+    assets[frontend_assets.DESIGN_TOKENS_PATH] = tokens_css
     assets[API_CLIENT_PATH] = render_api_client(action_catalog(contract))
     return assets
 
 
-def bundle_project(entry_html, companions=None, *, contract=None, capabilities=()):
+def bundle_project(entry_html, companions=None, *, contract=None, capabilities=(), theme=None):
     """把入口页与其伴随/虚拟文件打包为单个自包含 HTML。
 
-    返回 ``{"html", "issues", "warnings", "inlined", "bytes"}``；``issues`` 非空时
-    ``html`` 为原始入口页，调用方必须先阻断。
+    返回 ``{"html", "issues", "warnings", "inlined", "bytes", "theme"}``；``issues``
+    非空时 ``html`` 为原始入口页，调用方必须先阻断。
     """
     companions = dict(companions or {})
     issues, warnings, inlined = [], [], []
-    virtual = virtual_sources(contract)
+    resolved_theme, theme_issues = resolve_theme(entry_html, theme, contract)
+    issues.extend(theme_issues)
+    virtual = virtual_sources(contract, resolved_theme, resolved_theme.get("accent_override"))
+    theme_info = {"id": resolved_theme["id"], "label": resolved_theme["label"], "scheme": resolved_theme["scheme"],
+                  "source": resolved_theme.get("source"), "reason": resolved_theme.get("reason", ""),
+                  "accent_override": resolved_theme.get("accent_override")}
     available = {**companions, **virtual}
     # 伴随文件本身先校验（路径、大小、语法、安全），即使未被引用也拒绝非法文件。
     for path in sorted(companions):
@@ -207,7 +285,7 @@ def bundle_project(entry_html, companions=None, *, contract=None, capabilities=(
             issues.append(issue)
     if issues:
         return {"html": entry_html, "issues": issues, "warnings": warnings, "inlined": inlined,
-                "bytes": len(entry_html.encode("utf-8"))}
+                "bytes": len(entry_html.encode("utf-8")), "theme": theme_info}
 
     replacements = []
     referenced = set()
@@ -287,11 +365,12 @@ def bundle_project(entry_html, companions=None, *, contract=None, capabilities=(
                              f"内联打包后共 {size} 字节，超过总预算 {FRONTEND_BUNDLE_BYTES} 字节；请精简代码或拆分资源"))
     if issues:
         return {"html": entry_html, "issues": issues, "warnings": warnings, "inlined": inlined,
-                "bytes": len(entry_html.encode("utf-8"))}
-    return {"html": bundled, "issues": [], "warnings": warnings, "inlined": inlined, "bytes": size}
+                "bytes": len(entry_html.encode("utf-8")), "theme": theme_info}
+    return {"html": bundled, "issues": [], "warnings": warnings, "inlined": inlined, "bytes": size,
+            "theme": theme_info}
 
 
-def bundle_from_files(files, *, contract=None, capabilities=()):
+def bundle_from_files(files, *, contract=None, capabilities=(), theme=None):
     """从 ``{target_path: text}`` 的交付物集合里取出入口页和伴随文件并打包。"""
     files = {str(path).replace("\\", "/"): content for path, content in files.items()}
     entry = files.get(FRONTEND_ENTRY)
@@ -299,7 +378,7 @@ def bundle_from_files(files, *, contract=None, capabilities=()):
         return None
     companions = {path: content for path, content in files.items()
                   if path != FRONTEND_ENTRY and is_companion_path(path)}
-    return bundle_project(entry, companions, contract=contract, capabilities=capabilities)
+    return bundle_project(entry, companions, contract=contract, capabilities=capabilities, theme=theme)
 
 
 def usage_digest(paths):

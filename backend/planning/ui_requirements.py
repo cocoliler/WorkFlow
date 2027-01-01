@@ -149,14 +149,23 @@ def _capabilities(lines: list[str], ui_required: bool) -> list[dict]:
     return results
 
 
+def _theme_context(lines: list[str], required: bool):
+    """按签收原文选视觉主题：主题词驱动，无主题词时按项目内容确定性分散，避免所有项目同一套配色。"""
+    if not required:
+        return None
+    from backend.execution.frontend_assets import select_theme
+
+    return select_theme("\n".join(lines), "\n".join(lines))
+
+
 def ui_design_context(content) -> dict:
-    """返回前端设计上下文：required、deliverable、capabilities、evidence（来自签收原文）。"""
+    """返回前端设计上下文：required、deliverable、capabilities、evidence、theme（来自签收原文）。"""
     lines = _texts(content)
     joined = "\n".join(lines)
     evidence = [line[:360] for line in lines if _UI_TERMS.search(line) or _UI_DELIVERY.search(line)]
     if _OPT_OUT.search(joined):
         return {"required": False, "deliverable": None, "reason": "explicit_opt_out",
-                "evidence": evidence[:6], "capabilities": []}
+                "evidence": evidence[:6], "capabilities": [], "theme": None}
     web = bool(_WEB_TARGET.search(joined))
     ui = bool(_UI_TERMS.search(joined)) or bool(_UI_DELIVERY.search(joined))
     required = ui and (web or bool(_UI_DELIVERY.search(joined)))
@@ -166,6 +175,7 @@ def ui_design_context(content) -> dict:
         "reason": "ui_requirement" if required else "no_ui_requirement",
         "evidence": evidence[:8],
         "capabilities": _capabilities(lines, required),
+        "theme": _theme_context(lines, required),
     }
 
 
