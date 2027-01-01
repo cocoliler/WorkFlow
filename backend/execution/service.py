@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import logging
 import os
+import re
 import shutil
 from threading import Event, Lock
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -12,9 +13,9 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import (acceptance, assembly, assembly_verify, browser_verify, contract_verify, controls, delivery_build,
+from . import (acceptance, artifact_cache, assembly, assembly_verify, browser_verify, contract_verify, controls, delivery_build,
                delivery_manifest, delivery_profile, frontend_e2e, frontend_project, git_base, interface_check, journal,
-               model_nodes, repair, rework, service_probe, verification_agent)
+               model_nodes, repair, rework, security_check, service_probe, verification_agent)
 from .frontend_design import FRONTEND_ARTIFACT_BYTES, frontend_design_guidance
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
@@ -31,6 +32,15 @@ logger = logging.getLogger("flowstudio.execution")
 MAX_PENDING = 25
 MAX_DEEPSEEK_NODES = 20
 CANCELED = "EXECUTION_CANCELED"
+WORKFLOW_RETRYABLE_CODES = frozenset({
+    "CONTRACT_TESTS_FAILED", "FRONTEND_BROWSER_VERIFICATION_FAILED", "PYTHON_FUNCTIONAL_TEST_FAILED",
+    "PYTHON_HTTP_TEST_FAILED", "PYTHON_ACCEPTANCE_FAILED", "PYTHON_SECURITY_FAILED",
+})
+_WORKFLOW_FAILURE_LAYERS = {
+    "CONTRACT_TESTS_FAILED": "L2", "PYTHON_SECURITY_FAILED": "L2",
+    "PYTHON_FUNCTIONAL_TEST_FAILED": "L3", "PYTHON_HTTP_TEST_FAILED": "L4",
+    "PYTHON_ACCEPTANCE_FAILED": "L4", "FRONTEND_BROWSER_VERIFICATION_FAILED": "L5",
+}
 
 
 def _checklist(results):
@@ -796,9 +806,35 @@ class ExecutionService:
             if attempt > 1:
                 self._progress(run, "regression.started", {"attempt": attempt, "scope": "full",
                                                             "layers": list(acceptance.LAYER_IDS)})
+            node_failures = []
+
+            def attempt_node(node_id, inputs, _failures=node_failures):
+                try:
+                    return run_node(node_id, inputs)
+                except ExecutionFailure as error:
+                    _failures.append({"node_id": node_id, "code": error.code,
+                                      "detail": getattr(error, "detail", None)})
+                    raise
+
             try:
-                deferred = execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
+                deferred = execute_graph(ir, attempt_node, lambda node_id: self._skip_node(run, source, node_id),
                                          cancelled=cancelled, abort=abort, checkpoint=checkpoint, pausing=pausing)
+            except ExecutionFailure as error:
+                recoverable = [item for item in node_failures if item["code"] in WORKFLOW_RETRYABLE_CODES]
+                if error.code in WORKFLOW_RETRYABLE_CODES and recoverable:
+                    decision = self._recover_workflow_failure(
+                        run, binding, ir, attempt, attempts, recoverable, error)
+                    if decision == "rework":
+                        abort.clear()
+                        attempt += 1
+                        continue
+                # 节点硬失败时这一轮没有验证结论；台账要停在 FAILED，不能留一条 RUNNING。
+                with self.store._write() as conn:
+                    conn.execute("""UPDATE execution_rework SET status='FAILED',updated_at=?
+                                    WHERE run_id=? AND attempt=? AND status='RUNNING'""",
+                                 (timestamp(), run["id"], attempt))
+                    self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                raise
             except BaseException:
                 # 节点硬失败时这一轮没有验证结论；台账要停在 FAILED，不能留一条 RUNNING。
                 with self.store._write() as conn:
@@ -841,6 +877,12 @@ class ExecutionService:
                     self._record_acceptance(conn, run, attempt, report)
                     journal.append(conn, run, "acceptance.completed",
                                    {**acceptance.progress_payload(report), "attempt": attempt})
+                    if attempt > 1:
+                        journal.append(conn, run, "regression.completed", {
+                            "attempt": attempt, "status": "PASSED", "full": True,
+                            "layers": acceptance.layer_statuses(report),
+                            "failed_layer": report.get("failed_layer")})
+                    self._update_repair_tasks(conn, run["id"], attempt, "RESOLVED")
                 last_outcome = {"status": "PASSED", "acceptance": report}
                 break
             outcome = self._assemble_and_verify(run, binding, run_workspace, isolated, attempt=attempt)
@@ -909,6 +951,180 @@ class ExecutionService:
                 journal.update_run(conn, current, "FAILED", "ACCEPTANCE_FAILED")
             else:
                 journal.update_run(conn, current, "SUCCEEDED")
+
+    @staticmethod
+    def _failure_summary(code, detail):
+        if not isinstance(detail, dict):
+            return code
+        lines = []
+        for item in detail.get("issues") or ():
+            if isinstance(item, dict):
+                lines.append(f"{item.get('code') or code}: {str(item.get('message') or '').strip()}")
+        for item in detail.get("checks") or ():
+            if isinstance(item, dict):
+                text = f"{item.get('case_id')}: 第 {item.get('step')} 步失败（{item.get('code')}）"
+                if "expected" in item:
+                    text += f"；期望 {json.dumps(item.get('expected'), ensure_ascii=False)[:180]}"
+                if "actual" in item:
+                    text += f"；实际 {json.dumps(item.get('actual'), ensure_ascii=False)[:180]}"
+                lines.append(text)
+        if not lines and detail:
+            lines.append(json.dumps(detail, ensure_ascii=False)[:600])
+        return ("\n".join(lines) or code)[:2000]
+
+    @staticmethod
+    def _workflow_repair_targets(binding, failed_ids, detail):
+        """把显式工作流检查失败定位到产出源码的 Agent 节点与所属工作包。"""
+        ir = binding.get("ir") or {}
+        nodes = {node.get("node_id"): node for node in ir.get("nodes") or () if isinstance(node, dict)}
+        delivery = ir.get("delivery") if isinstance(ir.get("delivery"), dict) else {}
+        check_node = delivery.get("check_node_id")
+        source_map = {}
+        for ref in ir.get("data_bindings") or ():
+            if not isinstance(ref, dict) or ref.get("type") != "artifact_ref":
+                continue
+            if check_node and ref.get("to_node") != check_node:
+                continue
+            producer = ref.get("from_node")
+            if not producer or nodes.get(producer, {}).get("kind") != "agent":
+                continue
+            port = ref.get("to_port")
+            aliases = source_map.setdefault(producer, set())
+            if isinstance(port, str):
+                aliases.add(port)
+                filename = (delivery.get("sources") or {}).get(port)
+                if isinstance(filename, str):
+                    aliases.add(filename)
+                    aliases.add(filename.rsplit("/", 1)[-1])
+        if not source_map:
+            # 通用显式工作流：回溯失败节点的上游 Agent 节点。
+            parents = {}
+            for edge in ir.get("control_edges") or ():
+                if isinstance(edge, dict):
+                    parents.setdefault(edge.get("to"), set()).add(edge.get("from"))
+            for ref in ir.get("data_bindings") or ():
+                if isinstance(ref, dict) and ref.get("type") == "artifact_ref":
+                    parents.setdefault(ref.get("to_node"), set()).add(ref.get("from_node"))
+            seen, stack = set(), list(failed_ids)
+            while stack:
+                current = stack.pop()
+                for parent in parents.get(current, ()):
+                    if parent in seen:
+                        continue
+                    seen.add(parent)
+                    stack.append(parent)
+                    if nodes.get(parent, {}).get("kind") == "agent":
+                        source_map.setdefault(parent, set())
+        all_sources = sorted(source_map)
+        text = json.dumps(detail, ensure_ascii=False) if detail else ""
+        joined = "\n".join(str(item.get("message") or "") for item in (detail or {}).get("issues") or ()
+                            if isinstance(item, dict)) or text
+        matched = set()
+        for node_id, aliases in source_map.items():
+            for alias in aliases:
+                if not alias:
+                    continue
+                if re.search(r"(?<![A-Za-z0-9_./-])" + re.escape(alias) + r"(?![A-Za-z0-9_./-])", joined):
+                    matched.add(node_id)
+                    break
+            context = nodes.get(node_id, {}).get("task_context") if isinstance(nodes.get(node_id), dict) else None
+            package = context.get("package_id") if isinstance(context, dict) else None
+            if isinstance(package, str) and package and re.search(
+                    r"(?:模块|工作包)\s+" + re.escape(package) + r"\b", joined):
+                matched.add(node_id)
+        sources = sorted(matched) or all_sources or sorted(failed_ids)
+        modules = set()
+        for node_id in sources:
+            context = nodes.get(node_id, {}).get("task_context") if isinstance(nodes.get(node_id), dict) else None
+            if isinstance(context, dict) and isinstance(context.get("package_id"), str):
+                modules.add(context["package_id"])
+        for issue in (detail or {}).get("issues") or ():
+            if isinstance(issue, dict) and isinstance(issue.get("module"), str) and issue["module"]:
+                modules.add(issue["module"])
+        return sources, sorted(modules)
+
+    def _recover_workflow_failure(self, run, binding, ir, attempt, attempts, failures, error):
+        """显式工作流检查节点失败后的自动修复：定位源码节点、生成任务并返回是否继续返工。"""
+        primary = failures[0]
+        failed_ids = sorted({item["node_id"] for item in failures if item.get("node_id")})
+        detail = primary.get("detail") if isinstance(primary.get("detail"), dict) else {}
+        sources, modules = self._workflow_repair_targets(binding, failed_ids, detail)
+        layer = _WORKFLOW_FAILURE_LAYERS.get(error.code, "L4")
+        message = self._failure_summary(primary["code"], detail)
+        module = None
+        for item in detail.get("issues") or ():
+            if isinstance(item, dict) and isinstance(item.get("module"), str) and item["module"]:
+                module = item["module"]
+                break
+        nodes = {node.get("node_id"): node for node in ir.get("nodes") or () if isinstance(node, dict)}
+        if module is None:
+            for node_id in sources:
+                context = nodes.get(node_id, {}).get("task_context") if isinstance(nodes.get(node_id), dict) else None
+                if isinstance(context, dict) and isinstance(context.get("package_id"), str):
+                    module = context["package_id"]
+                    break
+        check = {
+            "case_id": f"workflow:{error.code.casefold()}", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+            "stdout_tail": json.dumps(detail, ensure_ascii=False)[:2000] if detail else "",
+            "stderr_tail": message, "code": error.code, "layer": layer,
+            "node_ids": sources or failed_ids, **({"module": module} if module else {}),
+        }
+        return self._workflow_retry_response(
+            run, binding, check, layer, message, sources, failed_ids, modules, attempt, attempts)
+
+    def _workflow_retry_response(self, run, binding, check, layer, message, sources, failed_ids, modules,
+                                 attempt, attempts):
+        report = acceptance.failure_report(check["code"], message, layer=layer)
+        report["failed_nodes"] = sorted(sources)
+        report["failed_modules"] = sorted(modules)
+        signature = rework.failure_signature([check], [], None)
+        decision = rework.decide(passed=False, attempt=attempt, attempts=attempts, current=signature,
+                                 previous=self._previous_signature(run["id"], attempt))
+        nodes_to_reset = sorted(set(sources) | set(failed_ids))
+        outcome = {
+            "status": "FAILED", "checks": [check], "issues": [], "node_ids": nodes_to_reset,
+            "agent": None, "acceptance": report, "entries": [], "signature": signature,
+        }
+        with self.store._write() as conn:
+            self._settle_rework(conn, run, attempt, rework.DECISION_STATUS[decision], outcome)
+            # 节点失败时不会走到 _finish_node，先把仍处于 RUNNING 的节点/尝试收尾为可重新调度。
+            running_attempts = conn.execute(
+                """SELECT id,node_id FROM execution_attempts WHERE run_id=? AND status='RUNNING'""",
+                (run["id"],)).fetchall()
+            for row in running_attempts:
+                conn.execute("UPDATE execution_attempts SET status='FAILED' WHERE id=?", (row["id"],))
+            conn.execute("""UPDATE execution_nodes SET status='PENDING',outcome=NULL,error_code=NULL
+                            WHERE run_id=? AND status='RUNNING'""", (run["id"],))
+            journal.append(conn, run, "rework.completed",
+                           {"attempt": attempt, "status": rework.DECISION_STATUS[decision],
+                            "signature": signature, "nodes": len(nodes_to_reset)})
+            if decision in {"stalled", "exhausted"}:
+                journal.append(conn, run, f"rework.{decision}", {"attempt": attempt})
+            self._record_acceptance(conn, run, attempt, report)
+            journal.append(conn, run, "acceptance.completed",
+                           {**acceptance.progress_payload(report), "attempt": attempt})
+            fallback = sorted(set(sources) | set(failed_ids)) or failed_ids
+            contract = self._contract(binding)
+            if decision == "rework":
+                self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                tasks = repair.build_tasks(
+                    attempt + 1, [check], [], binding=binding, contract=contract,
+                    fallback_nodes=fallback)
+                self._record_repair_tasks(conn, run, tasks)
+                journal.append(conn, run, "repair.diagnosed", {
+                    "attempt": attempt, "target_attempt": attempt + 1, "task_count": len(tasks),
+                    "failed_layers": [layer], "failed_modules": modules})
+                for task in tasks:
+                    journal.append(conn, run, "repair.task.created", repair.task_summary(task))
+            else:
+                self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                tasks = repair.build_tasks(
+                    attempt, [check], [], binding=binding, contract=contract,
+                    fallback_nodes=fallback)
+                self._record_repair_tasks(conn, run, tasks, status="FAILED")
+                for task in tasks:
+                    journal.append(conn, run, "repair.task.created", repair.task_summary(task))
+        return decision
 
     def _settle_rework(self, conn, run, attempt, status, outcome=None):
         """记录一次尝试的结论；签名与失败证据是下一轮熔断和提示的唯一依据。"""
@@ -998,7 +1214,9 @@ class ExecutionService:
             journal.append(conn, run, "rework.started", {"attempt": attempt, "nodes": len(scope)})
         workspace, checkpoint = load_checkpoint(self.store, self.root, run, ir)
         retract_outputs(workspace, {node["node_id"]: node for node in ir["nodes"]}, scope, baseline)
-        return {node_id: evidence for node_id in scope}, checkpoint
+        previous_set = {item for item in previous if isinstance(item, str)}
+        # 标记真正被返工的失败节点：它们必须重跑模型（不能命中旧缓存），下游节点若输入未变可复用缓存。
+        return {node_id: {**evidence, "rework_target": node_id in previous_set} for node_id in scope}, checkpoint
 
     def _progress(self, run, event_type, payload):
         with self.store._write() as conn:
@@ -1033,6 +1251,70 @@ class ExecutionService:
             if isinstance(context, dict) and isinstance(context.get("engineering_contract"), dict):
                 return context["engineering_contract"]
         return None
+
+    def _artifact_cache(self):
+        return artifact_cache.ArtifactCache(self.root)
+
+    @staticmethod
+    def _cache_eligible(base_files, profile):
+        if base_files or profile not in {DEEPSEEK_PROFILE, DELEGATION_PROFILE}:
+            return False
+        return os.getenv("FLOWSTUDIO_DISABLE_ARTIFACT_CACHE", "").strip().casefold() not in {"1", "true", "yes"}
+
+    @staticmethod
+    def _cache_rework_target(previous_failures):
+        return bool(isinstance(previous_failures, dict) and previous_failures.get("rework_target"))
+
+    def _materialize_cached_artifacts(self, workspace, node, check, cached):
+        """把校验通过的缓存产物写入当前节点工作区（沿用候选命名规则），失败返回 None。"""
+        from pathlib import Path
+
+        from .real_runtime import CHECK_EXTENSIONS, _candidate_stem
+
+        by_id = {item["deliverable_id"]: item for item in cached or ()}
+        ports = node.get("output_ports") or []
+        if not ports or any(port.get("id") not in by_id for port in ports):
+            return None
+        extension = CHECK_EXTENSIONS.get(check.get("kind"), "json")
+        files = _Workspace(workspace)
+        planned = [(f"{_candidate_stem(node['node_id'], port['id'])}.v1.{extension}", by_id[port["id"]], port["id"])
+                   for port in ports]
+        if any((Path(workspace) / filename).exists() for filename, _, _ in planned):
+            return None
+        written, evidence = [], []
+        try:
+            for filename, entry, deliverable in planned:
+                data = Path(entry["path"]).read_bytes()
+                if len(data) != entry["size_bytes"] or sha256(data).hexdigest() != entry["sha256"]:
+                    raise ExecutionFailure("CACHE_ENTRY_INVALID")
+                files.write(filename, data)
+                written.append(filename)
+                evidence.append({"id": new_id(), "deliverable_id": deliverable, "path": filename,
+                                 "sha256": entry["sha256"], "size_bytes": entry["size_bytes"]})
+        except (ExecutionFailure, OSError, ValueError, KeyError):
+            for name in written:
+                try:
+                    files.discard(name)
+                except Exception:
+                    pass
+            return None
+        return evidence
+
+    def _store_cached_artifacts(self, cache_key, workspace, evidence, node, emit):
+        """节点成功后把已验证产物写入跨 Run 内容寻址缓存；缓存写入失败不影响本次执行。"""
+        try:
+            files = _Workspace(workspace)
+            entries = []
+            for item in evidence:
+                data = files.read(item["path"])
+                entries.append({"deliverable_id": item["deliverable_id"], "sha256": item["sha256"],
+                                "size_bytes": item["size_bytes"], "content": data})
+            if not entries or len(entries) != len(node.get("output_ports") or []):
+                return
+            self._artifact_cache().store(cache_key, entries)
+            emit("artifact.cache.stored", {"fingerprint": cache_key[:16], "artifacts": len(entries)})
+        except Exception:
+            return
 
     @staticmethod
     def _record_acceptance(conn, run, attempt, report):
@@ -1143,7 +1425,7 @@ class ExecutionService:
             checks.append({"case_id": "entry", **assembly_verify._execute(root, [python, entry_name], 60)})
         host_checks = list(checks)
         self._progress(run, "assembly.host.completed", _checklist(host_checks))
-        if verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
+        if verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", ""), self.model, binding):
             self._progress(run, "assembly.agent.started", {})
         agent = self._agent_verification(binding, root, entries, run_workspace, isolated)
 
@@ -1153,6 +1435,12 @@ class ExecutionService:
             _, package_files = contract_verify._split_inputs(root, binding)
         except Exception:
             package_files = None
+        security_checks = []
+        if not fixture and any(str(entry.get("target_path", "")).casefold().endswith(".py") for entry in entries):
+            security_checks = security_check.check_root(root, entries, package_files=package_files, contract=contract)
+            if security_checks:
+                checks.extend(security_checks)
+                self._progress(run, "assembly.security.completed", _checklist(security_checks))
         imports_checks = [] if fixture else interface_check.check_imports(
             root, entries, binding=binding, contract=contract, package_files=package_files,
             skip_paths=service_paths)
@@ -1241,7 +1529,7 @@ class ExecutionService:
             self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
             for item in host_checks:
                 self._record_check(conn, run["id"], item, "HOST")
-            for item in imports_checks + contract_checks + service_checks + browser_checks:
+            for item in security_checks + imports_checks + contract_checks + service_checks + browser_checks:
                 origin = "CONTRACT" if item.get("case_id", "").startswith("contract:") else (
                     "BROWSER" if item.get("case_id", "").startswith("browser") else "HOST")
                 self._record_check(conn, run["id"], item, origin)
@@ -1355,7 +1643,7 @@ class ExecutionService:
         return results
 
     def _agent_verification(self, binding, root, entries, run_workspace, isolated):
-        if not verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
+        if not verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", ""), self.model, binding):
             return None
         try:
             return verification_agent.execute(
@@ -1445,6 +1733,7 @@ class ExecutionService:
         base_files = baseline.files_for(node_id) if baseline else {}
         if base_files:
             inputs = [*inputs, *baseline.stage(workspace, base_files)]
+        cache_key, cache_hit = None, False
 
         def emit(event_type, payload, activity_id=None, *, child=None):
             with self.store._write() as conn:
@@ -1567,12 +1856,27 @@ class ExecutionService:
                             "path": filename, "size_bytes": len(source_bytes), "sha256": sha256(source_bytes).hexdigest(),
                         })
                         guidance += " Read the frozen " + filename + " input and preserve its established behavior."
-                evidence = execute_real_node(workspace, **arguments, provider=self.model, budget=budget,
-                                             profile_guidance=guidance, post_verify=checker, port_checks=port_checks,
-                                             check=node_check, cancelled=cancelled,
-                                             secret=self.model_secret, user_messages=user_messages,
-                                             previous_failures=previous_failures,
-                                             record_child=record_child if profile == DELEGATION_PROFILE else None)
+                cached_evidence = None
+                if self._cache_eligible(base_files, profile):
+                    cache_key = artifact_cache.fingerprint(
+                        project_id=run["project_id"], node=arguments["node"], source=source,
+                        requirements=arguments["requirements"], input_artifacts=arguments["input_artifacts"],
+                        check=node_check, model_ref=resource.get("model_ref"), profile=profile)
+                    # 返工目标节点必须重新生成，避免命中旧失败产物；下游节点输入未变时允许复用。
+                    if not self._cache_rework_target(previous_failures):
+                        cached_evidence = self._materialize_cached_artifacts(
+                            workspace, ir_node, node_check, self._artifact_cache().lookup(cache_key))
+                if cached_evidence is not None:
+                    evidence, outcome, cache_hit = cached_evidence, "success", True
+                    emit("artifact.cache.hit", {"fingerprint": cache_key[:16],
+                                                "deliverables": sorted(item["deliverable_id"] for item in evidence)})
+                else:
+                    evidence = execute_real_node(workspace, **arguments, provider=self.model, budget=budget,
+                                                 profile_guidance=guidance, post_verify=checker, port_checks=port_checks,
+                                                 check=node_check, cancelled=cancelled,
+                                                 secret=self.model_secret, user_messages=user_messages,
+                                                 previous_failures=previous_failures,
+                                                 record_child=record_child if profile == DELEGATION_PROFILE else None)
             outcome = "success"
         elif ir_node["kind"] == "llm" or ir_node.get("review_mode") == "semantic":
             evidence, outcome = model_nodes.execute(workspace, ir_node, inputs, self.model, budget, emit, cancelled,
@@ -1593,6 +1897,8 @@ class ExecutionService:
         if base_files:
             self._git_baseline(configuration)
             evidence = baseline.changes(workspace, base_files, evidence)
+        if cache_key is not None and not cache_hit:
+            self._store_cached_artifacts(cache_key, workspace, evidence, ir_node, emit)
         if isolated:
             evidence = [{**item, "path": f"nodes/{attempt['id']}/{item['path']}"} for item in evidence]
         self._finish_node(run, node, attempt, evidence, source, profile, outcome)

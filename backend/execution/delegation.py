@@ -62,6 +62,44 @@ class Budget:
         self._turn = 0
         self._reserved = set()
         self._overdrawn = Event()
+        # 在线自适应：按真实用量校准 token 估算，并按观测到的调用耗时调整输出上限。
+        self.model_name = None
+        self.latency_ms = None
+        self.calibration = 1.0
+        self.calibration_samples = 0
+
+    def observe_model_call(self, duration_ms, estimated_tokens=None, actual_input_tokens=None, output_tokens=None):
+        """记录每次真实模型调用：EWMA 延迟与 token 估算校准系数。"""
+        if isinstance(duration_ms, (int, float)) and duration_ms >= 0:
+            current = float(duration_ms)
+            self.latency_ms = round(current, 2) if self.latency_ms is None else round(
+                self.latency_ms * 0.7 + current * 0.3, 2)
+        if (isinstance(estimated_tokens, (int, float)) and estimated_tokens > 0
+                and isinstance(actual_input_tokens, int) and actual_input_tokens > 0):
+            from .token_meter import update_calibration
+
+            self.calibration, self.calibration_samples = update_calibration(
+                self.calibration, self.calibration_samples, estimated_tokens, actual_input_tokens)
+        return self
+
+    def time_pressure(self, now=None):
+        """按观测平均调用耗时预估剩余调用能否在期限内完成；<=1 表示时间充裕。"""
+        if not self.latency_ms or self.model_calls <= 0:
+            return 1.0
+        current = monotonic() if now is None else now
+        remaining_ms = (self.deadline - current) * 1000
+        if remaining_ms <= 0:
+            return 10.0
+        return round(max(0.0, (self.latency_ms * self.model_calls) / remaining_ms), 4)
+
+    def adaptive_output_cap(self, cap, now=None):
+        """时间吃紧时按压力比例收缩单次输出上限，减少超时/截断，最低保留可写额度。"""
+        if not isinstance(cap, int) or cap <= 0 or cap <= 256:
+            return cap
+        pressure = self.time_pressure(now)
+        if pressure <= 1.0:
+            return cap
+        return max(256, min(cap, int(cap / pressure)))
 
     @property
     def consumed(self):
@@ -111,6 +149,9 @@ class Budget:
             "output_tokens": self.output_tokens, "max_repairs": min(self.max_repairs, 1),
             "duration_seconds": _CHILD_SECONDS,
         }, deadline=self.deadline)
+        child.model_name = self.model_name
+        child.calibration, child.calibration_samples = self.calibration, self.calibration_samples
+        child.latency_ms = self.latency_ms
         self.tokens -= tokens
         self.model_calls -= child.model_calls
         self.tool_calls -= child.tool_calls

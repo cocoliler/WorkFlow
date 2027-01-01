@@ -78,6 +78,10 @@ $env:DISCUSSION_AGENT_MODE = 'real'
 
 执行成功不再由静态检查单独决定，而是按五个层次验收，并逐层落库到运行快照的 `acceptance` 字段：L1 文件存在与语法正确；L2 模块可真实导入且运行期导出符号/参数与冻结契约匹配；L3 单元测试通过（有软件交付面却缺少测试时该层失败）；L4 系统启动与 API 集成测试通过（宿主机识别 Python HTTP 服务入口并真实启动，通过 HTTP 探测首页、`/health` 与契约声明的 API 端点；`python-web/v1` 交付检查还会以真实 HTTP 模式重跑全部冻结用例）；L5 浏览器真实用户流程通过。浏览器在宿主机不可用时 L5 记为 `SKIPPED` 并写明原因，不伪装通过；L1–L4 任一失败则本次执行以 `ACCEPTANCE_FAILED` 结束，不再标记为成功。
 
+验收策略补充：前端交付且宿主机无可用浏览器时，L5 默认判为失败并阻止执行成功；确需在无浏览器环境放行时显式设置 `FLOWSTUDIO_ALLOW_BROWSER_SKIP=1`（报告中记为 `SKIPPED`，不伪装 PASS）。组装与交付检查增加安全基线：当源码处理密码字段却完全未使用哈希/派生或恒定时间比较时，L2 以 `SECURITY_PASSWORD_PLAINTEXT` 失败（`backend/execution/security_check.py`）。独立验证代理默认按风险自动开启：验收条件涉及密码、权限、角色、支付、退款、金额、订单、并发等高风险领域时自动生成独立黑盒测试；可用 `FLOWSTUDIO_ENABLE_VERIFICATION_AGENT=1/0` 强制开/关。显式工作流/交付流程的检查节点失败后同样进入自动修复：根据失败证据定位产出源码的 Agent 节点与模块，生成修复任务，仅重跑受影响节点及下游，并重新执行完整验收与回归。
+
+
+
 验证失败后进入自动修复闭环：宿主把失败检查归并为结构化修复任务（记录失败层级、失败代码、责任节点与所属模块，存入 `repair_tasks` 并发布 `repair.diagnosed` / `repair.task.created` / `repair.started` 事件），只撤回并重写受影响节点及其下游，重新组装、重新启动服务并执行真实测试；每一轮返工后的验证都是覆盖 L1–L5 的全量回归（`regression.started` / `regression.completed`），连续同签名失败会熔断，轮次用尽后修复任务与验收报告保留供定位。交付页同时展示五层验收结果与自动修复任务。
 
 执行与交付验收会在宿主机存在 Node.js 与 Chrome/Edge 时自动运行无头浏览器验收：检查控制台/页面错误、外部网络请求、375/768/1440 视口横向溢出、触控尺寸、文本对比度、可访问性结构与键盘焦点，并针对轮播/搜索筛选/选择网格/图表等能力执行交互探针；浏览器不可用时明确跳过而不伪装通过。前端 E2E 任务可交付 `tests/frontend_e2e.e2e.json` 这类纯数据场景（schema `frontend-e2e/v1`，步骤仅允许 `click/fill/select/press/reload/wait/expect_*`，可按 action 配置 mock 响应），组装与交付检查阶段会在真实浏览器中逐条运行。
@@ -131,3 +135,7 @@ Pop-Location
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests/test_native_delivery.py::test_web_project_repairs_failed_test_then_builds_and_accepts
 ```
+
+动态预算与跨 Run 产物复用（P1-1/P1-2）：节点上下文 token 改为内容感知估算（CJK≈1 token/字、英文≈4 字符/token、数字≈3 字符/token，含消息与工具 schema），并在每次真实模型回执后用「实际输入 token / 估算 token」做 EWMA 校准（0.4–3.0）；`model.started` 记录 `estimated_context_tokens` 与 `context_calibration`。`Budget` 观测调用延迟并计算时间压力，压力 >1 时按比例收缩单次输出上限（下限 256 token）并把上下文压缩阈值提前到 80%；超过上下文窗口的历史工具调用会被压缩成确定性摘要 `earlier_actions`（tool/target/status/detail 与总数），不再直接丢弃动作轨迹。运行用量与估算成本可在运行快照 `usage` 中查看（`model_calls`、输入/输出/总 token、`estimated_cost_usd` 与按模型分组），`model.completed` 载荷带 `estimated_cost_usd`，费率可通过 `FLOWSTUDIO_MODEL_RATES` JSON 或 `FLOWSTUDIO_PRICE_INPUT_PER_MILLION`/`FLOWSTUDIO_PRICE_OUTPUT_PER_MILLION` 覆盖；运行详情页显示用量与估算成本。
+
+相同项目、冻结版本、任务与输入的节点产物会按确定性指纹写入跨 Run 内容寻址缓存（`<root>/artifact-cache/<fp>/`，含大小与 SHA-256 校验，损坏条目按未命中处理）：新 Run 命中缓存时直接把产物物化到工作区并发布 `artifact.cache.hit` 事件，不再调用模型；节点成功后发布 `artifact.cache.stored`。返工中被定位的失败节点会强制重跑模型（不会被旧缓存挡住修复），输入未变的下游节点可命中缓存复用；设置 `FLOWSTUDIO_DISABLE_ARTIFACT_CACHE=1` 可整体关闭缓存。

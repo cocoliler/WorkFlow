@@ -1,5 +1,6 @@
 """工程 Run 状态和事件在共享 SQLite 中提交。"""
 from collections import defaultdict
+from collections.abc import Mapping
 import json
 
 from backend.discussions.errors import ApiError
@@ -329,7 +330,32 @@ def snapshot(conn, run):
     ]
     result["acceptance"] = acceptance_record(conn, run["id"])
     result["repair_tasks"] = repair_task_records(conn, run["id"])
+    result["usage"] = usage_summary(conn, run["id"])
     return result
+
+
+def usage_summary(conn, run_id):
+    """汇总一次运行内全部 model.completed 回执：token、调用次数与估算成本。"""
+    from . import token_meter
+
+    try:
+        rows = conn.execute(
+            """SELECT json_extract(body_json,'$.payload') AS payload FROM run_events
+               WHERE run_id=? AND json_extract(body_json,'$.type')='model.completed'""",
+            (run_id,)).fetchall()
+    except Exception:
+        return token_meter.summarize_usage([])
+    payloads = []
+    for row in rows:
+        value = row["payload"] if isinstance(row, Mapping) else row[0]
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (ValueError, TypeError):
+                continue
+        if isinstance(value, dict):
+            payloads.append(value)
+    return token_meter.summarize_usage(payloads)
 
 
 def acceptance_record(conn, run_id):

@@ -93,6 +93,9 @@ def test_real_execution_is_explicit_and_cancellation_stops_before_write(tmp_path
         assert any(json.loads(line[6:])["type"] == "model.completed" for line in client.get(
             base + "/execution-runs/" + run["id"] + "/events?follow=false").text.splitlines() if line.startswith("data: "))
 
+        # 第二次相同运行默认会命中跨 Run 产物缓存；本段要验证“模型调用期间取消”，
+        # 因此在这里显式关闭缓存，让运行真正进入模型传输。
+        monkeypatch.setenv("FLOWSTUDIO_DISABLE_ARTIFACT_CACHE", "1")
         hold.set()
         queued = client.post(base + "/execution-runs", json=start, headers=key()).json()
         run_path = base + "/execution-runs/" + queued["id"]

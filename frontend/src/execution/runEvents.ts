@@ -39,6 +39,35 @@ export function modelUsage(event: RunEvent) {
   return { input, output, total };
 }
 
+export type RunUsageModel = {
+  calls: number; input_tokens: number; output_tokens: number; total_tokens: number; estimated_cost_usd: number;
+};
+
+export type RunUsage = {
+  model_calls: number; input_tokens: number; output_tokens: number; total_tokens: number;
+  estimated_cost_usd: number; models?: Record<string, RunUsageModel>;
+};
+
+export function modelUsageCost(event: RunEvent) {
+  if (event.type !== 'model.completed') return null;
+  const cost = event.payload.estimated_cost_usd;
+  return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : null;
+}
+
+export function formatUsd(value: number) {
+  if (!Number.isFinite(value) || value < 0) return '$0.00';
+  if (value === 0) return '$0.0000';
+  if (value < 0.01) return '$' + value.toFixed(5);
+  if (value < 1) return '$' + value.toFixed(4);
+  return '$' + value.toFixed(2);
+}
+
+export function usageSummaryText(usage?: RunUsage | null) {
+  if (!usage || !usage.model_calls) return '';
+  return `${usage.model_calls} 次模型调用 · 输入 ${usage.input_tokens} / 输出 ${usage.output_tokens} token · `
+    + `估算成本 ${formatUsd(usage.estimated_cost_usd)}`;
+}
+
 export function acceptSnapshot<T extends { snapshot_seq: number; control_revision: number }>(current: T | null, incoming: T): T {
   if (current && (incoming.snapshot_seq < current.snapshot_seq
       || incoming.control_revision < current.control_revision)) return current;

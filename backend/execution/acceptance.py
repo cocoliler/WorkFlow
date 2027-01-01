@@ -45,6 +45,13 @@ _MISSING_CODES = {
     "L5": "L5_BROWSER_NOT_VERIFIED",
 }
 _LAYER_ORDER = {layer: index for index, layer in enumerate(LAYER_IDS)}
+BROWSER_SKIP_ENV = "FLOWSTUDIO_ALLOW_BROWSER_SKIP"
+
+
+def browser_skip_allowed():
+    """无浏览器环境是否显式允许前端 L5 记为 SKIPPED；默认严格阻断前端验收。"""
+    import os
+    return os.getenv(BROWSER_SKIP_ENV, "").strip().casefold() in {"1", "true", "yes", "on"}
 
 
 def normalize_path(path):
@@ -64,7 +71,7 @@ def layer_of(case_id, origin=None):
             raw = raw[len(prefix):]
     if origin == "BROWSER" or raw.startswith(("browser", "e2e", "l5")):
         return "L5"
-    if origin == "CONTRACT" or raw.startswith(("contract", "imports", "import:", "interface", "module:", "l2")):
+    if origin == "CONTRACT" or raw.startswith(("contract", "imports", "import:", "interface", "module:", "security", "l2")):
         return "L2"
     if raw.startswith(("service", "api", "http", "entry", "l4")):
         return "L4"
@@ -208,9 +215,16 @@ def assess(checks, entries, *, delivery=False, contract=None, service_entry=Fals
             "stdout_tail": "", "stderr_tail": "", "layer": "L1",
         })
 
-    # 浏览器不可用时明确记为 SKIPPED，不造 PASS 假象。
+    # 前端存在但浏览器不可用：默认阻断 L5；仅显式允许时才记为 SKIPPED。
     if browser_state == "skipped" and not any(item["layer"] == "L5" for item in normalized):
         browser_reason = browser_reason or "browser_unavailable"
+        if not browser_skip_allowed():
+            normalized.append({
+                "case_id": "L5:browser", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+                "stdout_tail": "", "layer": "L5", "code": "L5_BROWSER_UNAVAILABLE",
+                "stderr_tail": (f"无头浏览器不可用（{browser_reason}），无法完成 L5 浏览器真实用户流程验收；"
+                                f"如确需在无浏览器环境放行，设置 {BROWSER_SKIP_ENV}=1"),
+            })
 
     layers = []
     for layer_id in LAYER_IDS:
@@ -220,7 +234,7 @@ def assess(checks, entries, *, delivery=False, contract=None, service_entry=Fals
             continue
         if any(item.get("status") == "FAIL" for item in layer_checks):
             status = "FAIL"
-        elif layer_id == "L5" and browser_state == "skipped" and not layer_checks:
+        elif layer_id == "L5" and browser_state == "skipped" and not layer_checks and browser_skip_allowed():
             status = "SKIPPED"
         elif any(item.get("status") == "PASS" for item in layer_checks):
             status = "PASS"

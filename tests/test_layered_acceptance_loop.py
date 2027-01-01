@@ -8,8 +8,8 @@ import zipfile
 
 import pytest
 
-from backend.execution import acceptance, assembly_verify, delivery_build, delivery_manifest, interface_check, journal
-from backend.execution import repair, service_probe
+from backend.execution import (acceptance, assembly_verify, delivery_build, delivery_manifest, interface_check,
+                               journal, repair, security_check, service_probe, verification_agent)
 from backend.execution.delivery_profile import HTTP_CHECK_TOOL
 from backend.execution.service import ExecutionService
 from backend.platform.storage import SQLiteStore
@@ -17,7 +17,7 @@ from spec_handoff import content_hash
 from test_engineering_contract import frozen_contract
 
 
-def test_layer_mapping_and_five_layer_report_requires_every_applicable_layer():
+def test_layer_mapping_and_five_layer_report_requires_every_applicable_layer(monkeypatch):
     entries = [{"node_id": "core", "target_path": "core.py"},
                {"node_id": "api", "target_path": "api.py"},
                {"node_id": "tests", "target_path": "tests/test_core.py"}]
@@ -65,7 +65,15 @@ def test_layer_mapping_and_five_layer_report_requires_every_applicable_layer():
     assert data_only["status"] == "PASSED"
     assert data_only["highest_passed_layer"] == "L1"
 
-    # 前端存在但浏览器不可用时明确记为 SKIPPED，而不是 PASS。
+    # 前端存在但浏览器不可用时默认阻断 L5；显式允许后才记为 SKIPPED，不伪装 PASS。
+    monkeypatch.delenv(acceptance.BROWSER_SKIP_ENV, raising=False)
+    strict = acceptance.assess(
+        [{"case_id": "compile", "status": "PASS"}],
+        [{"node_id": "ui", "target_path": "frontend.html"}],
+        browser_state="skipped", browser_reason="node_unavailable")
+    assert strict["status"] == "FAILED" and strict["failed_layer"] == "L5"
+    assert acceptance.failure_checks(strict)[0]["code"] == "L5_BROWSER_UNAVAILABLE"
+    monkeypatch.setenv(acceptance.BROWSER_SKIP_ENV, "1")
     skipped = acceptance.assess(
         [{"case_id": "compile", "status": "PASS"}],
         [{"node_id": "ui", "target_path": "frontend.html"}],
@@ -451,3 +459,151 @@ def test_failed_acceptance_marks_run_failed_instead_of_success(tmp_path, monkeyp
     assert state["status"] == "FAILED" and state["error_code"] == "ACCEPTANCE_FAILED"
     assert saved["status"] == "FAILED" and saved["failed_layer"] == "L4"
     assert tasks and tasks[0]["status"] == "FAILED" and tasks[0]["layer"] == "L4"
+
+
+def test_security_scan_blocks_plaintext_password_and_accepts_hashing():
+    plain = {
+        "users.py": "def register(store, name, password):\n"
+                    "    store[name] = {'password': password}\n    return store\n",
+        "api.py": "def login(request, store):\n"
+                  "    return store.get(request['name'], {}).get('password') == request['password']\n",
+    }
+    issues = security_check.check_sources(plain, package_files={"users": ["users.py"], "api": ["api.py"]})
+    assert issues and issues[0]["code"] == "SECURITY_PASSWORD_PLAINTEXT"
+    assert {item["module"] for item in issues} == {"users", "api"}
+    check = security_check.check_dict(plain)
+    assert check["status"] == "FAIL" and acceptance.layer_of(check["case_id"]) == "L2"
+    hashed = {
+        "users.py": "import hashlib\nimport hmac\n\n"
+                    "def register(store, name, password):\n"
+                    "    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), b'salt', 1000).hex()\n"
+                    "    store[name] = {'password_hash': digest}\n    return store\n",
+    }
+    assert security_check.check_sources(hashed) == []
+
+
+def test_high_risk_criteria_auto_enable_independent_verification_agent():
+    provider = object()
+    high = {"ir": {"nodes": [{"node_id": "T1", "objective": "用户注册与登录",
+                              "acceptance_criteria": ["密码必须哈希存储，权限按角色划分"]}]}}
+    simple = {"ir": {"nodes": [{"node_id": "T1", "objective": "保存待办",
+                                "acceptance_criteria": ["点击新增后显示待办"]}]}}
+    assert verification_agent.high_risk(high) and not verification_agent.high_risk(simple)
+    assert verification_agent.enabled("", provider, high) is True
+    assert verification_agent.enabled("", provider, simple) is False
+    assert verification_agent.enabled("0", provider, high) is False
+    assert verification_agent.enabled("1", provider, simple) is True
+
+
+def test_workflow_check_failure_auto_repairs_source_nodes_and_regresses(tmp_path, monkeypatch):
+    service, store, binding, run = _workflow_loop_service(tmp_path)
+    from threading import Event
+    import backend.execution.service as service_module
+
+    passed_report = acceptance.assess(
+        [{"case_id": "L1:source", "status": "PASS"}, {"case_id": "imports", "status": "PASS"},
+         {"case_id": "L3:functional", "status": "PASS"}, {"case_id": "L4:http", "status": "PASS"}],
+        [{"target_path": "logic.py"}], delivery=True)
+    manifest = {"manifest_hash": "sha256:" + "a" * 64, "acceptance": passed_report}
+    check_calls = {"count": 0}
+
+    def artifact(node_id, deliverable_id):
+        return {"id": f"{node_id}-{deliverable_id}", "node_id": node_id,
+                "deliverable_id": deliverable_id, "path": f"{node_id}-{deliverable_id}.py",
+                "sha256": "0" * 64, "size_bytes": 1}
+
+    def fake_execute_node(run_, ir_node, ir_, resources, configuration, requirements, workspace, inputs, **kwargs):
+        node_id = ir_node["node_id"]
+        if node_id == "check":
+            check_calls["count"] += 1
+            if check_calls["count"] == 1:
+                raise service_module.ExecutionFailure("PYTHON_HTTP_TEST_FAILED", {
+                    "checks": [{"case_id": "C1", "code": "VALUE_MISMATCH", "step": 1,
+                                "expected": {"ok": True}, "actual": {"ok": False}}]})
+            return [artifact("check", "report")], "success"
+        if node_id == "dev":
+            return [artifact("dev", "patch")], "success"
+        return [], "success"
+
+    monkeypatch.setattr(service, "_execute_node", fake_execute_node)
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    monkeypatch.setattr(service_module.delivery_manifest, "create", lambda *args, **kwargs: manifest)
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._execute(run, binding, Event())
+    with store.connect() as conn:
+        state = journal.require_run(conn, "p1", "run-1")
+        events = [json.loads(row["body_json"]) for row in conn.execute(
+            "SELECT body_json FROM run_events WHERE run_id='run-1' ORDER BY seq")]
+        tasks = service._repair_tasks(conn, "run-1")
+        saved = journal.acceptance_record(conn, "run-1")
+    assert check_calls["count"] == 2
+    assert state["status"] == "SUCCEEDED" and saved["status"] == "PASSED"
+    kinds = [event["type"] for event in events]
+    assert "repair.diagnosed" in kinds and "repair.task.created" in kinds and "repair.started" in kinds
+    assert "regression.started" in kinds and "regression.completed" in kinds
+    assert [task["attempt"] for task in tasks] == [2]
+    assert tasks[0]["node_id"] == "dev" and tasks[0]["module"] == "api" and tasks[0]["status"] == "RESOLVED"
+    # 失败检查节点在自动返工前已收尾为可重新调度的 PENDING，而不是卡在 RUNNING。
+    with store.connect() as conn:
+        rows = {row["node_id"]: row["status"] for row in conn.execute(
+            "SELECT node_id,status FROM execution_nodes WHERE run_id='run-1'")}
+        attempts = [row["status"] for row in conn.execute(
+            "SELECT status FROM execution_attempts WHERE run_id='run-1' AND node_id='check' ORDER BY rowid")]
+    assert rows["check"] in {"SUCCEEDED", "PENDING"}
+    assert "RUNNING" not in attempts
+
+
+def _workflow_loop_service(tmp_path):
+    store = SQLiteStore(tmp_path / "wf.sqlite")
+    with store.connect() as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.executescript(Path(__file__).resolve().parents[1].joinpath(
+            "backend", "execution", "schema.sql").read_text(encoding="utf-8"))
+        conn.execute("INSERT INTO execution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                     ("run-1", "p1", "b1", "pl1", "idem", "c1", "RUNNING", "now", "now", None, 0, 0))
+    service = ExecutionService(store, _Services(), None, enabled=True)
+    service.root = tmp_path / "runs"
+    service._require_current = lambda *args, **kwargs: None
+    nodes = [
+        {"node_id": "entry", "kind": "start", "stage_id": "dev", "title": "entry", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+        {"node_id": "dev", "kind": "agent", "stage_id": "dev", "title": "dev", "output_ports": [{"id": "patch"}],
+         "resource_binding_id": "r", "requirement_refs": [], "task_context": {"package_id": "api"}},
+        {"node_id": "check", "kind": "tool", "stage_id": "verify", "title": "check", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+        {"node_id": "bundle", "kind": "build", "stage_id": "delivery", "title": "bundle", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+        {"node_id": "exit", "kind": "end", "stage_id": "delivery", "title": "exit", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+    ]
+    ir = {
+        "nodes": nodes,
+        "control_edges": [{"from": "entry", "to": "dev", "on": "success"},
+                          {"from": "dev", "to": "check", "on": "success"},
+                          {"from": "check", "to": "bundle", "on": "success"},
+                          {"from": "bundle", "to": "exit", "on": "success"}],
+        "data_bindings": [
+            {"from_node": "dev", "from_port": "patch", "to_node": "check", "to_port": "app",
+             "type": "artifact_ref"},
+            {"from_node": "check", "from_port": "report", "to_node": "bundle", "to_port": "verification",
+             "type": "artifact_ref"},
+        ],
+        "stages": [{"stage_id": "dev", "node_ids": ["entry", "dev"], "gate": None},
+                   {"stage_id": "verify", "node_ids": ["check"], "gate": None},
+                   {"stage_id": "delivery", "node_ids": ["bundle", "exit"], "gate": None}],
+        "resource_bindings": [{"binding_id": "r", "profile_revision": "p", "budget": {}}],
+        "delivery": {"profile": "python-web/v1", "check_node_id": "check", "build_node_id": "bundle",
+                     "sources": {"app": "logic.py"}, "cases": []},
+        "source": {"project_id": "p1", "spec_revision_id": "s1",
+                   "spec_hash": content_hash({"requirements": []}), "origin_mode": "REAL",
+                   "plan_revision_id": "pl1", "plan_hash": "h", "package_hash": "x"},
+    }
+    binding = {"ir": ir, "configuration": {"profile_revision": "p", "base_snapshot": {"kind": "empty_directory"}}}
+    with store.connect() as conn:
+        run = journal.require_run(conn, "p1", "run-1")
+        for node_id in ("entry", "dev", "check", "bundle", "exit"):
+            conn.execute("INSERT INTO execution_nodes (run_id,node_id,stage_id,title,kind,status) "
+                         "VALUES (?,?,?,?,?,?)", ("run-1", node_id, "dev", node_id,
+                                                  next(n["kind"] for n in nodes if n["node_id"] == node_id),
+                                                  "PENDING"))
+    return service, store, binding, run

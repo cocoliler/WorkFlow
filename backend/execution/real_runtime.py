@@ -14,6 +14,7 @@ from time import monotonic
 from backend.planning.se_contracts.constants import MAX_ARTIFACT_BYTES, MAX_TASK_DELIVERABLES, MAX_TASK_INPUTS
 from backend.platform.contracts import new_id
 from .contract_check import violations as contract_violations
+from . import token_meter
 from .frontend_design import FRONTEND_ARTIFACT_BYTES, FRONTEND_DESIGN_GUIDANCE, frontend_design_guidance
 from .frontend_e2e import is_spec_path as is_e2e_spec_path
 from .delegation import (CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, OBJECTIVE_MAX_BYTES, Budget, DelegationManager)
@@ -477,22 +478,57 @@ def _charge_unknown(budget, amount):
         pass
 
 
+def _estimated_context_tokens(messages, wire_tools, budget):
+    """内容感知的提示词 token 估算（含在线校准系数），替代按字节统一除以 3 的粗估。"""
+    return token_meter.estimate_prompt_tokens(
+        messages, wire_tools, model=getattr(budget, "model_name", None),
+        calibration=getattr(budget, "calibration", 1.0))
+
+
+def _time_pressure(budget):
+    pressure = getattr(budget, "time_pressure", None)
+    if not callable(pressure):
+        return 1.0
+    try:
+        value = float(pressure())
+    except (TypeError, ValueError, OSError):
+        return 1.0
+    return value if value > 0 else 1.0
+
+
+def _output_token_cap_tokens(context_tokens, tokens, output_tokens, budget=None, pressure=1.0):
+    """按估算上下文 token 计算输出上限；时间压力高时按比例收缩（不低于 256）。"""
+    available = min(output_tokens, tokens - int(context_tokens) - TOKEN_ENVELOPE_RESERVE)
+    if available <= 0:
+        return 0
+    adaptive = getattr(budget, "adaptive_output_cap", None)
+    if callable(adaptive) and pressure > 1.0:
+        available = adaptive(available)
+    return max(0, int(available))
+
+
 def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
     guard()
     try:
         context_size = _prompt_bytes(messages, wire_tools)
     except (TypeError, UnicodeError):
         raise ExecutionFailure("MODEL_CONTEXT_INVALID") from None
-    if context_size > MAX_CONTEXT_BYTES:
+    estimated_context = _estimated_context_tokens(messages, wire_tools, budget)
+    pressure = _time_pressure(budget)
+    # 时间吃紧时更早压缩上下文，降低单次调用耗时与超时概率。
+    context_limit = int(CONTEXT_LIMIT_TOKENS * (0.8 if pressure > 1.0 else 1.0))
+    if context_size > MAX_CONTEXT_BYTES or estimated_context > context_limit + TOKEN_ENVELOPE_RESERVE:
         raise ExecutionFailure("MODEL_CONTEXT_BUDGET_EXCEEDED")
-    max_tokens = _output_token_cap(context_size, budget.tokens, budget.output_tokens)
+    max_tokens = _output_token_cap_tokens(estimated_context, budget.tokens, budget.output_tokens, budget, pressure)
     if max_tokens <= 0:
         raise ExecutionFailure("TOKEN_BUDGET_EXCEEDED")
     activity_id = new_id()
     start = monotonic()
     identity = {"model": provider.model, "turn": budget.take_model(), "max_tokens": max_tokens,
-                "prompt_bytes": context_size,
-                "reservation_tokens": _context_tokens(context_size) + TOKEN_ENVELOPE_RESERVE + max_tokens}
+                "prompt_bytes": context_size, "estimated_context_tokens": estimated_context,
+                "context_calibration": round(float(getattr(budget, "calibration", 1.0)), 4),
+                "time_pressure": round(pressure, 3),
+                "reservation_tokens": estimated_context + TOKEN_ENVELOPE_RESERVE + max_tokens}
     emit("model.started", identity, activity_id)
     usage = {}
     sent = False
@@ -527,8 +563,20 @@ def _run_model(provider, messages, wire_tools, budget, emit, guard, cancelled):
         emit("model.completed", {**identity, **usage, "status": "FAILED", "code": code,
                                  "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
         raise
-    emit("model.completed", {**identity, **usage, "status": "SUCCEEDED",
-                             "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
+    duration_ms = round((monotonic() - start) * 1000)
+    observer = getattr(budget, "observe_model_call", None)
+    if callable(observer):
+        try:
+            observer(duration_ms, estimated_context, usage.get("input_tokens"), usage.get("output_tokens"))
+        except Exception:  # 观测校准失败不能影响已完成的模型调用记账
+            pass
+    try:
+        cost = token_meter.estimate_cost_usd(provider.model, usage.get("input_tokens"), usage.get("output_tokens"),
+                                             usage.get("cache_hit_tokens") or 0)
+    except Exception:
+        cost = 0.0
+    emit("model.completed", {**identity, **usage, "status": "SUCCEEDED", "estimated_cost_usd": cost,
+                             "duration_ms": duration_ms}, activity_id)
     return result
 
 
@@ -706,6 +754,8 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     """运行有限真实模型回合。各会话持有独立预算、输入和候选文件。"""
     if not isinstance(budget, Budget):
         budget = Budget(budget)
+    if not getattr(budget, "model_name", None):
+        budget.model_name = getattr(provider, "model", None)
 
     def guard():
         _guard(budget.deadline, cancelled)
@@ -865,18 +915,72 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     return artifacts
 
 
+MAX_HISTORY_SUMMARIES = 30
+
+
+def _summarize_history(messages):
+    """把将被压缩掉的历史工具调用整理成确定性可审计摘要（不调用模型、不丢动作轨迹）。"""
+    summaries, pending = [], {}
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "assistant":
+            for call in message.get("tool_calls") or ():
+                function = (call or {}).get("function") if isinstance(call, dict) else None
+                if not isinstance(function, dict):
+                    continue
+                arguments = function.get("arguments")
+                try:
+                    parsed = json.loads(arguments) if isinstance(arguments, str) else (arguments or {})
+                except (ValueError, TypeError):
+                    parsed = {}
+                target = ""
+                if isinstance(parsed, dict):
+                    target = str(parsed.get("deliverable_id") or parsed.get("id") or parsed.get("source_kind") or "")[:60]
+                pending[call.get("id")] = {"tool": str(function.get("name") or "tool"), "target": target}
+        elif role == "tool":
+            info = pending.pop(message.get("tool_call_id"), {"tool": str(message.get("name") or "tool"), "target": ""})
+            content = str(message.get("content") or "")
+            status, detail = "", ""
+            try:
+                parsed = json.loads(content)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                status = str(parsed.get("status") or parsed.get("code") or "ok")[:40]
+                if parsed.get("sha256"):
+                    detail = "sha256:" + str(parsed["sha256"])[:12]
+                elif parsed.get("issues"):
+                    first = parsed["issues"][0]
+                    detail = str(first.get("code") if isinstance(first, dict) else first)[:140]
+                elif parsed.get("message"):
+                    detail = str(parsed["message"])[:140]
+                elif parsed.get("error"):
+                    detail = str(parsed["error"])[:140]
+            if not detail:
+                detail = " ".join(content.split())[:140]
+            summaries.append({"tool": info["tool"], "target": info["target"], "status": status, "detail": detail})
+    return summaries, len(summaries)
+
+
 def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes, verification, emit):
-    """Replace completed history with host state, preserving the two frozen messages."""
+    """Replace completed history with host state + deterministic history digest, preserving two frozen messages."""
     if len(messages) <= 2:
         return False
     before = _prompt_bytes(messages, wire_tools)
-    # 压缩阈值只由上下文窗口决定，且与 _run_model 共用 token 口径。若再与剩余总预算
-    # 挂钩，预算越少压缩越狠，刚读到的工具结果会被立刻丢弃，模型只能重复读取，
-    # 把预算烧成死循环。
-    if not _over_context_limit(before):
+    estimated_before = _estimated_context_tokens(messages, wire_tools, budget)
+    pressure = _time_pressure(budget)
+    context_limit = int(CONTEXT_LIMIT_TOKENS * (0.8 if pressure > 1.0 else 1.0))
+    # 字节口径保持既有语义（兼容历史行为），估算口径让中文/工具 schema 密集的上下文更早压缩。
+    if not _over_context_limit(before) and estimated_before <= context_limit:
         return False
     candidates = tools.list_workspace()["candidates"]
     state = {"workspace_now": {"candidates": candidates}}
+    history, history_total = _summarize_history(messages[2:])
+    if history:
+        state["earlier_actions"] = history[-MAX_HISTORY_SUMMARIES:]
+        state["earlier_action_count"] = history_total
     recent = list(facts)
     if recent:
         state["recent_tool_results"] = recent
@@ -894,7 +998,8 @@ def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes,
         return [*messages[:2], {"role": "user", "content": "Current work state: " + _json_bytes(state).decode("utf-8")}]
 
     compacted = render()
-    while _over_context_limit(_prompt_bytes(compacted, wire_tools)) and recent:
+    while (_over_context_limit(_prompt_bytes(compacted, wire_tools))
+           or _estimated_context_tokens(compacted, wire_tools, budget) > context_limit) and recent:
         oldest = recent[0]
         result = oldest.get("result")
         limit = 1200 if oldest.get("tool") == "read_content" else 480
@@ -909,8 +1014,13 @@ def _compact_context(messages, wire_tools, budget, tools, manager, facts, notes,
     after = _prompt_bytes(compacted, wire_tools)
     if after >= before:
         return False
+    estimated_after = _estimated_context_tokens(compacted, wire_tools, budget)
     messages[:] = compacted
-    emit("agent.context.compacted", {"before_bytes": before, "after_bytes": after, "model_calls": 0}, None)
+    emit("agent.context.compacted", {"before_bytes": before, "after_bytes": after, "model_calls": 0,
+                                     "estimated_tokens_before": estimated_before,
+                                     "estimated_tokens_after": estimated_after,
+                                     "summarized_actions": history_total,
+                                     "time_pressure": round(pressure, 3)}, None)
     return True
 
 

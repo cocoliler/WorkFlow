@@ -6,8 +6,8 @@ import { RunControls } from './RunControls';
 import type { AgentSession } from './agentSessions';
 import { agentAnchor, AgentSessions, nodeAnchor, TaskInspector } from './TaskInspector';
 import { ErrorCode } from './ExecutionErrorCode';
-import { acceptSnapshot, activityRows, assemblyChecks, assemblyPhase, cancelState, modelUsage, readRunEvent,
-  type RunEvent } from './runEvents';
+import { acceptSnapshot, activityRows, assemblyChecks, assemblyPhase, cancelState, formatUsd, modelUsage,
+  modelUsageCost, readRunEvent, usageSummaryText, type RunEvent, type RunUsage } from './runEvents';
 import { workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
 
 export type RunSummary = {
@@ -25,6 +25,7 @@ export type RunSnapshot = RunSummary & {
   approvals?: { id: string; node_id: string; status: string; subject_hash: string; expires_at: string;
     subject: { title: string; action: string; inputs: { id: string; port: string; sha256: string }[] } }[];
   agents?: AgentSession[];
+  usage?: RunUsage | null;
   nodes: WorkflowNode[];
   stages?: WorkflowStage[];
   artifacts: { id: string; node_id: string; deliverable_id: string; path: string; sha256: string; size_bytes: number }[];
@@ -59,6 +60,7 @@ const names: Record<string, string> = {
   'assembly.started': '开始组装产物', 'assembly.host.completed': '宿主检查完成',
   'assembly.agent.started': '开始独立验证', 'assembly.agent.completed': '独立验证结束',
   'assembly.cold.started': '开始交付包复验', 'assembly.cold.completed': '交付包复验结束',
+  'artifact.cache.hit': '复用跨 Run 缓存产物', 'artifact.cache.stored': '写入跨 Run 产物缓存',
   'assembly.created': '组装与验证完成', 'assembly.failed': '组装或验证未通过',
   'rework.started': '开始返工', 'rework.completed': '本轮返工结束',
   'rework.stalled': '返工熔断（失败重复）', 'rework.exhausted': '返工轮次用尽',
@@ -248,6 +250,9 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
           {phase && cancellation !== 'requested' && <> · {phase}</>}
           {snapshot.error_code && cancellation !== 'canceled' && <> · <ErrorCode code={snapshot.error_code} /></>}
         </p>}
+        {snapshot?.usage && snapshot.usage.model_calls > 0 && <p className="execution-usage" role="status">
+          {usageSummaryText(snapshot.usage)}
+        </p>}
       </div>
       <div className="execution-actions">
         {snapshot && <button type="button" aria-expanded={tasksOpen} aria-controls="execution-task-panel"
@@ -342,6 +347,7 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
   const { type, timestamp, node_id: nodeId, agent_id: agentId, parent_agent_id: parentAgentId,
     activity_id: activityId, payload } = event;
   const usage = modelUsage(event);
+  const usageCost = modelUsageCost(event);
   const checks = assemblyChecks(event);
   const toolAnchor = typeof activityId === 'string' && activityId ? 'execution-tool-' + activityId : undefined;
   const toolOutput = type === 'tool.output.delta';
@@ -394,7 +400,7 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
       {typeof payload.code === 'string' && !canceled && <> · <ErrorCode code={payload.code} /></>}
       {typeof payload.exit_code === 'number' && <> · 退出码 {payload.exit_code}</>}
       {typeof payload.summary === 'string' && <div>{payload.summary}</div>}
-      {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）</>}
+      {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）{usageCost !== null && <> · 估算 {formatUsd(usageCost)}</>}</>}
       {!!checks.length && <div>{checks.map((check, index) => <span key={check.caseId}>
         {index > 0 && ' · '}
         <small data-tone={check.status === 'PASS' ? 'ok' : 'bad'}>{check.caseId} {check.status}</small>

@@ -11,7 +11,7 @@ from tokenize import detect_encoding
 from zipfile import ZipFile
 
 from backend.platform.contracts import new_id
-from . import acceptance, delivery_process
+from . import acceptance, delivery_process, security_check
 from .compiler import digest
 from .delivery_profile import BUILD_TOOL, CHECK_TOOL, HTTP_CHECK_TOOL, REPRODUCE
 from . import browser_verify, frontend_e2e
@@ -201,6 +201,18 @@ def _contract_projection(config):
     return contract.get("projection") if isinstance(contract, dict) else None
 
 
+def _security_issues(sources, config):
+    contract = config.get("interface_contract") if isinstance(config, dict) else None
+    package_files = contract.get("package_files") if isinstance(contract, dict) else None
+    return security_check.check_sources(sources, package_files=package_files,
+                                        contract=_contract_projection(config))
+
+
+def _check_failures(result):
+    return [row["failure"] | {"case_id": row["case_id"]} for row in (result or {}).get("checks") or ()
+            if isinstance(row, dict) and "failure" in row]
+
+
 def _app(sources, *, contract=None):
     frontend_names = {name for name in sources if name == FRONTEND_ENTRY or is_companion_path(name)}
     frontend_files = {}
@@ -339,6 +351,8 @@ def candidate_checker(workspace, delivery, mapped_ports, emit, canceled, secret)
             staged = [{**available[port], "input_port": name, "node_id": "candidate"}
                       for port, name in mapped_ports.items()]
             sources, _ = _evidence_source(_Workspace(workspace), delivery["sources"], staged, secret)
+            if security := _security_issues(sources, delivery):
+                return security
             if contract := _contract_issues(workspace, sources, delivery):
                 return contract
             if browser := _browser_issues(sources, delivery):
@@ -386,11 +400,16 @@ def _invalid_handler_return(sources):
 
 def _delivery_acceptance(config, sources, *, browser_state, browser_reason, http_cases):
     """汇总交付检查节点的五层验收结果：L1 语法、L2 接口、L3 功能、L4 真实 HTTP、L5 浏览器。"""
+    security = _security_issues(sources, config)
     items = [
         {"case_id": "L1:source", "status": "PASS", "exit_code": 0, "duration_ms": 0,
          "stdout_tail": "", "stderr_tail": ""},
         {"case_id": "contract:module" if _contract_projection(config) else "imports",
          "status": "PASS", "exit_code": 0, "duration_ms": 0, "stdout_tail": "", "stderr_tail": ""},
+        {"case_id": "security:password", "status": "PASS" if not security else "FAIL",
+         "exit_code": 0 if not security else 1, "duration_ms": 0,
+         "stdout_tail": "", "stderr_tail": "\n".join(item["message"] for item in security[:6]),
+         **({"code": security[0]["code"], "module": security[0].get("module")} if security else {})},
         {"case_id": "L3:functional", "status": "PASS", "exit_code": 0, "duration_ms": 0,
          "stdout_tail": "", "stderr_tail": ""},
         {"case_id": "L4:http", "status": "PASS" if all(item.get("status") == "PASS" for item in http_cases) else "FAIL",
@@ -408,23 +427,29 @@ def _delivery_acceptance(config, sources, *, browser_state, browser_reason, http
 def execute_check(workspace, node, inputs, config, emit, canceled, secret):
     files = _Workspace(workspace)
     sources, bindings = _evidence_source(files, config["sources"], inputs, secret)
+    if security := _security_issues(sources, config):
+        raise ExecutionFailure("PYTHON_SECURITY_FAILED", {"issues": security})
     if contract := _contract_issues(workspace, sources, config):
-        raise ExecutionFailure("CONTRACT_TESTS_FAILED")
+        raise ExecutionFailure("CONTRACT_TESTS_FAILED", {"issues": contract})
     browser_issues, browser_state, browser_reason = _browser_verification(sources, config)
     if browser_issues:
-        raise ExecutionFailure("FRONTEND_BROWSER_VERIFICATION_FAILED")
+        raise ExecutionFailure("FRONTEND_BROWSER_VERIFICATION_FAILED", {"issues": browser_issues})
     app = _app(sources, contract=_contract_projection(config))
     results, status = _run(workspace, CHECK_TOOL, app, config["cases"], emit, canceled, secret)
     if status or not _valid_checks(results.get("checks"), config):
-        raise ExecutionFailure("PYTHON_FUNCTIONAL_TEST_FAILED")
+        raise ExecutionFailure("PYTHON_FUNCTIONAL_TEST_FAILED", {"checks": _check_failures(results)})
     http_results, http_status = _run(workspace, HTTP_CHECK_TOOL, app, config["cases"], emit, canceled, secret)
     if http_status or not _valid_checks(http_results.get("checks"), config):
-        raise ExecutionFailure("PYTHON_HTTP_TEST_FAILED")
+        raise ExecutionFailure("PYTHON_HTTP_TEST_FAILED", {"checks": _check_failures(http_results)})
     http_cases = http_results.get("checks") or []
     report = _delivery_acceptance(config, sources, browser_state=browser_state, browser_reason=browser_reason,
                                   http_cases=http_cases)
     if not acceptance.passed(report):
-        raise ExecutionFailure("PYTHON_ACCEPTANCE_FAILED")
+        raise ExecutionFailure("PYTHON_ACCEPTANCE_FAILED", {
+            "issues": [{"code": "PYTHON_ACCEPTANCE_FAILED", "message": "; ".join(
+                f"{layer.get('id')}:{layer.get('status')}" for layer in report.get("layers") or ()
+                if layer.get("status") not in {"PASS", "N/A", "SKIPPED"})}],
+            "failed_layers": report.get("failed_layers", [])})
     record = {"schema_version": CHECK_SCHEMA, "sources": bindings, "cases": results["checks"],
               "suite_hash": digest(config["cases"]), "tested_app_sha256": sha256(app).hexdigest(),
               "runtime": profile_fingerprint(True)["runtime"],
@@ -455,10 +480,12 @@ def execute_build(workspace, node, inputs, config, emit, canceled, secret):
         verification = json.loads(text)
     except (ValueError, RecursionError):
         raise ExecutionFailure("DELIVERY_VERIFICATION_INVALID") from None
-    if _contract_issues(workspace, sources, config):
-        raise ExecutionFailure("CONTRACT_TESTS_FAILED")
-    if _browser_issues(sources, config):
-        raise ExecutionFailure("FRONTEND_BROWSER_VERIFICATION_FAILED")
+    if security := _security_issues(sources, config):
+        raise ExecutionFailure("PYTHON_SECURITY_FAILED", {"issues": security})
+    if contract_issues := _contract_issues(workspace, sources, config):
+        raise ExecutionFailure("CONTRACT_TESTS_FAILED", {"issues": contract_issues})
+    if browser_issues := _browser_issues(sources, config):
+        raise ExecutionFailure("FRONTEND_BROWSER_VERIFICATION_FAILED", {"issues": browser_issues})
     app = _app(sources, contract=_contract_projection(config))
     if (not isinstance(verification, dict) or verification.get("schema_version") != CHECK_SCHEMA
             or verification.get("sources") != bindings or not _valid_checks(verification.get("cases"), config)

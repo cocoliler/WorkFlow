@@ -47,7 +47,7 @@
 
 ## 三、测试与验证
 
-- 新增 `tests/test_layered_acceptance_loop.py`（10 项）：
+- 新增 `tests/test_layered_acceptance_loop.py`（13 项）：
   - 五层映射、适用层判断、失败层/失败模块报告、浏览器 `SKIPPED`、缺测试判定；
   - L2 真实导入与运行期签名不匹配/导入失败拦截；
   - L4 服务启动、健康检查、契约 API 500 拦截与归属模块定位，修复后转 PASS；
@@ -56,18 +56,29 @@
   - 缺测试时生成 `L3_TESTS_MISSING` 证据与修复任务；
   - `_execute` 闭环：失败 → 生成修复任务 → 下一轮仅重跑受影响节点及下游 → 全量回归通过 → Run `SUCCEEDED`、任务 `RESOLVED`；
   - 返工耗尽/失败时 Run `FAILED`（`ACCEPTANCE_FAILED`）且验收报告、失败任务落库；
-  - 组装阶段复跑工程契约约束（重复建表/重复符号）、冷复验覆盖 `tests/` 子目录测试。
+  - 组装阶段复跑工程契约约束（重复建表/重复符号）、冷复验覆盖 `tests/` 子目录测试；
+  - 密码明文安全基线（L2）、高风险验收条件自动启用独立验证代理、
+  - 显式工作流/交付流程检查节点失败后的自动定位、修复任务与重跑回归。
 - 相关回归：`tests/test_layered_acceptance_loop.py`、`tests/test_frontend_engineering.py`、
   `tests/test_verification_rework_targeting.py`、`backend/tests/test_execution_rework.py`、
   `backend/tests/test_assembly_verify.py` 共 64 项通过；前端 `tsc --noEmit` 与 `vite build` 通过。
 - 已知环境问题：Windows 下后台工作线程访问 SQLite 偶发 `attempt to write a readonly database`
   （在干净 HEAD worktree 同样复现，属基线环境问题，非本次改动引入）。
 
-## 四、主要文件
+## 四、收尾修复（第二轮检查发现问题）
+
+1. **显式工作流/交付流程检查节点自动返工**：`service._execute` 捕获检查节点可修复失败（契约/安全/功能/HTTP/浏览器/验收），由 `_workflow_repair_targets` 根据交付源映射与错误证据定位产出源码的 Agent 节点/模块，写入 `execution_repair_tasks`，收尾失败节点尝试状态并按返工范围重跑相关节点及下游；第二轮重新执行完整验收与全量回归，成功后将任务置 `RESOLVED`。
+2. **L3 语义验证增强**：新增 `security_check.py` 作为 L2 安全基线，拦截未使用哈希/恒定时间比较的密码明文存储与比较；`verification_agent.enabled` 在未显式设置开关时对高风险验收条件（密码、权限、角色、支付、退款、金额、订单、并发等）自动启用独立验证代理，并用 `FLOWSTUDIO_ENABLE_VERIFICATION_AGENT=0/1` 强制关闭或开启。
+3. **浏览器不可用策略收紧**：前端存在但浏览器不可用时 L5 默认判为失败（`L5_BROWSER_UNAVAILABLE`），不再默认放行；仅 `FLOWSTUDIO_ALLOW_BROWSER_SKIP=1` 时记为 `SKIPPED`。
+4. **Windows SQLite 只读抖动修复**：根因为 Windows 下 WAL 共享内存文件并发访问触发 `SQLITE_READONLY`；`SQLiteStore` 在 Windows 使用回滚日志模式（非 Windows 保持 WAL），并在连接时把历史 WAL 数据库迁回 DELETE 模式。`test_native_execution` 与 `test_native_delivery` 复跑稳定通过。
+
+## 五、主要文件
 
 - 新增：`backend/execution/acceptance.py`、`interface_check.py`、`service_probe.py`、`repair.py`、
   `tests/test_layered_acceptance_loop.py`
-- 修改：`backend/execution/service.py`、`web_entry.py`、`delivery_build.py`、`delivery_profile.py`、
+- 新增：`backend/execution/security_check.py`
+- 新增：`backend/execution/security_check.py`
+- 修改：`backend/execution/service.py`、`backend/execution/runtime.py`、`backend/execution/verification_agent.py`、`backend/platform/storage.py`、`backend/execution/runtime.py`、`backend/execution/verification_agent.py`、`backend/platform/storage.py`、`web_entry.py`、`delivery_build.py`、`delivery_profile.py`、
   `delivery_process.py`、`delivery_manifest.py`、`journal.py`、`schema.sql`；
   `frontend/src/execution/{RunActivity,runEvents,DeliveryWorkspace}.*`；`docs/usage.md`
 
