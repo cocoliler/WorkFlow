@@ -116,6 +116,9 @@ def inspect_html(content, required_capabilities=()):
     if "/api/action" not in script:
         return {"code": "HTML_ACTION_ENDPOINT_MISSING",
                 "message": "The inline script must call POST /api/action for every business action."}
+    if re.search(r"\beval\s*\(|\bnew\s+Function\s*\(|\bdocument\.write\s*\(", script):
+        return {"code": "HTML_UNSAFE_SCRIPT",
+                "message": "Do not use eval, new Function or document.write in inline script; build DOM nodes safely."}
     if not page.interactive:
         return {"code": "HTML_INTERACTIVE_MISSING",
                 "message": "The page must provide visible user controls inside the form (input, select, textarea or button)."}

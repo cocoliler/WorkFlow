@@ -9,8 +9,8 @@ from backend.planning.se_contracts import TaskProposal, canonical_json, sha256_h
 from backend.planning.se_contracts.base import BodyText, Identifier, ShortText, StrictModel
 from backend.planning.se_contracts.tasks import Deliverable
 
-MAX_PACKAGES = 12
-MAX_PACKAGE_TASKS = 18
+MAX_PACKAGES = 16
+MAX_PACKAGE_TASKS = 24
 MAX_CONTRACT_BYTES = 24_000
 CONTRACT_SCHEMA_VERSION = "1.0"
 

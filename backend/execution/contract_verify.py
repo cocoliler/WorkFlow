@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 from .assembly_verify import _execute, registered_interpreter
 
@@ -174,13 +175,47 @@ def generate(root, projection, package_files):
     return TEST_FILE
 
 
-def verify(root, binding):
-    """生成并运行契约测试；返回(检查结果列表, 归档相对路径或 None)。"""
+def verify_sources(root, projection, package_files):
+    """在已有文件目录上生成并执行契约测试；供交付构建与绑定验证复用。"""
     root = Path(root)
-    projection, package_files = _split_inputs(root, binding)
-    relative = generate(root, projection, package_files) if projection else None
+    relative = generate(root, projection, package_files)
     if relative is None:
         return [], None
     outcome = _execute(root, [str(registered_interpreter()), "-m", "unittest", "discover", "-s", "verification",
                               "-p", _TEST_PATTERN], CONTRACT_TEST_TIMEOUT)
     return [{"case_id": "contract:module", **outcome}], relative
+
+
+def _package_nodes(binding):
+    nodes = {}
+    if not isinstance(binding, dict):
+        return nodes
+    ir = binding.get("ir") if isinstance(binding.get("ir"), dict) else {}
+    for node in ir.get("nodes") or ():
+        if not isinstance(node, dict):
+            continue
+        context = node.get("task_context") if isinstance(node.get("task_context"), dict) else {}
+        package_id = context.get("package_id")
+        if isinstance(package_id, str) and isinstance(node.get("node_id"), str):
+            nodes.setdefault(package_id, set()).add(node["node_id"])
+    return nodes
+
+
+def verify(root, binding):
+    """生成并运行契约测试；返回(检查结果列表, 归档相对路径或 None)。"""
+    root = Path(root)
+    projection, package_files = _split_inputs(root, binding)
+    if not projection:
+        return [], None
+    specs = specification(projection, package_files)
+    checks, relative = verify_sources(root, projection, package_files)
+    if checks and checks[0].get("status") == "FAIL":
+        output = (checks[0].get("stderr_tail") or "") + (checks[0].get("stdout_tail") or "")
+        known = {item["package"] for item in specs}
+        packages = sorted({name for name in re.findall(r"(?:模块|工作包)\s+([A-Za-z][A-Za-z0-9_-]*)", output)
+                           if name in known})
+        mapping = _package_nodes(binding)
+        nodes = sorted({node for package in packages for node in mapping.get(package, ())})
+        if nodes:
+            checks[0]["node_ids"] = nodes
+    return checks, relative

@@ -1018,8 +1018,9 @@ class ExecutionService:
         if agent is not None and agent["status"] != "ERROR":
             checks.extend(agent["checks"])
         checks.extend(cold)
+        targeted = rework.failure_nodes(checks, entries)
         return {"status": "PASSED" if passed else "FAILED", "checks": checks, "issues": [],
-                "node_ids": sorted({entry["node_id"] for entry in entries}),
+                "node_ids": targeted or sorted({entry["node_id"] for entry in entries}),
                 "agent": None if agent is None else agent["status"]}
 
     def _cold_verify(self, run, archive, run_workspace):

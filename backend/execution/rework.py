@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from hashlib import sha256
 
 DEFAULT_ATTEMPTS = 3
@@ -62,6 +63,41 @@ def failure_signature(checks, issues=(), agent=None):
         "agent": agent,
     }
     return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def failure_nodes(checks, entries):
+    """根据失败输出定位到产出节点；无法可靠定位时返回空列表由调用方回退全量返工。"""
+    failed = [item for item in checks if isinstance(item, dict) and item.get("status") == "FAIL"]
+    if not failed:
+        return []
+    entries = [entry for entry in entries or ()
+               if isinstance(entry, dict) and isinstance(entry.get("node_id"), str)
+               and isinstance(entry.get("target_path"), str)]
+    if not entries:
+        return []
+    by_path, node_paths = {}, {}
+    for entry in entries:
+        path = entry["target_path"].replace("\\", "/")
+        node = entry["node_id"]
+        node_paths.setdefault(node, []).append(path)
+        for key in {path, path.rsplit("/", 1)[-1]}:
+            if key:
+                by_path[key] = node
+    mapped = set()
+    for item in failed:
+        found = {value for value in item.get("node_ids") or () if isinstance(value, str)}
+        text = "\n".join(str(item.get(key) or "") for key in ("stderr_tail", "stdout_tail"))
+        for key, node in by_path.items():
+            if key and re.search(r"(?<![A-Za-z0-9_./\\-])" + re.escape(key) + r"(?![A-Za-z0-9_./\\-])", text):
+                found.add(node)
+        if not found:
+            return []
+        mapped |= found
+    code_nodes = {node for node, paths in node_paths.items()
+                  if any("test" not in path.rsplit("/", 1)[-1].casefold() for path in paths)}
+    if mapped and code_nodes and not (mapped & code_nodes):
+        return []
+    return sorted(mapped)
 
 
 def evidence(checks, issues, attempt):

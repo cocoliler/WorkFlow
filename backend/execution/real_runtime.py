@@ -210,8 +210,10 @@ def _finite_float(value):
 def _inspect_content(content, check):
     """静态验证磁盘正文，模型不执行源码，也无权声明检查已通过。"""
     if check["kind"] == "html":
+        from .frontend_lint import check_html
         from .frontend_source import inspect_html
-        return inspect_html(content, check.get("capabilities", ()))
+        issue = inspect_html(content, check.get("capabilities", ()))
+        return issue or check_html(content)
     required = set(check["required_names"])
     if check["kind"] == "python":
         try:

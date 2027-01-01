@@ -100,9 +100,28 @@ def configure(ir, definition, spec, *, enabled, mode, check):
         raise invalid_graph("测试与构建必须消费同一批已验证源码")
     if len(set(aligned[0].values())) != len(aligned[0]):
         raise invalid_graph("每个源文件端口须引用不同的 Agent 产物")
+    contract_projection = next(
+        (node.get("task_context", {}).get("engineering_contract") for node in ir["nodes"]
+         if isinstance(node.get("task_context"), dict)
+         and isinstance(node["task_context"].get("engineering_contract"), dict)), None)
+    package_files = {}
+    if isinstance(contract_projection, dict):
+        for port, name in definition.sources.items():
+            if not name.endswith(".py") or port not in aligned[0]:
+                continue
+            producer, _ = aligned[0][port]
+            package_id = (nodes.get(producer, {}).get("task_context") or {}).get("package_id")
+            if isinstance(package_id, str):
+                package_files.setdefault(package_id, []).append(name)
     for port, name in definition.sources.items():
         if name == "frontend.html":
             node_id, _ = aligned[0][port]
             if len(nodes[node_id]["output_ports"]) != 1:
                 raise invalid_graph("前端节点须独立提交 frontend.html")
-    return {**definition.model_dump(mode="json", exclude_none=True), "runtime": f"CPython {sys.version_info.major}.{sys.version_info.minor}"}
+    result = {**definition.model_dump(mode="json", exclude_none=True),
+              "runtime": f"CPython {sys.version_info.major}.{sys.version_info.minor}"}
+    if isinstance(contract_projection, dict) and package_files:
+        result["interface_contract"] = {"projection": contract_projection,
+                                        "package_files": {key: sorted(set(value))
+                                                          for key, value in package_files.items()}}
+    return result

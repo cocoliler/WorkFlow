@@ -6,6 +6,7 @@ from io import BytesIO
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from tokenize import detect_encoding
 from zipfile import ZipFile
 
@@ -159,9 +160,10 @@ def _app(sources):
     launcher = Path(__file__).with_name("web_entry.py").read_bytes()
     entries = {"__main__.py": launcher, "logic.py": logic}
     if frontend is not None:
+        from .frontend_lint import check_html
         from .frontend_source import inspect_html
         page = frontend.decode("utf-8")
-        if inspect_html(page):
+        if inspect_html(page) or check_html(page):
             raise ExecutionFailure("DELIVERY_FRONTEND_INVALID")
         entries.update({
             "__main__.py": FRONTEND_LAUNCHER,
@@ -222,6 +224,32 @@ def _run(workspace, tool, app, cases, emit, canceled, secret):
     return report, code
 
 
+def _contract_issues(workspace, sources, config):
+    """在交付检查/构建前执行冻结工程契约生成的跨模块接口测试。"""
+    contract = config.get("interface_contract") if isinstance(config, dict) else None
+    if not isinstance(contract, dict) or not isinstance(contract.get("projection"), dict):
+        return []
+    package_files = contract.get("package_files") or {}
+    available = {package: [name for name in names if name in sources]
+                 for package, names in package_files.items()}
+    available = {package: names for package, names in available.items() if names}
+    if not available:
+        return []
+    from . import contract_verify
+    with TemporaryDirectory(dir=workspace) as directory:
+        root = Path(directory)
+        for name, data in sources.items():
+            if "/" in name or "\\" in name or name in {".", ".."}:
+                continue
+            (root / name).write_bytes(data)
+        checks, _ = contract_verify.verify_sources(root, contract["projection"], available)
+    if not checks or checks[0]["status"] == "PASS":
+        return []
+    tail = ((checks[0].get("stderr_tail") or "") + (checks[0].get("stdout_tail") or ""))[-1200:]
+    return [{"code": "CONTRACT_TESTS_FAILED",
+             "message": "跨模块接口契约测试未通过，请按契约修正导出符号、归属或函数参数：\n" + tail}]
+
+
 def candidate_checker(workspace, delivery, mapped_ports, emit, canceled, secret):
     """复杂集成前允许对同一个完整候选运行冻结用例，失败结果回送 Agent。"""
     if set(mapped_ports.values()) != set(delivery["sources"]):
@@ -233,6 +261,8 @@ def candidate_checker(workspace, delivery, mapped_ports, emit, canceled, secret)
             staged = [{**available[port], "input_port": name, "node_id": "candidate"}
                       for port, name in mapped_ports.items()]
             sources, _ = _evidence_source(_Workspace(workspace), delivery["sources"], staged, secret)
+            if contract := _contract_issues(workspace, sources, delivery):
+                return contract
             result, code = _run(workspace, CHECK_TOOL, _app(sources), delivery["cases"], emit, canceled, secret)
         except _SourcePolicyViolation as error:
             return [error.issue]
@@ -268,6 +298,8 @@ def _invalid_handler_return(sources):
 def execute_check(workspace, node, inputs, config, emit, canceled, secret):
     files = _Workspace(workspace)
     sources, bindings = _evidence_source(files, config["sources"], inputs, secret)
+    if contract := _contract_issues(workspace, sources, config):
+        raise ExecutionFailure("CONTRACT_TESTS_FAILED")
     app = _app(sources)
     results, status = _run(workspace, CHECK_TOOL, app, config["cases"], emit, canceled, secret)
     if status or not _valid_checks(results.get("checks"), config):
@@ -301,6 +333,8 @@ def execute_build(workspace, node, inputs, config, emit, canceled, secret):
         verification = json.loads(text)
     except (ValueError, RecursionError):
         raise ExecutionFailure("DELIVERY_VERIFICATION_INVALID") from None
+    if _contract_issues(workspace, sources, config):
+        raise ExecutionFailure("CONTRACT_TESTS_FAILED")
     app = _app(sources)
     if (not isinstance(verification, dict) or verification.get("schema_version") != CHECK_SCHEMA
             or verification.get("sources") != bindings or not _valid_checks(verification.get("cases"), config)
