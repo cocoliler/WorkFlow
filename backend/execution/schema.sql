@@ -198,9 +198,16 @@ CREATE TABLE IF NOT EXISTS execution_rework (
     signature TEXT,
     failures_json TEXT NOT NULL DEFAULT '[]',
     nodes_json TEXT NOT NULL DEFAULT '[]',
+    cycle INTEGER NOT NULL DEFAULT 1 CHECK (cycle > 0),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (run_id, attempt)
+);
+CREATE TABLE IF NOT EXISTS execution_retry_cycles (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    cycle INTEGER NOT NULL CHECK (cycle > 1),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, cycle)
 );
 
 CREATE TABLE IF NOT EXISTS execution_acceptance (

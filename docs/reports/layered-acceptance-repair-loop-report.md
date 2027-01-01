@@ -85,6 +85,13 @@
 2. **验收结论与运行结果一致**：交付流程缺少有效验收报告时以 `ACCEPTANCE_REPORT_MISSING` 失败，不再伪造 PASS；验收失败不会把运行标为成功；清单生成/验收异常时同步写入 FAILED 验收记录并结算返工台账；重试通过后新报告覆盖旧记录并暴露 `acceptance.attempt`；验收失败且返工耗尽后的重试保持 `FAILED`/`REWORK_EXHAUSTED`。
 3. **回归测试**：新增节点/结束节点不完整时阻止成功、交付验收失败与重试报告同步、验收耗尽重试不能翻转成功等用例；`tests/test_layered_acceptance_loop.py` 共 20 项通过，执行控制/返工/native execution/native delivery 共 153 项通过。
 
+## 七、P0-02 修复（重试机制与自动返工机制协调）
+
+1. **重试周期模型**：新增 `execution_retry_cycles` 表与 `execution_rework.cycle` 列（含存量库迁移）。首次执行属于周期 1；每次显式 retry 在 `_retry` 中登记新周期。`_next_attempt` 只依据当前周期判断自动返工是否终结，新周期无记录时从全局最大 attempt 继续递增；`_attempt_round` 给出当前周期内轮次用于预算与熔断；`_previous_signature` 仅比较同周期上一轮；显式工作流检查失败自动修复同样按周期内轮次决策。
+2. **消除空转与伪成功路径**：返工耗尽后的显式 retry 不再被 `TERMINAL` 记录短路跳过执行循环，而是真实进入新一轮执行；同一周期内轮次超过上限时先写入 `EXHAUSTED` 记录并明确以 `REWORK_EXHAUSTED` 失败，不进入成功分支；成功判定仍统一经过完整性门禁。
+3. **附带修复**：编译器为缺省交付物推断 `target_path` 时加入任务编号前缀，避免多个任务同名交付物（如 `patch`）在组装阶段产生 `ASSEMBLY_PATH_DUPLICATE`。
+4. **回归测试**：新增“返工耗尽后显式重试开启新周期并真实执行”“重试后仍失败保持 FAILED”“轮次超上限明确失败不进入成功分支”等用例；`tests/test_layered_acceptance_loop.py` 22 项通过，执行控制 11 项、backend/验收组合 120 项、native execution/delivery 15 项全部通过。
+
 ## 六、主要文件
 
 - 新增：`backend/execution/acceptance.py`、`interface_check.py`、`service_probe.py`、`repair.py`、

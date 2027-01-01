@@ -387,6 +387,140 @@ def usage_digest(paths):
 
 _CLIENT_MARKER = 'data-source="frontend/api-client.js"'
 _CALL_LITERAL = re.compile(r"""FS_API\s*\.\s*call\s*\(\s*(['"])([A-Za-z0-9_]+)\1""")
+_PAYLOAD_TYPES = {"array", "object", "string", "number", "integer", "boolean"}
+
+
+def _split_top_level(body):
+    """把对象字面量内部按顶层逗号拆成字段片段（跳过字符串与嵌套括号）。"""
+    parts, start, depth, quote, escaped = [], 0, 0, None, False
+    for index, char in enumerate(body):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "{([":
+            depth += 1
+        elif char in "})]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(body[start:index])
+            start = index + 1
+    parts.append(body[start:])
+    return parts
+
+
+def _object_literal_fields(source, start):
+    """从 ``source[start] == '{'`` 起读取对象字面量的顶层字段；无法闭合返回 None。"""
+    depth, quote, escaped = 0, None, False
+    for index in range(start, len(source)):
+        char = source[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "{([":
+            depth += 1
+        elif char in "})]":
+            depth -= 1
+            if depth == 0:
+                if char != "}":
+                    return None
+                body = source[start + 1:index]
+                fields = {}
+                for part in _split_top_level(body):
+                    if ":" not in part or part.strip().startswith("..."):
+                        continue
+                    key, _, value = part.partition(":")
+                    key = key.strip().strip("\"'`")
+                    if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$-]*", key):
+                        continue
+                    fields[key] = value.strip()
+                return fields
+    return None
+
+
+def _literal_kind(value):
+    if not value:
+        return None
+    head = value[0]
+    if head == "[":
+        return "array"
+    if head == "{":
+        return "object"
+    if head in "\"'`":
+        return "string"
+    if value in {"true", "false"}:
+        return "boolean"
+    if value in {"null", "undefined"}:
+        return None
+    if re.match(r"^-?(?:\d+\.?\d*|\.\d+)", value):
+        return "number"
+    return None
+
+
+def _type_mismatch(declared, actual):
+    if declared not in _PAYLOAD_TYPES or actual not in _PAYLOAD_TYPES:
+        return False
+    if declared == "number" and actual in {"number"}:
+        return False
+    return declared != actual
+
+
+def payload_type_issues(scanned, catalog):
+    """检查 FS_API.call(action, {...}) 的字面量载荷字段类型是否与冻结契约一致。
+
+    典型场景：前端把图片以数组提交，而后端接口契约声明该字段为对象映射
+    （文件名 -> 内容）；这类跨模块数据结构不一致必须在提交/组装时拦截，
+    不能等到运行期或人工验收才暴露。
+    """
+    if not scanned or not isinstance(catalog, list):
+        return []
+    actions = {item.get("name"): item for item in catalog
+               if isinstance(item, dict) and isinstance(item.get("name"), str)}
+    issues = []
+    for match in _CALL_LITERAL.finditer(scanned):
+        action = actions.get(match.group(2))
+        if not action:
+            continue
+        cursor = match.end()
+        while cursor < len(scanned) and scanned[cursor].isspace():
+            cursor += 1
+        if cursor >= len(scanned) or scanned[cursor] != ",":
+            continue
+        cursor += 1
+        while cursor < len(scanned) and scanned[cursor].isspace():
+            cursor += 1
+        if cursor >= len(scanned) or scanned[cursor] != "{":
+            continue
+        fields = _object_literal_fields(scanned, cursor)
+        if not fields:
+            continue
+        declared = {field["name"]: field.get("type", "any")
+                    for field in action.get("fields") or () if isinstance(field, dict) and field.get("name")}
+        for name, raw in sorted(fields.items()):
+            declared_type = declared.get(name)
+            actual = _literal_kind(raw)
+            if declared_type and _type_mismatch(declared_type, actual):
+                issues.append({
+                    "code": "FRONTEND_CONTRACT_FIELD_TYPE", "action": action["name"],
+                    "field": name, "declared": declared_type, "actual": actual,
+                    "message": (f"FS_API.call('{action['name']}') 的字段 {name} 在冻结契约中声明为 "
+                                f"{declared_type}，但页面传入 {actual} 字面量；前后端必须使用同一数据结构，"
+                                "数组与对象映射（如文件名 -> 图片内容）不能混用"),
+                })
+    return issues
 
 
 def contract_usage_issue(bundled_html, contract=None):
@@ -411,4 +545,29 @@ def contract_usage_issue(bundled_html, contract=None):
             return {"code": "FRONTEND_CONTRACT_ACTION_UNKNOWN", "action": match.group(2),
                     "message": f"FS_API.call('{match.group(2)}') 不在冻结契约导出的操作目录中；"
                                f"可用操作: {'、'.join(sorted(names))}"}
+    type_issues = payload_type_issues(scanned, catalog)
+    return type_issues[0] if type_issues else None
+
+
+def embed_contract_issue(bundled_html, ui_design=None, host_integration=False):
+    """P1-10：要求嵌入宿主页面时，必须提供可挂载组件接口而不是独立弹窗页。"""
+    required = bool(host_integration)
+    if not required and isinstance(ui_design, dict):
+        info = ui_design.get("host_integration")
+        if isinstance(info, dict):
+            required = bool(info.get("required"))
+        elif isinstance(info, bool):
+            required = info
+    if not required:
+        return None
+    text = bundled_html or ""
+    scripts = "\n".join(re.findall(r"<script\b[^>]*>(.*?)</script>", text, flags=re.S | re.I))
+    scanned = re.sub(r'<script data-source="frontend/api-client\.js">.*?</script>', "", scripts, flags=re.S)
+    if not re.search(r"\bFS_COMPONENT\b", scanned) or not re.search(r"\bmount\b", scanned):
+        return {
+            "code": "FRONTEND_EMBED_API_MISSING",
+            "message": ("签收需求要求该界面嵌入宿主页面/作为表单片段集成：页面必须暴露可挂载组件接口 "
+                        "window.FS_COMPONENT = { mount(container, options), unmount() }，在宿主提供的容器内"
+                        "就地渲染表单/编辑器；不能只生成独立页面或独立弹窗作为唯一入口"),
+        }
     return None

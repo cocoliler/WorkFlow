@@ -145,6 +145,17 @@ _THEME_AND_TEMPLATES_GUIDANCE = (
 )
 
 
+HOST_EMBED_GUIDANCE = (
+    "Host page embedding: the signed requirements ask for this feature to be embedded into an existing host "
+    "page/host system as a component or form fragment, not as a standalone popup. Expose a stable mountable "
+    "component API on window: window.FS_COMPONENT = { mount: function (container, options) { ... return "
+    "{ unmount: ... }; }, unmount: function () {} }. mount(container) must render the form/editor inline inside "
+    "the host-provided element (preserving its own scoped state), and must not rely on opening a modal dialog "
+    "as the only entry point or on owning document-level navigation/title. Keep form id=app and FS_API actions "
+    "working inside the mounted container so the host can embed the fragment without an iframe."
+)
+
+
 def frontend_design_guidance(ui_design=None) -> str:
     """按签收需求识别出的能力拼装前端设计指导；无上下文时返回基础指导 + 组合指导。"""
     parts = [_BASE_GUIDANCE]
@@ -164,6 +175,9 @@ def frontend_design_guidance(ui_design=None) -> str:
         if seen:
             parts.append("Apply these capability playbooks from the signed requirements: " +
                          " ".join(CAPABILITY_PLAYBOOK[key] for key in seen))
+        host = ui_design.get("host_integration")
+        if isinstance(host, dict) and host.get("required"):
+            parts.append(HOST_EMBED_GUIDANCE)
     parts.append(_COMPOSITION_GUIDANCE)
     parts.append(_THEME_AND_TEMPLATES_GUIDANCE)
     return " ".join(parts)

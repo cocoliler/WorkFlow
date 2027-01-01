@@ -59,6 +59,9 @@ _CONTRACT = (
     "同一导出符号只能由唯一工作包声明；owner_package 与 depends_on 只引用工作包 ID；depends_on 必须与工作包 inputs 的包依赖完全一致；"
     "表名、状态名、API 方法与路径不得重复。后续任务与执行节点只能复用这份契约，不得另建表、另定状态、另导同名符号或重写其他模块业务；"
     "实现导出函数时必须使用 export_contracts 中声明的参数名顺序和错误码。"
+    "api_endpoints 的 request_fields/response_fields 必须与归属工作包 export_contracts 的参数/返回字段名一致，"
+    "并在 export_contracts 中把字段 type 标清楚：数组用 array、文件名映射等键值结构用 object，不能使用 any 含糊带过，"
+    "数组中元素与对象映射结构前后端必须一致。数据库读写只能使用参数化语句，禁止在任何模块中使用 executescript（会隐式提交外层事务）。"
 )
 _MODULE = (
     "只分解当前工作包，任务必须有明确目标、可验收产物和原始需求引用。"
@@ -71,7 +74,11 @@ _MODULE = (
     "（主题视觉、首页/主视觉、轮播、搜索筛选、可视化选择网格、多步流程、票据/记录、管理后台、数据看板、移动端适配），"
     "写清页面分区、导航/视图切换、控件标签、结果展示、加载/成功/失败/空状态、响应式与可访问性；"
     "frontend.html 必须是完整单页（内联 CSS/JS、form id=app、POST /api/action），按业务逻辑实际请求/响应字段映射操作，"
-    "不得只做原始 JSON 输入/输出的开发者控制台。"
+    "不得只做原始 JSON 输入/输出的开发者控制台；字段类型必须与契约一致（数组字段提交数组、对象映射字段提交键值对象）。"
+    "若 ui_design.host_integration.required=true，前端任务必须要求交付可嵌入宿主页面的组件接口 "
+    "window.FS_COMPONENT = { mount(container, options), unmount() }，在宿主容器内就地渲染表单/编辑器片段，"
+    "不得只生成独立弹窗或独立页面作为唯一入口。"
+    "测试任务必须复用实现产物中的真实字段/键名（例如解析列名、请求字段、契约字段名），不得用近义词或错别字标签写夹具。"
     "业务逻辑任务的验收条件要列出 POST /api/action 可用的 action、请求字段与返回结构，供前端直接复用。"
     "前端任务可附加 frontend/**/*.css|js|svg 伴随文件；可额外安排独立前端 E2E 任务，只产出一个 target_path 以 .e2e.json 结尾的纯数据 JSON"
     "（schema frontend-e2e/v1，不写 JavaScript），通过 inputs 绑定 frontend.html 并覆盖关键交互步骤。"

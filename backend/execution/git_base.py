@@ -32,6 +32,17 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_GIT_OUTPUT = 2 * 1024 * 1024
 MAX_CAPTURE_SECONDS = 15
 MAX_CLAIMS = 16
+#: 宿主项目只读上下文（角色/权限/模型/约定片段）的数量与体量上限，防止基线快照无限膨胀。
+MAX_CONTEXT_FILES = 12
+MAX_CONTEXT_CHARS = 16_000
+CONTEXT_FILE_CHARS = 2_000
+CONTEXT_BLOB_LIMIT = 200_000
+CONTEXT_SUFFIXES = (".py", ".js", ".ts", ".jsx", ".tsx", ".md", ".json", ".yml", ".yaml", ".sql", ".txt",
+                    ".java", ".go", ".rb", ".php", ".vue")
+_CONTEXT_HINT = re.compile(
+    r"(readme|roles?|perms?|permission|auth|rbac|acl|security|users?|accounts?|members?|models?|schema|enums?|"
+    r"constants?|polic|access|session|identity|token|middleware)", re.IGNORECASE)
+_CONTEXT_SKIP_DIRS = {"node_modules", "__pycache__", "venv", "dist", "build", "target", "vendor", ".git"}
 REPOSITORY_ID = r"[a-z][a-z0-9_-]{0,39}"
 OID = r"[0-9a-f]{40}"
 FILE_MODES = {"100644", "100755"}
@@ -479,6 +490,62 @@ def _root_identity(root, admin):
     return digest([str(root), identities])
 
 
+def _context_candidates(blobs):
+    """按文件名与目录语义挑选宿主只读上下文候选：角色/权限/认证/模型/约定/文档。"""
+    ranked = []
+    for path in sorted(blobs):
+        parts = path.split("/")
+        if any(part.startswith(".") or part in _CONTEXT_SKIP_DIRS for part in parts):
+            continue
+        if not path.casefold().endswith(CONTEXT_SUFFIXES):
+            continue
+        name = parts[-1]
+        score = 0
+        if name.casefold().startswith("readme"):
+            score += 3
+        elif _CONTEXT_HINT.search(name):
+            score += 2
+        if len(parts) > 1 and _CONTEXT_HINT.search(parts[-2]):
+            score += 1
+        if score:
+            ranked.append((-score, path))
+    ranked.sort()
+    return [path for _, path in ranked][:MAX_CONTEXT_FILES * 4]
+
+
+def _host_context(git, blobs, secret):
+    """从基线仓库 HEAD 提取限量的只读上下文片段，供执行节点复用宿主既有角色/权限/接口口径。
+
+    只读普通文本 blob，跳过敏感凭据内容与二进制/超限文件；结果是确定性的（同一 HEAD
+    同一快照），因此 verify 重新计算出的快照可与冻结值逐字段比对。
+    """
+    picked, total = [], 0
+    for path in _context_candidates(blobs):
+        if len(picked) >= MAX_CONTEXT_FILES or total >= MAX_CONTEXT_CHARS:
+            break
+        oid = blobs[path][1]
+        try:
+            size = int(git.read("cat-file", "-s", oid).decode("ascii").strip())
+        except (ApiError, ExecutionFailure, ValueError, UnicodeError):
+            continue
+        if size <= 0 or size > CONTEXT_BLOB_LIMIT:
+            continue
+        try:
+            raw = git.read("cat-file", "blob", oid)
+        except (ApiError, ExecutionFailure, UnicodeError):
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError:
+            continue
+        if "\0" in text or _private(text, secret):
+            continue
+        excerpt = text[:min(CONTEXT_FILE_CHARS, MAX_CONTEXT_CHARS - total)]
+        picked.append({"path": path, "sha256": sha256(raw).hexdigest(), "size_bytes": len(raw), "excerpt": excerpt})
+        total += len(excerpt)
+    return picked
+
+
 def _capture(repositories, repository_id, claims, secret, expected=None):
     root = repositories.get(repository_id)
     if root is None:
@@ -503,6 +570,7 @@ def _capture(repositories, repository_id, claims, secret, expected=None):
             tree, blobs, directories = _tree(git, head)
             _require_clean_index(git, blobs)
             contents = _working_sources(root, admin, git, blobs, directories, claims, secret, line_endings)
+            context = _host_context(git, blobs, secret)
         if (_root_identity(root, admin) != identity or _head(admin) != head
                 or _regular_file(admin / "config", 64 * 1024) != config):
             _deny("GIT_BASE_MOVED")
@@ -514,7 +582,8 @@ def _capture(repositories, repository_id, claims, secret, expected=None):
               "sha256": sha256(contents[claim["path"]]).hexdigest(), "size_bytes": len(contents[claim["path"]])}
              for claim in claims]
     metadata = {"kind": "git", "repository_id": repository_id, "root_sha256": identity, "head": head,
-                "tree": tree, "state": "clean", "line_endings": line_endings, "files": files}
+                "tree": tree, "state": "clean", "line_endings": line_endings, "files": files,
+                "context": context}
     snapshot = {**metadata, "sha256": digest(metadata)}
     if expected is not None and snapshot != expected:
         _deny("GIT_BASE_MOVED")
@@ -540,6 +609,11 @@ class Baseline:
 
     def files_for(self, node_id):
         return {item["output_port"]: item for item in self.snapshot["files"] if item["node_id"] == node_id}
+
+    def context(self):
+        """宿主项目只读上下文片段（角色/权限/模型/约定/文档）；历史快照可能没有该字段。"""
+        rows = self.snapshot.get("context")
+        return [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
 
     def stage(self, workspace, claims):
         files = _Workspace(workspace)

@@ -56,6 +56,13 @@ CREDENTIAL = re.compile(
     r"(?i)\bsk-[a-z0-9_-]{16,}|\bbearer\s+[a-z0-9_.-]{20,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"
 )
 REPAIR_GUIDANCE = "If the host reports verification issues, use their details to fix the outputs and submit again."
+HOST_CONTEXT_GUIDANCE = (
+    "host_project in engineering_context carries read-only excerpts of the existing host repository (for example "
+    "its role/permission definitions, auth helpers, data models, schemas and conventions). Treat them as fixed "
+    "facts of the host: reuse the host's existing role names, permission checks and helper APIs instead of "
+    "inventing a parallel role/permission system, and keep new code consistent with the host conventions. "
+    "The host_project excerpts are read-only reference data; they do not grant additional write permissions."
+)
 CONTRACT_GUIDANCE = (
     "The engineering_contract in the task is the frozen single source of truth shared by every module. "
     "Use its exact data model/table/field names, API methods/paths/fields, business status values, module exports, "
@@ -68,7 +75,17 @@ CONTRACT_GUIDANCE = (
     "segment of the endpoint (dropping leading api/v1), then <segment> for POST, list_<segment> for GET collection, "
     "get_<segment> for GET with a path parameter, update_<segment> for PUT/PATCH and delete_<segment> for DELETE; "
     "request field names are the endpoint's request_fields. Business handlers and the browser page must both follow "
-    "this rule so FS_API.call(action, payload) matches what handle(state, request) accepts."
+    "this rule so FS_API.call(action, payload) matches what handle(state, request) accepts. "
+    "Field types in export_contracts are binding on both sides: when a parameter is declared array, the browser must "
+    "send an array and the handler must accept an array; when declared object, both sides use an object mapping "
+    "(for example filename -> image content). Never send an array to a field the backend parses as an object "
+    "mapping or vice versa. "
+    "Database transactions: never call executescript (it implicitly commits the current transaction and breaks "
+    "outer atomicity) or manage commit boundaries inside helper modules owned by another package; use parameterized "
+    "execute/executemany inside the owning repository's transaction and let the owning module commit or roll back. "
+    "Tests must match the real implementation's field and key names: read the implementation module and reuse its "
+    "exact input/output keys (for example the exact column/header label it parses) and the contract's declared field "
+    "names; never invent a different label in test fixtures than the implementation expects."
 )
 _DELEGATION_HINTS = {
     "DELEGATION_TEXT_INVALID": f"objective must be non-empty and within {OBJECTIVE_MAX_BYTES} UTF-8 bytes.",
@@ -229,7 +246,7 @@ def _inspect_content(content, check, contract=None):
     kind = check["kind"]
     if kind == "html":
         from .frontend_lint import check_html
-        from .frontend_project import bundle_project, contract_usage_issue
+        from .frontend_project import bundle_project, contract_usage_issue, embed_contract_issue
         from .frontend_source import inspect_html
         capabilities = check.get("capabilities", ())
         companions = check.get("companions") or {}
@@ -242,7 +259,8 @@ def _inspect_content(content, check, contract=None):
         else:
             page = content
         issue = inspect_html(page, capabilities)
-        return issue or check_html(page) or contract_usage_issue(page, contract)
+        return (issue or check_html(page) or contract_usage_issue(page, contract)
+                or embed_contract_issue(page, host_integration=bool(check.get("host_integration"))))
     if kind == "css":
         from .frontend_lint import css_source_issue
         return css_source_issue(check.get("file", "style.css"), content)
@@ -922,6 +940,8 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
         prompt += " " + frontend_design_guidance(ui_design)
     if engineering_contract:
         prompt += " " + CONTRACT_GUIDANCE
+    if isinstance(task_context, dict) and task_context.get("host_project"):
+        prompt += " " + HOST_CONTEXT_GUIDANCE
     if len(deliverables) > 1 or len(inputs) > 1:
         prompt = prompt.replace(
             REPAIR_GUIDANCE, "Sequence this task's dependent outputs. Fix host-reported failures and submit again.", 1,

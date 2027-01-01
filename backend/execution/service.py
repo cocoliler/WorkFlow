@@ -15,7 +15,7 @@ from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import (acceptance, artifact_cache, assembly, assembly_verify, browser_verify, contract_verify, controls, delivery_build,
                delivery_manifest, delivery_profile, frontend_e2e, frontend_project, git_base, interface_check, journal,
-               model_nodes, repair, rework, security_check, service_probe, verification_agent)
+               model_nodes, repair, rework, security_check, service_probe, test_consistency, verification_agent)
 from .frontend_design import FRONTEND_ARTIFACT_BYTES, frontend_design_guidance
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
@@ -48,6 +48,13 @@ def _checklist(results):
     """把一轮检查压成进度事件载荷：界面只需要用例名与通过与否。"""
     return {"status": "PASSED" if all(item["status"] == "PASS" for item in results) else "FAILED",
             "checks": [{"case_id": item["case_id"], "status": item["status"]} for item in results]}
+
+
+def _current_cycle(conn, run_id):
+    """当前重试周期：首次执行为 1，每次人工/程序显式重试开启新的返工预算周期。"""
+    row = conn.execute("SELECT MAX(cycle) AS cycle FROM execution_retry_cycles WHERE run_id=?",
+                       (run_id,)).fetchone()
+    return int(row["cycle"]) if row is not None and row["cycle"] is not None else 1
 
 
 class ExecutionService:
@@ -375,6 +382,10 @@ class ExecutionService:
                                 RETURNING *""", (run_id,)).fetchall()
         for node in pending:
             journal.append(conn, run, "node.retrying", {"status": "PENDING"}, node=node)
+        cycle = _current_cycle(conn, run_id)
+        conn.execute("""INSERT INTO execution_retry_cycles (run_id,cycle,created_at) VALUES (?,?,?)
+                        ON CONFLICT(run_id,cycle) DO UPDATE SET created_at=excluded.created_at""",
+                     (run_id, cycle + 1, timestamp()))
         journal.update_run(conn, run, "QUEUED", event_type="run.retry_requested")
 
     def _verify_binding(self, conn, run):
@@ -848,10 +859,11 @@ class ExecutionService:
         if attempt is None:
             terminal_code = "REWORK_EXHAUSTED"
         while attempt is not None:
-            if attempt > attempts:
+            round_no = self._attempt_round(run["id"], attempt)
+            if round_no > attempts:
+                # 同一重试周期内的返工预算已经用尽：明确落一条耗尽记录并失败，绝不空转跳过循环。
                 with self.store._write() as conn:
-                    conn.execute("""UPDATE execution_rework SET status='EXHAUSTED',updated_at=?
-                                    WHERE run_id=? AND attempt=?""", (timestamp(), run["id"], attempt))
+                    self._record_rework(conn, run, attempt, "EXHAUSTED", None, [], [])
                     self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
                 terminal_code = "REWORK_EXHAUSTED"
                 break
@@ -877,7 +889,7 @@ class ExecutionService:
                 already_recorded = False
                 if error.code in WORKFLOW_RETRYABLE_CODES and recoverable:
                     decision = self._recover_workflow_failure(
-                        run, binding, ir, attempt, attempts, recoverable, error)
+                        run, binding, ir, attempt, round_no, attempts, recoverable, error)
                     already_recorded = True
                     if decision == "rework":
                         abort.clear()
@@ -936,11 +948,12 @@ class ExecutionService:
                             report = acceptance.failure_report(
                                 "ACCEPTANCE_REPORT_MISSING", "交付清单缺少有效的五层验收报告")
                         passed_report = valid_report and acceptance.passed(report)
+                        targets = [] if passed_report else self._repair_targets_from_report(report, binding)
                         self._record_acceptance(conn, run, attempt, report)
                         journal.append(conn, run, "acceptance.completed",
                                        {**acceptance.progress_payload(report), "attempt": attempt})
                         outcome = {"status": "PASSED" if passed_report else "FAILED", "checks": [],
-                                   "issues": [], "node_ids": [], "agent": None, "acceptance": report,
+                                   "issues": [], "node_ids": targets, "agent": None, "acceptance": report,
                                    "entries": [],
                                    "signature": f"delivery-acceptance:{report.get('failed_layer')}"}
                         self._settle_rework(conn, run, attempt,
@@ -953,14 +966,18 @@ class ExecutionService:
                         if passed_report:
                             self._update_repair_tasks(conn, run["id"], attempt, "RESOLVED")
                         else:
+                            # P1-11：交付验收失败同样要留下失败的修复任务与定向返工节点，
+                            # 返工结束后不能存在"没有修复任务/没有返工目标"的悬空验收失败。
                             self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                            self._record_unresolved_tasks(conn, run, attempt, report, binding, targets, outcome)
                 except ExecutionFailure as error:
                     # 清单/验收未通过时同样要留下与运行失败一致的验收结论和台账，
                     # 否则历史 PASSED/FAILED 记录会与本次失败互相矛盾，且再次重试无法正确编号。
                     report = acceptance.failure_report(error.code, str(error))
+                    targets = self._repair_targets_from_report(report, binding)
                     outcome = {"status": "FAILED", "checks": [{
                         "case_id": "delivery:manifest", "status": "FAIL", "code": error.code,
-                        "stderr_tail": error.code}], "issues": [], "node_ids": [], "agent": None,
+                        "stderr_tail": error.code}], "issues": [], "node_ids": targets, "agent": None,
                         "acceptance": report, "entries": []}
                     outcome["signature"] = rework.failure_signature(outcome["checks"], [], None)
                     with self.store._write() as conn:
@@ -969,6 +986,7 @@ class ExecutionService:
                                        {**acceptance.progress_payload(report), "attempt": attempt})
                         self._settle_rework(conn, run, attempt, "FAILED", outcome)
                         self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                        self._record_unresolved_tasks(conn, run, attempt, report, binding, targets, outcome)
                     raise
                 last_outcome = {"status": "PASSED" if passed_report else "FAILED", "acceptance": report}
                 completed = passed_report
@@ -978,7 +996,7 @@ class ExecutionService:
             outcome = self._assemble_and_verify(run, binding, run_workspace, isolated, attempt=attempt)
             last_outcome = outcome
             report = outcome.get("acceptance")
-            decision = rework.decide(passed=outcome["status"] == "PASSED", attempt=attempt,
+            decision = rework.decide(passed=outcome["status"] == "PASSED", attempt=round_no,
                                      attempts=attempts, current=outcome["signature"],
                                      previous=self._previous_signature(run["id"], attempt))
             if decision == "rework" and not (outcome["node_ids"]
@@ -1041,7 +1059,7 @@ class ExecutionService:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
             current = journal.require_run(conn, run["project_id"], run["id"])
-            if completed or (fixture_profile and last_outcome is not None):
+            if completed or (fixture_profile and (last_outcome or {}).get("status") == "PASSED"):
                 issues = self._completion_issues(conn, run, binding, fixture_profile=fixture_profile,
                                                  include_tasks=False)
                 if issues:
@@ -1064,8 +1082,10 @@ class ExecutionService:
                     else:
                         journal.update_run(conn, current, "SUCCEEDED")
             elif last_outcome is not None and last_outcome.get("status") != "PASSED":
+                self._close_unresolved_repairs(conn, run, binding, attempt, last_outcome.get("acceptance"))
                 journal.update_run(conn, current, "FAILED", "ACCEPTANCE_FAILED")
             else:
+                self._close_unresolved_repairs(conn, run, binding, attempt, None)
                 journal.update_run(conn, current, "FAILED", terminal_code or "REWORK_EXHAUSTED")
 
     @staticmethod
@@ -1180,6 +1200,56 @@ class ExecutionService:
         return issues
 
     @staticmethod
+    def _repair_targets_from_report(report, binding):
+        """从验收报告失败模块/节点推导定向返工节点；无归属时回退到实现类 Agent 节点。"""
+        ir = (binding or {}).get("ir") or {}
+        nodes = {node.get("node_id"): node for node in ir.get("nodes") or ()
+                 if isinstance(node, dict) and node.get("node_id")}
+        targets = {node for node in (report or {}).get("failed_nodes") or ()
+                   if isinstance(node, str) and node in nodes}
+        _, package_nodes = repair.node_context(binding)
+        for module in (report or {}).get("failed_modules") or ():
+            targets |= set(package_nodes.get(module, ()))
+        if not targets:
+            targets = {node_id for node_id, node in nodes.items() if node.get("kind") in {"agent", "llm"}}
+        return sorted(targets)
+
+    def _record_unresolved_tasks(self, conn, run, attempt, report, binding, fallback_nodes, outcome):
+        """P1-11：为仍未消除的验收失败落库 FAILED 修复任务与诊断事件（同轮已有任务不重复创建）。"""
+        existing = {row["task_id"] for row in self._repair_tasks(conn, run["id"])}
+        tasks = repair.build_tasks(attempt, list(outcome.get("checks") or ()), list(outcome.get("entries") or ()),
+                                   binding=binding, contract=self._contract(binding),
+                                   fallback_nodes=fallback_nodes, acceptance_report=report)
+        if not tasks:
+            layers = (report or {}).get("failed_layers") or [(report or {}).get("failed_layer") or "L1"]
+            tasks = [{"task_id": f"repair-{attempt}-{index}", "attempt": attempt, "layer": layer,
+                      "node_id": fallback_nodes[0] if len(fallback_nodes) == 1 else None,
+                      "module": None, "code": f"{str(layer).replace(':', '_')}_UNRESOLVED",
+                      "codes": [f"{str(layer).replace(':', '_')}_UNRESOLVED"],
+                      "reason": "验收未通过且无法定位到具体失败检查项", "failures": []}
+                     for index, layer in enumerate(layers, 1)]
+        fresh = [task for task in tasks if task["task_id"] not in existing]
+        if not fresh:
+            return []
+        self._record_repair_tasks(conn, run, fresh, status="FAILED")
+        journal.append(conn, run, "repair.diagnosed", {
+            "attempt": attempt, "target_attempt": attempt, "task_count": len(fresh),
+            "failed_layers": (report or {}).get("failed_layers", []),
+            "failed_modules": (report or {}).get("failed_modules", [])})
+        for task in fresh:
+            journal.append(conn, run, "repair.task.created", repair.task_summary(task))
+        return fresh
+
+    def _close_unresolved_repairs(self, conn, run, binding, attempt, report):
+        """失败终态收口：未决修复任务统一落 FAILED，并保证最后失败轮有可追溯的失败修复任务。"""
+        conn.execute("""UPDATE execution_repair_tasks SET status='FAILED',updated_at=?
+                        WHERE run_id=? AND status IN ('OPEN','RUNNING')""", (timestamp(), run["id"]))
+        if not isinstance(report, dict) or acceptance.passed(report) or attempt is None:
+            return
+        targets = self._repair_targets_from_report(report, binding)
+        self._record_unresolved_tasks(conn, run, attempt, report, binding, targets, {"checks": [], "entries": []})
+
+    @staticmethod
     def _resolve_repair_tasks(conn, run, attempt):
         """最终完整性校验通过后，把历史轮次遗留的修复任务统一标记为已解决。"""
         rows = conn.execute(
@@ -1281,7 +1351,7 @@ class ExecutionService:
                 modules.add(issue["module"])
         return sources, sorted(modules)
 
-    def _recover_workflow_failure(self, run, binding, ir, attempt, attempts, failures, error):
+    def _recover_workflow_failure(self, run, binding, ir, attempt, round_no, attempts, failures, error):
         """显式工作流检查节点失败后的自动修复：定位源码节点、生成任务并返回是否继续返工。"""
         primary = failures[0]
         failed_ids = sorted({item["node_id"] for item in failures if item.get("node_id")})
@@ -1308,15 +1378,15 @@ class ExecutionService:
             "node_ids": sources or failed_ids, **({"module": module} if module else {}),
         }
         return self._workflow_retry_response(
-            run, binding, check, layer, message, sources, failed_ids, modules, attempt, attempts)
+            run, binding, check, layer, message, sources, failed_ids, modules, attempt, round_no, attempts)
 
     def _workflow_retry_response(self, run, binding, check, layer, message, sources, failed_ids, modules,
-                                 attempt, attempts):
+                                 attempt, round_no, attempts):
         report = acceptance.failure_report(check["code"], message, layer=layer)
         report["failed_nodes"] = sorted(sources)
         report["failed_modules"] = sorted(modules)
         signature = rework.failure_signature([check], [], None)
-        decision = rework.decide(passed=False, attempt=attempt, attempts=attempts, current=signature,
+        decision = rework.decide(passed=False, attempt=round_no, attempts=attempts, current=signature,
                                  previous=self._previous_signature(run["id"], attempt))
         nodes_to_reset = sorted(set(sources) | set(failed_ids))
         outcome = {
@@ -1375,33 +1445,56 @@ class ExecutionService:
     @staticmethod
     def _record_rework(conn, run, attempt, status, signature, failures, nodes):
         now = timestamp()
+        cycle = _current_cycle(conn, run["id"])
         conn.execute("""INSERT INTO execution_rework
-                        (run_id,attempt,status,signature,failures_json,nodes_json,created_at,updated_at)
-                        VALUES (?,?,?,?,?,?,?,?)
+                        (run_id,attempt,status,signature,failures_json,nodes_json,cycle,created_at,updated_at)
+                        VALUES (?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(run_id,attempt) DO UPDATE SET status=excluded.status,
                         signature=excluded.signature, failures_json=excluded.failures_json,
-                        nodes_json=excluded.nodes_json, updated_at=excluded.updated_at""",
-                     (run["id"], attempt, status, signature, dump(failures), dump(nodes), now, now))
+                        nodes_json=excluded.nodes_json, cycle=excluded.cycle, updated_at=excluded.updated_at""",
+                     (run["id"], attempt, status, signature, dump(failures), dump(nodes), cycle, now, now))
 
     def _next_attempt(self, run_id):
-        """下一轮编号：首轮从 1 开始，重启时接着未完成的尝试，终态后不再返工。"""
+        """下一轮编号：每个重试周期独立计算。
+
+        首轮从 1 开始；本轮周期内的自动返工终态后不再自动递增；但用户/程序
+        显式发起 retry 会在 `execution_retry_cycles` 写入新周期，从而重新获得
+        完整的返工预算并继续全局递增的 attempt 编号（历史记录不丢失）。
+        """
         with self.store.connect() as conn:
             conn.execute("BEGIN")
-            rows = conn.execute("SELECT attempt,status FROM execution_rework WHERE run_id=? ORDER BY attempt",
+            cycle = _current_cycle(conn, run_id)
+            rows = conn.execute("SELECT attempt,status,cycle FROM execution_rework WHERE run_id=? ORDER BY attempt",
                                 (run_id,)).fetchall()
         if not rows:
             return 1
-        last = rows[-1]
+        current = [row for row in rows if row["cycle"] == cycle]
+        if not current:
+            return rows[-1]["attempt"] + 1
+        last = current[-1]
         if last["status"] in rework.TERMINAL:
             return None
         return last["attempt"] if last["status"] == "RUNNING" else last["attempt"] + 1
 
+    def _attempt_round(self, run_id, attempt):
+        """attempt 在所属重试周期内的轮次（1 起），用于判断返工预算与熔断。"""
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            cycle = _current_cycle(conn, run_id)
+            row = conn.execute("SELECT MIN(attempt) AS first FROM execution_rework WHERE run_id=? AND cycle=?",
+                               (run_id, cycle)).fetchone()
+        first = row["first"] if row is not None else None
+        return 1 if first is None else max(1, attempt - first + 1)
+
     def _previous_signature(self, run_id, attempt):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
-            row = conn.execute("SELECT signature FROM execution_rework WHERE run_id=? AND attempt=?",
+            cycle = _current_cycle(conn, run_id)
+            row = conn.execute("SELECT signature,cycle FROM execution_rework WHERE run_id=? AND attempt=?",
                                (run_id, attempt - 1)).fetchone()
-        return None if row is None else row["signature"]
+        if row is None or row["cycle"] != cycle:
+            return None
+        return row["signature"]
 
     @staticmethod
     def _rework_scope(ir, node_ids, completed=None):
@@ -1821,6 +1914,11 @@ class ExecutionService:
         if contract_checks:
             checks.extend(contract_checks)
             self._progress(run, "assembly.contract.completed", _checklist(contract_checks))
+        consistency_checks = [] if fixture else test_consistency.check_root(
+            root, entries, package_files=package_files)
+        if consistency_checks:
+            checks.extend(consistency_checks)
+            self._progress(run, "assembly.tests.completed", _checklist(consistency_checks))
 
         # L4：真实启动本机服务并通过 HTTP 探测首页、健康检查与契约 API。
         service_checks = service_probe.probe_service(root, entries, contract=contract) if service_entries else []
@@ -1891,7 +1989,7 @@ class ExecutionService:
             self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
             for item in host_checks:
                 self._record_check(conn, run["id"], item, "HOST")
-            for item in security_checks + imports_checks + contract_checks + service_checks + browser_checks:
+            for item in security_checks + imports_checks + contract_checks + consistency_checks + service_checks + browser_checks:
                 origin = "CONTRACT" if item.get("case_id", "").startswith("contract:") else (
                     "BROWSER" if item.get("case_id", "").startswith("browser") else "HOST")
                 self._record_check(conn, run["id"], item, origin)
@@ -2156,7 +2254,8 @@ class ExecutionService:
 
                 def html_check():
                     return {"kind": "html", "required_names": [], "max_bytes": FRONTEND_ARTIFACT_BYTES,
-                            "capabilities": ui_capabilities}
+                            "capabilities": ui_capabilities,
+                            "host_integration": bool((ui_design.get("host_integration") or {}).get("required"))}
 
                 e2e_output = any(
                     frontend_e2e.is_spec_path(str(port.get("target_path") or "").replace("\\", "/"))
@@ -2185,6 +2284,16 @@ class ExecutionService:
                         return [{"deliverable_id": item["deliverable_id"], "code": "GIT_BASE_NO_CHANGE"}
                                 for item in artifacts if item["deliverable_id"] in base_files
                                 and item["sha256"] == base_files[item["deliverable_id"]]["sha256"]]
+                host_context = baseline.context() if baseline else []
+                if host_context:
+                    # 宿主项目上下文：把既有角色/权限/模型/约定片段交给节点，避免另起一套与宿主冲突的权限体系。
+                    node_context_now = (arguments["node"].get("task_context")
+                                        if isinstance(arguments["node"].get("task_context"), dict) else {})
+                    arguments["node"] = {**arguments["node"], "task_context": {
+                        **node_context_now,
+                        "host_project": {"repository_id": baseline.snapshot.get("repository_id"),
+                                         "context": host_context},
+                    }}
                 if delivery is not None:
                     mapped_ports = {row["from_port"]: row["to_port"] for row in ir["data_bindings"]
                                     if row["to_node"] == delivery["check_node_id"] and row.get("from_node") == node_id}

@@ -465,8 +465,11 @@ def compile_package(package, resource, *, workflow=None):
         ports = []
         for port in node["output_ports"]:
             item = next(entry for entry in task.deliverables if entry.id == port["id"])
+            # 推断路径必须全局唯一：不同任务常使用同名交付物（如都为 patch），
+            # 只按 deliverable id 推断会把两个任务的产物落到同一路径导致组装冲突。
+            inferred = inferred_target_path(f"{task_id}_{port['id']}")
             ports.append({**port, "description": item.text,
-                          "target_path": item.target_path or inferred_target_path(port["id"]),
+                          "target_path": item.target_path or inferred,
                           "target_path_inferred": item.target_path is None})
         node["output_ports"] = ports
         understanding = content.blueprint.understanding

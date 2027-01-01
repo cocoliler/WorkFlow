@@ -13,6 +13,8 @@ import re
 _CREATE_TABLE = re.compile(
     r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 _FORMAT_CALLS = {"strftime", "strptime"}
+#: 会绕过参数绑定并隐式提交当前事务的调用：在共享事务里调用会让外层事务提前提交、破坏原子性。
+_TRANSACTION_SCRIPT_CALLS = {"executescript"}
 
 
 def _definition(projection):
@@ -30,8 +32,6 @@ def _python_tree(content):
 
 def _violations(content, check_kind, projection, package_id):
     definition = _definition(projection)
-    if not definition:
-        return []
     issues, seen = [], set()
 
     def add(code, message):
@@ -41,6 +41,21 @@ def _violations(content, check_kind, projection, package_id):
             issues.append({"code": code, "message": message})
 
     tree = _python_tree(content) if check_kind == "python" else None
+    # 0) 事务边界：executescript 会隐式提交当前事务；共享连接上调用会让外层事务提前提交，
+    # 使归属模块的提交/回滚失效。无论契约是否已冻结，都必须在节点提交时拦截。
+    if tree is not None:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = (func.attr if isinstance(func, ast.Attribute)
+                    else func.id if isinstance(func, ast.Name) else None)
+            if name in _TRANSACTION_SCRIPT_CALLS:
+                add("CONTRACT_TRANSACTION_SCRIPT",
+                    f"调用 {name} 会隐式提交当前数据库事务并破坏外层事务原子性；"
+                    "模块内必须使用参数化的 execute/executemany，事务边界由数据表归属模块统一管理")
+    if not definition:
+        return issues
     # 1) 数据库归属：任何模块都不能重新创建其他模块拥有的表，也不能创建契约外的新表。
     models = definition.get("data_models") or []
     owners = {}

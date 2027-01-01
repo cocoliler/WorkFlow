@@ -37,6 +37,13 @@ _OPT_OUT = re.compile(
     r"JSON\s*输入框.{0,12}(?:提交|输入)",
     re.IGNORECASE,
 )
+#: 宿主集成/嵌入需求：界面需要作为片段或组件挂载进已有宿主页面，而不是独立页面或独立弹窗。
+_HOST_EMBED = re.compile(
+    r"嵌入(?:到|进|入)?|挂载(?:到|进|入)?|作为.{0,12}(?:片段|组件|子模块|局部).{0,16}(?:集成|接入|嵌入|复用|提供)?|"
+    r"(?:集成|接入|嵌入)(?:到|进|入).{0,16}(?:现有|已有|宿主|主站|后台|原|既有)|"
+    r"宿主(?:页面|系统|项目|应用|框架)|现有(?:页面|系统|项目|后台).{0,16}(?:集成|接入|嵌入|挂载|复用)",
+    re.IGNORECASE,
+)
 
 #: 通用界面能力目录：id -> (中文标签, 触发词正则, 设计要点)。触发词只描述产品能力，与行业无关。
 CAPABILITY_SPECS = {
@@ -158,6 +165,14 @@ def _theme_context(lines: list[str], required: bool):
     return select_theme("\n".join(lines), "\n".join(lines))
 
 
+def _host_integration(lines: list[str], ui_required: bool) -> dict:
+    """签收原文是否要求嵌入宿主页面/以片段形式集成；无界面需求时不适用。"""
+    if not ui_required:
+        return {"required": False, "evidence": []}
+    evidence = [line[:240] for line in lines if _HOST_EMBED.search(line)]
+    return {"required": bool(evidence), "evidence": evidence[:4]}
+
+
 def ui_design_context(content) -> dict:
     """返回前端设计上下文：required、deliverable、capabilities、evidence、theme（来自签收原文）。"""
     lines = _texts(content)
@@ -165,7 +180,8 @@ def ui_design_context(content) -> dict:
     evidence = [line[:360] for line in lines if _UI_TERMS.search(line) or _UI_DELIVERY.search(line)]
     if _OPT_OUT.search(joined):
         return {"required": False, "deliverable": None, "reason": "explicit_opt_out",
-                "evidence": evidence[:6], "capabilities": [], "theme": None}
+                "evidence": evidence[:6], "capabilities": [], "theme": None,
+                "host_integration": {"required": False, "evidence": []}}
     web = bool(_WEB_TARGET.search(joined))
     ui = bool(_UI_TERMS.search(joined)) or bool(_UI_DELIVERY.search(joined))
     required = ui and (web or bool(_UI_DELIVERY.search(joined)))
@@ -176,6 +192,7 @@ def ui_design_context(content) -> dict:
         "evidence": evidence[:8],
         "capabilities": _capabilities(lines, required),
         "theme": _theme_context(lines, required),
+        "host_integration": _host_integration(lines, required),
     }
 
 
