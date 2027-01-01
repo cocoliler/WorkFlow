@@ -42,10 +42,13 @@ _CONTRACT = (
     "依据签收规格、设计摘要和实施骨架，生成全项目唯一冻结的工程统一契约。"
     "必须统一：数据库表与字段（data_models，每张表只能有一个 owner_package）、HTTP API（api_endpoints，"
     "含 owner_package、请求与响应字段）、业务状态枚举（status_enums，值集合唯一）、"
-    "模块对外接口（module_interfaces，每个工作包恰好一项，声明职责、导出符号 exports 和依赖 depends_on）"
-    "以及时间等格式约定（conventions，datetime_format 必须使用 Python strftime 格式）。"
-    "owner_package 与 depends_on 只引用工作包 ID；depends_on 必须与工作包 inputs 的包依赖完全一致；"
-    "表名、状态名、API 方法与路径不得重复。后续任务与执行节点只能复用这份契约，不得另建表、另定状态或重写其他模块业务。"
+    "模块对外接口（module_interfaces，每个工作包恰好一项，声明职责、导出符号 exports、跨包依赖 depends_on "
+    "和每个导出的可执行接口契约 export_contracts：name 必须恰等于 exports、kind 为 function/class/module、"
+    "description、parameters（name/type/required/description，type 仅用 any/string/number/integer/boolean/object/array）、"
+    "returns（同字段结构）与 errors 错误码列表），以及时间等格式约定（conventions，datetime_format 必须使用 Python strftime 格式）。"
+    "同一导出符号只能由唯一工作包声明；owner_package 与 depends_on 只引用工作包 ID；depends_on 必须与工作包 inputs 的包依赖完全一致；"
+    "表名、状态名、API 方法与路径不得重复。后续任务与执行节点只能复用这份契约，不得另建表、另定状态、另导同名符号或重写其他模块业务；"
+    "实现导出函数时必须使用 export_contracts 中声明的参数名顺序和错误码。"
 )
 _MODULE = (
     "只分解当前工作包，任务必须有明确目标、可验收产物和原始需求引用。"
@@ -121,7 +124,8 @@ def _parse(response, contract):
             "understanding", "packages", "inputs", "outputs", "exports", "imports", "proposal", "milestones",
             "task_id", "output_id", "package_id", "deliverable_id", "blocking_questions",
             "architecture", "conventions", "data_models", "api_endpoints", "status_enums", "module_interfaces",
-            "fields", "method", "path", "values", "depends_on", "owner_package",
+            "fields", "method", "path", "values", "depends_on", "owner_package", "export_contracts", "kind",
+            "parameters", "returns", "errors", "required", "type",
         }) for item in error.errors(include_input=False, include_context=False, include_url=False)[:5])
         raise StageIssue(f"阶段输出不符合契约，请检查 {locations or '/'}") from None
 

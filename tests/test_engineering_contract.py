@@ -30,8 +30,22 @@ def contract_payload():
             "values": ["pending", "paid", "used"],
         }],
         "module_interfaces": [
-            {"package_id": "core", "responsibility": "订单与状态", "exports": ["create_order"], "depends_on": []},
-            {"package_id": "api", "responsibility": "HTTP 接口", "exports": ["handle"], "depends_on": ["core"]},
+            {"package_id": "core", "responsibility": "订单与状态", "exports": ["create_order"], "depends_on": [],
+             "export_contracts": [{
+                 "name": "create_order", "kind": "function", "description": "创建订单",
+                 "parameters": [{"name": "order_id", "type": "string", "required": True, "description": "订单主键"},
+                                {"name": "status", "type": "string", "required": True, "description": "初始状态"}],
+                 "returns": [{"name": "order_id", "type": "string", "required": True, "description": "订单主键"},
+                             {"name": "status", "type": "string", "required": True, "description": "订单状态"}],
+                 "errors": ["ORDER_CONFLICT"],
+             }]},
+            {"package_id": "api", "responsibility": "HTTP 接口", "exports": ["handle"], "depends_on": ["core"],
+             "export_contracts": [{
+                 "name": "handle", "kind": "function", "description": "HTTP 请求入口",
+                 "parameters": [{"name": "request", "type": "object", "required": True, "description": "请求对象"}],
+                 "returns": [{"name": "ok", "type": "boolean", "required": True, "description": "是否成功"}],
+                 "errors": ["INVALID_REQUEST"],
+             }]},
         ],
     }
 
@@ -57,6 +71,24 @@ def test_contract_requires_module_dependency_and_unique_status_values():
     bad_time["conventions"]["datetime_format"] = "YYYY-MM-DD"
     with pytest.raises(StageIssue, match="strftime"):
         EngineeringContract.model_validate(bad_time).check(PACKAGES)
+
+    incomplete = contract_payload()
+    incomplete["module_interfaces"][0]["export_contracts"] = []
+    with pytest.raises(StageIssue, match="export_contracts"):
+        EngineeringContract.model_validate(incomplete).check(PACKAGES)
+
+    duplicate_param = contract_payload()
+    duplicate_param["module_interfaces"][0]["export_contracts"][0]["parameters"][1]["name"] = "order_id"
+    with pytest.raises(StageIssue, match="参数存在重复"):
+        EngineeringContract.model_validate(duplicate_param).check(PACKAGES)
+
+    duplicate_export = contract_payload()
+    duplicate_export["module_interfaces"][1]["exports"] = ["handle", "create_order"]
+    duplicate_export["module_interfaces"][1]["export_contracts"].append({
+        "name": "create_order", "kind": "function", "description": "重复导出", "parameters": [], "returns": [], "errors": [],
+    })
+    with pytest.raises(StageIssue, match="重复声明"):
+        EngineeringContract.model_validate(duplicate_export).check(PACKAGES)
 
 
 def test_contract_projection_hash_and_missing_or_invalid_findings():
@@ -90,7 +122,10 @@ def test_execution_rejects_duplicate_schema_interface_and_datetime_format():
     assert {"CONTRACT_TABLE_OWNERSHIP", "CONTRACT_INTERFACE_DUPLICATE", "CONTRACT_DATETIME_FORMAT"} <= codes
     compliant = (
         "import core\n"
-        "def handle():\n    return core.create_order()\n"
+        "def handle(request):\n    return core.create_order(request['id'], request['status'])\n"
         "def now():\n    return __import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M:%S')\n"
     )
     assert all_violations(compliant, {"kind": "python"}, projection, "api") == []
+    signature = "def handle():\n    return {'ok': True}\n"
+    issues = all_violations(signature, {"kind": "python"}, projection, "api")
+    assert [item["code"] for item in issues] == ["CONTRACT_INTERFACE_SIGNATURE"]

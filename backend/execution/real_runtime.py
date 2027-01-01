@@ -55,9 +55,11 @@ CREDENTIAL = re.compile(
 REPAIR_GUIDANCE = "If the host reports verification issues, use their details to fix the outputs and submit again."
 CONTRACT_GUIDANCE = (
     "The engineering_contract in the task is the frozen single source of truth shared by every module. "
-    "Use its exact data model/table/field names, API methods/paths/fields, business status values, module exports and "
-    "datetime_format. Reuse upstream modules through the declared interfaces by importing their artifacts; never "
-    "recreate their tables, statuses, routes or business logic, and never add tables or exported symbols outside the "
+    "Use its exact data model/table/field names, API methods/paths/fields, business status values, module exports, "
+    "export_contracts (parameter names/order, returns and error codes) and datetime_format. Each symbol is exported "
+    "by exactly one package; implement your package's exported functions with the contract's declared parameter names "
+    "in order and expose the declared error codes, and reuse upstream modules through their exports instead of "
+    "recreating their tables, statuses, routes or business logic. Never add tables or exported symbols outside the "
     "contract. Only own and modify the outputs assigned to your package."
 )
 _DELEGATION_HINTS = {

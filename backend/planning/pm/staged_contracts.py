@@ -11,7 +11,7 @@ from backend.planning.se_contracts.tasks import Deliverable
 
 MAX_PACKAGES = 12
 MAX_PACKAGE_TASKS = 18
-MAX_CONTRACT_BYTES = 16_000
+MAX_CONTRACT_BYTES = 24_000
 CONTRACT_SCHEMA_VERSION = "1.0"
 
 
@@ -132,11 +132,32 @@ class StatusEnum(StrictModel):
     values: list[ShortText] = Field(min_length=1, max_length=16)
 
 
+class InterfaceField(StrictModel):
+    """导出接口的参数或返回字段；name 必须与代码/结果字段名一致。"""
+
+    name: Identifier
+    type: Literal["any", "string", "number", "integer", "boolean", "object", "array"] = "any"
+    required: bool = True
+    description: ShortText
+
+
+class ExportContract(StrictModel):
+    """每个导出符号的可执行接口契约，用于静态校验与跨模块契约测试。"""
+
+    name: Identifier
+    kind: Literal["function", "class", "module"] = "function"
+    description: ShortText
+    parameters: list[InterfaceField] = Field(default_factory=list, max_length=20)
+    returns: list[InterfaceField] = Field(default_factory=list, max_length=20)
+    errors: list[Identifier] = Field(default_factory=list, max_length=16)
+
+
 class ModuleInterface(StrictModel):
     package_id: Identifier
     responsibility: ShortText
     exports: list[Identifier] = Field(min_length=1, max_length=20)
     depends_on: list[Identifier] = Field(default_factory=list, max_length=12)
+    export_contracts: list[ExportContract] = Field(default_factory=list, max_length=20)
 
 
 class EngineeringContract(StrictModel):
@@ -170,6 +191,8 @@ class EngineeringContract(StrictModel):
             raise StageIssue("module_interfaces 存在重复的工作包")
         if set(interfaces) != set(packages):
             raise StageIssue("module_interfaces 必须恰好覆盖全部工作包")
+        export_owners = {}
+        has_contracts = any(item.export_contracts for item in self.module_interfaces)
         for package_id, item in interfaces.items():
             if len(set(item.exports)) != len(item.exports):
                 raise StageIssue(f"工作包 {package_id} 的导出符号存在重复")
@@ -177,6 +200,28 @@ class EngineeringContract(StrictModel):
                 raise StageIssue(f"工作包 {package_id} 的依赖包含自身或重复项")
             if set(item.depends_on) != inputs[package_id]:
                 raise StageIssue(f"工作包 {package_id} 的接口依赖必须与工作包输入依赖一致")
+            for symbol in item.exports:
+                if symbol in export_owners:
+                    raise StageIssue(
+                        f"导出符号 {symbol} 被工作包 {export_owners[symbol]} 与 {package_id} 重复声明；"
+                        "同一接口只能由唯一工作包导出，其他工作包必须复用")
+                export_owners[symbol] = package_id
+            contracts = item.export_contracts
+            if has_contracts and not contracts:
+                raise StageIssue(f"工作包 {package_id} 的 export_contracts 缺失；声明了接口契约时必须逐一提供")
+            if contracts:
+                names = [contract.name for contract in contracts]
+                if len(names) != len(set(names)):
+                    raise StageIssue(f"工作包 {package_id} 的 export_contracts 存在重复符号")
+                if set(names) != set(item.exports):
+                    raise StageIssue(f"工作包 {package_id} 的 export_contracts 必须逐一且恰好覆盖 exports")
+                for contract in contracts:
+                    for label, values in (("参数", [field.name for field in contract.parameters]),
+                                          ("返回字段", [field.name for field in contract.returns])):
+                        if len(values) != len(set(values)):
+                            raise StageIssue(f"工作包 {package_id} 导出 {contract.name} 的{label}存在重复")
+                    if len(set(contract.errors)) != len(contract.errors):
+                        raise StageIssue(f"工作包 {package_id} 导出 {contract.name} 的错误码存在重复")
         try:
             tuple(TopologicalSorter({
                 item.package_id: set(item.depends_on) for item in self.module_interfaces

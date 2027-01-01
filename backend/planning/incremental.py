@@ -26,6 +26,8 @@ _SYSTEM = (
     "只处理 affected_tasks 和新需求。每项受影响任务必须显式保留、用原 ID 更新、或因规格变化确需删除时标记删除。"
     "更新必须提供完整任务。新增任务使用未使用的新 ID，不得通过删除和新增改换既有任务 ID。"
     "维护依赖和输入交付契约，保留稳定的交付物 ID，保护范围外任务。"
+    "必须复用输入中的冻结 engineering_contract：沿用其数据表、字段、API、状态值、模块导出与 export_contracts 参数/错误码，"
+    "不得另建表、另定状态或重复导出其他模块符号。"
     "如无法确定实施方案，按原 ID 保留待确认任务并填写 blocking_questions。"
 )
 
@@ -260,6 +262,7 @@ async def replan(parent, impact, source, spec, config, provider, *, secret):
                     "impact": impact, "requirements": requirements, "modules": modules,
                     "constraints": [*spec.content.technical_constraints, *spec.content.development_constraints,
                                     *config.planning_constraints],
+                    "engineering_contract": (parent.get("staged_plan") or {}).get("engineering_contract"),
                     "global_design": source.global_context() if impact["global_change"] else None,
                     "response_schema": ReplanReply.model_json_schema()}
         reply, usage = await request_scoped(provider, config.model, secret, material, _SYSTEM, ReplanReply, output_limit=8192)

@@ -108,6 +108,7 @@ def test_replan_boundary_stable_identity_review_cas_and_immutable_parent(scenari
         assert run["status"] == "SUCCEEDED", run
         assert start_replan(client, parent_route, latest, headers).json()["id"] == run["id"]
         material, = provider.incremental_calls
+        assert material["engineering_contract"] == parent["staged_plan"]["engineering_contract"]
         assert {row["task_id"] for row in material["affected_tasks"]} == set(impact["affected_task_ids"])
         assert material["boundary_contracts"] == [{field: tasks["Audit"][field] for field in ("task_id", "name", "deliverables")}]
         assert client.post(base + f"/planning-runs/{run['id']}/apply", json={"expected_revision": 1}).status_code == 409

@@ -12,8 +12,8 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
-               journal, model_nodes, rework, verification_agent)
+from . import (assembly, assembly_verify, contract_verify, controls, delivery_build, delivery_manifest,
+               delivery_profile, git_base, journal, model_nodes, rework, verification_agent)
 from .frontend_design import FRONTEND_ARTIFACT_BYTES, frontend_design_guidance
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
@@ -972,6 +972,11 @@ class ExecutionService:
         if verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
             self._progress(run, "assembly.agent.started", {})
         agent = self._agent_verification(binding, root, entries, run_workspace, isolated)
+        # 契约测试在独立验证代理写入测试之后生成，避免其清理 verification 目录时被删除。
+        contract_checks, contract_file = contract_verify.verify(root, binding)
+        if contract_checks:
+            self._progress(run, "assembly.contract.completed", _checklist(contract_checks))
+        host_passed = host_passed and all(item["status"] == "PASS" for item in contract_checks)
         if agent is not None:
             self._progress(run, "assembly.agent.completed", {
                 "status": agent["status"], "attempts": agent["attempts"], "files": len(agent["files"]),
@@ -982,6 +987,8 @@ class ExecutionService:
         paths = [entry["target_path"] for entry in entries]
         if agent is not None and agent["status"] != "ERROR":
             paths.extend(item["path"] for item in agent["files"])
+        if contract_file is not None:
+            paths.append(contract_file)
         archive, archive_sha = self._archive(root, paths)
         cold = self._cold_verify(run, archive, run_workspace) if archive else []
         passed = host_passed and agent_passed and all(item["status"] == "PASS" for item in cold)
@@ -989,6 +996,8 @@ class ExecutionService:
             self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
             for item in results:
                 self._record_check(conn, run["id"], item, "HOST")
+            for item in contract_checks:
+                self._record_check(conn, run["id"], item, "CONTRACT")
             if agent is not None:
                 self._record_agent(conn, run, agent, host_passed)
                 for item in agent["checks"]:
@@ -1001,9 +1010,11 @@ class ExecutionService:
                 "independent": None if agent is None else {
                     "status": agent["status"], "route": verification_agent.route(host_passed, agent),
                     "files": len(agent["files"])},
+                "contract": [{"case_id": item["case_id"], "status": item["status"]} for item in contract_checks],
                 "cold": [{"case_id": item["case_id"], "status": item["status"]} for item in cold],
                 "archive_sha256": archive_sha})
         checks = list(results)
+        checks.extend(contract_checks)
         if agent is not None and agent["status"] != "ERROR":
             checks.extend(agent["checks"])
         checks.extend(cold)

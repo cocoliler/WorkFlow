@@ -100,11 +100,29 @@ class ScriptedProvider:
                 }],
                 "module_interfaces": [
                     {"package_id": "Core", "responsibility": "记录与状态实现",
-                     "exports": ["create_record"], "depends_on": []},
+                     "exports": ["create_record"], "depends_on": [],
+                     "export_contracts": [{
+                         "name": "create_record", "kind": "function", "description": "创建预约记录",
+                         "parameters": [{"name": "record_id", "type": "string", "required": True, "description": "记录主键"}],
+                         "returns": [{"name": "record_id", "type": "string", "required": True, "description": "记录主键"}],
+                         "errors": ["RECORD_CONFLICT"],
+                     }]},
                     {"package_id": "Audit", "responsibility": "审计日志实现",
-                     "exports": ["audit_record"], "depends_on": []},
+                     "exports": ["audit_record"], "depends_on": [],
+                     "export_contracts": [{
+                         "name": "audit_record", "kind": "function", "description": "记录审计日志",
+                         "parameters": [{"name": "record_id", "type": "string", "required": True, "description": "记录主键"}],
+                         "returns": [{"name": "logged", "type": "boolean", "required": True, "description": "是否已记录"}],
+                         "errors": [],
+                     }]},
                     {"package_id": "Delivery", "responsibility": "交付汇总",
-                     "exports": ["deliver"], "depends_on": ["Core", "Audit"]},
+                     "exports": ["deliver"], "depends_on": ["Core", "Audit"],
+                     "export_contracts": [{
+                         "name": "deliver", "kind": "function", "description": "汇总交付结果",
+                         "parameters": [{"name": "record_id", "type": "string", "required": True, "description": "记录主键"}],
+                         "returns": [{"name": "delivered", "type": "boolean", "required": True, "description": "是否已交付"}],
+                         "errors": ["DELIVERY_FAILED"],
+                     }]},
                 ],
             }
         else:
@@ -372,6 +390,9 @@ def test_staged_plan_freezes_engineering_contract_for_all_modules(app_inputs):
         assert contract["definition"]["conventions"]["datetime_format"] == "%Y-%m-%d %H:%M:%S"
         assert contract["definition"]["data_models"][0]["owner_package"] == "Core"
         assert contract["definition"]["status_enums"][0]["values"] == ["pending", "confirmed"]
+        interfaces = {row["package_id"]: row for row in contract["definition"]["module_interfaces"]}
+        assert interfaces["Core"]["export_contracts"][0]["parameters"][0]["name"] == "record_id"
+        assert interfaces["Core"]["export_contracts"][0]["errors"] == ["RECORD_CONFLICT"]
         contract_call = next(material for material, _ in provider.calls if material.get("stage") == "contract")
         assert contract_call["data"]["blueprint"]["packages"][0]["id"] == "Core"
         module_calls = [material for material, _ in provider.calls if material.get("stage") == "module"]
@@ -389,6 +410,9 @@ def test_staged_plan_freezes_engineering_contract_for_all_modules(app_inputs):
         from backend.execution.compiler import RESOURCE, compile_package
         from backend.planning.package_contracts import EngineeringPlanPackage
         ir = compile_package(EngineeringPlanPackage.model_validate(package), RESOURCE)
+        owners = plan["staged_plan"]["task_packages"]
+        task_nodes = [node for node in ir["nodes"] if node.get("source_task_id")]
+        assert task_nodes
         assert all(node["task_context"]["engineering_contract"] == contract
-                   and node["task_context"]["package_id"] in {"Core", "Audit", "Delivery"}
-                   for node in ir["nodes"])
+                   and node["task_context"]["package_id"] == owners[node["source_task_id"]]
+                   for node in task_nodes)

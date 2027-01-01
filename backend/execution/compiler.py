@@ -470,7 +470,8 @@ def compile_package(package, resource, *, workflow=None):
                           "target_path_inferred": item.target_path is None})
         node["output_ports"] = ports
         understanding = content.blueprint.understanding
-        owner_package = next((row.id for row in modules if row.kind == "WORK_PACKAGE"), None)
+        owner_package = next((row.id for row in modules
+                              if row.kind == "WORK_PACKAGE" and task_id in row.task_ids), None)
         node["task_context"] = {
             "capability": capabilities[task_id],
             **({"package_id": owner_package} if owner_package is not None else {}),

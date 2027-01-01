@@ -82,6 +82,37 @@ def _violations(content, check_kind, projection, package_id):
                     add("CONTRACT_INTERFACE_DUPLICATE",
                         f"符号 {name} 由模块 {foreign[name]} 导出，当前模块 {package_id} 必须导入复用而不是重复实现")
 
+        # 2b) 本模块导出的函数必须遵守 export_contracts 声明的参数名与顺序。
+        own = next((item for item in interfaces
+                    if isinstance(item, dict) and item.get("package_id") == package_id), {})
+        declarations = {node.name: node for node in tree.body
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        for contract in own.get("export_contracts") or ():
+            if not isinstance(contract, dict) or not isinstance(contract.get("name"), str):
+                continue
+            node = declarations.get(contract["name"])
+            if node is None:
+                continue
+            kind = contract.get("kind", "function")
+            if kind == "module":
+                continue
+            if kind == "function" and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                add("CONTRACT_INTERFACE_SIGNATURE",
+                    f"模块 {package_id} 的导出符号 {contract['name']} 在契约中声明为函数，但实现不是函数")
+                continue
+            if kind == "class" and not isinstance(node, ast.ClassDef):
+                add("CONTRACT_INTERFACE_SIGNATURE",
+                    f"模块 {package_id} 的导出符号 {contract['name']} 在契约中声明为类，但实现不是类")
+                continue
+            if kind == "function":
+                expected = [field["name"] for field in contract.get("parameters") or ()
+                            if isinstance(field, dict) and isinstance(field.get("name"), str)]
+                actual = [argument.arg for argument in node.args.args]
+                if expected and actual[:len(expected)] != expected:
+                    add("CONTRACT_INTERFACE_SIGNATURE",
+                        f"模块 {package_id} 的导出函数 {contract['name']} 参数名必须与接口契约一致："
+                        f"期望 {expected}，实际 {actual}")
+
     # 3) 时间格式统一：代码里的 strftime/strptime 必须使用契约声明的格式。
     expected_format = ((definition.get("conventions") or {}).get("datetime_format")
                        if isinstance(definition.get("conventions"), dict) else None)
