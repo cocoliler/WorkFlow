@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import shutil
+from xml.etree import ElementTree
 import subprocess
 import tempfile
 
@@ -131,9 +132,14 @@ def js_source_issue(name, script):
 
 
 def svg_source_issue(name, content):
+    """SVG 资产必须是无脚本、无事件属性、无外部引用的合法 XML。"""
+    try:
+        root = ElementTree.fromstring(content)
+    except ElementTree.ParseError as error:
+        return {"code": "FRONTEND_SVG_SYNTAX", "file": name, "message": f"{name} 不是合法 SVG/XML：{error}"}
+    if not str(root.tag).casefold().endswith("svg"):
+        return {"code": "FRONTEND_SVG_SYNTAX", "file": name, "message": f"{name} 根元素必须是 <svg>"}
     lower = content.casefold()
-    if "<svg" not in lower:
-        return {"code": "FRONTEND_ASSET_UNSAFE", "file": name, "message": f"{name} 不是有效的 SVG 图形"}
     if re.search(r"<script\b|<foreignobject\b", lower) or re.search(r"\son[a-z]+\s*=", lower):
         return {"code": "FRONTEND_ASSET_UNSAFE", "file": name,
                 "message": f"{name} 含有脚本、事件属性或 foreignObject；SVG 资产必须是无脚本的静态图形"}
@@ -147,30 +153,3 @@ def check_html(content):
     """在 HTML 结构检查通过后，进一步验证内联 CSS 与 JavaScript 语法。"""
     script, style = extract_assets(content)
     return _css_issue(style) or _js_issue(script)
-
-
-def css_source_issue(path, content):
-    import re
-    if re.search(r"@import\b|url\(\s*[\"']?(?:https?:)?//", content, re.IGNORECASE):
-        return {"code": "FRONTEND_EXTERNAL_REF", "message": f"{path} 引用了外部样式资源；离线产物禁止外部请求",
-                "file": path}
-    issue = _css_issue(content)
-    return {**issue, "file": path} if issue else None
-
-
-def js_source_issue(path, content):
-    if not content.strip():
-        return {"code": "FRONTEND_ASSET_EMPTY", "message": f"{path} 内容为空", "file": path}
-    issue = _js_issue(content)
-    return {**issue, "file": path} if issue else None
-
-
-def svg_source_issue(path, content):
-    """SVG 资产必须是无脚本、无外部引用的静态 XML。"""
-    try:
-        root = ElementTree.fromstring(content)
-    except ElementTree.ParseError as error:
-        return {"code": "FRONTEND_SVG_SYNTAX", "message": f"{path} 不是合法 SVG/XML：{error}", "file": path}
-    if not str(root.tag).casefold().endswith("svg"):
-        return {"code": "FRONTEND_SVG_SYNTAX", "message": f"{path} 根元素必须是 <svg>", "file": path}
-    return None

@@ -93,10 +93,15 @@ def _get(item, key):
 
 
 def is_test_target_path(path) -> bool:
-    """与交付物分类保持一致：文件名含 test 的 Python 文件视为测试源码。"""
-    if not isinstance(path, str) or not path.endswith(".py"):
+    """测试产物：文件名含 test 的 Python 测试源码，或声明式前端浏览器 E2E 场景（*.e2e.json）。"""
+    if not isinstance(path, str):
         return False
-    name = path.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    normalized = path.replace("\\", "/").casefold()
+    if normalized.endswith(".e2e.json"):
+        return True
+    if not normalized.endswith(".py"):
+        return False
+    name = normalized.rsplit("/", 1)[-1]
     return "test" in name
 
 

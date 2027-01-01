@@ -52,7 +52,7 @@ VIRTUAL_ASSETS = {
 API_CLIENT_PATH = "frontend/api-client.js"
 
 _TAG = re.compile(r"<(link|script|img)\b[^>]*>", re.IGNORECASE | re.DOTALL)
-_ATTR = re.compile(r"([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))")
+_ATTR = re.compile(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
 _TAG_NAME = re.compile(r"<\s*/?\s*([a-zA-Z][a-zA-Z0-9-]*)")
 
 
@@ -112,8 +112,9 @@ def companion_kind(path):
 
 
 def _attrs(open_tag):
-    return {match.group(1).casefold(): next(group for group in match.groups()[1:] if group is not None)
-            for match in _ATTR.finditer(open_tag)}
+    inner = re.sub(r"^\s*<\s*[a-zA-Z0-9-]+", "", open_tag).rstrip(">").rstrip("/")
+    return {match.group(1).casefold(): next((group for group in match.groups()[1:] if group is not None), "")
+            for match in _ATTR.finditer(inner)}
 
 
 def _refs(entry_html):

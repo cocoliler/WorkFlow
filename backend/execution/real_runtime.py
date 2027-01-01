@@ -422,7 +422,7 @@ class WorkspaceTools:
                 name = str(issue.get("file") or issue.get("reference") or "").replace("\\", "/")
                 formatted.append({"deliverable_id": owners.get(name, entry), **issue})
             return artifacts, formatted
-        issue = _inspect_content(bundle["html"], self.check)
+        issue = _inspect_content(bundle["html"], self.check, self.contract)
         if issue:
             return artifacts, [{"deliverable_id": entry, **issue}]
         return artifacts, []

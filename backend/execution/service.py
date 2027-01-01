@@ -977,7 +977,7 @@ class ExecutionService:
         contract_checks, contract_file = contract_verify.verify(root, binding)
         if contract_checks:
             self._progress(run, "assembly.contract.completed", _checklist(contract_checks))
-        browser_checks = self._browser_verification(binding, root, entries)
+        browser_checks, _browser_outcome = self._browser_verification(binding, root, entries)
         if browser_checks:
             self._progress(run, "assembly.browser.completed", _checklist(browser_checks))
         host_passed = (host_passed and all(item["status"] == "PASS" for item in contract_checks)
@@ -1267,7 +1267,7 @@ class ExecutionService:
                     str(port.get("target_path") or "").replace("\\", "/").casefold() == "frontend.html"
                     for port in ir_node["output_ports"])
                 if e2e_output:
-                    node_check = {"kind": "json", "required_names": []}
+                    node_check = {"kind": "json", "required_names": [], "max_bytes": frontend_e2e.MAX_SPEC_BYTES}
                     guidance = frontend_e2e.GUIDANCE
                 elif frontend_output:
                     node_check = html_check()
