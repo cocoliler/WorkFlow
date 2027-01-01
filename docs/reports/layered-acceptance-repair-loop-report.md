@@ -47,7 +47,7 @@
 
 ## 三、测试与验证
 
-- 新增 `tests/test_layered_acceptance_loop.py`（8 项）：
+- 新增 `tests/test_layered_acceptance_loop.py`（10 项）：
   - 五层映射、适用层判断、失败层/失败模块报告、浏览器 `SKIPPED`、缺测试判定；
   - L2 真实导入与运行期签名不匹配/导入失败拦截；
   - L4 服务启动、健康检查、契约 API 500 拦截与归属模块定位，修复后转 PASS；
@@ -55,10 +55,11 @@
   - 组装验收端到端覆盖 L1–L4 并在 API 失败后定位到 `api` 模块与节点、修复后通过；
   - 缺测试时生成 `L3_TESTS_MISSING` 证据与修复任务；
   - `_execute` 闭环：失败 → 生成修复任务 → 下一轮仅重跑受影响节点及下游 → 全量回归通过 → Run `SUCCEEDED`、任务 `RESOLVED`；
-  - 返工耗尽/失败时 Run `FAILED`（`ACCEPTANCE_FAILED`）且验收报告、失败任务落库。
+  - 返工耗尽/失败时 Run `FAILED`（`ACCEPTANCE_FAILED`）且验收报告、失败任务落库；
+  - 组装阶段复跑工程契约约束（重复建表/重复符号）、冷复验覆盖 `tests/` 子目录测试。
 - 相关回归：`tests/test_layered_acceptance_loop.py`、`tests/test_frontend_engineering.py`、
   `tests/test_verification_rework_targeting.py`、`backend/tests/test_execution_rework.py`、
-  `backend/tests/test_assembly_verify.py` 共 53 项通过；前端 `tsc --noEmit` 与 `vite build` 通过。
+  `backend/tests/test_assembly_verify.py` 共 64 项通过；前端 `tsc --noEmit` 与 `vite build` 通过。
 - 已知环境问题：Windows 下后台工作线程访问 SQLite 偶发 `attempt to write a readonly database`
   （在干净 HEAD worktree 同样复现，属基线环境问题，非本次改动引入）。
 

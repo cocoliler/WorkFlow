@@ -190,6 +190,43 @@ def check_imports(root, entries, *, binding=None, contract=None, package_files=N
              "module": None, "codes": []}]
 
 
+def check_contract_rules(root, *, contract=None, package_files=None):
+    """在组装后的真实源码上复跑工程契约约束（建表归属、模块复用、时间格式）。
+
+    节点提交时已经拦截过一次；组装阶段再核对一遍，避免任何绕过提交检查的产物
+    把重复建表、重复实现其他模块符号等问题带进最终交付。
+    """
+    from . import contract_check
+
+    if not contract:
+        return []
+    root = Path(root)
+    issues = []
+    for package_id, files in sorted((package_files or {}).items()):
+        for raw in files:
+            name = str(raw).replace("\\", "/")
+            if not name.casefold().endswith(".py"):
+                continue
+            path = root / name
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            for issue in contract_check.all_violations(text, {"kind": "python"}, contract, package_id):
+                issues.append({**issue, "package": package_id, "file": name})
+    if not issues:
+        return [{"case_id": "contract:rules", "status": "PASS", "exit_code": 0, "duration_ms": 0,
+                 "stdout_tail": "", "stderr_tail": "", "module": None, "codes": []}]
+    message = "\n".join(
+        f"模块 {item['package']} 的 {item['file']}: {item['code']}: {item['message']}" for item in issues[:8])
+    return [{"case_id": "contract:rules", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+             "stdout_tail": json.dumps(issues[:12], ensure_ascii=False),
+             "stderr_tail": message[-MAX_TAIL:], "code": issues[0]["code"],
+             "module": issues[0].get("package")}]
+
+
 def service_entry_paths(entries):
     """识别不应在导入检查中直接执行的脚本入口，供 L4 服务启动验收处理。"""
     paths = []

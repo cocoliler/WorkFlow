@@ -299,7 +299,7 @@ def _contract_issues(workspace, sources, config):
     available = {package: names for package, names in available.items() if names}
     if not available:
         return []
-    from . import contract_verify
+    from . import contract_check, contract_verify
     with TemporaryDirectory(dir=workspace) as directory:
         root = Path(directory)
         for name, data in sources.items():
@@ -307,11 +307,25 @@ def _contract_issues(workspace, sources, config):
                 continue
             (root / name).write_bytes(data)
         checks, _ = contract_verify.verify_sources(root, contract["projection"], available)
-    if not checks or checks[0]["status"] == "PASS":
-        return []
-    tail = ((checks[0].get("stderr_tail") or "") + (checks[0].get("stdout_tail") or ""))[-1200:]
-    return [{"code": "CONTRACT_TESTS_FAILED",
-             "message": "跨模块接口契约测试未通过，请按契约修正导出符号、归属或函数参数：\n" + tail}]
+    if checks and checks[0]["status"] != "PASS":
+        tail = ((checks[0].get("stderr_tail") or "") + (checks[0].get("stdout_tail") or ""))[-1200:]
+        return [{"code": "CONTRACT_TESTS_FAILED",
+                 "message": "跨模块接口契约测试未通过，请按契约修正导出符号、归属或函数参数：\n" + tail}]
+    rule_issues = []
+    for package_id, names in sorted(package_files.items()):
+        for name in names:
+            if name not in sources or not str(name).casefold().endswith(".py"):
+                continue
+            try:
+                text = sources[name].decode("utf-8")
+            except UnicodeError:
+                continue
+            for issue in contract_check.all_violations(text, {"kind": "python"}, contract["projection"], package_id):
+                rule_issues.append({"code": issue["code"],
+                                    "message": f"模块 {package_id} 的 {name}: {issue['message']}"})
+    if rule_issues:
+        return rule_issues[:8]
+    return []
 
 
 def candidate_checker(workspace, delivery, mapped_ports, emit, canceled, secret):

@@ -116,8 +116,19 @@ def cold_run(archive_path, directory):
     results = [{"case_id": "cold:" + item["case_id"],
                 **{key: item[key] for key in ("status", "exit_code", "duration_ms", "stdout_tail", "stderr_tail")}}
                for item in run(root)]
+    python = str(registered_interpreter())
+    # 子目录里的测试（如 tests/test_*.py）不会被根目录的 *test*.py 发现；冷复验也要覆盖。
+    directories = sorted({
+        path.parent.relative_to(root) for path in root.rglob("*test*.py")
+        if path.is_file() and path.relative_to(root).parts[0] != "verification"
+    }, key=lambda value: (len(value.parts), str(value)))
+    for relative in directories:
+        if str(relative) == ".":
+            continue
+        outcome = _execute(root, [python, "-m", "unittest", "discover", "-s", str(relative), "-p", "*test*.py"], 120)
+        results.append({"case_id": f"cold:unittest:{relative.as_posix()}", **outcome})
     if any(path.is_file() for path in (root / "verification").glob("test_*.py")):
-        outcome = _execute(root, [str(registered_interpreter()), "-m", "unittest", "discover", "-s", "verification",
+        outcome = _execute(root, [python, "-m", "unittest", "discover", "-s", "verification",
                                   "-p", "test_*.py"], 120)
         results.append({"case_id": "cold:agent", **outcome})
     return results

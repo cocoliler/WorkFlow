@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import textwrap
+import zipfile
 
 import pytest
 
@@ -94,6 +95,44 @@ def test_import_and_interface_check_detects_broken_import_and_signature_mismatch
     broken = interface_check.check_imports(tmp_path, entries, contract=frozen_contract(), package_files=files)
     assert broken[0]["status"] == "FAIL" and "api.py" in broken[0]["stderr_tail"]
 
+
+
+def test_assembled_contract_rule_scan_blocks_duplicate_table_and_reused_symbol(tmp_path):
+    contract = frozen_contract()
+    (tmp_path / "core.py").write_text(
+        "def create_order(order_id, status):\n    return {'order_id': order_id, 'status': status}\n", encoding="utf-8")
+    (tmp_path / "api.py").write_text(
+        "import core\ndef handle(request):\n"
+        "    conn = None\n    conn.execute('CREATE TABLE orders (id TEXT)')\n"
+        "    return core.create_order('a', 'pending')\n", encoding="utf-8")
+    checks = interface_check.check_contract_rules(
+        tmp_path, contract=contract, package_files={"core": ["core.py"], "api": ["api.py"]})
+    assert checks[0]["status"] == "FAIL"
+    assert checks[0]["code"] == "CONTRACT_TABLE_OWNERSHIP" and checks[0]["module"] == "api"
+    assert "api.py" in checks[0]["stderr_tail"]
+
+    (tmp_path / "api.py").write_text(
+        "import core\ndef create_order(order_id, status):\n    return {}\n"
+        "def handle(request):\n    return core.create_order('a', 'pending')\n", encoding="utf-8")
+    duplicate = interface_check.check_contract_rules(
+        tmp_path, contract=contract, package_files={"core": ["core.py"], "api": ["api.py"]})
+    assert duplicate[0]["status"] == "FAIL" and duplicate[0]["code"] == "CONTRACT_INTERFACE_DUPLICATE"
+
+
+def test_cold_verification_runs_nested_test_directories(tmp_path):
+    project = tmp_path / "project"
+    (project / "tests").mkdir(parents=True)
+    (project / "core.py").write_text("def ok():\n    return True\n", encoding="utf-8")
+    (project / "tests" / "test_core.py").write_text(
+        "import unittest\nimport core\nclass T(unittest.TestCase):\n"
+        "    def test_ok(self):\n        self.assertTrue(core.ok())\n", encoding="utf-8")
+    archive = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for name in ("core.py", "tests/test_core.py"):
+            bundle.write(project / name, name)
+    results = assembly_verify.cold_run(archive, tmp_path / "cold")
+    nested = [item for item in results if item["case_id"] == "cold:unittest:tests"]
+    assert nested and nested[0]["status"] == "PASS"
 
 def test_service_probe_starts_http_service_and_locates_failing_api_module(tmp_path):
     served = tmp_path / "server.py"

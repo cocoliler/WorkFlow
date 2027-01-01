@@ -39,6 +39,8 @@ _PORT_PATTERN = re.compile(r"(?i)\b(?:port|PORT)\s*=\s*(?:int\s*\(\s*)?[\"']?(\d
 _ARG_PORT_PATTERN = re.compile(r"--port[^\n]{0,80}?default\s*=\s*(\d{4,5})")
 _ADDRESS_PORT_PATTERN = re.compile(
     r"[(,]\s*[\"'](?:127\.0\.0\.1|localhost|0\.0\.0\.0|::1)[\"']\s*,\s*(\d{4,5})\s*[,)]")
+_DEFAULT_FRAMEWORK_PORTS = (5000, 8000, 8080)
+_FRAMEWORK_HINTS = ("Flask(", "FastAPI(", "uvicorn.run", "app.run(", "aiohttp.web")
 
 
 def _signals(text):
@@ -52,6 +54,9 @@ def _port_hints(text):
             port = int(match.group(1))
             if 1024 <= port <= 65535 and port not in values:
                 values.append(port)
+    if not values and any(hint in text for hint in _FRAMEWORK_HINTS):
+        # Flask/FastAPI 的 app.run()/uvicorn.run() 默认端口无法从源码字面量提取。
+        values.extend(_DEFAULT_FRAMEWORK_PORTS)
     return values
 
 
@@ -173,7 +178,7 @@ def _stop(process):
         pass
 
 
-def _child_env(port):
+def _child_env(port, work=None):
     env = {key: value for key, value in os.environ.items()
            if key in {"SystemRoot", "PATH", "PATHEXT", "COMSPEC", "WINDIR", "SYSTEMROOT"}}
     env.update({
@@ -181,6 +186,9 @@ def _child_env(port):
         "HOST": "127.0.0.1", "FLOWSTUDIO_HOST": "127.0.0.1",
         "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
     })
+    if work is not None:
+        existing = os.environ.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(work) + (os.pathsep + existing if existing else "")
     return env
 
 
@@ -203,7 +211,7 @@ def _attempt(entry, work, *, ready_timeout=SERVICE_START_TIMEOUT):
         argv = [python, entry["path"], "--port", str(first_port)] if variant == "--port" else [python, entry["path"]]
         process = subprocess.Popen(
             argv, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=_child_env(first_port), shell=False,
+            env=_child_env(first_port, work), shell=False,
             creationflags=0x00000200 if os.name == "nt" else 0,
             start_new_session=(os.name != "nt"),
         )

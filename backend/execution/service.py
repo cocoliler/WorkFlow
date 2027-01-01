@@ -1165,6 +1165,9 @@ class ExecutionService:
             self._progress(run, "assembly.imports.completed", _checklist(imports_checks))
         # 契约测试在独立验证代理写入测试之后生成，避免其清理 verification 目录时被删除。
         contract_checks, contract_file = ([], None) if fixture else contract_verify.verify(root, binding)
+        if not fixture and contract and package_files:
+            contract_checks = interface_check.check_contract_rules(
+                root, contract=contract, package_files=package_files) + contract_checks
         if contract_checks:
             checks.extend(contract_checks)
             self._progress(run, "assembly.contract.completed", _checklist(contract_checks))
