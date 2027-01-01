@@ -316,3 +316,37 @@ def test_standard_packed_objects_and_refs_can_be_verified(repo):
     git(repo, "pack-refs", "--all")
     git(repo, "gc", "--quiet")
     assert _capture(repo)["head"] == head
+
+
+def test_host_project_context_reaches_model_task_and_prompt(project, repo):
+    """P1-07：宿主仓库既有角色/权限片段随任务上下文进入执行提示，避免另起一套角色体系。"""
+    (repo / "src" / "roles.py").write_text(
+        "ROLE_ADMIN = 'cinema_admin'\nROLE_STAFF = 'cinema_staff'\n", encoding="utf-8")
+    git(repo, "add", "src/roles.py")
+    git(repo, "commit", "--quiet", "-m", "Add host roles")
+    seen = {}
+    base_factory = provider()
+
+    class Capturing:
+        def __init__(self, api_key, model):
+            self.inner = base_factory(api_key, model)
+            self.model = self.inner.model
+
+        def complete(self, messages, tools, **kwargs):
+            seen["messages"] = messages
+            return self.inner.complete(messages, tools, **kwargs)
+
+    app, frozen = project
+    with TestClient(app(execution_provider_factory=Capturing)) as client:
+        base, plan = frozen(client)
+        response = binding(client, base, plan)
+        assert response.status_code == 200, response.text
+        started = client.post(base + "/execution-runs", json={"binding_id": response.json()["id"]}, headers=key())
+        assert started.status_code == 202, started.text
+        run = wait_run(client, base + "/execution-runs/" + started.json()["id"])
+        assert run["status"] == "SUCCEEDED", run
+    task = json.loads(seen["messages"][1]["content"])
+    host = task["engineering_context"]["host_project"]
+    assert host["context"][0]["path"] == "src/roles.py"
+    assert "cinema_admin" in host["context"][0]["excerpt"]
+    assert "host_project" in seen["messages"][0]["content"]

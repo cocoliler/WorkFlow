@@ -39,6 +39,35 @@ export function modelUsage(event: RunEvent) {
   return { input, output, total };
 }
 
+export type RunUsageModel = {
+  calls: number; input_tokens: number; output_tokens: number; total_tokens: number; estimated_cost_usd: number;
+};
+
+export type RunUsage = {
+  model_calls: number; input_tokens: number; output_tokens: number; total_tokens: number;
+  estimated_cost_usd: number; models?: Record<string, RunUsageModel>;
+};
+
+export function modelUsageCost(event: RunEvent) {
+  if (event.type !== 'model.completed') return null;
+  const cost = event.payload.estimated_cost_usd;
+  return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : null;
+}
+
+export function formatUsd(value: number) {
+  if (!Number.isFinite(value) || value < 0) return '$0.00';
+  if (value === 0) return '$0.0000';
+  if (value < 0.01) return '$' + value.toFixed(5);
+  if (value < 1) return '$' + value.toFixed(4);
+  return '$' + value.toFixed(2);
+}
+
+export function usageSummaryText(usage?: RunUsage | null) {
+  if (!usage || !usage.model_calls) return '';
+  return `${usage.model_calls} 次模型调用 · 输入 ${usage.input_tokens} / 输出 ${usage.output_tokens} token · `
+    + `估算成本 ${formatUsd(usage.estimated_cost_usd)}`;
+}
+
 export function acceptSnapshot<T extends { snapshot_seq: number; control_revision: number }>(current: T | null, incoming: T): T {
   if (current && (incoming.snapshot_seq < current.snapshot_seq
       || incoming.control_revision < current.control_revision)) return current;
@@ -64,6 +93,13 @@ const assemblyPhases: Record<string, string> = {
   'rework.started': '正在返工修复',
   'rework.stalled': '返工熔断，失败与上轮相同',
   'rework.exhausted': '返工轮次用尽',
+  'assembly.imports.completed': '模块导入与接口检查已完成',
+  'assembly.service.completed': '服务启动与 API 集成测试已完成',
+  'acceptance.completed': '五层验收已完成',
+  'repair.started': '正在执行自动修复任务',
+  'regression.started': '正在全量回归测试',
+  'regression.completed': '全量回归测试已完成',
+  'repair.resolved': '修复任务已全部解决',
 };
 
 export function assemblyPhase(events: RunEvent[]) {

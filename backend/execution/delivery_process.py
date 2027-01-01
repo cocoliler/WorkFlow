@@ -17,7 +17,7 @@ from .web_entry import PROGRESS_PREFIX
 MAX_OUTPUT = 64 * 1024
 MAX_PROGRESS_BYTES = 8 * 1024
 MAX_PROGRESS_FRAMES = 24
-RUN_TIMEOUT = 8
+RUN_TIMEOUT = 15
 MEMORY_LIMIT = 192 * 1024 * 1024
 _PROGRESS_PREFIX = PROGRESS_PREFIX.encode("ascii")
 _PROGRESS_STAGES = {
@@ -25,6 +25,11 @@ _PROGRESS_STAGES = {
         b"suite-ready": ("已载入 {0} 个冻结测试用例", (16,)),
         b"case-pass": ("测试用例 {0}/{1} 通过", (16, 16)),
         b"case-fail": ("测试用例 {0}/{1} 失败", (16, 16)),
+    },
+    "--http-check": {
+        b"suite-ready": ("已载入 {0} 个冻结测试用例（真实 HTTP 模式）", (16,)),
+        b"case-pass": ("HTTP 接口用例 {0}/{1} 通过", (16, 16)),
+        b"case-fail": ("HTTP 接口用例 {0}/{1} 失败", (16, 16)),
     },
     "--smoke": {
         b"http-ready": ("已启动本机 HTTP 测试服务", ()),

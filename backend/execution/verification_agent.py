@@ -29,8 +29,32 @@ MAX_TOKENS = 8_192
 _TEST_PATH = re.compile(r"^verification/test_[a-z0-9_]{1,40}\.py$")
 
 
-def enabled(flag, provider):
-    return flag == "1" and provider is not None
+_HIGH_RISK = re.compile(
+    r"密码|明文|权限|角色|授权|认证|登录|注册|支付|退款|金额|价格|库存|订单|并发|事务|安全|审计|隐私|"
+    r"password|passwd|secret|permission|role|auth|login|register|payment|refund|order|inventory|"
+    r"transaction|concurren|security|audit|privacy",
+    re.IGNORECASE,
+)
+
+
+def high_risk(binding):
+    """验收条件涉及安全/权限/资金/订单边界时，默认需要独立验证代理补测。"""
+    if not isinstance(binding, dict):
+        return False
+    text = criteria(binding)
+    return bool(_HIGH_RISK.search(text))
+
+
+def enabled(flag, provider, binding=None):
+    """flag 显式 1 强制开启、0 强制关闭；未设置时对高风险验收条件自动开启。"""
+    if provider is None:
+        return False
+    normalized = str(flag or "").strip().casefold()
+    if normalized == "1":
+        return True
+    if normalized == "0":
+        return False
+    return high_risk(binding)
 
 
 def context(entries, read):

@@ -64,6 +64,16 @@ def create(conn, run, binding, spec, read):
     for artifact in required_artifacts[1:]:
         read(artifact)
 
+    acceptance_report = evidence.get("acceptance")
+    if isinstance(acceptance_report, dict):
+        if (acceptance_report.get("status") != "PASSED" or acceptance_report.get("failed_layers")
+                or acceptance_report.get("schema_version") != "acceptance-report/v1"):
+            raise ExecutionFailure("DELIVERY_ACCEPTANCE_INCOMPLETE")
+        layer_status = {layer.get("id"): layer.get("status") for layer in acceptance_report.get("layers") or ()
+                        if isinstance(layer, dict)}
+        if layer_status.get("L4") != "PASS":
+            raise ExecutionFailure("DELIVERY_ACCEPTANCE_INCOMPLETE")
+
     producer = {row["node_id"]: row["id"] for row in conn.execute("""
         SELECT n.node_id,a.id FROM execution_nodes n JOIN execution_attempts a
           ON a.run_id=n.run_id AND a.node_id=n.node_id AND a.status='SUCCEEDED'
@@ -104,6 +114,7 @@ def create(conn, run, binding, spec, read):
                 "artifacts": [{**row, "attempt_id": producer[row["node_id"]]} for row in required_artifacts],
                 "package_contents": {"app.pyz": {"sha256": evidence["app_sha256"], "size_bytes": len(app)}},
                 "checks": check_nodes, "smoke": evidence["smoke"], "coverage": coverage,
+                **({"acceptance": acceptance_report} if isinstance(acceptance_report, dict) else {}),
                 "delivery_requirements": spec["delivery_requirements"], "technical_constraints": spec["technical_constraints"],
                 "development_constraints": spec["development_constraints"], "reproduction_commands": REPRODUCE,
                 "known_limitations": ["本机 Web 运行，需要 CPython 3.11 或以上。"],
@@ -113,6 +124,7 @@ def create(conn, run, binding, spec, read):
                  (run["id"], manifest_hash, dump(manifest)))
     journal.append(conn, run, "delivery.manifest.created", {"manifest_hash": manifest_hash,
                    "artifact_ids": [row["id"] for row in required_artifacts], "status": "AWAITING_ACCEPTANCE"})
+    return {**manifest, "manifest_hash": manifest_hash}
 
 
 def status(conn, run):

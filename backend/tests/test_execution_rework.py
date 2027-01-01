@@ -162,8 +162,16 @@ class ReworkLedgerTest(unittest.TestCase):
         self.assertIsNone(self.service._next_attempt("run-1"))
 
     def test_attempt_scope_includes_descendants_but_not_human_gates(self):
+        # 未提供完成状态时保持兼容：控制下游与数据下游都纳入。
         self.assertEqual(self.service._rework_scope(IR, ["n1"]), ["n1", "n2"])
         self.assertEqual(self.service._rework_scope(IR, ["n2"]), ["n2"])
+        # 已完成节点只沿 artifact_ref 数据依赖扩展；仅控制顺序后继不返工。
+        self.assertEqual(self.service._rework_scope(IR, ["n1"], completed={"n1", "n2", "h1"}), ["n1"])
+        data_ir = {**IR, "data_bindings": [
+            {"type": "artifact_ref", "from_node": "n1", "from_port": "d", "to_node": "n2", "to_port": "in"}]}
+        self.assertEqual(self.service._rework_scope(data_ir, ["n1"], completed={"n1", "n2", "h1"}), ["n1", "n2"])
+        # 尚未完成（被阻塞/未执行）的控制下游仍需纳入本轮恢复执行。
+        self.assertEqual(self.service._rework_scope(IR, ["n1"], completed={"n1", "h1"}), ["n1", "n2"])
 
     def test_browser_path_evidence_narrows_rework_and_unmapped_failure_widens(self):
         entries = [
@@ -186,7 +194,7 @@ class ReworkLedgerTest(unittest.TestCase):
             ["T1", "T2"],
         )
 
-    def test_prepare_attempt_retracts_evidence_and_resets_nodes(self):
+    def test_prepare_attempt_archives_evidence_and_resets_only_target_scope(self):
         outcome = {"signature": "sig-1", "checks": [_check("unittest", "FAIL", 1)], "issues": [],
                    "node_ids": ["n1"]}
         with self.store._write() as conn:
@@ -195,18 +203,37 @@ class ReworkLedgerTest(unittest.TestCase):
         with mock.patch("backend.execution.service.load_checkpoint", return_value=(self.root, {})):
             failures, checkpoint = self.service._prepare_attempt(self.run, IR, 2, {})
         self.assertEqual(checkpoint, {})
-        self.assertEqual(set(failures), {"n1", "n2"})
+        # n2 只通过控制边跟随 n1 且上一轮已成功，不应被拖入返工。
+        self.assertEqual(set(failures), {"n1"})
         self.assertEqual(failures["n1"]["failures"][0]["case_id"], "unittest")
         with self.store.connect() as conn:
             rows = {row["node_id"]: row["status"] for row in conn.execute(
                 "SELECT node_id,status FROM execution_nodes WHERE run_id='run-1'")}
             evidence = [row["node_id"] for row in conn.execute(
                 "SELECT node_id FROM execution_evidence WHERE run_id='run-1'")]
+            archived = [row["node_id"] for row in conn.execute(
+                "SELECT node_id FROM execution_rework_archive WHERE run_id='run-1'")]
             events = [row["type"] for row in conn.execute(
                 "SELECT json_extract(body_json,'$.type') AS type FROM run_events WHERE run_id='run-1'")]
-        self.assertEqual(rows, {"n1": "PENDING", "n2": "PENDING", "h1": "SUCCEEDED"})
-        self.assertEqual(evidence, ["h1"])
+        self.assertEqual(rows, {"n1": "PENDING", "n2": "SUCCEEDED", "h1": "SUCCEEDED"})
+        # n1 证据先归档而非销毁，n2/h1 的有效证据完全不动。
+        self.assertEqual(sorted(evidence), ["h1", "n2"])
+        self.assertEqual(archived, ["n1"])
         self.assertEqual(events, ["rework.started"])
+        # 模拟本轮未成功替换：回滚必须把 n1 的证据与节点状态恢复。
+        service = self.service
+        restored = service._rollback_retracted(self.run, self.root)
+        self.assertEqual(restored, ["n1"])
+        with self.store.connect() as conn:
+            rows = {row["node_id"]: row["status"] for row in conn.execute(
+                "SELECT node_id,status FROM execution_nodes WHERE run_id='run-1'")}
+            evidence = [row["node_id"] for row in conn.execute(
+                "SELECT node_id FROM execution_evidence WHERE run_id='run-1'")]
+            archived = [row["node_id"] for row in conn.execute(
+                "SELECT node_id FROM execution_rework_archive WHERE run_id='run-1'")]
+        self.assertEqual(rows, {"n1": "SUCCEEDED", "n2": "SUCCEEDED", "h1": "SUCCEEDED"})
+        self.assertEqual(sorted(evidence), ["h1", "n1", "n2"])
+        self.assertEqual(archived, [])
 
     def test_runs_attempt_ledger_is_readable(self):
         outcome = {"signature": "sig-1", "checks": [_check("unittest", "FAIL", 1)], "issues": [],
@@ -308,7 +335,8 @@ class ReworkWorkspaceCleanupTest(unittest.TestCase):
                 {"node_id": "h1", "kind": "human", "output_ports": [{"id": "d1"}]},
             ],
             "control_edges": [{"from": "n1", "to": "n2"}, {"from": "n2", "to": "h1"}],
-            "data_bindings": [],
+            "data_bindings": [{"type": "artifact_ref", "from_node": "n1", "from_port": "d1",
+                               "to_node": "n2", "to_port": "in"}],
         }
         self.workspace = self.root / "run-1"
         self.workspace.mkdir()
@@ -341,6 +369,36 @@ class ReworkWorkspaceCleanupTest(unittest.TestCase):
         evidence, _ = tools.write_candidate("d1", None, "def run():\n    return 1\n")
         self.assertTrue(evidence["path"].startswith(stems["n1"] + ".v1."))
         self.assertTrue((self.workspace / evidence["path"]).is_file())
+
+    def test_rollback_restores_stashed_files_and_evidence(self):
+        files = _Workspace(self.workspace)
+        stem = _candidate_stem("n1", "d1")
+        old_candidate = f"{stem}.v1.py"
+        files.write(old_candidate, b"old")
+        outcome = {"signature": "sig-1", "checks": [_check("unittest", "FAIL", 1)], "issues": [],
+                   "node_ids": ["n1"]}
+        with self.store._write() as conn:
+            self.service._settle_rework(conn, self.run, 1, "FAILED", outcome)
+        with mock.patch("backend.execution.service.load_checkpoint", return_value=(self.workspace, {})):
+            self.service._prepare_attempt(self.run, self.ir, 2, {}, self.baseline)
+        # 返工开始后根目录清空旧候选，但文件只是移入暂存目录而非删除。
+        self.assertFalse((self.workspace / old_candidate).exists())
+        stashed = self.workspace / ".rework-stash" / "2" / old_candidate
+        self.assertTrue(stashed.is_file())
+        # 本轮失败前留下的未登记同名候选：回滚应恢复为旧证据对应的内容，避免摘要失配。
+        files.write(old_candidate, b"partial-new")
+        # 未完成替换即失败/取消：回滚恢复文件与证据。
+        self.service._rollback_retracted(self.run, self.workspace)
+        self.assertTrue((self.workspace / old_candidate).is_file())
+        self.assertEqual((self.workspace / old_candidate).read_bytes(), b"old")
+        self.assertFalse(stashed.exists())
+        with self.store.connect() as conn:
+            rows = {row["node_id"]: row["status"] for row in conn.execute(
+                "SELECT node_id,status FROM execution_nodes WHERE run_id='run-1'")}
+            evidence = {row["node_id"] for row in conn.execute(
+                "SELECT node_id FROM execution_evidence WHERE run_id='run-1'")}
+        self.assertEqual(rows["n1"], "SUCCEEDED")
+        self.assertIn("n1", evidence)
 
 
 if __name__ == "__main__":

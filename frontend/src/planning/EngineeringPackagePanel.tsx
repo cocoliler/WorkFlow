@@ -7,6 +7,17 @@ import type { Definition } from './workflow';
 
 type HandoffStatus = 'AWAITING_EXECUTION_BINDING' | 'PREVIEW_ONLY' | 'BLOCKED';
 type GraphProjection = { content_hash: string; definition: Definition };
+type EngineeringContract = {
+  schema_version: string; content_hash: string;
+  definition: {
+    architecture: string;
+    conventions: { datetime_format: string; timezone: string; notes: string[] };
+    data_models: { name: string; owner_package: string; description: string; fields: { name: string; type: string; description: string }[] }[];
+    api_endpoints: { method: string; path: string; owner_package: string; description: string; request_fields: string[]; response_fields: string[] }[];
+    status_enums: { name: string; owner_package: string; description: string; values: string[] }[];
+    module_interfaces: { package_id: string; responsibility: string; exports: string[]; depends_on: string[] }[];
+  };
+};
 type EngineeringPackage = {
   package_hash: string;
   content: {
@@ -18,6 +29,7 @@ type EngineeringPackage = {
       interfaces: string[]; inputs: { package_id: string; output_id: string }[]; outputs: Task['deliverables'] }[];
     tasks: Task[]; derivation: Derivation;
     blueprint: { basis: string; integration_strategy?: string; delivery_strategy?: string };
+    engineering_contract?: EngineeringContract | null;
     engineering_workflow: GraphProjection | null;
     runtime_workflows: { flow_id: string; name: string; status: 'PROJECTED' | 'UNDECLARED' | 'INVALID'; workflow: GraphProjection | null;
       issues: { code: string; message: string }[] }[];
@@ -118,6 +130,23 @@ export function EngineeringPackagePanel({ route, locate, trace }: { route: strin
           <dt>工程工作流</dt><dd>{workflow ? (workflow.definition.nodes.length + ' 个主图节点 · ' + workflow.definition.modules.length + ' 个子图') : '未生成'}</dd>
           <dt>已确认假设</dt><dd>{content.confirmed_assumption_ids.length} 项</dd>
         </dl>
+        <details className="review-check" open><summary>统一工程契约</summary>
+          {content.engineering_contract ? (() => {
+            const contract = content.engineering_contract.definition;
+            return <>
+              <p>{contract.architecture}</p>
+              <dl className="inspection-properties">
+                <dt>冻结摘要</dt><dd><code>{content.engineering_contract.content_hash.slice(0, 16)}</code></dd>
+                <dt>时间格式</dt><dd><code>{contract.conventions.datetime_format}</code> · {contract.conventions.timezone}</dd>
+                <dt>数据模型</dt><dd>{contract.data_models.map(item => item.name + '（' + item.owner_package + '）').join('、') || '无'}</dd>
+                <dt>API 契约</dt><dd>{contract.api_endpoints.map(item => item.method + ' ' + item.path + '（' + item.owner_package + '）').join('、') || '无'}</dd>
+                <dt>业务状态</dt><dd>{contract.status_enums.map(item => item.name + '=' + item.values.join('/')).join('；') || '无'}</dd>
+                <dt>模块接口</dt><dd>{contract.module_interfaces.map(item => item.package_id + ' 导出 ' + item.exports.join('、')).join('；')}</dd>
+              </dl>
+              <details><summary>完整契约定义</summary><pre>{JSON.stringify(contract, null, 2)}</pre></details>
+            </>;
+          })() : <p className="muted">该历史计划没有冻结统一工程契约。</p>}
+        </details>
         <details className="review-check"><summary>工作包与任务契约</summary>
           {content.modules.map(mod => <details className="package-subsection" key={mod.id}><summary>{mod.name} · {mod.task_ids.length} 项任务</summary>
             {mod.objective && <p>{mod.objective}</p>}

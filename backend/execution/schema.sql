@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS execution_rework (
     signature TEXT,
     failures_json TEXT NOT NULL DEFAULT '[]',
     nodes_json TEXT NOT NULL DEFAULT '[]',
+    cycle INTEGER NOT NULL DEFAULT 1 CHECK (cycle > 0),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (run_id, attempt)
@@ -258,4 +259,46 @@ CREATE TABLE IF NOT EXISTS execution_profile_versions (
     manifest_hash TEXT NOT NULL,
     registered_at TEXT NOT NULL,
     PRIMARY KEY(profile_id, version)
+);
+CREATE TABLE IF NOT EXISTS execution_retry_cycles (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    cycle INTEGER NOT NULL CHECK (cycle > 1),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, cycle)
+);
+
+CREATE TABLE IF NOT EXISTS execution_acceptance (
+    run_id TEXT PRIMARY KEY REFERENCES execution_runs(id),
+    attempt INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL CHECK (status IN ('PASSED','FAILED')),
+    report_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_repair_tasks (
+    run_id TEXT NOT NULL REFERENCES execution_runs(id),
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    layer TEXT NOT NULL,
+    node_id TEXT,
+    module TEXT,
+    status TEXT NOT NULL CHECK (status IN ('OPEN','RUNNING','RESOLVED','FAILED','CANCELED')),
+    code TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    failures_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS execution_rework_archive (
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    node_status TEXT NOT NULL,
+    node_outcome TEXT,
+    node_error_code TEXT,
+    evidence_json TEXT NOT NULL,
+    stashed_files_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, node_id)
 );

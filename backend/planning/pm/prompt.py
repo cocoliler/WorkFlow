@@ -23,6 +23,8 @@ from backend.planning.se_contracts.constants import (
     MAX_NODE_DELIVERABLES,
     MAX_TASKS,
 )
+from backend.planning.task_capabilities import RECOMMENDED_CATEGORIES, RECOMMENDED_STAGES
+from backend.planning.ui_requirements import ui_design_context
 
 from .parser import ProposalError
 from .types import Message, ProviderResponse
@@ -53,7 +55,27 @@ _SYSTEM = (
     "禁止绝对路径、盘符、.. 与以 / 开头的路径；文件名用 ASCII 小写字母、数字、下划线和点。"
     "被其他任务 import 的产物必须先于使用它的任务产出，且文件名与 import 语句一致。"
     "测试交付物（文件名含 test）必须放在依赖实现产物的独立任务里，不要与它要验证的实现同任务；"
-    "测试断言必须对应真实行为，不得依赖中文排序、字典遍历顺序或本机绝对路径。"
+    "测试断言必须对应真实行为，不得依赖中文排序、字典遍历顺序或本机绝对路径；"
+    "测试夹具与断言必须复用实现产物的真实字段/键名（如解析列名、请求字段、契约字段名），不得使用近义或错别字标签。"
+    f"任务 category 使用 {' 或 '.join(RECOMMENDED_CATEGORIES)}（实现类可写 backend、frontend 等细分，仍应归为实现）；"
+    f"stage 使用 {'、'.join(RECOMMENDED_STAGES)}；"
+    "不要使用 design、review、integration、documentation、delivery、release 等当前原生执行器无法承接的类别/阶段，"
+    "这类工作直接作为实现任务产出具体文件。"
+    "测试任务只有在全部交付物都是 Python 测试源码（文件名含 test 的 .py 文件）时才归为 testing。"
+    "若 ui_design.required=true，必须安排一个独立前端任务：它产出 target_path=frontend.html 的入口交付物，"
+    "可同时产出可选的 frontend/**/*.css|js|svg 伴随源文件（不能混入 Python 逻辑产物），"
+    "通过 dependencies/inputs 消费业务逻辑任务产物；任务描述与验收条件必须逐条覆盖 ui_design.capabilities 中的需求能力"
+    "（例如主题视觉、首页/主视觉、横幅轮播、搜索筛选、可视化选择网格、多步流程、票据/记录详情、管理后台、数据看板、移动端适配），"
+    "并写明页面分区、导航/视图切换、业务控件及其标签、结果展示、加载/成功/失败/空状态、响应式与可访问性。"
+    "同时，业务逻辑任务的验收条件必须写明可供前端 POST /api/action 使用的操作（action/字段名/返回结构），"
+    "让前端按真实字段映射，而不是猜测或各自定义。"
+    "frontend.html 必须是完整的单页应用（内联 CSS/JS、form id=app、通过 POST /api/action 提交业务请求），"
+    "把请求字段映射成用户可理解的业务控件和结果，不得只交付原始 JSON 文本域或 JSON 文本输出的开发者控制台；"
+    "若 ui_design.host_integration.required=true，前端任务验收条件必须要求提供可挂载组件接口 FS_COMPONENT.mount(container) 并在宿主容器内就地渲染表单/编辑片段，不得只生成独立弹窗或独立页面作为唯一入口；"
+    "富交互页面可在执行阶段分块写入，但最终交付物仍必须是完整可运行的单个 HTML 文件。"
+    "前端任务可同时交付 frontend/**/*.css|js|svg 伴随源文件；还可安排独立前端 E2E 任务：只产出一个 target_path 以 .e2e.json 结尾的纯数据 JSON"
+    "（schema frontend-e2e/v1，不写 JavaScript，步骤只用 click/fill/select/press/reload/wait/expect_*），"
+    "通过 inputs 绑定 frontend.html 与所需业务逻辑产物，覆盖关键交互与加载/空/错误状态。"
 )
 _REPAIR = "如有 repair 字段，请依据反馈修复结构，保留输入的原需求，并返回完整 JSON 提案。"
 _GRAPH_REPAIR = (
@@ -150,6 +172,7 @@ def build_prompt(
     """编码规格快照和可选修复反馈；上次回复作为有限的普通 JSON 字符串。"""
     material = {
         "spec": spec.content.model_dump(mode="json", by_alias=True),
+        "ui_design": ui_design_context(spec.content),
         "planning_constraints": config.planning_constraints,
         "granularity": config.granularity.value,
         "policy": config.policy.model_dump(mode="json", by_alias=True) if config.policy else None,

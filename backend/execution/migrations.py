@@ -42,6 +42,9 @@ def initialize(store):
                 conn.execute(
                     "ALTER TABLE execution_model_reservations ADD COLUMN released INTEGER NOT NULL DEFAULT 0"
                 )
+            rework_columns = {row["name"] for row in conn.execute("PRAGMA table_info(execution_rework)")}
+            if rework_columns and "cycle" not in rework_columns:
+                conn.execute("ALTER TABLE execution_rework ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1")
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("execution schema migration failed foreign key validation")
             conn.execute("COMMIT")

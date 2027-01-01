@@ -482,3 +482,116 @@ def test_child_can_write_and_explicitly_submit_in_one_call(tmp_path):
     )
     assert (workspace / artifact["path"]).read_bytes() == GOOD.encode()
     assert len(provider.requests) == 1
+
+
+def test_frozen_contract_guidance_is_injected_and_duplicate_interface_is_rejected(tmp_path):
+    from test_engineering_contract import frozen_contract
+
+    contract = frozen_contract()
+    bad = "def title():\n    return 'Task'\n\ndef create_order():\n    return 'duplicated'\n"
+    provider = Provider(reply(write(bad), call("submit")), reply(call("submit")))
+    events = []
+    workspace = setup(tmp_path)
+    node = {
+        "node_id": "T1", "title": "实现任务标题", "objective": "编写 title 函数", "requirement_refs": ["R-1"],
+        "acceptance_criteria": ["声明 title 函数"], "source_task_id": "T1",
+        "output_ports": [{"id": "script", "required": True, "description": "任务标题模块"}],
+        "task_context": {"package_id": "api", "engineering_contract": contract, "input_contract": [],
+                         "upstream_contracts": [], "package_artifacts": [],
+                         "modules": [{"id": "api", "name": "api", "kind": "WORK_PACKAGE"}]},
+    }
+    with pytest.raises(ExecutionFailure, match="REPAIR_LIMIT_REACHED"):
+        execute_real_node(
+            workspace, source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
+            emit=lambda *event: events.append(event), provider=provider, budget=BUDGET, check=CHECK,
+            cancelled=lambda: False, secret="", node=node)
+    system, user = provider.requests[0][0]
+    assert "frozen single source of truth" in system["content"]
+    payload = json.loads(user["content"])
+    assert payload["engineering_contract"] == contract
+    assert payload["engineering_context"]["package_id"] == "api"
+    assert "engineering_contract" not in payload["engineering_context"]
+    assert any(kind == "verification.completed" and data.get("issues") and
+               data["issues"][0].get("code") == "CONTRACT_INTERFACE_DUPLICATE"
+               for kind, data, _ in events)
+
+
+def test_frontend_html_task_receives_product_design_guidance(tmp_path):
+    from backend.execution.frontend_design import FRONTEND_DESIGN_GUIDANCE
+    from backend.execution.web_entry import PAGE
+
+    provider = Provider(reply(write(PAGE), call("submit")), reply(call("submit")))
+    workspace = setup(tmp_path)
+    node = {
+        "node_id": "T1", "title": "实现预约页面", "objective": "交付可用的预约界面", "requirement_refs": ["R-1"],
+        "acceptance_criteria": ["界面可操作"], "source_task_id": "T1",
+        "output_ports": [{"id": "script", "required": True, "description": "预约页面", "target_path": "frontend.html"}],
+    }
+    [artifact] = execute_real_node(
+        workspace, source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
+        emit=lambda *_: None, provider=provider, budget=BUDGET, check={"kind": "html", "required_names": []},
+        cancelled=lambda: False, secret="", node=node)
+    assert artifact["deliverable_id"] == "script"
+    assert FRONTEND_DESIGN_GUIDANCE in provider.requests[0][0][0]["content"]
+
+
+def test_rich_frontend_is_composed_in_chunks_beyond_generic_artifact_limit(tmp_path):
+    from hashlib import sha256
+    from test_frontend_design import ALL_CAPABILITIES, rich_page
+    from backend.execution.frontend_design import FRONTEND_ARTIFACT_BYTES
+
+    page = rich_page()
+    raw = page.encode("utf-8")
+    assert 16_384 < len(raw) < FRONTEND_ARTIFACT_BYTES
+    chunks = [page[:len(page) // 3], page[len(page) // 3:2 * len(page) // 3], page[2 * len(page) // 3:]]
+    sha1 = sha256(chunks[0].encode("utf-8")).hexdigest()
+    sha2 = sha256((chunks[0] + chunks[1]).encode("utf-8")).hexdigest()
+    provider = Provider(
+        reply(call("write_candidate", deliverable_id="page", expected_sha256=None, content=chunks[0])),
+        reply(call("append_candidate", deliverable_id="page", expected_sha256=sha1, content=chunks[1])),
+        reply(call("append_candidate", deliverable_id="page", expected_sha256=sha2, content=chunks[2])),
+        reply(call("submit")),
+    )
+    workspace = setup(tmp_path)
+    budget = {**BUDGET, "model_calls": 8, "tool_calls": 12, "total_tokens": 240_000, "output_tokens": 1024}
+    ui_design = {"required": True, "deliverable": "frontend.html",
+                 "capabilities": [{"id": key, "label": key} for key in ALL_CAPABILITIES]}
+    node = {
+        "node_id": "T1", "title": "实现影院票务前端", "objective": "交付完整交互页面", "requirement_refs": ["R-1"],
+        "acceptance_criteria": ["页面可操作"], "source_task_id": "T1",
+        "output_ports": [{"id": "page", "required": True, "description": "影院前端页面", "target_path": "frontend.html"}],
+        "task_context": {"ui_design": ui_design},
+    }
+    check = {"kind": "html", "required_names": [], "max_bytes": FRONTEND_ARTIFACT_BYTES,
+             "capabilities": ALL_CAPABILITIES}
+    events = []
+    [artifact] = execute_real_node(
+        workspace, source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
+        emit=lambda *event: events.append(event), provider=provider, budget=budget, check=check,
+        cancelled=lambda: False, secret="", node=node)
+    assert (workspace / artifact["path"]).read_bytes() == raw
+    assert artifact["sha256"] == sha256(raw).hexdigest()
+    assert artifact["path"].endswith(".v3.html")
+    first_tools = [entry["function"]["name"] for entry in provider.requests[0][1]]
+    assert "append_candidate" in first_tools
+    assert "seat map" in provider.requests[0][0][0]["content"].casefold()
+    assert any(kind == "artifact.diff" and data["deliverable_id"] == "page" and data["diff"]
+               for kind, data, _ in events)
+
+
+def test_append_candidate_enforces_frontend_budget_and_current_sha(tmp_path):
+    from backend.execution.frontend_design import FRONTEND_ARTIFACT_BYTES
+    from backend.execution.real_runtime import WorkspaceTools
+    from backend.execution.runtime import _Workspace
+
+    workspace = setup(tmp_path)
+    tools = WorkspaceTools(_Workspace(workspace), "T1", {"page"}, {}, {
+        "kind": "html", "required_names": [], "max_bytes": FRONTEND_ARTIFACT_BYTES}, "")
+    with pytest.raises(ExecutionFailure, match="CANDIDATE_CONFLICT"):
+        tools.append_candidate("page", "a" * 64, "<html>")
+    tools.write_candidate("page", None, "<html>")
+    current = tools.candidates["page"].artifact["sha256"]
+    with pytest.raises(ExecutionFailure, match="CANDIDATE_SIZE_INVALID"):
+        tools.append_candidate("page", current, "x" * FRONTEND_ARTIFACT_BYTES)
+    evidence, _ = tools.append_candidate("page", current, "</html>")
+    assert evidence["size_bytes"] == len("<html></html>")

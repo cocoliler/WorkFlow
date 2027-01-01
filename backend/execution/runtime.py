@@ -18,11 +18,16 @@ NODE_DEADLINE_SECONDS = 15
 
 
 class ExecutionFailure(RuntimeError):
-    """仅向调用方暴露稳定错误码，避免泄漏绝对路径或原始文档。"""
+    """仅向调用方暴露稳定错误码，避免泄漏绝对路径或原始文档。
 
-    def __init__(self, code: str):
+    ``detail`` 用于宿主内部把可归因的失败证据（例如哪个模块/用例失败）交给
+    同进程的修复闭环，不进入模型自由文本。
+    """
+
+    def __init__(self, code: str, detail=None):
         super().__init__(code)
         self.code = code
+        self.detail = detail
 
 
 def _reparse(info):

@@ -1,4 +1,5 @@
 from contextlib import closing, contextmanager
+import os
 from pathlib import Path
 import sqlite3
 
@@ -19,7 +20,17 @@ class SQLiteStore:
         connection.row_factory = sqlite3.Row
         try:
             connection.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
-            connection.execute("PRAGMA journal_mode=WAL")
+            if os.name == "nt":
+                # Windows 下 WAL 共享内存文件在并发连接/安全软件扫描时偶发 SQLITE_READONLY
+                # （attempt to write a readonly database）；回滚日志模式配合 busy_timeout 稳定。
+                mode = connection.execute("PRAGMA journal_mode").fetchone()
+                if mode and str(mode[0]).casefold() == "wal":
+                    try:
+                        connection.execute("PRAGMA journal_mode=DELETE")
+                    except sqlite3.OperationalError:
+                        pass
+            else:
+                connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA foreign_keys=ON")
             yield connection
         finally:

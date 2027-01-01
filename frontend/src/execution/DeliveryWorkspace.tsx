@@ -4,6 +4,8 @@ import { useProject } from '../ProjectContext';
 import { formatTime, statusTone } from '../observation/runModel';
 import { runStatus, type RunSummary } from './RunActivity';
 import { useRunSelection } from './runSelection';
+import { acceptanceHeadline, acceptanceTone, layerFailureText, layerStatusText, layerTone,
+  repairTaskTarget, repairTaskTone, type AcceptanceReport, type RepairTask } from './acceptanceView';
 import './execution.css';
 
 type TemplateRef = { template_id: string; version: string; manifest_hash: string };
@@ -66,6 +68,8 @@ type Delivery = {
   assembly?: Assembly | null;
   verification?: VerificationCase[];
   verification_agent?: AgentVerification | null;
+  acceptance?: AcceptanceReport | null;
+  repair_tasks?: RepairTask[];
   delivery_stages?: { stage: 'EXECUTION_SUCCEEDED' | 'ARTIFACTS_MATERIALIZED' | 'VERIFICATION_PASSED' | 'DELIVERED'; passed: boolean }[];
 };
 type Quality = {
@@ -392,6 +396,23 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
     id => runs?.find(run => run.id === id)?.status === 'SUCCEEDED',
   );
 
+  const acceptanceSections = record?.acceptance || record?.repair_tasks?.length ? <>
+    {record.acceptance && <section className="execution-section"><h2>五层验收</h2>
+      <p role="status" data-tone={acceptanceTone(record.acceptance)}>{acceptanceHeadline(record.acceptance)}</p>
+      <ul className="execution-list">{record.acceptance.layers.map(layer => <li key={layer.id}>
+        <span><code>{layer.id}</code> {layer.title ?? ''}</span>
+        <small data-tone={layerTone(layer.status)}>{layerStatusText(layer.status)}{layerFailureText(layer)}</small>
+      </li>)}</ul>
+    </section>}
+    {!!record.repair_tasks?.length && <section className="execution-section"><h2>自动修复任务</h2>
+      <ul className="execution-list">{record.repair_tasks.map(task => <li key={task.task_id}>
+        <span><code>{task.task_id}</code> · {task.layer} · {repairTaskTarget(task)}</span>
+        <small data-tone={repairTaskTone(task.status)}>{task.status}{task.code ? ' · ' + task.code : ''}</small>
+        <small>{task.reason}</small>
+      </li>)}</ul>
+    </section>}
+  </> : null;
+
   return <main className="execution-workspace execution-main execution-delivery" aria-labelledby="delivery-title">
     <header className="execution-row execution-page-heading">
       <h1 id="delivery-title">软件交付</h1>
@@ -602,6 +623,7 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
           {verificationList(coldVerification)}
         </>}
       </section>}
+      {acceptanceSections}
     </div> : <div className="execution-empty">
       <h2>{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付产物完整性检查失败' : '尚无交付产物'}</h2>
       <p role="status">{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付文件缺失或摘要已变化。'
@@ -628,6 +650,7 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
         <div><dt>交付验收</dt><dd>{record?.accepted_at ? formatTime(record.accepted_at)
           : record?.acceptance_block ? '当前不可验收' : '等待验收'}</dd></div>
       </dl>
+      {acceptanceSections}
       <section className="execution-section"><h2>交付文件</h2>
       <ul className="execution-list">{manifest.artifacts.map(artifact => <li key={artifact.id}>
         <a href={download(artifact)}>{artifactLabel(artifact)}</a>

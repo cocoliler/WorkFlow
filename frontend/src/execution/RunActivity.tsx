@@ -6,9 +6,8 @@ import { RunControls } from './RunControls';
 import type { AgentSession } from './agentSessions';
 import { agentAnchor, AgentSessions, nodeAnchor, TaskInspector } from './TaskInspector';
 import { ErrorCode } from './ExecutionErrorCode';
-import { acceptSnapshot, activityRows, assemblyChecks, assemblyPhase, cancelState, modelUsage,
-  optimizationEventDetail, readRunEvent,
-  type RunEvent } from './runEvents';
+import { acceptSnapshot, activityRows, assemblyChecks, assemblyPhase, cancelState, formatUsd, modelUsage,
+  modelUsageCost, optimizationEventDetail, readRunEvent, usageSummaryText, type RunEvent, type RunUsage } from './runEvents';
 import { workflowOutcomeLabel, type WorkflowNode, type WorkflowStage } from './workflowOptions';
 
 export type RunSummary = {
@@ -26,6 +25,7 @@ export type RunSnapshot = RunSummary & {
   approvals?: { id: string; node_id: string; status: string; subject_hash: string; expires_at: string;
     subject: { title: string; action: string; inputs: { id: string; port: string; sha256: string }[] } }[];
   agents?: AgentSession[];
+  usage?: RunUsage | null;
   nodes: WorkflowNode[];
   stages?: WorkflowStage[];
   artifacts: { id: string; node_id: string; deliverable_id: string; path: string; sha256: string; size_bytes: number }[];
@@ -86,9 +86,16 @@ const names: Record<string, string> = {
   'assembly.started': '开始组装产物', 'assembly.host.completed': '宿主检查完成',
   'assembly.agent.started': '开始独立验证', 'assembly.agent.completed': '独立验证结束',
   'assembly.cold.started': '开始交付包复验', 'assembly.cold.completed': '交付包复验结束',
+  'artifact.cache.hit': '复用跨 Run 缓存产物', 'artifact.cache.stored': '写入跨 Run 产物缓存',
   'assembly.created': '组装与验证完成', 'assembly.failed': '组装或验证未通过',
   'rework.started': '开始返工', 'rework.completed': '本轮返工结束',
   'rework.stalled': '返工熔断（失败重复）', 'rework.exhausted': '返工轮次用尽',
+  'acceptance.completed': '五层验收完成', 'assembly.imports.completed': '模块导入与接口检查完成',
+  'assembly.service.completed': '服务启动与 API 集成测试完成',
+  'repair.diagnosed': '定位失败责任模块', 'repair.task.created': '生成修复任务',
+  'repair.started': '开始执行修复任务', 'repair.resolved': '修复任务已全部解决',
+  'regression.started': '开始全量回归测试', 'regression.completed': '全量回归测试完成',
+  'run.completeness_failed': '运行完整性校验未通过',
 };
 
 export const runStatus = statusLabel;
@@ -318,6 +325,9 @@ export function RunActivity({ root, projectId, runId }: { root: string; projectI
                 : snapshot.delivery.status === 'VERIFIED' ? '已验证' : snapshot.delivery.status}</>}
           {snapshot.error_code && cancellation !== 'canceled' && <> · <ErrorCode code={snapshot.error_code} /></>}
         </p>}
+        {snapshot?.usage && snapshot.usage.model_calls > 0 && <p className="execution-usage" role="status">
+          {usageSummaryText(snapshot.usage)}
+        </p>}
       </div>
       <div className="execution-actions">
         {snapshot && <button type="button" aria-expanded={tasksOpen} aria-controls="execution-task-panel"
@@ -445,6 +455,7 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
     activity_id: activityId, payload } = event;
   const usage = modelUsage(event);
   const optimizationDetail = optimizationEventDetail(event);
+  const usageCost = modelUsageCost(event);
   const checks = assemblyChecks(event);
   const toolAnchor = typeof activityId === 'string' && activityId ? 'execution-tool-' + activityId : undefined;
   const toolOutput = type === 'tool.output.delta';
@@ -500,7 +511,7 @@ function ActivityEntry({ event, paired, knownAgents, titleFor, openTasks }: {
       {typeof payload.exit_code === 'number' && <> · 退出码 {payload.exit_code}</>}
       {typeof payload.summary === 'string' && <div>{payload.summary}</div>}
       {optimizationDetail && <div>{optimizationDetail}</div>}
-      {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）</>}
+      {usage && <> · {usage.total} token（输入 {usage.input}，输出 {usage.output}）{usageCost !== null && <> · 估算 {formatUsd(usageCost)}</>}</>}
       {!!checks.length && <div>{checks.map((check, index) => <span key={check.caseId}>
         {index > 0 && ' · '}
         <small data-tone={check.status === 'PASS' ? 'ok' : 'bad'}>{check.caseId} {check.status}</small>
