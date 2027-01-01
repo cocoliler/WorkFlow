@@ -360,7 +360,7 @@ def usage_summary(conn, run_id):
 
 def acceptance_record(conn, run_id):
     try:
-        row = conn.execute("SELECT report_json,updated_at FROM execution_acceptance WHERE run_id=?",
+        row = conn.execute("SELECT attempt,status,report_json,updated_at FROM execution_acceptance WHERE run_id=?",
                            (run_id,)).fetchone()
     except Exception:
         return None
@@ -371,7 +371,8 @@ def acceptance_record(conn, run_id):
     except (ValueError, TypeError):
         return None
     if isinstance(report, dict):
-        report = {**report, "updated_at": row["updated_at"]}
+        report = {**report, "attempt": row["attempt"], "recorded_status": row["status"],
+                  "updated_at": row["updated_at"]}
     return report
 
 

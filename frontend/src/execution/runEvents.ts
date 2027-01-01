@@ -99,6 +99,7 @@ const assemblyPhases: Record<string, string> = {
   'repair.started': '正在执行自动修复任务',
   'regression.started': '正在全量回归测试',
   'regression.completed': '全量回归测试已完成',
+  'repair.resolved': '修复任务已全部解决',
 };
 
 export function assemblyPhase(events: RunEvent[]) {

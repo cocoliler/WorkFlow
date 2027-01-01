@@ -20,7 +20,8 @@ from .frontend_design import FRONTEND_ARTIFACT_BYTES, frontend_design_guidance
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
-from .evidence import load_checkpoint, matches_outputs, read_evidence, retract_outputs, stage_inputs
+from .evidence import (load_checkpoint, matches_outputs, read_evidence, restore_stashed,
+                       retract_outputs, stage_inputs)
 from .graph_runner import execute_graph, parallel_limit
 from .real_runtime import MAX_DIFF_BYTES, _clip, _private, execute_real_node
 from .runtime import ExecutionFailure, _Workspace, execute_node, prepare_workspace
@@ -675,6 +676,50 @@ class ExecutionService:
             status = "INTERRUPTED" if code in {CANCELED, "UNCONFIRMED_EXECUTION", "PROCESS_RESTARTED"} else "FAILED"
             journal.mark_unfinished(conn, run, status, code)
 
+    @staticmethod
+    def _hard_failure_outcome(code, failures, running_ids):
+        """把节点硬失败（预算耗尽、工具错误等）也记成可返工证据，避免下一轮范围为空。"""
+        items = [item for item in failures if isinstance(item, dict) and item.get("node_id")]
+        if not items:
+            items = [{"node_id": node_id, "code": code, "detail": None} for node_id in running_ids]
+        checks = []
+        for item in items:
+            detail = item.get("detail")
+            failure_code = item.get("code") or code
+            message = failure_code
+            if isinstance(detail, dict):
+                lines = []
+                for issue in detail.get("issues") or ():
+                    if isinstance(issue, dict):
+                        lines.append(f"{issue.get('code') or failure_code}: {issue.get('message') or ''}")
+                for row in detail.get("checks") or ():
+                    if isinstance(row, dict):
+                        lines.append(f"{row.get('case_id')}: 第 {row.get('step')} 步失败（{row.get('code')}）")
+                message = "\n".join(lines) or json.dumps(detail, ensure_ascii=False)[:1200]
+            checks.append({
+                "case_id": f"node:{item['node_id']}", "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+                "stdout_tail": json.dumps(detail, ensure_ascii=False)[:2000] if isinstance(detail, dict) else "",
+                "stderr_tail": str(message)[:2000], "code": failure_code,
+                "node_ids": [item["node_id"]],
+            })
+        node_ids = sorted({item["node_id"] for item in items})
+        return {
+            "status": "FAILED", "checks": checks, "issues": [], "node_ids": node_ids,
+            "agent": None, "acceptance": None, "entries": [],
+            "signature": rework.failure_signature(checks, [], None),
+        }, node_ids
+
+    def _record_hard_failure(self, run, attempt, code, failures):
+        """在抛出硬失败前落库失败节点与证据，供重试/返工准确恢复。"""
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            running_ids = [row["node_id"] for row in conn.execute(
+                "SELECT node_id FROM execution_nodes WHERE run_id=? AND status='RUNNING'", (run["id"],))]
+        outcome, node_ids = self._hard_failure_outcome(code, failures, running_ids)
+        with self.store._write() as conn:
+            self._settle_rework(conn, run, attempt, "FAILED", outcome)
+        return node_ids
+
     def _start_node(self, run, source, node_id, profile, budget, approved_subject):
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
@@ -717,6 +762,9 @@ class ExecutionService:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
             journal.require_active_attempt(conn, run, node, attempt)
+            # 新证据提交即完成对返工前旧证据的取代，归档快照不再可用于回滚。
+            conn.execute("DELETE FROM execution_rework_archive WHERE run_id=? AND node_id=?",
+                         (run["id"], node["node_id"]))
             for artifact in evidence:
                 conn.execute("""INSERT INTO execution_evidence (id,run_id,node_id,deliverable_id,path,sha256,size_bytes)
                                 VALUES (?,?,?,?,?,?,?)""", (artifact["id"], run["id"], node["node_id"],
@@ -794,13 +842,18 @@ class ExecutionService:
 
         attempt = self._next_attempt(run["id"])
         last_outcome = None
+        completed = False
+        terminal_code = None
         fixture_profile = configuration.get("profile_revision") == PROFILE
+        if attempt is None:
+            terminal_code = "REWORK_EXHAUSTED"
         while attempt is not None:
             if attempt > attempts:
                 with self.store._write() as conn:
                     conn.execute("""UPDATE execution_rework SET status='EXHAUSTED',updated_at=?
                                     WHERE run_id=? AND attempt=?""", (timestamp(), run["id"], attempt))
                     self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                terminal_code = "REWORK_EXHAUSTED"
                 break
             failures, checkpoint = self._prepare_attempt(run, ir, attempt, checkpoint, baseline)
             if attempt > 1:
@@ -821,22 +874,31 @@ class ExecutionService:
                                          cancelled=cancelled, abort=abort, checkpoint=checkpoint, pausing=pausing)
             except ExecutionFailure as error:
                 recoverable = [item for item in node_failures if item["code"] in WORKFLOW_RETRYABLE_CODES]
+                already_recorded = False
                 if error.code in WORKFLOW_RETRYABLE_CODES and recoverable:
                     decision = self._recover_workflow_failure(
                         run, binding, ir, attempt, attempts, recoverable, error)
+                    already_recorded = True
                     if decision == "rework":
                         abort.clear()
                         attempt += 1
                         continue
-                # 节点硬失败时这一轮没有验证结论；台账要停在 FAILED，不能留一条 RUNNING。
+                # 返工轮硬失败/取消：恢复尚未被新证据取代的上一轮有效证据，成功产物不因返工启动而消失。
+                self._rollback_retracted(run, run_workspace)
+                # 节点硬失败时这一轮没有验证结论；先记录失败节点与证据，再把台账停在 FAILED。
+                if not already_recorded:
+                    self._record_hard_failure(run, attempt, error.code, node_failures)
                 with self.store._write() as conn:
                     conn.execute("""UPDATE execution_rework SET status='FAILED',updated_at=?
                                     WHERE run_id=? AND attempt=? AND status='RUNNING'""",
                                  (timestamp(), run["id"], attempt))
                     self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
                 raise
-            except BaseException:
-                # 节点硬失败时这一轮没有验证结论；台账要停在 FAILED，不能留一条 RUNNING。
+            except BaseException as error:
+                # 未捕获异常/取消同样恢复上一轮有效证据，避免返工把一个已成功项目清空。
+                self._rollback_retracted(run, run_workspace)
+                # 节点硬失败时这一轮没有验证结论；先记录失败节点与证据，再把台账停在 FAILED。
+                self._record_hard_failure(run, attempt, getattr(error, "code", type(error).__name__), node_failures)
                 with self.store._write() as conn:
                     conn.execute("""UPDATE execution_rework SET status='FAILED',updated_at=?
                                     WHERE run_id=? AND attempt=? AND status='RUNNING'""",
@@ -860,30 +922,58 @@ class ExecutionService:
             # 收尾要跑真实子进程，可能持续数分钟。先把节点事实提交，再按阶段写进度事件，
             # 界面才能在 Run 仍为 RUNNING 时看到组装与验证的推进，而不是只等最终结果。
             if "delivery" in ir:
-                with self.store._write() as conn:
-                    manifest = delivery_manifest.create(conn, run, binding, spec["content"],
-                                                        lambda item: read_evidence(run_workspace, item,
-                                                                                   isolated=isolated))
-                    report = manifest.get("acceptance") if isinstance(manifest, dict) else None
-                    if not isinstance(report, dict):
-                        report = acceptance.assess(
-                            [{"case_id": "L1:source", "status": "PASS"},
-                             {"case_id": "imports", "status": "PASS"},
-                             {"case_id": "L3:functional", "status": "PASS"},
-                             {"case_id": "L4:http", "status": "PASS"}],
-                            [{"target_path": name} for name in
-                             ((binding["ir"].get("delivery") or {}).get("sources") or {}).values()],
-                            delivery=True)
-                    self._record_acceptance(conn, run, attempt, report)
-                    journal.append(conn, run, "acceptance.completed",
-                                   {**acceptance.progress_payload(report), "attempt": attempt})
-                    if attempt > 1:
-                        journal.append(conn, run, "regression.completed", {
-                            "attempt": attempt, "status": "PASSED", "full": True,
-                            "layers": acceptance.layer_statuses(report),
-                            "failed_layer": report.get("failed_layer")})
-                    self._update_repair_tasks(conn, run["id"], attempt, "RESOLVED")
-                last_outcome = {"status": "PASSED", "acceptance": report}
+                try:
+                    with self.store._write() as conn:
+                        manifest = delivery_manifest.create(conn, run, binding, spec["content"],
+                                                            lambda item: read_evidence(run_workspace, item,
+                                                                                       isolated=isolated))
+                        report = manifest.get("acceptance") if isinstance(manifest, dict) else None
+                        valid_report = (isinstance(report, dict)
+                                        and report.get("schema_version") == acceptance.SCHEMA
+                                        and isinstance(report.get("status"), str))
+                        if not valid_report:
+                            # 交付清单缺少验收报告时不能臆造 PASS；没有真实验收结论就不得成功。
+                            report = acceptance.failure_report(
+                                "ACCEPTANCE_REPORT_MISSING", "交付清单缺少有效的五层验收报告")
+                        passed_report = valid_report and acceptance.passed(report)
+                        self._record_acceptance(conn, run, attempt, report)
+                        journal.append(conn, run, "acceptance.completed",
+                                       {**acceptance.progress_payload(report), "attempt": attempt})
+                        outcome = {"status": "PASSED" if passed_report else "FAILED", "checks": [],
+                                   "issues": [], "node_ids": [], "agent": None, "acceptance": report,
+                                   "entries": [],
+                                   "signature": f"delivery-acceptance:{report.get('failed_layer')}"}
+                        self._settle_rework(conn, run, attempt,
+                                            "PASSED" if passed_report else "FAILED", outcome)
+                        if attempt > 1:
+                            journal.append(conn, run, "regression.completed", {
+                                "attempt": attempt, "status": "PASSED" if passed_report else "FAILED",
+                                "full": True, "layers": acceptance.layer_statuses(report),
+                                "failed_layer": report.get("failed_layer")})
+                        if passed_report:
+                            self._update_repair_tasks(conn, run["id"], attempt, "RESOLVED")
+                        else:
+                            self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                except ExecutionFailure as error:
+                    # 清单/验收未通过时同样要留下与运行失败一致的验收结论和台账，
+                    # 否则历史 PASSED/FAILED 记录会与本次失败互相矛盾，且再次重试无法正确编号。
+                    report = acceptance.failure_report(error.code, str(error))
+                    outcome = {"status": "FAILED", "checks": [{
+                        "case_id": "delivery:manifest", "status": "FAIL", "code": error.code,
+                        "stderr_tail": error.code}], "issues": [], "node_ids": [], "agent": None,
+                        "acceptance": report, "entries": []}
+                    outcome["signature"] = rework.failure_signature(outcome["checks"], [], None)
+                    with self.store._write() as conn:
+                        self._record_acceptance(conn, run, attempt, report)
+                        journal.append(conn, run, "acceptance.completed",
+                                       {**acceptance.progress_payload(report), "attempt": attempt})
+                        self._settle_rework(conn, run, attempt, "FAILED", outcome)
+                        self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                    raise
+                last_outcome = {"status": "PASSED" if passed_report else "FAILED", "acceptance": report}
+                completed = passed_report
+                if not passed_report:
+                    terminal_code = "ACCEPTANCE_FAILED"
                 break
             outcome = self._assemble_and_verify(run, binding, run_workspace, isolated, attempt=attempt)
             last_outcome = outcome
@@ -912,7 +1002,8 @@ class ExecutionService:
                         "attempt": attempt, "status": outcome["status"], "full": True,
                         "layers": acceptance.layer_statuses(report) if report is not None else {},
                         "failed_layer": (report or {}).get("failed_layer")})
-                fallback_nodes = sorted({entry["node_id"] for entry in outcome.get("entries", ())})
+                fallback_nodes = list(outcome.get("node_ids") or ()) or sorted(
+                    {entry["node_id"] for entry in outcome.get("entries", ())})
                 contract = self._contract(binding)
                 if decision == "passed":
                     self._update_repair_tasks(conn, run["id"], attempt, "RESOLVED")
@@ -941,16 +1032,163 @@ class ExecutionService:
                         for task in tasks:
                             journal.append(conn, run, "repair.task.created", repair.task_summary(task))
             if decision != "rework":
+                completed = decision == "passed"
+                if not completed:
+                    terminal_code = "ACCEPTANCE_FAILED"
                 break
             attempt += 1
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
             current = journal.require_run(conn, run["project_id"], run["id"])
-            if last_outcome is not None and last_outcome.get("status") != "PASSED" and not fixture_profile:
+            if completed or (fixture_profile and last_outcome is not None):
+                issues = self._completion_issues(conn, run, binding, fixture_profile=fixture_profile,
+                                                 include_tasks=False)
+                if issues:
+                    code = ("ACCEPTANCE_FAILED"
+                            if any(str(item.get("code", "")).startswith("ACCEPTANCE") for item in issues)
+                            else "EXECUTION_INCOMPLETE")
+                    journal.append(conn, run, "run.completeness_failed",
+                                   {"code": code, "attempt": attempt or 1, "issues": issues[:20]})
+                    journal.update_run(conn, current, "FAILED", code)
+                else:
+                    self._resolve_repair_tasks(conn, run, attempt or 1)
+                    residual = self._completion_issues(conn, run, binding, fixture_profile=fixture_profile)
+                    if residual:
+                        code = ("ACCEPTANCE_FAILED"
+                                if any(str(item.get("code", "")).startswith("ACCEPTANCE") for item in residual)
+                                else "EXECUTION_INCOMPLETE")
+                        journal.append(conn, run, "run.completeness_failed",
+                                       {"code": code, "attempt": attempt or 1, "issues": residual[:20]})
+                        journal.update_run(conn, current, "FAILED", code)
+                    else:
+                        journal.update_run(conn, current, "SUCCEEDED")
+            elif last_outcome is not None and last_outcome.get("status") != "PASSED":
                 journal.update_run(conn, current, "FAILED", "ACCEPTANCE_FAILED")
             else:
-                journal.update_run(conn, current, "SUCCEEDED")
+                journal.update_run(conn, current, "FAILED", terminal_code or "REWORK_EXHAUSTED")
+
+    @staticmethod
+    def _completion_issues(conn, run, binding, *, fixture_profile=False, include_tasks=True):
+        """项目成功前的完整性校验：节点、DAG 结束、交付物、验收结论与修复任务必须全部自洽。"""
+        ir = binding.get("ir") or {}
+        nodes = {node["node_id"]: node for node in ir.get("nodes") or ()
+                 if isinstance(node, dict) and node.get("node_id")}
+        rows = {row["node_id"]: row for row in conn.execute(
+            "SELECT node_id,status,outcome,error_code FROM execution_nodes WHERE run_id=?", (run["id"],))}
+        issues = []
+        for node_id, node in nodes.items():
+            row = rows.get(node_id)
+            status = row["status"] if row is not None else "MISSING"
+            if node.get("kind") == "end":
+                if status != "SUCCEEDED":
+                    issues.append({"code": "END_NODE_INCOMPLETE", "node_id": node_id, "status": status,
+                                   "message": f"DAG 结束节点 {node_id} 未完成（{status}）"})
+                continue
+            if status == "SUCCEEDED":
+                continue
+            if status == "BLOCKED" and str(row["outcome"] or "") == "skipped":
+                # 控制边未激活而合法跳过的分支不属于必须执行节点。
+                continue
+            issues.append({"code": "NODE_NOT_COMPLETED", "node_id": node_id, "status": status,
+                           "message": f"必须执行的节点 {node_id} 未完成（{status}）"})
+        stray = sorted(node_id for node_id in rows if node_id not in nodes)
+        if stray:
+            issues.append({"code": "NODE_UNKNOWN", "node_ids": stray,
+                           "message": f"运行记录包含当前工作流不存在的节点：{', '.join(stray[:8])}"})
+        running = sorted({row["node_id"] for row in conn.execute(
+            "SELECT node_id FROM execution_attempts WHERE run_id=? AND status='RUNNING'", (run["id"],))})
+        if running:
+            issues.append({"code": "ATTEMPT_STILL_RUNNING", "node_ids": running,
+                           "message": f"仍有节点尝试处于 RUNNING：{', '.join(running[:8])}"})
+        evidence = [dict(row) for row in conn.execute(
+            "SELECT node_id,deliverable_id FROM execution_evidence WHERE run_id=?", (run["id"],))]
+        delivered = {(item["node_id"], item["deliverable_id"]) for item in evidence}
+        ports = {node_id: [port for port in (node.get("output_ports") or ()) if isinstance(port, dict)]
+                 for node_id, node in nodes.items()}
+        for item in evidence:
+            node_id, deliverable_id = item["node_id"], item["deliverable_id"]
+            if node_id not in nodes:
+                issues.append({"code": "EVIDENCE_UNKNOWN_NODE", "node_id": node_id,
+                               "deliverable_id": deliverable_id,
+                               "message": f"交付物 {deliverable_id} 属于不存在或已失效的节点 {node_id}"})
+                continue
+            row = rows.get(node_id)
+            if row is None or row["status"] != "SUCCEEDED":
+                issues.append({"code": "EVIDENCE_INACTIVE_NODE", "node_id": node_id,
+                               "deliverable_id": deliverable_id,
+                               "message": f"交付物 {deliverable_id} 的产出节点 {node_id} 不是成功状态"})
+            known = {str(port.get("id")) for port in ports.get(node_id, ()) if port.get("id")}
+            if known and deliverable_id not in known:
+                issues.append({"code": "EVIDENCE_UNKNOWN_DELIVERABLE", "node_id": node_id,
+                               "deliverable_id": deliverable_id,
+                               "message": f"节点 {node_id} 登记的交付物 {deliverable_id} 不在当前输出端口定义中"})
+        for node_id, node in nodes.items():
+            row = rows.get(node_id)
+            if row is None or row["status"] != "SUCCEEDED":
+                continue
+            for port in ports.get(node_id, ()):
+                if port.get("required", True) is False:
+                    continue
+                port_id = port.get("id")
+                if port_id and (node_id, str(port_id)) not in delivered:
+                    issues.append({"code": "DELIVERABLE_MISSING", "node_id": node_id,
+                                   "deliverable_id": str(port_id),
+                                   "message": f"节点 {node_id} 缺少必需交付物 {port_id}"})
+        if fixture_profile:
+            return issues
+        assembly = conn.execute("SELECT status FROM execution_assemblies WHERE run_id=?",
+                                (run["id"],)).fetchone()
+        if assembly is not None and assembly["status"] != "PASSED":
+            issues.append({"code": "ASSEMBLY_FAILED", "status": assembly["status"],
+                           "message": f"组装与校验状态为 {assembly['status']}，不是 PASSED"})
+        acceptance_row = conn.execute(
+            "SELECT attempt,status,report_json FROM execution_acceptance WHERE run_id=?", (run["id"],)).fetchone()
+        requires_acceptance = (any(node.get("kind") in {"agent", "llm", "tool", "build", "review"}
+                                   for node in nodes.values())
+                               or "delivery" in ir
+                               or any(ports.values()))
+        if requires_acceptance:
+            if acceptance_row is None:
+                issues.append({"code": "ACCEPTANCE_MISSING", "message": "缺少最终五层验收结论"})
+            else:
+                try:
+                    report = json.loads(acceptance_row["report_json"])
+                except (TypeError, ValueError):
+                    report = None
+                if (acceptance_row["status"] != "PASSED" or not isinstance(report, dict)
+                        or report.get("status") != "PASSED" or report.get("failed_layers")
+                        or report.get("failed_layer")):
+                    issues.append({"code": "ACCEPTANCE_FAILED", "status": acceptance_row["status"],
+                                   "message": "最终验收结论不是 PASSED，存在未消除的失败层"})
+        latest_row = conn.execute("SELECT MAX(attempt) AS attempt FROM execution_rework WHERE run_id=?",
+                                  (run["id"],)).fetchone()
+        latest = latest_row["attempt"] if latest_row is not None else None
+        if (acceptance_row is not None and isinstance(latest, int)
+                and acceptance_row["attempt"] != latest):
+            issues.append({"code": "ACCEPTANCE_STALE", "acceptance_attempt": acceptance_row["attempt"],
+                           "attempt": latest,
+                           "message": f"验收结论来自第 {acceptance_row['attempt']} 轮，落后于当前第 {latest} 轮"})
+        if include_tasks:
+            unresolved = [dict(row) for row in conn.execute(
+                """SELECT task_id,attempt,layer,node_id,module,status,code FROM execution_repair_tasks
+                   WHERE run_id=? AND status IN ('OPEN','RUNNING','FAILED') ORDER BY task_id""", (run["id"],))]
+            if unresolved:
+                issues.append({"code": "REPAIR_TASKS_UNRESOLVED", "tasks": unresolved[:20],
+                               "message": "仍有未解决的自动修复任务：" + ", ".join(
+                                   f"{item['task_id']}({item['status']})" for item in unresolved[:6])})
+        return issues
+
+    @staticmethod
+    def _resolve_repair_tasks(conn, run, attempt):
+        """最终完整性校验通过后，把历史轮次遗留的修复任务统一标记为已解决。"""
+        rows = conn.execute(
+            """UPDATE execution_repair_tasks SET status='RESOLVED',updated_at=?
+               WHERE run_id=? AND status IN ('OPEN','RUNNING','FAILED')
+               RETURNING task_id,attempt""", (timestamp(), run["id"])).fetchall()
+        if rows:
+            journal.append(conn, run, "repair.resolved", {
+                "attempt": attempt, "task_ids": [row["task_id"] for row in rows]})
 
     @staticmethod
     def _failure_summary(code, detail):
@@ -1166,20 +1404,42 @@ class ExecutionService:
         return None if row is None else row["signature"]
 
     @staticmethod
-    def _rework_scope(ir, node_ids):
-        """返工范围：失败产物所在节点，加上全部下游——上游变了，下游旧证据不再可信。"""
-        children = {}
-        for edge in ir.get("control_edges", ()):
-            children.setdefault(edge["from"], set()).add(edge["to"])
+    def _rework_scope(ir, node_ids, completed=None):
+        """返工范围：失败节点 + 真正消费其产物的下游 + 尚未完成的下游。
+
+        - ``artifact_ref`` 下游：会消费上游产物，上游改写后必须重新生成（或由
+          artifact_cache 在输入未变时命中复用）。
+        - ``control_edges`` 下游：只表达执行顺序；若该节点上一轮已 SUCCEEDED
+          （``completed`` 包含它）则没有理由重写——测试断言/解析模块失败不应
+          牵连同一条顺序链上的无关前端或其他后端任务。未完成的下游（被阻塞、
+          未执行）仍需进入本轮范围恢复执行。
+        ``completed=None`` 时保持旧语义（所有控制下游都纳入），供兼容调用。
+        """
+        data_children, control_children = {}, {}
         for ref in ir.get("data_bindings", ()):
-            if ref.get("type") == "artifact_ref":
-                children.setdefault(ref["from_node"], set()).add(ref["to_node"])
+            if ref.get("type") == "artifact_ref" and ref.get("from_node") and ref.get("to_node"):
+                data_children.setdefault(ref["from_node"], set()).add(ref["to_node"])
+        for edge in ir.get("control_edges", ()) or ():
+            if edge.get("from") and edge.get("to"):
+                control_children.setdefault(edge["from"], set()).add(edge["to"])
         scope, stack = set(node_ids), list(node_ids)
+        finished = set(completed or ())
         while stack:
-            for child in children.get(stack.pop(), ()):
+            current = stack.pop()
+            for child in data_children.get(current, ()):
                 if child not in scope:
                     scope.add(child)
                     stack.append(child)
+            if completed is None:
+                for child in control_children.get(current, ()):
+                    if child not in scope:
+                        scope.add(child)
+                        stack.append(child)
+            else:
+                for child in control_children.get(current, ()):
+                    if child not in scope and child not in finished:
+                        scope.add(child)
+                        stack.append(child)
         kinds = {node["node_id"]: node.get("kind") for node in ir["nodes"]}
         return sorted(node_id for node_id in scope if kinds.get(node_id) not in {"human", "build"})
 
@@ -1193,30 +1453,132 @@ class ExecutionService:
             conn.execute("BEGIN")
             row = conn.execute("SELECT failures_json,nodes_json FROM execution_rework WHERE run_id=? AND attempt=?",
                                (run["id"], attempt - 1)).fetchone()
+            current_row = conn.execute("SELECT status FROM execution_rework WHERE run_id=? AND attempt=?",
+                                       (run["id"], attempt)).fetchone()
+            completed = {item["node_id"] for item in conn.execute(
+                "SELECT node_id FROM execution_nodes WHERE run_id=? AND status='SUCCEEDED'", (run["id"],))}
         previous = json.loads(row["nodes_json"]) if row is not None else []
         evidence = json.loads(row["failures_json"]) if row is not None else {}
-        scope = self._rework_scope(ir, previous)
+        if not isinstance(previous, list):
+            previous = []
+        if not isinstance(evidence, dict):
+            evidence = {}
+        scope = self._rework_scope(ir, previous, completed)
+        if current_row is not None and current_row["status"] == "RUNNING":
+            # 同一轮尝试因等待审批/暂停后恢复执行：不得再次撤回已在本轮成功替换的节点，
+            # 直接沿用已有检查点（包含本轮已成功节点）与失败证据继续未完成部分。
+            if not scope:
+                scope = self._rework_scope(ir, previous, None)
+            previous_set = {item for item in previous if isinstance(item, str)}
+            return ({node_id: {**evidence, "rework_target": node_id in previous_set}
+                     for node_id in scope}, checkpoint)
+        if not scope:
+            # 兼容历史遗留在返工行里空节点列表的情况：从当前未完成节点推导可重跑范围；
+            # 仍为空则明确失败，绝不发出 nodes=0 的空返工。
+            with self.store.connect() as conn:
+                conn.execute("BEGIN")
+                rows = conn.execute("""SELECT node_id FROM execution_nodes
+                                       WHERE run_id=? AND kind IN ('agent','llm','tool')
+                                         AND status IN ('PENDING','FAILED','BLOCKED')""",
+                                    (run["id"],)).fetchall()
+            seeds = sorted({row["node_id"] for row in rows if row["node_id"] in {node["node_id"] for node in ir["nodes"]}})
+            scope = self._rework_scope(ir, seeds)
+            if scope:
+                previous = sorted(set(previous) | set(seeds))
+            else:
+                seeds = [node["node_id"] for node in ir["nodes"] if node.get("kind") in {"agent", "llm", "tool"}]
+                scope = self._rework_scope(ir, seeds)
+            if not scope:
+                raise ExecutionFailure("REWORK_SCOPE_EMPTY")
+        now = timestamp()
+        preserved = []
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._settle_rework(conn, run, attempt, "RUNNING")
             for node_id in scope:
+                node_row = conn.execute(
+                    "SELECT status,outcome,error_code FROM execution_nodes WHERE run_id=? AND node_id=?",
+                    (run["id"], node_id)).fetchone()
+                evidence_rows = [dict(row) for row in conn.execute(
+                    """SELECT id,deliverable_id,path,sha256,size_bytes FROM execution_evidence
+                       WHERE run_id=? AND node_id=? ORDER BY deliverable_id""", (run["id"], node_id))]
+                if node_row is not None and node_row["status"] == "SUCCEEDED":
+                    # 先归档旧证据与节点状态，而不是直接销毁：仅当新证据提交成功才真正取代；
+                    # 本轮失败/取消/验证不通过时由 _rollback_retracted 原样恢复。
+                    conn.execute("""INSERT INTO execution_rework_archive
+                        (run_id,node_id,attempt,node_status,node_outcome,node_error_code,evidence_json,
+                         stashed_files_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(run_id,node_id) DO UPDATE SET attempt=excluded.attempt,
+                        node_status=excluded.node_status,node_outcome=excluded.node_outcome,
+                        node_error_code=excluded.node_error_code,evidence_json=excluded.evidence_json,
+                        stashed_files_json='[]',created_at=excluded.created_at""",
+                                 (run["id"], node_id, attempt, node_row["status"], node_row["outcome"],
+                                  node_row["error_code"], dump(evidence_rows), "[]", now))
+                    preserved.append(node_id)
                 conn.execute("DELETE FROM execution_evidence WHERE run_id=? AND node_id=?", (run["id"], node_id))
                 conn.execute("""UPDATE execution_nodes SET status='PENDING',outcome=NULL,error_code=NULL
                                 WHERE run_id=? AND node_id=? AND status='SUCCEEDED'""", (run["id"], node_id))
             running = conn.execute("""UPDATE execution_repair_tasks SET status='RUNNING',updated_at=?
                                       WHERE run_id=? AND attempt=? AND status='OPEN'""",
-                                   (timestamp(), run["id"], attempt)).rowcount
+                                   (now, run["id"], attempt)).rowcount
             if running:
                 tasks = [dict(row) for row in conn.execute(
                     """SELECT task_id,layer,node_id,module,code FROM execution_repair_tasks
                        WHERE run_id=? AND attempt=? ORDER BY task_id""", (run["id"], attempt))]
                 journal.append(conn, run, "repair.started", {"attempt": attempt, "tasks": tasks})
-            journal.append(conn, run, "rework.started", {"attempt": attempt, "nodes": len(scope)})
+            journal.append(conn, run, "rework.started", {
+                "attempt": attempt, "nodes": len(scope), "scope": list(scope),
+                "preserved_evidence": len(preserved)})
         workspace, checkpoint = load_checkpoint(self.store, self.root, run, ir)
-        retract_outputs(workspace, {node["node_id"]: node for node in ir["nodes"]}, scope, baseline)
+        stashed = retract_outputs(workspace, {node["node_id"]: node for node in ir["nodes"]}, scope, baseline,
+                                  stash_dir=workspace / ".rework-stash" / str(attempt))
+        if stashed:
+            with self.store._write() as conn:
+                for node_id, names in stashed.items():
+                    conn.execute("""UPDATE execution_rework_archive SET stashed_files_json=?
+                                    WHERE run_id=? AND node_id=?""", (dump(names), run["id"], node_id))
         previous_set = {item for item in previous if isinstance(item, str)}
         # 标记真正被返工的失败节点：它们必须重跑模型（不能命中旧缓存），下游节点若输入未变可复用缓存。
         return {node_id: {**evidence, "rework_target": node_id in previous_set} for node_id in scope}, checkpoint
+
+    def _rollback_retracted(self, run, workspace=None):
+        """把本轮尚未被新证据取代的返工前证据与工作区文件恢复原状（失败/取消兜底）。"""
+        restored, stash_items = [], []
+        with self.store._write() as conn:
+            rows = conn.execute("SELECT * FROM execution_rework_archive WHERE run_id=? ORDER BY node_id",
+                                (run["id"],)).fetchall()
+            for row in rows:
+                current = conn.execute("SELECT status FROM execution_nodes WHERE run_id=? AND node_id=?",
+                                       (run["id"], row["node_id"])).fetchone()
+                if current is not None and current["status"] == "SUCCEEDED":
+                    conn.execute("DELETE FROM execution_rework_archive WHERE run_id=? AND node_id=?",
+                                 (run["id"], row["node_id"]))
+                    continue
+                for item in json.loads(row["evidence_json"] or "[]"):
+                    conn.execute("""INSERT INTO execution_evidence
+                        (id,run_id,node_id,deliverable_id,path,sha256,size_bytes) VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(run_id,node_id,deliverable_id) DO UPDATE SET id=excluded.id,
+                        path=excluded.path,sha256=excluded.sha256,size_bytes=excluded.size_bytes""",
+                                 (item["id"], run["id"], row["node_id"], item["deliverable_id"], item["path"],
+                                  item["sha256"], item["size_bytes"]))
+                conn.execute("""UPDATE execution_nodes SET status=?,outcome=?,error_code=?
+                                WHERE run_id=? AND node_id=?""",
+                             (row["node_status"], row["node_outcome"], row["node_error_code"],
+                              run["id"], row["node_id"]))
+                names = json.loads(row["stashed_files_json"] or "[]")
+                if names:
+                    stash_items.append((int(row["attempt"]), names))
+                conn.execute("DELETE FROM execution_rework_archive WHERE run_id=? AND node_id=?",
+                             (run["id"], row["node_id"]))
+                restored.append(row["node_id"])
+            if restored:
+                journal.append(conn, run, "rework.rolled_back", {
+                    "nodes": sorted(restored), "restored_evidence": len(restored)})
+        if restored:
+            root = workspace or (self.root / run["id"])
+            for attempt, names in stash_items:
+                restore_stashed(root, root / ".rework-stash" / str(attempt), names)
+        return restored
 
     def _progress(self, run, event_type, payload):
         with self.store._write() as conn:
@@ -1556,9 +1918,13 @@ class ExecutionService:
         for module in report.get("failed_modules") or ():
             mapped |= set(package_nodes.get(module, ()))
         failing = [item for item in outcome_checks if item.get("status") == "FAIL"]
-        targeted = set(rework.failure_nodes(failing, entries)) if failing else set()
-        mapped |= targeted
-        node_ids = sorted(mapped) if mapped else sorted({entry["node_id"] for entry in entries})
+        if failing:
+            mapped |= set(rework.failure_nodes(failing, entries))
+            # 只命中测试文件时，用静态 import 找出被测实现节点，避免把无关任务全部返工。
+            mapped |= set(rework.imported_nodes(root, entries, failing))
+            if not mapped:
+                mapped = set(rework.fallback_nodes(entries, failing))
+        node_ids = sorted(mapped) if mapped else rework.fallback_nodes(entries, [])
         return {"status": "PASSED" if passed else "FAILED", "checks": outcome_checks, "issues": [],
                 "node_ids": node_ids, "agent": None if agent is None else agent["status"],
                 "acceptance": report, "entries": entries}

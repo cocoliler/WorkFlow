@@ -67,8 +67,9 @@ const names: Record<string, string> = {
   'acceptance.completed': '五层验收完成', 'assembly.imports.completed': '模块导入与接口检查完成',
   'assembly.service.completed': '服务启动与 API 集成测试完成',
   'repair.diagnosed': '定位失败责任模块', 'repair.task.created': '生成修复任务',
-  'repair.started': '开始执行修复任务', 'regression.started': '开始全量回归测试',
-  'regression.completed': '全量回归测试完成',
+  'repair.started': '开始执行修复任务', 'repair.resolved': '修复任务已全部解决',
+  'regression.started': '开始全量回归测试', 'regression.completed': '全量回归测试完成',
+  'run.completeness_failed': '运行完整性校验未通过',
 };
 
 export const runStatus = statusLabel;

@@ -22,11 +22,12 @@ def test_contract_failure_uses_explicit_package_node_ids():
     assert failure_nodes(checks, ENTRIES) == ["api"]
 
 
-def test_unittest_failure_traceback_maps_to_called_module_and_falls_back_on_test_only():
+def test_unittest_failure_traceback_maps_to_called_module_and_keeps_test_only_narrow():
     both = check(stderr_tail='File "tests/test_core.py", line 4\n  File "core.py", line 2\nAssertionError')
     assert set(failure_nodes([both], ENTRIES)) == {"core", "tests"}
+    # 仅命中测试文件时返回测试节点（由 imported_nodes 再补被测模块），不再放弃定位触发全量返工。
     test_only = check(stderr_tail='File "tests/test_core.py", line 4\nAssertionError: wrong')
-    assert failure_nodes([test_only], ENTRIES) == []
+    assert failure_nodes([test_only], ENTRIES) == ["tests"]
 
 
 def test_windows_backslash_traceback_still_maps_nested_deliverable():

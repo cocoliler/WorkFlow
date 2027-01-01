@@ -72,7 +72,20 @@
 3. **浏览器不可用策略收紧**：前端存在但浏览器不可用时 L5 默认判为失败（`L5_BROWSER_UNAVAILABLE`），不再默认放行；仅 `FLOWSTUDIO_ALLOW_BROWSER_SKIP=1` 时记为 `SKIPPED`。
 4. **Windows SQLite 只读抖动修复**：根因为 Windows 下 WAL 共享内存文件并发访问触发 `SQLITE_READONLY`；`SQLiteStore` 在 Windows 使用回滚日志模式（非 Windows 保持 WAL），并在连接时把历史 WAL 数据库迁回 DELETE 模式。`test_native_execution` 与 `test_native_delivery` 复跑稳定通过。
 
-## 五、主要文件
+## 五、P1-04 / P1-05 修复（预算耗尽恢复与空返工范围）
+
+1. **硬失败写入返工台账**：`_execute` 在节点抛出任意外失败（含 `MODEL_CALL_BUDGET_EXCEEDED`、工具/模型硬失败、取消）时先记录失败节点列表、错误码与失败证据，再终止本轮；重试/下一轮读取到非空范围，失败节点作为 `rework_target` 强制重新执行并绕过跨 Run 产物缓存，失败证据作为 `previous_failures` 传入节点。
+2. **修复空范围返工**：`_prepare_attempt` 对历史空 `nodes_json` 提供未完成节点回退推导；仍无法确定范围时以 `REWORK_SCOPE_EMPTY` 失败，不再发出 `nodes=0` 的 `rework.started`。
+3. **执行成功判定收紧**：只有实际通过验收/交付的分支才标记 `SUCCEEDED`；重试后无可用返工轮次（终态台账）、轮次耗尽或循环未实际执行时保持 `FAILED`（`REWORK_EXHAUSTED`），修复此前“最终重试直接成功”的误判。
+4. **回归测试**：新增预算耗尽重试真实重跑失败节点、重试仍失败保持 FAILED、终态无可用轮次保持 FAILED、历史空范围回退等用例；验收主测试 17 项通过。
+
+## 六、P0-03 / P0-04 修复（运行成功完整性门禁与验收结论一致性）
+
+1. **成功前完整性门禁**：`service._completion_issues` 在写入 `SUCCEEDED` 前检查：必须执行节点完成、DAG 结束节点完成、无残留 RUNNING 尝试、必需交付物齐全且归属当前成功节点、组装状态 PASSED、最终五层验收 PASSED 且轮次与最新尝试一致、无未解决修复任务。缺项时以 `EXECUTION_INCOMPLETE`/`ACCEPTANCE_FAILED` 结束并发布 `run.completeness_failed`；成功路径在通过校验后统一解决历史修复任务（`repair.resolved`）。
+2. **验收结论与运行结果一致**：交付流程缺少有效验收报告时以 `ACCEPTANCE_REPORT_MISSING` 失败，不再伪造 PASS；验收失败不会把运行标为成功；清单生成/验收异常时同步写入 FAILED 验收记录并结算返工台账；重试通过后新报告覆盖旧记录并暴露 `acceptance.attempt`；验收失败且返工耗尽后的重试保持 `FAILED`/`REWORK_EXHAUSTED`。
+3. **回归测试**：新增节点/结束节点不完整时阻止成功、交付验收失败与重试报告同步、验收耗尽重试不能翻转成功等用例；`tests/test_layered_acceptance_loop.py` 共 20 项通过，执行控制/返工/native execution/native delivery 共 153 项通过。
+
+## 六、主要文件
 
 - 新增：`backend/execution/acceptance.py`、`interface_check.py`、`service_probe.py`、`repair.py`、
   `tests/test_layered_acceptance_loop.py`

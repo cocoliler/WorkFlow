@@ -225,3 +225,16 @@ CREATE TABLE IF NOT EXISTS execution_repair_tasks (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (run_id, task_id)
 );
+
+CREATE TABLE IF NOT EXISTS execution_rework_archive (
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    node_status TEXT NOT NULL,
+    node_outcome TEXT,
+    node_error_code TEXT,
+    evidence_json TEXT NOT NULL,
+    stashed_files_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, node_id)
+);

@@ -1,12 +1,14 @@
 """Verified evidence paths, copies, and recovery from committed node outputs."""
 
 from hashlib import sha256
-from pathlib import PurePosixPath
+import os
+from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 from . import journal
 from .real_runtime import _candidate_stem
-from .runtime import ExecutionFailure, _Workspace, _file_name, prepare_workspace
+from .runtime import (ExecutionFailure, _Workspace, _check_directories, _file_name, _io_path,
+                      prepare_workspace)
 
 
 def matches_outputs(node, artifacts):
@@ -35,29 +37,93 @@ def read_evidence(workspace, artifact, *, isolated=False):
     return data
 
 
-def retract_outputs(workspace, nodes, node_ids, baseline=None):
-    """删除被撤回节点在共享工作区里的旧产物文件。
+def _stash_file(files, stash, name, moved):
+    """把共享工作区里的旧文件移入暂存目录；不直接删除，失败可回滚恢复。"""
+    if stash is None:
+        files.discard(name)
+        return
+    try:
+        data = files.read(name)
+    except ExecutionFailure:
+        # 不存在或已不可读：沿用原语义清理，不把半成品留在根目录。
+        files.discard(name)
+        return
+    stash.discard(name)
+    stash.write(name, data)
+    files.discard(name)
+    moved.append(name)
 
-    非隔离工作区的文件由节点身份确定性派生，写入又是独占创建：返工重跑前
-    若不清掉上一轮残留，节点会撞上自己的旧文件而被拒绝为 PATH_DENIED。
-    只清理本轮会被重写的节点，其他节点的已验证证据保持不动。
+
+def _stash_prefix(files, stash, prefix, moved):
+    if not prefix or any(char in prefix for char in "/\\:") or prefix in (".", ".."):
+        raise ExecutionFailure("PATH_DENIED")
+    try:
+        _check_directories(files.root)
+        with os.scandir(_io_path(files.root)) as entries:
+            names = sorted(entry.name for entry in entries if entry.name.startswith(prefix))
+    except OSError:
+        raise ExecutionFailure("WORKSPACE_IO_FAILED") from None
+    for name in names:
+        _stash_file(files, stash, name, moved)
+
+
+def retract_outputs(workspace, nodes, node_ids, baseline=None, stash_dir=None):
+    """把被返工节点的旧产物从共享工作区移入暂存目录（而非直接删除）。
+
+    非隔离工作区的文件由节点身份确定性派生，写入是独占创建：返工重跑前必须
+    清出根目录，否则节点会撞上自己的旧文件而被拒绝为 PATH_DENIED。这里改为移入
+    ``stash_dir`` 并在数据库归档证据：只有新证据提交成功才真正取代旧产物；本轮
+    失败或取消时由宿主按归档回滚恢复文件与证据。隔离工作区中旧文件位于各自
+    尝试目录，无需移动，返回空映射。
     """
     files = _Workspace(workspace)
+    stash = None
+    if stash_dir is not None:
+        Path(stash_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        stash = _Workspace(Path(stash_dir))
+    moved = {}
     for node_id in node_ids:
         node = nodes.get(node_id)
         if node is None:
             continue
-        files.discard(_file_name("request", node_id))
-        files.discard(_file_name("model-output", node_id))
-        files.discard(_file_name("builtin-report", node_id))
-        files.discard(_file_name("builtin-package", node_id).removesuffix(".json") + ".zip")
+        names = []
+        for name in (
+            _file_name("request", node_id),
+            _file_name("model-output", node_id),
+            _file_name("builtin-report", node_id),
+            _file_name("builtin-package", node_id).removesuffix(".json") + ".zip",
+        ):
+            _stash_file(files, stash, name, names)
         if baseline is not None:
             for port in baseline.files_for(node_id):
-                files.discard(_file_name("git-base", baseline.snapshot["sha256"], port))
+                _stash_file(files, stash, _file_name("git-base", baseline.snapshot["sha256"], port), names)
         for port in node.get("output_ports", ()):
             deliverable_id = port["id"]
-            files.discard(_file_name("artifact", node_id, deliverable_id))
-            files.discard_prefix(_candidate_stem(node_id, deliverable_id) + ".v")
+            _stash_file(files, stash, _file_name("artifact", node_id, deliverable_id), names)
+            _stash_prefix(files, stash, _candidate_stem(node_id, deliverable_id) + ".v", names)
+        moved[node_id] = names
+    return {node_id: names for node_id, names in moved.items() if names}
+
+
+def restore_stashed(workspace, stash_dir, names):
+    """把暂存文件移回工作区根目录，用于返工失败后的回滚。"""
+    if not names:
+        return
+    root = Path(workspace)
+    stash_path = Path(stash_dir)
+    if not stash_path.is_dir():
+        return
+    files, stash = _Workspace(root), _Workspace(stash_path)
+    for name in names:
+        try:
+            data = stash.read(name)
+        except ExecutionFailure:
+            continue
+        # 该节点尚未成功提交新证据，根目录同名文件只可能是本轮未登记的残留候选；
+        # 先清除再写回旧文件，确保恢复后的证据摘要与文件内容一致。
+        files.discard(name)
+        files.write(name, data)
+        stash.discard(name)
 
 
 def stage_inputs(run_workspace, node_workspace, artifacts):

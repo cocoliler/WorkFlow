@@ -409,6 +409,11 @@ def test_execute_loop_diagnoses_repairs_targeted_nodes_and_runs_full_regression(
 
     def fake_verify(run_, binding_, workspace_, isolated_, attempt=1):
         reports.append(attempt)
+        if attempt > 1:
+            # 返工轮会撤回目标节点旧证据，真实执行会把它们重新跑到 SUCCEEDED。
+            with store._write() as conn:
+                conn.execute("UPDATE execution_nodes SET status='SUCCEEDED' "
+                             "WHERE run_id='run-1' AND node_id IN ('n1','n2')")
         return outcomes[attempt - 1]
 
     monkeypatch.setattr(service, "_assemble_and_verify", fake_verify)
@@ -432,7 +437,9 @@ def test_execute_loop_diagnoses_repairs_targeted_nodes_and_runs_full_regression(
     assert any(event["type"] == "repair.task.created" and event["payload"]["module"] == "api" for event in events)
     assert [task["attempt"] for task in tasks] == [2]
     assert tasks[0]["node_id"] == "n1" and tasks[0]["status"] == "RESOLVED"
-    assert any(event["type"] == "rework.started" and event["payload"]["nodes"] == 2 for event in events)
+    # 只有 api 节点被返工；仅经控制边相连且已成功的 frontend 节点不再被拖入返工。
+    assert any(event["type"] == "rework.started" and event["payload"]["nodes"] == 1
+               and event["payload"]["scope"] == ["n1"] for event in events)
 
 
 def test_failed_acceptance_marks_run_failed_instead_of_success(tmp_path, monkeypatch):
@@ -512,17 +519,33 @@ def test_workflow_check_failure_auto_repairs_source_nodes_and_regresses(tmp_path
                 "deliverable_id": deliverable_id, "path": f"{node_id}-{deliverable_id}.py",
                 "sha256": "0" * 64, "size_bytes": 1}
 
+    def mark_success(node_id, artifacts):
+        with store._write() as conn:
+            conn.execute("UPDATE execution_nodes SET status='SUCCEEDED' "
+                         "WHERE run_id='run-1' AND node_id=?", (node_id,))
+            for item in artifacts:
+                conn.execute("INSERT OR REPLACE INTO execution_evidence "
+                             "(id,run_id,node_id,deliverable_id,path,sha256,size_bytes) VALUES (?,?,?,?,?,?,?)",
+                             (item["id"], "run-1", node_id, item["deliverable_id"], item["path"],
+                              item["sha256"], item["size_bytes"]))
+
     def fake_execute_node(run_, ir_node, ir_, resources, configuration, requirements, workspace, inputs, **kwargs):
         node_id = ir_node["node_id"]
         if node_id == "check":
             check_calls["count"] += 1
             if check_calls["count"] == 1:
+                with store._write() as conn:
+                    conn.execute("UPDATE execution_nodes SET status='RUNNING' "
+                                 "WHERE run_id='run-1' AND node_id='check'")
                 raise service_module.ExecutionFailure("PYTHON_HTTP_TEST_FAILED", {
                     "checks": [{"case_id": "C1", "code": "VALUE_MISMATCH", "step": 1,
                                 "expected": {"ok": True}, "actual": {"ok": False}}]})
+            mark_success(node_id, [artifact("check", "report")])
             return [artifact("check", "report")], "success"
         if node_id == "dev":
+            mark_success(node_id, [artifact("dev", "patch")])
             return [artifact("dev", "patch")], "success"
+        mark_success(node_id, [])
         return [], "success"
 
     monkeypatch.setattr(service, "_execute_node", fake_execute_node)
@@ -607,3 +630,361 @@ def _workflow_loop_service(tmp_path):
                                                   next(n["kind"] for n in nodes if n["node_id"] == node_id),
                                                   "PENDING"))
     return service, store, binding, run
+
+
+def _hard_failure_loop_service(tmp_path):
+    store = SQLiteStore(tmp_path / "hard.sqlite")
+    with store.connect() as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.executescript(Path(__file__).resolve().parents[1].joinpath(
+            "backend", "execution", "schema.sql").read_text(encoding="utf-8"))
+        conn.execute("INSERT INTO execution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                     ("run-1", "p1", "b1", "pl1", "idem", "c1", "RUNNING", "now", "now", None, 0, 0))
+    service = ExecutionService(store, _Services(), None, enabled=True)
+    service.root = tmp_path / "runs"
+    service._require_current = lambda *args, **kwargs: None
+    nodes = [
+        {"node_id": "entry", "kind": "start", "stage_id": "dev", "title": "entry", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+        {"node_id": "work", "kind": "agent", "stage_id": "dev", "title": "work", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+        {"node_id": "test", "kind": "agent", "stage_id": "verify", "title": "test", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+        {"node_id": "exit", "kind": "end", "stage_id": "delivery", "title": "exit", "output_ports": [],
+         "resource_binding_id": "r", "requirement_refs": []},
+    ]
+    ir = {
+        "nodes": nodes,
+        "control_edges": [{"from": "entry", "to": "work", "on": "success"},
+                          {"from": "work", "to": "test", "on": "success"},
+                          {"from": "test", "to": "exit", "on": "success"}],
+        "data_bindings": [],
+        "stages": [{"stage_id": "dev", "node_ids": ["entry", "work"], "gate": None},
+                   {"stage_id": "verify", "node_ids": ["test"], "gate": None},
+                   {"stage_id": "delivery", "node_ids": ["exit"], "gate": None}],
+        "resource_bindings": [{"binding_id": "r", "profile_revision": "p", "budget": {}}],
+        "source": {"project_id": "p1", "spec_revision_id": "s1",
+                   "spec_hash": content_hash({"requirements": []}), "origin_mode": "REAL",
+                   "plan_revision_id": "pl1", "plan_hash": "h", "package_hash": "x",
+                   "workflow_revision_id": "wf1"},
+    }
+    binding = {"ir": ir, "configuration": {"profile_revision": "p", "base_snapshot": {"kind": "empty_directory"}}}
+    with store.connect() as conn:
+        run = journal.require_run(conn, "p1", "run-1")
+        for node in nodes:
+            conn.execute("INSERT INTO execution_nodes (run_id,node_id,stage_id,title,kind,status) "
+                         "VALUES (?,?,?,?,?,?)", ("run-1", node["node_id"], "dev", node["node_id"],
+                                                  node["kind"], "PENDING"))
+    return service, store, binding, run
+
+
+def _fake_hard_node(store, fail_state):
+    calls = []
+
+    def fake(run_, ir_node, ir_, resources, configuration, requirements, workspace, inputs, **kwargs):
+        node_id = ir_node["node_id"]
+        calls.append({"node_id": node_id, "previous_failures": kwargs.get("previous_failures")})
+        if node_id == "work" and fail_state["budget_error"]:
+            with store._write() as conn:
+                row = conn.execute("SELECT status FROM execution_nodes WHERE run_id='run-1' AND node_id='work'").fetchone()
+                if row["status"] == "PENDING":
+                    conn.execute("UPDATE execution_nodes SET status='RUNNING' WHERE run_id='run-1' AND node_id='work'")
+                    conn.execute("INSERT INTO execution_attempts (id,run_id,node_id,agent_id,status) "
+                                 "VALUES (?,?,?,?,?)", (f"work-attempt-{len(calls)}", "run-1", "work", "g", "RUNNING"))
+            raise service_module.ExecutionFailure("MODEL_CALL_BUDGET_EXCEEDED")
+        return [], "success"
+
+    return calls, fake
+
+
+def test_budget_failure_retry_reexecutes_failed_node_and_keeps_scope(tmp_path, monkeypatch):
+    from threading import Event
+    import backend.execution.service as service_module
+
+    service, store, binding, run = _hard_failure_loop_service(tmp_path)
+    calls, fake = _fake_hard_node(store, {"budget_error": False})
+    fail_state = {"budget_error": True}
+    calls2 = []
+    def fake_node(run_, ir_node, ir_, resources, configuration, requirements, workspace, inputs, **kwargs):
+        node_id = ir_node["node_id"]
+        calls2.append({"node_id": node_id, "previous_failures": kwargs.get("previous_failures")})
+        if node_id == "work" and fail_state["budget_error"]:
+            with store._write() as conn:
+                row = conn.execute("SELECT status FROM execution_nodes WHERE run_id='run-1' AND node_id='work'").fetchone()
+                if row["status"] == "PENDING":
+                    conn.execute("UPDATE execution_nodes SET status='RUNNING' WHERE run_id='run-1' AND node_id='work'")
+                    conn.execute("INSERT INTO execution_attempts (id,run_id,node_id,agent_id,status) "
+                                 "VALUES (?,?,?,?,?)", (f"work-attempt-{len(calls2)}", "run-1", "work", "g", "RUNNING"))
+            raise service_module.ExecutionFailure("MODEL_CALL_BUDGET_EXCEEDED")
+        with store._write() as conn:
+            conn.execute("UPDATE execution_nodes SET status='SUCCEEDED' "
+                         "WHERE run_id='run-1' AND node_id=?", (node_id,))
+            conn.execute("UPDATE execution_attempts SET status='SUCCEEDED' "
+                         "WHERE run_id='run-1' AND node_id=? AND status='RUNNING'", (node_id,))
+        return [], "success"
+
+    accepted = acceptance.assess(
+        [{"case_id": "compile", "status": "PASS"}, {"case_id": "imports", "status": "PASS"},
+         {"case_id": "unittest", "status": "PASS"}, {"case_id": "entry", "status": "PASS"}],
+        [{"node_id": "work", "target_path": "work.py"}])
+    monkeypatch.setattr(service, "_assemble_and_verify", lambda *a, **k: {
+        "status": "PASSED", "signature": "ok", "checks": [], "issues": [], "node_ids": [],
+        "entries": [], "acceptance": accepted, "agent": None})
+    monkeypatch.setattr(service, "_execute_node", fake_node)
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._verify_binding = lambda conn, run_row: binding
+    try:
+        service._execute(run, binding, Event())
+        raise AssertionError("expected budget failure")
+    except service_module.ExecutionFailure as error:
+        service._fail(run, error.code)
+    with store.connect() as conn:
+        failed = journal.require_run(conn, "p1", "run-1")
+        row = conn.execute("SELECT * FROM execution_rework WHERE run_id='run-1' AND attempt=1").fetchone()
+    assert failed["status"] == "FAILED" and failed["error_code"] == "MODEL_CALL_BUDGET_EXCEEDED"
+    assert json.loads(row["nodes_json"]) == ["work"]
+    assert json.loads(row["failures_json"])["failures"][0]["stderr_tail"].startswith("MODEL_CALL_BUDGET_EXCEEDED")
+
+    # 模拟界面重试：失败节点与下游阻塞节点重新进入执行，返工范围必须非空且失败节点真实重跑。
+    fail_state["budget_error"] = False
+    with store._write() as conn:
+        service._retry(conn, failed, False)
+        queued = journal.require_run(conn, "p1", "run-1")
+        journal.update_run(conn, queued, "RUNNING")
+        running = journal.require_run(conn, "p1", "run-1")
+    service._execute(running, binding, Event())
+    with store.connect() as conn:
+        done = journal.require_run(conn, "p1", "run-1")
+        events = [json.loads(item["body_json"]) for item in conn.execute(
+            "SELECT body_json FROM run_events WHERE run_id='run-1' ORDER BY seq")]
+        tasks = service._repair_tasks(conn, "run-1")
+    assert done["status"] == "SUCCEEDED"
+    work_calls = [item for item in calls2 if item["node_id"] == "work"]
+    assert len(work_calls) == 2
+    assert work_calls[1]["previous_failures"]["rework_target"] is True
+    assert work_calls[1]["previous_failures"]["failures"][0]["stderr_tail"].startswith("MODEL_CALL_BUDGET_EXCEEDED")
+    started = [event for event in events if event["type"] == "rework.started" and event["payload"]["attempt"] == 2]
+    assert started and started[0]["payload"]["nodes"] >= 2
+
+
+def test_budget_failure_retry_still_failing_stays_failed(tmp_path, monkeypatch):
+    from threading import Event
+    import backend.execution.service as service_module
+
+    service, store, binding, run = _hard_failure_loop_service(tmp_path)
+    calls = []
+    def fake_node(run_, ir_node, ir_, resources, configuration, requirements, workspace, inputs, **kwargs):
+        calls.append(ir_node["node_id"])
+        if ir_node["node_id"] == "work":
+            with store._write() as conn:
+                row = conn.execute("SELECT status FROM execution_nodes WHERE run_id='run-1' AND node_id='work'").fetchone()
+                if row["status"] == "PENDING":
+                    conn.execute("UPDATE execution_nodes SET status='RUNNING' WHERE run_id='run-1' AND node_id='work'")
+                    conn.execute("INSERT INTO execution_attempts (id,run_id,node_id,agent_id,status) "
+                                 "VALUES (?,?,?,?,?)", (f"work-attempt-{len(calls)}", "run-1", "work", "g", "RUNNING"))
+            raise service_module.ExecutionFailure("MODEL_CALL_BUDGET_EXCEEDED")
+        return [], "success"
+
+    monkeypatch.setattr(service, "_execute_node", fake_node)
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._verify_binding = lambda conn, run_row: binding
+    try:
+        service._execute(run, binding, Event())
+    except service_module.ExecutionFailure as error:
+        service._fail(run, error.code)
+    with store.connect() as conn:
+        failed = journal.require_run(conn, "p1", "run-1")
+        service._retry(conn, failed, False)
+        queued = journal.require_run(conn, "p1", "run-1")
+        journal.update_run(conn, queued, "RUNNING")
+        running = journal.require_run(conn, "p1", "run-1")
+    try:
+        service._execute(running, binding, Event())
+    except service_module.ExecutionFailure as error:
+        service._fail(running, error.code)
+    with store.connect() as conn:
+        done = journal.require_run(conn, "p1", "run-1")
+        row2 = conn.execute("SELECT * FROM execution_rework WHERE run_id='run-1' AND attempt=2").fetchone()
+    assert done["status"] == "FAILED" and done["error_code"] == "MODEL_CALL_BUDGET_EXCEEDED"
+    assert calls.count("work") == 2
+    assert json.loads(row2["nodes_json"]) == ["work"]
+    assert "MODEL_CALL_BUDGET_EXCEEDED" in json.loads(row2["failures_json"])["failures"][0]["stderr_tail"]
+
+
+def test_retry_when_no_rework_attempt_remains_fails_instead_of_succeeding(tmp_path, monkeypatch):
+    from threading import Event
+    import backend.execution.service as service_module
+
+    service, store, binding, run = _hard_failure_loop_service(tmp_path)
+    with store._write() as conn:
+        conn.execute("INSERT INTO execution_rework (run_id,attempt,status,signature,failures_json,nodes_json,"
+                     "created_at,updated_at) VALUES ('run-1',1,'EXHAUSTED','sig','[]','[\"work\"]','now','now')")
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._execute(run, binding, Event())
+    with store.connect() as conn:
+        done = journal.require_run(conn, "p1", "run-1")
+    assert done["status"] == "FAILED" and done["error_code"] == "REWORK_EXHAUSTED"
+
+
+def test_legacy_empty_rework_scope_falls_back_to_runnable_nodes(tmp_path, monkeypatch):
+    from threading import Event
+    import backend.execution.service as service_module
+
+    service, store, binding, run = _hard_failure_loop_service(tmp_path)
+    with store._write() as conn:
+        conn.execute("INSERT INTO execution_rework (run_id,attempt,status,signature,failures_json,nodes_json,"
+                     "created_at,updated_at) VALUES ('run-1',1,'FAILED','sig','[]','[]','now','now')")
+        conn.execute("UPDATE execution_nodes SET status='SUCCEEDED' WHERE run_id='run-1' AND node_id='entry'")
+        conn.execute("UPDATE execution_nodes SET status='PENDING' WHERE run_id='run-1' AND node_id='work'")
+    monkeypatch.setattr(service, "_execute_node", lambda *args, **kwargs: ([], "success"))
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._execute(run, binding, Event())
+    with store.connect() as conn:
+        events = [json.loads(item["body_json"]) for item in conn.execute(
+            "SELECT body_json FROM run_events WHERE run_id='run-1' ORDER BY seq")]
+    started = [event for event in events if event["type"] == "rework.started" and event["payload"]["attempt"] == 2]
+    assert started and started[0]["payload"]["nodes"] > 0
+
+
+def test_completeness_gate_blocks_success_when_nodes_and_end_are_incomplete(tmp_path, monkeypatch):
+    """P0-03：DAG 节点/结束节点未完成时即使验证结论为 PASSED 也不得标记运行成功。"""
+    from threading import Event
+    import backend.execution.service as service_module
+
+    service, store, binding, run = _hard_failure_loop_service(tmp_path)
+    report = acceptance.assess(
+        [{"case_id": "compile", "status": "PASS"}, {"case_id": "imports", "status": "PASS"},
+         {"case_id": "unittest", "status": "PASS"}, {"case_id": "entry", "status": "PASS"}],
+        [{"node_id": "work", "target_path": "work.py"}])
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    monkeypatch.setattr(service_module, "execute_graph", lambda *args, **kwargs: [])
+    monkeypatch.setattr(service, "_assemble_and_verify", lambda *args, **kwargs: {
+        "status": "PASSED", "signature": "ok", "checks": [], "issues": [], "node_ids": [],
+        "entries": [{"node_id": "work", "target_path": "work.py"}], "acceptance": report, "agent": None})
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._execute(run, binding, Event())
+    with store.connect() as conn:
+        state = journal.require_run(conn, "p1", "run-1")
+        events = [json.loads(row["body_json"]) for row in conn.execute(
+            "SELECT body_json FROM run_events WHERE run_id='run-1' ORDER BY seq")]
+    assert state["status"] == "FAILED" and state["error_code"] == "EXECUTION_INCOMPLETE"
+    assert "run.succeeded" not in [event["type"] for event in events]
+    gate = [event for event in events if event["type"] == "run.completeness_failed"]
+    assert gate and {"NODE_NOT_COMPLETED", "END_NODE_INCOMPLETE"} <= {
+        item["code"] for item in gate[0]["payload"]["issues"]}
+
+
+def test_delivery_acceptance_failure_cannot_succeed_and_retry_replaces_report(tmp_path, monkeypatch):
+    """P0-04：交付验收 FAILED 不能把运行标为成功；重试真实验收通过后报告必须同步为 PASSED。"""
+    from threading import Event
+    import backend.execution.service as service_module
+
+    service, store, binding, run = _workflow_loop_service(tmp_path)
+    binding["ir"]["source"]["workflow_revision_id"] = "wf1"
+    service._verify_binding = lambda conn, run_row: binding
+    failed_report = acceptance.failure_report("PYTHON_ACCEPTANCE_FAILED", "自动化测试失败", layer="L4")
+    passed_report = acceptance.assess(
+        [{"case_id": "L1:source", "status": "PASS"}, {"case_id": "imports", "status": "PASS"},
+         {"case_id": "L3:functional", "status": "PASS"}, {"case_id": "L4:http", "status": "PASS"}],
+        [{"target_path": "logic.py"}], delivery=True)
+    state = {"report": failed_report}
+    manifests = []
+
+    def fake_manifest(*args, **kwargs):
+        manifests.append(state["report"])
+        return {"manifest_hash": "sha256:" + "a" * 64, "acceptance": state["report"]}
+
+    def artifact(node_id, deliverable_id):
+        return {"id": f"{node_id}-{deliverable_id}", "node_id": node_id,
+                "deliverable_id": deliverable_id, "path": f"{node_id}-{deliverable_id}.py",
+                "sha256": "0" * 64, "size_bytes": 1}
+
+    def fake_execute_node(run_, ir_node, ir_, resources, configuration, requirements, workspace, inputs, **kwargs):
+        node_id = ir_node["node_id"]
+        produced = []
+        if node_id == "dev":
+            produced = [artifact("dev", "patch")]
+        elif node_id == "check":
+            produced = [artifact("check", "report")]
+        with store._write() as conn:
+            conn.execute("UPDATE execution_nodes SET status='SUCCEEDED' "
+                         "WHERE run_id='run-1' AND node_id=?", (node_id,))
+            for item in produced:
+                conn.execute("INSERT OR REPLACE INTO execution_evidence "
+                             "(id,run_id,node_id,deliverable_id,path,sha256,size_bytes) VALUES (?,?,?,?,?,?,?)",
+                             (item["id"], "run-1", node_id, item["deliverable_id"], item["path"],
+                              item["sha256"], item["size_bytes"]))
+        return produced, "success"
+
+    monkeypatch.setattr(service, "_execute_node", fake_execute_node)
+    monkeypatch.setattr(service_module.delivery_manifest, "create", fake_manifest)
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._execute(run, binding, Event())
+    with store.connect() as conn:
+        first = journal.require_run(conn, "p1", "run-1")
+        saved = journal.acceptance_record(conn, "run-1")
+        rework_row = conn.execute("SELECT status FROM execution_rework WHERE run_id='run-1' AND attempt=1").fetchone()
+        events = [json.loads(row["body_json"]) for row in conn.execute(
+            "SELECT body_json FROM run_events WHERE run_id='run-1' ORDER BY seq")]
+    assert first["status"] == "FAILED" and first["error_code"] == "ACCEPTANCE_FAILED"
+    assert saved["status"] == "FAILED"
+    assert rework_row["status"] == "FAILED"
+    assert "run.succeeded" not in [event["type"] for event in events]
+
+    # 界面重试：本轮真实验收通过后，运行成功且验收记录同步更新，不能保留旧 FAILED 记录。
+    state["report"] = passed_report
+    with store._write() as conn:
+        failed = journal.require_run(conn, "p1", "run-1")
+        service._retry(conn, failed, False)
+        queued = journal.require_run(conn, "p1", "run-1")
+        journal.update_run(conn, queued, "RUNNING")
+        running = journal.require_run(conn, "p1", "run-1")
+    service._execute(running, binding, Event())
+    with store.connect() as conn:
+        second = journal.require_run(conn, "p1", "run-1")
+        final_saved = journal.acceptance_record(conn, "run-1")
+        events = [json.loads(row["body_json"]) for row in conn.execute(
+            "SELECT body_json FROM run_events WHERE run_id='run-1' ORDER BY seq")]
+    assert second["status"] == "SUCCEEDED" and second["error_code"] is None
+    assert final_saved["status"] == "PASSED" and final_saved["attempt"] == 2
+    assert len(manifests) == 2 and manifests[0]["status"] == "FAILED" and manifests[1]["status"] == "PASSED"
+
+
+def test_retry_after_exhausted_acceptance_cannot_flip_run_to_succeeded(tmp_path, monkeypatch):
+    """P0-04：验收失败且返工耗尽后的重试必须保持失败，旧 FAILED 验收记录不能被伪装成成功。"""
+    from threading import Event
+    import backend.execution.service as service_module
+
+    service, store, binding, run = _hard_failure_loop_service(tmp_path)
+    service._verify_binding = lambda conn, run_row: binding
+    failed_report = acceptance.failure_report("L3_TESTS_MISSING", "缺少自动化测试", layer="L3")
+    with store._write() as conn:
+        service._record_acceptance(conn, run, 1, failed_report)
+        service._record_rework(conn, run, 1, "EXHAUSTED", "sig", {"failures": []}, ["work", "test", "exit"])
+        service._record_repair_tasks(conn, run, [{
+            "task_id": "rt-1", "attempt": 1, "layer": "L3", "node_id": "work", "module": None,
+            "code": "L3_TESTS_MISSING", "reason": "缺少自动化测试", "failures": []}], status="FAILED")
+        journal.update_run(conn, run, "FAILED", "ACCEPTANCE_FAILED")
+        failed = journal.require_run(conn, "p1", "run-1")
+        service._retry(conn, failed, False)
+        queued = journal.require_run(conn, "p1", "run-1")
+        journal.update_run(conn, queued, "RUNNING")
+        running = journal.require_run(conn, "p1", "run-1")
+    monkeypatch.setattr(service_module, "load_checkpoint", lambda *args, **kwargs: (tmp_path / "runs" / "run-1", {}))
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    service._execute(running, binding, Event())
+    with store.connect() as conn:
+        state = journal.require_run(conn, "p1", "run-1")
+        saved = journal.acceptance_record(conn, "run-1")
+        tasks = service._repair_tasks(conn, "run-1")
+        events = [json.loads(row["body_json"]) for row in conn.execute(
+            "SELECT body_json FROM run_events WHERE run_id='run-1' ORDER BY seq")]
+    assert state["status"] == "FAILED" and state["error_code"] == "REWORK_EXHAUSTED"
+    assert saved["status"] == "FAILED"
+    assert tasks and tasks[0]["status"] == "FAILED"
+    assert "run.succeeded" not in [event["type"] for event in events]
