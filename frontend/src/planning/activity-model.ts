@@ -2,7 +2,7 @@ export type EventRow = { event_id: string; event_type: string; timestamp?: strin
   payload: { phase?: string; state?: string; unit?: string; status?: string; completed_package_count?: number } };
 
 export const phases: Record<string, string> = {
-  understanding: '读取项目设计', blueprint: '构建实施骨架', modules: '细化工作包',
+  understanding: '读取项目设计', blueprint: '构建实施骨架', contract: '设计统一工程契约', modules: '细化工作包',
   reconciliation: '协调跨模块依赖与工程校验', repair: '局部修复', completed: '工程校验完成',
   needs_input: '等待用户补充', failed: '阶段失败',
 };

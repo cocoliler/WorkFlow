@@ -217,8 +217,8 @@ function AdvancedTask({ task, tasks, patch, readonly, issue }: {
   </details>;
 }
 const taskSuggestions = {
-  category: ['design', 'development', 'build', 'integration', 'testing', 'verify', 'documentation', 'deployment'],
-  stage: ['design', 'foundation', 'build', 'integration', 'verify', 'acceptance', 'release'],
+  category: ['development', 'backend', 'frontend', 'build', 'testing', 'verify'],
+  stage: ['implementation', 'build', 'testing', 'verify', 'foundation'],
   assigned_role: ['analyst', 'architect', 'developer', 'frontend_engineer', 'backend_engineer', 'tester', 'qa', 'devops'],
 } satisfies Partial<Record<keyof Task, string[]>>;
 

@@ -79,6 +79,34 @@ class ScriptedProvider:
             if self.block_blueprint:
                 output = {"understanding": output["understanding"], "packages": [],
                           "blocking_questions": ["请确认发布环境。"]}
+        elif material["stage"] == "contract":
+            output = {
+                "schema_version": "1.0",
+                "architecture": "Core 实现记录，Audit 记录审计，Delivery 汇总并交付验收结果。",
+                "conventions": {"datetime_format": "%Y-%m-%d %H:%M:%S", "timezone": "UTC",
+                                "notes": ["所有模块使用同一时间格式"]},
+                "data_models": [{
+                    "name": "records", "owner_package": "Core", "description": "预约记录表",
+                    "fields": [{"name": "id", "type": "string", "description": "记录主键"},
+                               {"name": "status", "type": "string", "description": "记录状态"}],
+                }],
+                "api_endpoints": [{
+                    "method": "POST", "path": "/api/records", "owner_package": "Core",
+                    "description": "创建预约记录", "request_fields": ["id"], "response_fields": ["id", "status"],
+                }],
+                "status_enums": [{
+                    "name": "record_status", "owner_package": "Core", "description": "记录状态",
+                    "values": ["pending", "confirmed"],
+                }],
+                "module_interfaces": [
+                    {"package_id": "Core", "responsibility": "记录与状态实现",
+                     "exports": ["create_record"], "depends_on": []},
+                    {"package_id": "Audit", "responsibility": "审计日志实现",
+                     "exports": ["audit_record"], "depends_on": []},
+                    {"package_id": "Delivery", "responsibility": "交付汇总",
+                     "exports": ["deliver"], "depends_on": ["Core", "Audit"]},
+                ],
+            }
         else:
             package = data["work_package"]
             name = package["id"]
@@ -125,7 +153,9 @@ class ScriptedProvider:
         yield self
 
     def units(self):
-        return [material["data"].get("work_package", {}).get("id", "blueprint") for material, _ in self.calls]
+        return ["contract" if material.get("stage") == "contract"
+                else material["data"].get("work_package", {}).get("id", "blueprint")
+                for material, _ in self.calls]
 
 
 @pytest.fixture
@@ -154,7 +184,7 @@ def test_stage_retry_keeps_validated_modules_and_resolves_exact_artifacts(app_in
         assert retry(client, base, job).status_code == 409
         done = await_status(client, base, created.json())
         assert done["status"] == "SUCCEEDED", done["result"].get("error")
-        assert Counter(provider.units()) == {"blueprint": 1, "Core": 2, "Audit": 2, "Delivery": 1}
+        assert Counter(provider.units()) == {"blueprint": 1, "contract": 1, "Core": 2, "Audit": 2, "Delivery": 1}
         assert max(tokens for _, tokens in provider.calls) < 8192
         result = done["result"]
         tasks = result["proposal"]["tasks"]
@@ -213,7 +243,7 @@ def test_recovers_after_cancel_or_restart(app_inputs, stop):
         assert response.status_code == 202, response.text
         done = await_status(client, base, response.json())
         assert done["status"] == "SUCCEEDED", done
-        assert Counter(provider.units()) == {"blueprint": 1, "Core": 1, "Audit": 2, "Delivery": 1}
+        assert Counter(provider.units()) == {"blueprint": 1, "contract": 1, "Core": 1, "Audit": 2, "Delivery": 1}
         assert done["result"]["usage"]["total_tokens"] is None
 
 
@@ -252,7 +282,7 @@ def test_reconciliation_repairs_only_the_consumer(app_inputs):
                                       lambda _expected, state, unit, event: kept.append((unit, event)), secret="")
         status, result = asyncio.run(runner.run())
         assert status == "SUCCEEDED", result
-        assert Counter(provider.units()) == {"blueprint": 1, "Core": 1, "Audit": 1, "Delivery": 2}
+        assert Counter(provider.units()) == {"blueprint": 1, "contract": 1, "Core": 1, "Audit": 1, "Delivery": 2}
         assert provider.calls[-1][0]["data"]["repair"]["diagnostics"]
         assert ("Delivery", "repair_requested") in kept
 
@@ -322,7 +352,43 @@ def test_auto_stages_rag_design_and_reads_only_assigned_module_slices(app_inputs
         assert [item["name"] for item in blueprint["design"]["module_index"]] == names
         assert "acceptance_criteria" not in blueprint["requirements"][0]
         for material, _ in provider.calls[1:]:
+            if material.get("stage") == "contract":
+                continue
             data = material["data"]
             assert [item["module"]["id"] for item in data["design_slices"]] == data["work_package"]["design_module_ids"]
             assert [item["id"] for item in data["requirements"]] == data["work_package"]["requirement_ids"]
             assert all("module_topic" not in item for item in data["design_slices"])
+
+
+def test_staged_plan_freezes_engineering_contract_for_all_modules(app_inputs):
+    db, provider = app_inputs
+    app = create_app(db, planning_provider_factory=provider.factory)
+    with TestClient(app) as client:
+        base, spec = seed(client, app, campus_spec())
+        job = await_status(client, base, start(client, base, spec))
+        assert job["status"] == "SUCCEEDED", job["result"].get("error")
+        contract = job["result"]["staged_plan"]["engineering_contract"]
+        assert contract["schema_version"] == "1.0"
+        assert contract["definition"]["conventions"]["datetime_format"] == "%Y-%m-%d %H:%M:%S"
+        assert contract["definition"]["data_models"][0]["owner_package"] == "Core"
+        assert contract["definition"]["status_enums"][0]["values"] == ["pending", "confirmed"]
+        contract_call = next(material for material, _ in provider.calls if material.get("stage") == "contract")
+        assert contract_call["data"]["blueprint"]["packages"][0]["id"] == "Core"
+        module_calls = [material for material, _ in provider.calls if material.get("stage") == "module"]
+        assert module_calls and all(
+            material["data"]["engineering_contract"] == contract for material in module_calls)
+        events = client.get(base + "/events?limit=100").json()["items"]
+        assert any(event.get("payload", {}).get("phase") == "contract"
+                   for event in events if event["event_type"] == "planning.stage")
+        frozen = client.post(base + f"/planning-runs/{job['id']}/apply", json={"expected_revision": 0})
+        assert frozen.status_code == 200, frozen.text
+        plan = frozen.json()
+        assert plan["staged_plan"]["engineering_contract"] == contract
+        package = client.get(base + f"/planning-plans/{plan['id']}/engineering-plan-package").json()
+        assert package["content"]["engineering_contract"] == contract
+        from backend.execution.compiler import RESOURCE, compile_package
+        from backend.planning.package_contracts import EngineeringPlanPackage
+        ir = compile_package(EngineeringPlanPackage.model_validate(package), RESOURCE)
+        assert all(node["task_context"]["engineering_contract"] == contract
+                   and node["task_context"]["package_id"] in {"Core", "Audit", "Delivery"}
+                   for node in ir["nodes"])

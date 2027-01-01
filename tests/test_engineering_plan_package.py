@@ -380,7 +380,6 @@ def test_signed_runtime_flow_never_becomes_host_work(tmp_path, monkeypatch):
     monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
     spec, design = rag_fixture()
     proposal = load_fixture("course-selection")
-    proposal["tasks"][0].update(category="release")
     fixture = ProviderResponse(content=json.dumps(proposal, ensure_ascii=False), finish_reason="stop")
 
     class PlanningFixture(FixtureProvider):
@@ -403,11 +402,6 @@ def test_signed_runtime_flow_never_becomes_host_work(tmp_path, monkeypatch):
         }
         intent = {"plan_revision_id": plan["id"], "expected_package_hash": data["package_hash"]}
         route = base + "/execution-bindings"
-        blocked = client.post(route, json={**intent, "mode": "DEEPSEEK", "check": {"kind": "python"}})
-        assert blocked.status_code == 422, blocked.text
-        error = blocked.json()["error"]
-        assert error["code"] == "EXECUTION_CAPABILITY_UNSUPPORTED"
-        assert any(row["capability"] == "engineering.release" for row in error["issues"])
         fixture_binding = client.post(route, json=intent)
         assert fixture_binding.status_code == 200, fixture_binding.text
         ir = fixture_binding.json()["ir"]
@@ -415,3 +409,73 @@ def test_signed_runtime_flow_never_becomes_host_work(tmp_path, monkeypatch):
         assert all(node["kind"] == "agent" for node in ir["nodes"])
         assert ir["resource_bindings"] == [RESOURCE]
         assert "knowledge-docs" not in json.dumps(ir) and "answer-model" not in json.dumps(ir)
+
+
+def test_real_planning_blocks_unsupported_task_capability_before_freeze(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "off")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-package-provider-key")
+    spec, design = rag_fixture()
+    proposal = load_fixture("course-selection")
+    proposal["tasks"][0].update(category="release")
+    fixture = ProviderResponse(content=json.dumps(proposal, ensure_ascii=False), finish_reason="stop")
+
+    class PlanningFixture(FixtureProvider):
+        mode = PlanningMode.REAL
+        fixture_id = None
+
+    @asynccontextmanager
+    async def provider(*args):
+        yield PlanningFixture(fixture_id="release", fixtures={"release": fixture})
+
+    app = create_app(tmp_path / "capability.sqlite3", planning_provider_factory=provider)
+    with TestClient(app) as client:
+        base, signed = seed(client, app, spec, design_package=design)
+        job = await_status(client, base, run_job(client, base, signed))
+        assert job["status"] == "SUCCEEDED", job
+        draft_route, _ = open_draft(client, base, job)
+        validation = client.get(draft_route + "/validation").json()
+        delivery = next(layer for layer in validation["layers"] if layer["id"] == "delivery")
+        assert delivery["status"] == "blocked"
+        assert any(item["code"] == "EXECUTION_CAPABILITY_UNSUPPORTED" for item in delivery["issues"])
+        assert not validation["can_freeze"]
+        frozen = client.post(draft_route + "/freeze",
+                             json={"expected_draft_revision": 1, "expected_revision": 0})
+        assert frozen.status_code == 409, frozen.text
+
+
+def test_planner_generated_task_categories_bind_to_native_executor(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCUSSION_AGENT_MODE", "off")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-package-provider-key")
+    monkeypatch.setenv("FLOWSTUDIO_ENABLE_EXECUTION_DEEPSEEK", "1")
+    spec, design = rag_fixture()
+    proposal = load_fixture("course-selection")
+    proposal["tasks"][0].update(category="backend", stage="build")
+    proposal["tasks"][0]["deliverables"][0]["target_path"] = "app.py"
+    proposal["tasks"][1].update(category="testing", stage="verify")
+    proposal["tasks"][1]["deliverables"][0]["target_path"] = "tests/test_app.py"
+    fixture = ProviderResponse(content=json.dumps(proposal, ensure_ascii=False), finish_reason="stop")
+
+    class PlanningFixture(FixtureProvider):
+        mode = PlanningMode.REAL
+        fixture_id = None
+
+    @asynccontextmanager
+    async def provider(*args):
+        yield PlanningFixture(fixture_id="categories", fixtures={"categories": fixture})
+
+    app = create_app(tmp_path / "categories.sqlite3", planning_provider_factory=provider)
+    with TestClient(app) as client:
+        base, signed = seed(client, app, spec, design_package=design)
+        job = await_status(client, base, run_job(client, base, signed))
+        assert job["status"] == "SUCCEEDED", job
+        plan = freeze_run(client, base, job)
+        data = read_package(client, package_route(base, plan))
+        assert data["content"]["capability_requirements"]["engineering"] == [
+            {"task_id": "COURSE-1", "capability": "engineering.implementation"},
+            {"task_id": "COURSE-2", "capability": "engineering.verification"},
+        ]
+        bound = client.post(base + "/execution-bindings", json={
+            "plan_revision_id": plan["id"], "expected_package_hash": data["package_hash"],
+            "mode": "DEEPSEEK", "check": {"kind": "python"},
+        })
+        assert bound.status_code == 200, bound.text

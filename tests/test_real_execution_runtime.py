@@ -421,3 +421,35 @@ def test_child_can_write_and_explicitly_submit_in_one_call(tmp_path):
     )
     assert (workspace / artifact["path"]).read_bytes() == GOOD.encode()
     assert len(provider.requests) == 1
+
+
+def test_frozen_contract_guidance_is_injected_and_duplicate_interface_is_rejected(tmp_path):
+    from test_engineering_contract import frozen_contract
+
+    contract = frozen_contract()
+    bad = "def title():\n    return 'Task'\n\ndef create_order():\n    return 'duplicated'\n"
+    provider = Provider(reply(write(bad), call("submit")), reply(call("submit")))
+    events = []
+    workspace = setup(tmp_path)
+    node = {
+        "node_id": "T1", "title": "实现任务标题", "objective": "编写 title 函数", "requirement_refs": ["R-1"],
+        "acceptance_criteria": ["声明 title 函数"], "source_task_id": "T1",
+        "output_ports": [{"id": "script", "required": True, "description": "任务标题模块"}],
+        "task_context": {"package_id": "api", "engineering_contract": contract, "input_contract": [],
+                         "upstream_contracts": [], "package_artifacts": [],
+                         "modules": [{"id": "api", "name": "api", "kind": "WORK_PACKAGE"}]},
+    }
+    with pytest.raises(ExecutionFailure, match="REPAIR_LIMIT_REACHED"):
+        execute_real_node(
+            workspace, source=SOURCE, requirements=REQUIREMENTS, input_artifacts=[],
+            emit=lambda *event: events.append(event), provider=provider, budget=BUDGET, check=CHECK,
+            cancelled=lambda: False, secret="", node=node)
+    system, user = provider.requests[0][0]
+    assert "frozen single source of truth" in system["content"]
+    payload = json.loads(user["content"])
+    assert payload["engineering_contract"] == contract
+    assert payload["engineering_context"]["package_id"] == "api"
+    assert "engineering_contract" not in payload["engineering_context"]
+    assert any(kind == "verification.completed" and data.get("issues") and
+               data["issues"][0].get("code") == "CONTRACT_INTERFACE_DUPLICATE"
+               for kind, data, _ in events)

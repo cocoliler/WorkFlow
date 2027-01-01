@@ -7,8 +7,11 @@ import { InspectIssues } from './PlanningInspector';
 import './inspector.css';
 
 type EventPage = { items: EventRow[]; next_cursor: number; has_more: boolean };
+type ContractView = { content_hash?: string; definition?: {
+  data_models?: unknown[]; api_endpoints?: unknown[]; status_enums?: unknown[]; module_interfaces?: unknown[] } };
 type Progress = { phase: string; completed_packages: string[]; active_units: string[];
-  blueprint: { packages: { id: string; name: string }[] } | null; failure?: { unit: string; message: string } };
+  blueprint: { packages: { id: string; name: string }[] } | null; contract?: ContractView | null;
+  failure?: { unit: string; message: string } };
 
 export function PlanningActivity({ root, runId, status, progress, error, questions, taskCount, issues }: {
   root: string; runId: string; status: string; progress?: Progress;
@@ -47,6 +50,7 @@ export function PlanningActivity({ root, runId, status, progress, error, questio
   }, [root, runId, active, retry]);
 
   const packages = progress?.blueprint?.packages ?? [];
+  const contract = progress?.contract?.definition;
   const names = Object.fromEntries(packages.map(item => [item.id, item.name]));
   const groups = groupActivity(rows, names);
   const current = active && progress?.phase ? phases[progress.phase] ?? progress.phase
@@ -60,6 +64,9 @@ export function PlanningActivity({ root, runId, status, progress, error, questio
       <li key={index}>{question}</li>)}</ul></div>}
     <InspectIssues issues={issues ?? []} />
     {fetchError && <p role="alert">{fetchError} <button type="button" onClick={() => setRetry(value => value + 1)}>刷新活动</button></p>}
+    {contract && <div className="activity-artifact"><strong>统一工程契约 · {progress?.contract?.content_hash?.slice(0, 8)}</strong>
+      <ul><li>数据表 {contract.data_models?.length ?? 0} 张 · API {contract.api_endpoints?.length ?? 0} 个</li>
+        <li>业务状态 {contract.status_enums?.length ?? 0} 组 · 模块接口 {contract.module_interfaces?.length ?? 0} 个</li></ul></div>}
     {!!packages.length && <div className="activity-artifact"><strong>实施骨架 · {packages.length} 个工作包</strong>
       <ul>{packages.map(pack => <li key={pack.id}>{pack.name}
         {progress?.failure?.unit === pack.id ? <span data-tone="error">处理失败</span>

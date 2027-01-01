@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import Field, JsonValue
 
 from backend.platform.contracts import Contract
-from .pm.staged_contracts import Milestones, OutputRef, Understanding
+from .pm.staged_contracts import EngineeringContract, Milestones, OutputRef, Understanding
 from .se_contracts.base import Identifier, Sha256Hex
 from .se_contracts.generated import WorkflowDefinition
 from .se_contracts.spec import DesignSpecContent
@@ -50,6 +50,14 @@ class ImplementationBlueprint(Contract):
     integration_strategy: str | None = None
     delivery_strategy: str | None = None
     milestones: Milestones | None = None
+
+
+class EngineeringContractProjection(Contract):
+    """已冻结的统一工程契约投影，内容摘要覆盖定义全文。"""
+
+    schema_version: Literal["1.0"]
+    content_hash: Sha256Hex
+    definition: EngineeringContract
 
 
 class EngineeringModule(Contract):
@@ -129,6 +137,7 @@ class EngineeringPlanContent(Contract):
     source_spec: SourceSpec
     frozen_plan: FrozenPlanIdentity
     blueprint: ImplementationBlueprint
+    engineering_contract: EngineeringContractProjection | None = None
     modules: list[EngineeringModule]
     tasks: list[Task]
     derivation: PlanDerivation

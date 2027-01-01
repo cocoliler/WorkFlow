@@ -78,7 +78,8 @@ class PlanningRepository:
         if state := json.loads(result.pop("stage_state_json") or "null"):
             result["stage_progress"] = {
                 "revision": state["revision"], "phase": state["phase"],
-                "blueprint": state["blueprint"], "completed_packages": list(state["modules"]),
+                "blueprint": state["blueprint"], "contract": state.get("contract"),
+                "completed_packages": list(state["modules"]),
                 "active_units": state["running"] if result["status"] == "RUNNING" else [],
                 "attempts": len(state["attempts"]),
                 "accounted_tokens": sum(item["accounted_tokens"] for item in state["attempts"]),

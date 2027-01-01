@@ -4,8 +4,13 @@ from uuid import NAMESPACE_URL, uuid5
 
 from backend.discussions.errors import ApiError
 from .orchestration import OrchestrationLimitError, build_plan
+from pydantic import ValidationError
+
 from .orchestration.issues import normalize_text
 from .runtime_workflow import RuntimeSource, compile_runtime
+from .se_contracts import canonical_json, sha256_hex
+from .pm.staged_contracts import EngineeringContract, StageIssue, contract_projection
+from .task_capabilities import RECOMMENDED_CATEGORIES, RECOMMENDED_STAGES, unsupported_capability
 from .workflow_checks import inspect
 from .workflow_compiler import compile_frozen_plan
 
@@ -113,6 +118,48 @@ def _semantic_findings(proposal, source, settings):
                            f"模块 {module['id']} 的签收需求没有出现在任务范围内", severity="warning")
 
 
+def _contract_findings(subject):
+    """分阶段真实计划必须携带完整且与工作包一致的冻结工程契约。"""
+    staged = subject.get("staged_plan")
+    if not staged:
+        return []
+    row = staged.get("engineering_contract")
+    if row is None:
+        if subject.get("mode") != "REAL":
+            return []
+        return [_finding("ENGINEERING_CONTRACT_MISSING", "/staged_plan/engineering_contract",
+                         "分阶段真实计划必须冻结统一工程契约后才能进行任务规划与执行")]
+    try:
+        if not isinstance(row, dict) or not isinstance(row.get("definition"), dict):
+            raise ValueError("工程契约投影缺少定义")
+        contract = EngineeringContract.model_validate_json(canonical_json(row["definition"]), strict=True)
+        if row.get("content_hash") != contract_projection(contract)["content_hash"]:
+            raise ValueError("工程契约摘要与定义不一致")
+        blueprint = staged.get("blueprint") or {}
+        packages = {item["id"]: item for item in blueprint.get("packages", [])}
+        contract.check(packages)
+    except (ValueError, KeyError, TypeError, ValidationError, StageIssue) as error:
+        return [_finding("ENGINEERING_CONTRACT_INVALID", "/staged_plan/engineering_contract",
+                         f"工程契约与冻结工作包不一致：{error}")]
+    return []
+
+
+def _capability_findings(proposal):
+    """真实计划冻结前核对任务能力是否能被原生执行器承接。"""
+    findings = []
+    for index, task in enumerate(proposal.tasks):
+        capability = unsupported_capability(task)
+        if capability is None:
+            continue
+        findings.append(_finding(
+            "EXECUTION_CAPABILITY_UNSUPPORTED", f"/tasks/{index}/category",
+            f"任务 {task.task_id} 的类别/阶段被识别为 {capability}，当前原生执行器无法承接；"
+            f"请将类别调整为 {'、'.join(RECOMMENDED_CATEGORIES)} 或阶段调整为 "
+            f"{'、'.join(RECOMMENDED_STAGES)}（测试任务仅在全部产出 Python 测试源码时按验证能力执行）",
+            task_ids=[task.task_id]))
+    return findings
+
+
 def _workflow_findings(subject, source):
     workflow_id = uuid5(NAMESPACE_URL, "flowstudio:layered-validation:" + subject["id"])
     try:
@@ -171,6 +218,7 @@ def layered_report(subject, proposal, derivation, source, settings, *, frozen, c
             layer = "structure"
         layers[layer].append(issue)
     layers["engineering_semantics"].extend(_semantic_findings(proposal, source, settings))
+    layers["engineering_contract"].extend(_contract_findings(subject))
     if legacy["valid"] and proposal.tasks:
         for layer, issue in _workflow_findings(subject, source):
             layers[layer].append(issue)
@@ -184,6 +232,8 @@ def layered_report(subject, proposal, derivation, source, settings, *, frozen, c
         delivery.append(_finding("ASSUMPTIONS_UNREVIEWED", "/confirmed_assumption_ids", "冻结版本的假设确认不完整"))
     if not proposal.tasks:
         delivery.append(_finding("DELIVERY_EMPTY", "/tasks", "交接至少需要一项工程任务及验收产物"))
+    elif subject.get("mode") == "REAL":
+        delivery.extend(_capability_findings(proposal))
     if not frozen or not reviewed:
         delivery.append(_finding("REVIEW_PENDING", "/review", "等待冻结审核或确认最新版本差异", severity="pending"))
     if proposal.tasks:

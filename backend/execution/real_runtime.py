@@ -12,6 +12,7 @@ from time import monotonic
 
 from backend.planning.se_contracts.constants import MAX_ARTIFACT_BYTES, MAX_TASK_DELIVERABLES, MAX_TASK_INPUTS
 from backend.platform.contracts import new_id
+from .contract_check import violations as contract_violations
 from .delegation import (CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, OBJECTIVE_MAX_BYTES, Budget, DelegationManager)
 from .runtime import ExecutionFailure, _Workspace, _check_deadline, _file_name, _json_bytes, prepare_workspace
 
@@ -50,6 +51,13 @@ CREDENTIAL = re.compile(
     r"(?i)\bsk-[a-z0-9_-]{16,}|\bbearer\s+[a-z0-9_.-]{20,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"
 )
 REPAIR_GUIDANCE = "If the host reports verification issues, use their details to fix the outputs and submit again."
+CONTRACT_GUIDANCE = (
+    "The engineering_contract in the task is the frozen single source of truth shared by every module. "
+    "Use its exact data model/table/field names, API methods/paths/fields, business status values, module exports and "
+    "datetime_format. Reuse upstream modules through the declared interfaces by importing their artifacts; never "
+    "recreate their tables, statuses, routes or business logic, and never add tables or exported symbols outside the "
+    "contract. Only own and modify the outputs assigned to your package."
+)
 _DELEGATION_HINTS = {
     "DELEGATION_TEXT_INVALID": f"objective must be non-empty and within {OBJECTIVE_MAX_BYTES} UTF-8 bytes.",
     "DELEGATION_SCOPE_DENIED": "For implementation grant at least one output ID you own; review children take none.",
@@ -228,7 +236,8 @@ class Candidate:
 class WorkspaceTools:
     """以冻结产物端口为唯一写入范围，保留经过 CAS 校验的独占新修订。"""
 
-    def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=(), port_checks=None):
+    def __init__(self, files, node_id, deliverables, inputs, check, secret, input_bindings=(), port_checks=None,
+                 contract=None, package_id=None):
         self.files = files
         self.node_id = node_id
         self.deliverables = deliverables
@@ -237,6 +246,8 @@ class WorkspaceTools:
         self.check = check
         self.port_checks = port_checks or {}
         self.secret = secret
+        self.contract = contract
+        self.package_id = package_id
         self.candidates = {}
         self._static_failures = {}
 
@@ -311,6 +322,8 @@ class WorkspaceTools:
             digest = candidate.artifact["sha256"]
             previous = self._static_failures.get(deliverable)
             issue = previous[1] if previous and previous[0] == digest else _inspect_content(content, check)
+            if issue is None and self.contract:
+                issue = contract_violations(content, check, self.contract, self.package_id)
             if issue:
                 self._static_failures[deliverable] = (digest, issue)
                 issues.append({"deliverable_id": deliverable, **issue})
@@ -577,7 +590,11 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
                         staged=staged_inputs)
     input_bindings = [{"port": item["input_port"], "artifact_id": item["id"]} for item in input_artifacts
                       if staged_inputs and "input_port" in item]
-    tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret, input_bindings, port_checks)
+    task_context = node.get("task_context")
+    engineering_contract = task_context.get("engineering_contract") if task_context else None
+    package_id = task_context.get("package_id") if task_context else None
+    tools = WorkspaceTools(files, node["node_id"], set(deliverables), inputs, check, secret, input_bindings, port_checks,
+                           contract=engineering_contract, package_id=package_id)
     # 完整的来源摘要仍由宿主绑定和归档。模型只需任务的相关版本引用。
     versions = {key: source[key] for key in ("spec_revision_id", "plan_revision_id", "package_hash") if key in source}
     task = {"task_id": node["node_id"], "versions": versions, "objective": node["objective"],
@@ -592,9 +609,12 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     }
     if any(port.get("target_path") for port in node["output_ports"]):
         task["assembly_note"] = "target_path 是产物在最终组装目录中的文件名；跨文件 import 使用不带扩展名的模块名。"
-    if node.get("task_context"):
+    if task_context:
         task["source_task_id"] = node["source_task_id"]
-        task["engineering_context"] = node["task_context"]
+        task["engineering_context"] = {key: value for key, value in task_context.items()
+                                       if key != "engineering_contract"}
+        if engineering_contract:
+            task["engineering_contract"] = engineering_contract
         task["budget"] = budget.limits
     wire_tools = list(TOOLS)
     handlers = {entry["function"]["name"]: getattr(tools, entry["function"]["name"]) for entry in TOOLS}
@@ -630,6 +650,8 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     if _private(task_content, secret):
         raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
     prompt = SYSTEM_PROMPT
+    if engineering_contract:
+        prompt += " " + CONTRACT_GUIDANCE
     if len(deliverables) > 1 or len(inputs) > 1:
         prompt = prompt.replace(
             REPAIR_GUIDANCE, "Sequence this task's dependent outputs. Fix host-reported failures and submit again.", 1,

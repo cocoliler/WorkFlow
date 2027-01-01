@@ -6,27 +6,17 @@ from pydantic import ValidationError
 
 from backend.discussions.errors import ApiError
 from backend.platform.services import append_event
-from .package_contracts import EngineeringPlanContent, EngineeringPlanPackage
+from .package_contracts import EngineeringContractProjection, EngineeringPlanContent, EngineeringPlanPackage
 from .runtime_workflow import RuntimeSource, compile_runtime
 from .se_contracts import PlanningConfig, TaskProposal, sha256_hex
 from .se_contracts.generated import NodeType, WorkflowType, workflow_hash
+from .task_capabilities import task_capability
 from .validation import derive, layered_report
 from .workflow_checks import inspect
 from .workflow_compiler import compile_frozen_plan
 from .workflow_service import scope_id
 
 
-_TASK_CAPABILITIES = {
-    "design": "engineering.design", "analysis": "engineering.design", "planning": "engineering.design",
-    "development": "engineering.implementation", "implementation": "engineering.implementation",
-    "build": "engineering.implementation", "review": "engineering.review", "audit": "engineering.review",
-    "test": "engineering.verification", "testing": "engineering.verification", "qa": "engineering.verification",
-    "verify": "engineering.verification", "verification": "engineering.verification",
-    "integration": "engineering.integration", "integrate": "engineering.integration",
-    "documentation": "engineering.documentation", "docs": "engineering.documentation",
-    "delivery": "engineering.packaging", "package": "engineering.packaging", "packaging": "engineering.packaging",
-    "release": "engineering.release", "deploy": "engineering.release", "deployment": "engineering.release",
-}
 _RUNTIME_CAPABILITIES = {NodeType.CODE: "runtime.code", NodeType.HTTP: "runtime.http", NodeType.HUMAN: "runtime.human"}
 
 
@@ -162,6 +152,14 @@ class EngineeringPlanPackages:
         reviewed = self.review.frozen_approval_matches(plan, run)
         report = layered_report(plan, proposal, current_derivation, source, config, frozen=True, current=True, reviewed=reviewed)
         blueprint, modules, exports, constraints, module_issues = _module_projection(plan, source, proposal.tasks)
+        contract_row = (plan.get("staged_plan") or {}).get("engineering_contract")
+        try:
+            engineering_contract = (EngineeringContractProjection.model_validate(contract_row)
+                                    if contract_row is not None else None)
+        except ValidationError:
+            engineering_contract = None
+            module_issues = [*module_issues, _issue("ENGINEERING_CONTRACT_INVALID", "/staged_plan/engineering_contract",
+                                                   "冻结计划中的工程契约不符合统一契约格式")]
         graph, graph_issues = _engineering_projection(plan, source.revision["content"], proposal.tasks)
         runtime_flows, runtime_capabilities, runtime_issues = _runtime_projections(plan, source)
         layers = {layer["id"]: layer for layer in report["layers"]}
@@ -184,12 +182,12 @@ class EngineeringPlanPackages:
             frozen_plan={"revision_id": plan["id"], "revision": plan["revision"], "content_hash": plan["plan_hash"],
                          "run_id": plan["run_id"], "origin_mode": plan["mode"], "frozen_at": plan["created_at"],
                          "parent_plan_id": plan.get("parent_plan_id"), "incremental_review": plan.get("incremental_review")},
-            blueprint=blueprint, modules=modules, tasks=proposal.tasks, derivation=plan["derivation"],
+            blueprint=blueprint, engineering_contract=engineering_contract,
+            modules=modules, tasks=proposal.tasks, derivation=plan["derivation"],
             planning_constraints=config.planning_constraints, implementation_constraints=constraints, work_package_artifacts=exports,
             engineering_workflow=graph, runtime_workflows=runtime_flows, runtime_design_issues=runtime_issues,
             capability_requirements={"engineering": [
-                {"task_id": task.task_id, "capability": _TASK_CAPABILITIES.get(task.category.casefold(),
-                 _TASK_CAPABILITIES.get(task.stage.casefold(), "engineering.task"))} for task in proposal.tasks],
+                {"task_id": task.task_id, "capability": task_capability(task)} for task in proposal.tasks],
                 "runtime": runtime_capabilities},
             validation={"version": report["version"], "layers": report["layers"]},
             confirmed_assumption_ids=plan["confirmed_assumption_ids"],

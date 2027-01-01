@@ -28,6 +28,7 @@ type Run = {
   stage_progress?: {
     phase: string; completed_packages: string[]; active_units: string[]; attempts: number; accounted_tokens: number;
     blueprint: { packages: { id: string; name: string }[] } | null;
+    contract?: { content_hash?: string; definition?: { data_models?: unknown[]; api_endpoints?: unknown[]; status_enums?: unknown[]; module_interfaces?: unknown[] } } | null;
     failure?: { unit: string; message: string };
   };
   result?: {

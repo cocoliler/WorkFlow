@@ -210,21 +210,10 @@ def compile_ir(package, resource=RESOURCE):
     return graph
 
 def capability_issues(content):
-    """The native agent can author Python test sources. The host owns execution."""
-    from .assembly import classify
+    """与规划侧共用同一任务能力映射，避免规划产出执行器无法识别的类别。"""
+    from backend.planning.task_capabilities import capability_issues as engineering_issues
 
-    test_sources = {
-        task.task_id for task in content.tasks
-        if task.deliverables and all(
-            item.target_path and item.target_path.endswith(".py") and classify(item.target_path) == "TEST"
-            for item in task.deliverables
-        )
-    }
-    return [{"path": f"/capability_requirements/engineering/{row.task_id}", "task_id": row.task_id,
-             "capability": row.capability, "message": f"{row.task_id} 缺少可执行的能力映射（{row.capability}）"}
-            for row in content.capability_requirements.engineering
-            if row.capability != "engineering.implementation"
-            and not (row.capability == "engineering.verification" and row.task_id in test_sources)]
+    return engineering_issues(content.capability_requirements.engineering, content.tasks)
 
 
 def _package_graph(content):
@@ -318,6 +307,20 @@ def _package_graph(content):
             references.extend((milestones.integration, milestones.verification, milestones.delivery))
         if any((ref.package_id, ref.output_id) not in declared for ref in references):
             raise invalid_graph("工作包输入或里程碑引用了未知的产物")
+    if content.engineering_contract is not None:
+        from backend.planning.pm.staged_contracts import EngineeringContract, StageIssue, contract_projection
+        try:
+            contract = EngineeringContract.model_validate(
+                content.engineering_contract.definition.model_dump(mode="json"))
+            if contract_projection(contract)["content_hash"] != content.engineering_contract.content_hash:
+                raise invalid_graph("工程契约摘要与定义不匹配")
+            if content.blueprint.basis == "STAGED":
+                packages = {row.id: row for row in content.modules if row.kind == "WORK_PACKAGE"}
+                contract.check(packages)
+        except (ValueError, KeyError, TypeError, StageIssue) as error:
+            raise invalid_graph("工程契约与冻结工作包不一致：" + str(error)) from None
+    elif content.blueprint.basis == "STAGED" and content.frozen_plan.origin_mode == "REAL":
+        raise invalid_graph("分阶段真实计划缺少冻结工程契约")
     return tasks
 
 
@@ -422,6 +425,8 @@ def compile_package(package, resource, *, workflow=None):
     for module in sorted(content.modules, key=lambda row: row.id):
         for task_id in module.task_ids:
             modules_by_task[task_id].append(module)
+    contract_projection = (content.engineering_contract.model_dump(mode="json")
+                           if content.engineering_contract is not None else None)
     for node in ir["nodes"]:
         if (task_id := node["source_task_id"]) is None:
             continue
@@ -436,8 +441,11 @@ def compile_package(package, resource, *, workflow=None):
                           "target_path_inferred": item.target_path is None})
         node["output_ports"] = ports
         understanding = content.blueprint.understanding
+        owner_package = next((row.id for row in modules if row.kind == "WORK_PACKAGE"), None)
         node["task_context"] = {
             "capability": capabilities[task_id],
+            **({"package_id": owner_package} if owner_package is not None else {}),
+            **({"engineering_contract": contract_projection} if contract_projection is not None else {}),
             "project": {"name": spec.content.product_name,
                         "summary": understanding.summary if understanding else spec.content.background},
             "modules": [{"id": row.id, "name": row.name, "kind": row.kind, "objective": row.objective,

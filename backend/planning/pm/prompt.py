@@ -23,6 +23,7 @@ from backend.planning.se_contracts.constants import (
     MAX_NODE_DELIVERABLES,
     MAX_TASKS,
 )
+from backend.planning.task_capabilities import RECOMMENDED_CATEGORIES, RECOMMENDED_STAGES
 
 from .parser import ProposalError
 from .types import Message, ProviderResponse
@@ -54,6 +55,11 @@ _SYSTEM = (
     "被其他任务 import 的产物必须先于使用它的任务产出，且文件名与 import 语句一致。"
     "测试交付物（文件名含 test）必须放在依赖实现产物的独立任务里，不要与它要验证的实现同任务；"
     "测试断言必须对应真实行为，不得依赖中文排序、字典遍历顺序或本机绝对路径。"
+    f"任务 category 使用 {' 或 '.join(RECOMMENDED_CATEGORIES)}（实现类可写 backend、frontend 等细分，仍应归为实现）；"
+    f"stage 使用 {'、'.join(RECOMMENDED_STAGES)}；"
+    "不要使用 design、review、integration、documentation、delivery、release 等当前原生执行器无法承接的类别/阶段，"
+    "这类工作直接作为实现任务产出具体文件。"
+    "测试任务只有在全部交付物都是 Python 测试源码（文件名含 test 的 .py 文件）时才归为 testing。"
 )
 _REPAIR = "如有 repair 字段，请依据反馈修复结构，保留输入的原需求，并返回完整 JSON 提案。"
 _GRAPH_REPAIR = (
