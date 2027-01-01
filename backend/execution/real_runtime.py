@@ -2,6 +2,7 @@
 
 import ast
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass
 from difflib import unified_diff
 from hashlib import sha256
@@ -13,7 +14,7 @@ from time import monotonic
 from backend.planning.se_contracts.constants import MAX_ARTIFACT_BYTES, MAX_TASK_DELIVERABLES, MAX_TASK_INPUTS
 from backend.platform.contracts import new_id
 from .contract_check import violations as contract_violations
-from .frontend_design import FRONTEND_DESIGN_GUIDANCE
+from .frontend_design import FRONTEND_ARTIFACT_BYTES, FRONTEND_DESIGN_GUIDANCE, frontend_design_guidance
 from .delegation import (CHILD_MAX_TOKENS, CHILD_MIN_TOKENS, OBJECTIVE_MAX_BYTES, Budget, DelegationManager)
 from .runtime import ExecutionFailure, _Workspace, _check_deadline, _file_name, _json_bytes, prepare_workspace
 
@@ -120,8 +121,13 @@ FINALIZE = _tool("write_and_submit", f"Write the final output and submit candida
                  f"content must be 1..{MAX_ARTIFACT_BYTES} UTF-8 bytes; shorten the implementation instead of exceeding it.",
                  deliverable_id={"type": "string"}, expected_sha256={"type": ["string", "null"]},
                  content={"type": "string"})
+APPEND_TOOL = _tool("append_candidate", "Append the next chunk to an existing HTML candidate when a rich page is too "
+                    "large for one output. Pass the current candidate SHA as expected_sha256; the host concatenates "
+                    "the chunk and stores a new revision. Call submit after the final chunk.",
+                    deliverable_id={"type": "string"}, expected_sha256={"type": "string"},
+                    content={"type": "string"})
 SUBMISSION_TOOLS = {"submit", "write_and_submit"}
-CANDIDATE_WRITE_TOOLS = {"write_candidate", "write_and_submit"}
+CANDIDATE_WRITE_TOOLS = {"write_candidate", "write_and_submit", "append_candidate"}
 # 单帧流格式错误由模型侧偶发产生，重试一次即可恢复；重试仍失败才终止节点。
 FORMAT_RETRY_CODES = {"MODEL_INVALID_TOOL_CALL", "MODEL_INVALID_RESPONSE"}
 DELEGATION_NAMES = {tool["function"]["name"] for tool in DELEGATION_TOOLS}
@@ -150,9 +156,11 @@ def _guard(deadline, cancelled):
     _check_deadline(deadline)
 
 
-def _read_verified(files, artifact, secret, *, error_code):
+def _read_verified(files, artifact, secret, *, error_code, max_bytes=None):
+    limit = max_bytes if max_bytes is not None else (
+        FRONTEND_ARTIFACT_BYTES if str(artifact.get("path", "")).casefold().endswith(".html") else MAX_ARTIFACT_BYTES)
     data = files.read(artifact["path"])
-    if (len(data) > MAX_ARTIFACT_BYTES or len(data) != artifact["size_bytes"]
+    if (len(data) > limit or len(data) != artifact["size_bytes"]
             or sha256(data).hexdigest() != artifact["sha256"]):
         raise ExecutionFailure(error_code)
     try:
@@ -201,7 +209,7 @@ def _inspect_content(content, check):
     """静态验证磁盘正文，模型不执行源码，也无权声明检查已通过。"""
     if check["kind"] == "html":
         from .frontend_source import inspect_html
-        return inspect_html(content)
+        return inspect_html(content, check.get("capabilities", ()))
     required = set(check["required_names"])
     if check["kind"] == "python":
         try:
@@ -249,6 +257,7 @@ class WorkspaceTools:
         self.secret = secret
         self.contract = contract
         self.package_id = package_id
+        self.max_bytes = int(check.get("max_bytes") or MAX_ARTIFACT_BYTES)
         self.candidates = {}
         self._static_failures = {}
 
@@ -273,7 +282,8 @@ class WorkspaceTools:
                 raise ExecutionFailure("READ_TARGET_NOT_FOUND")
         else:
             raise ExecutionFailure("READ_TARGET_NOT_FOUND")
-        return {"content": _read_verified(self.files, artifact, self.secret, error_code=error),
+        return {"content": _read_verified(self.files, artifact, self.secret, error_code=error,
+                                          max_bytes=self.max_bytes),
                 "sha256": artifact["sha256"]}
 
     def write_candidate(self, deliverable_id, expected_sha256, content):
@@ -286,7 +296,7 @@ class WorkspaceTools:
             data = content.encode("utf-8")
         except UnicodeError:
             raise ExecutionFailure("TOOL_CALL_DENIED") from None
-        if not data or len(data) > MAX_ARTIFACT_BYTES:
+        if not data or len(data) > self.max_bytes:
             raise ExecutionFailure("CANDIDATE_SIZE_INVALID")
         previous = self.candidates.get(deliverable_id)
         actual_sha = previous.artifact["sha256"] if previous else None
@@ -295,8 +305,8 @@ class WorkspaceTools:
         digest = sha256(data).hexdigest()
         if digest == actual_sha:
             raise ExecutionFailure("CANDIDATE_NO_PROGRESS")
-        before = (_read_verified(self.files, previous.artifact, self.secret, error_code="CANDIDATE_CHANGED")
-                  if previous else "")
+        before = (_read_verified(self.files, previous.artifact, self.secret, error_code="CANDIDATE_CHANGED",
+                                 max_bytes=self.max_bytes) if previous else "")
         revision = previous.revision + 1 if previous else 1
         stem = _candidate_stem(self.node_id, deliverable_id)
         path = f"{stem}.v{revision}.{CHECK_EXTENSIONS[self.check['kind']]}"
@@ -308,6 +318,41 @@ class WorkspaceTools:
                                       lineterm=""))
         return evidence, diff
 
+    def append_candidate(self, deliverable_id, expected_sha256, content):
+        """把长页面按块追加到已有候选，保留版本摘要供下一次续写与提交校验。"""
+        if (not isinstance(deliverable_id, str) or deliverable_id not in self.deliverables or not isinstance(content, str)
+                or not content or not isinstance(expected_sha256, str)):
+            raise ExecutionFailure("TOOL_CALL_DENIED")
+        if _private(content, self.secret):
+            raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
+        previous = self.candidates.get(deliverable_id)
+        actual_sha = previous.artifact["sha256"] if previous else None
+        if previous is None or actual_sha != expected_sha256:
+            raise ExecutionFailure("CANDIDATE_CONFLICT")
+        try:
+            data = content.encode("utf-8")
+        except UnicodeError:
+            raise ExecutionFailure("TOOL_CALL_DENIED") from None
+        before = _read_verified(self.files, previous.artifact, self.secret, error_code="CANDIDATE_CHANGED",
+                                max_bytes=self.max_bytes)
+        combined = before + content
+        encoded = combined.encode("utf-8")
+        if len(encoded) > self.max_bytes:
+            raise ExecutionFailure("CANDIDATE_SIZE_INVALID")
+        digest = sha256(encoded).hexdigest()
+        if digest == actual_sha:
+            raise ExecutionFailure("CANDIDATE_NO_PROGRESS")
+        revision = previous.revision + 1
+        stem = _candidate_stem(self.node_id, deliverable_id)
+        path = f"{stem}.v{revision}.{CHECK_EXTENSIONS[self.check['kind']]}"
+        self.files.write(path, encoded)
+        evidence = {"id": new_id(), "deliverable_id": deliverable_id, "path": path,
+                    "sha256": digest, "size_bytes": len(encoded)}
+        self.candidates[deliverable_id] = Candidate(evidence, revision)
+        diff = "\n".join(unified_diff(before.splitlines(), combined.splitlines(), fromfile="before", tofile="candidate",
+                                      lineterm=""))
+        return evidence, diff
+
     def submit(self):
         issues = []
         artifacts = []
@@ -316,7 +361,8 @@ class WorkspaceTools:
             if candidate is None:
                 issues.append({"deliverable_id": deliverable, "code": "REQUIRED_OUTPUT_MISSING"})
                 continue
-            content = _read_verified(self.files, candidate.artifact, self.secret, error_code="CANDIDATE_CHANGED")
+            content = _read_verified(self.files, candidate.artifact, self.secret,
+                                     error_code="CANDIDATE_CHANGED", max_bytes=self.max_bytes)
             check = self.check if deliverable not in self.port_checks else {
                 "kind": self.check["kind"], "required_names": self.port_checks[deliverable],
             }
@@ -447,8 +493,9 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
                         "message": "Write rejected. " + message}
         elif error.code == "CANDIDATE_SIZE_INVALID":
             # 尺寸超限是可修复的模型错误：交回工具结果让它压缩实现，而不是让整个节点失败。
-            rejected = {"code": error.code, "deliverable_id": target_id, "max_bytes": MAX_ARTIFACT_BYTES,
-                        "message": f"Write rejected: content must be 1..{MAX_ARTIFACT_BYTES} UTF-8 bytes. "
+            limit = getattr(tools, "max_bytes", MAX_ARTIFACT_BYTES)
+            rejected = {"code": error.code, "deliverable_id": target_id, "max_bytes": limit,
+                        "message": f"Write rejected: content must be 1..{limit} UTF-8 bytes. "
                                    "Shorten the implementation and write again with the same expected_sha256."}
         elif error.code == "READ_TARGET_NOT_FOUND":
             # 读不存在的 ID 是模型笔误：列出真实存在的内容让它改正，而不是终止节点。
@@ -477,7 +524,7 @@ def _run_tool(tools, call, emit, guard, handlers, parameters):
                                 "duration_ms": round((monotonic() - start) * 1000)}, activity_id)
         raise
 
-    if call.name in {"write_candidate", "adopt_agent_output", "write_and_submit"}:
+    if call.name in {"write_candidate", "append_candidate", "adopt_agent_output", "write_and_submit"}:
         candidate, submission = result if call.name == "write_and_submit" else (result, None)
         artifact, diff = candidate
         payload["deliverable_id"] = artifact["deliverable_id"]
@@ -586,6 +633,9 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
         raise ExecutionFailure("REQUIRED_INPUT_MISSING")
     if check["kind"] not in CHECK_EXTENSIONS:
         raise ExecutionFailure("UNSUPPORTED_VERIFICATION")
+    html_task = check["kind"] == "html"
+    artifact_limit = int(check.get("max_bytes") or (FRONTEND_ARTIFACT_BYTES if html_task else MAX_ARTIFACT_BYTES))
+    check = {**check, "max_bytes": artifact_limit}
     files = _Workspace(workspace)
     inputs = _get_inputs(files, input_artifacts, input_extension or CHECK_EXTENSIONS[check["kind"]], secret,
                         staged=staged_inputs)
@@ -605,8 +655,10 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
                              for port in node["output_ports"]],
             "verification": check, "workspace": tools.list_workspace()}
     task["artifact_budget"] = {
-        "max_bytes_per_output": MAX_ARTIFACT_BYTES,
-        "note": "每个输出是一个不超过预算的完整文件；实现过长时压缩代码，不要超限。",
+        "max_bytes_per_output": artifact_limit,
+        "note": ("每个输出是一个不超过预算的完整文件。富交互页面可用 write_candidate 写首块，"
+                 "再用 append_candidate 按顺序追加后续块，最后 submit；每块控制在单次输出上限内。"
+                 if html_task else "每个输出是一个不超过预算的完整文件；实现过长时压缩代码，不要超限。"),
     }
     if any(port.get("target_path") for port in node["output_ports"]):
         task["assembly_note"] = "target_path 是产物在最终组装目录中的文件名；跨文件 import 使用不带扩展名的模块名。"
@@ -617,8 +669,17 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
         if engineering_contract:
             task["engineering_contract"] = engineering_contract
         task["budget"] = budget.limits
-    wire_tools = list(TOOLS)
+    wire_tools = deepcopy(TOOLS)
+    if artifact_limit != MAX_ARTIFACT_BYTES:
+        for entry in wire_tools:
+            if entry["function"]["name"] in {"write_candidate", "write_and_submit"}:
+                entry["function"]["description"] = entry["function"]["description"].replace(
+                    str(MAX_ARTIFACT_BYTES), str(artifact_limit))
+    if html_task:
+        wire_tools.append(APPEND_TOOL)
     handlers = {entry["function"]["name"]: getattr(tools, entry["function"]["name"]) for entry in TOOLS}
+    if html_task:
+        handlers["append_candidate"] = tools.append_candidate
     if record_child:
         skill_profile = "lead"
     if skill_profile:
@@ -651,10 +712,11 @@ def execute_real_node(workspace, *, node, source, requirements, input_artifacts,
     if _private(task_content, secret):
         raise ExecutionFailure("CREDENTIAL_MATERIAL_DETECTED")
     prompt = SYSTEM_PROMPT
-    frontend_task = (len(node["output_ports"]) == 1 and
-                     str(node["output_ports"][0].get("target_path") or "").casefold() == "frontend.html")
+    frontend_task = html_task or (len(node["output_ports"]) == 1 and
+                                  str(node["output_ports"][0].get("target_path") or "").casefold() == "frontend.html")
     if frontend_task and FRONTEND_DESIGN_GUIDANCE not in prompt:
-        prompt += " " + FRONTEND_DESIGN_GUIDANCE
+        ui_design = task_context.get("ui_design") if isinstance(task_context, dict) else None
+        prompt += " " + frontend_design_guidance(ui_design)
     if engineering_contract:
         prompt += " " + CONTRACT_GUIDANCE
     if len(deliverables) > 1 or len(inputs) > 1:
@@ -864,7 +926,7 @@ def _run_turns(tools, provider, wire_tools, handlers, parameters, budget, messag
                 if conflict in conflicts_seen:
                     raise ExecutionFailure("CANDIDATE_CONFLICT")
                 conflicts.add(conflict)
-            if (call.name in {"write_candidate", "write_and_submit", "adopt_agent_output"}
+            if (call.name in {"write_candidate", "append_candidate", "write_and_submit", "adopt_agent_output"}
                     and isinstance(call.arguments, dict) and isinstance(call.arguments.get("deliverable_id"), str)):
                 candidate = {"source_kind": "candidate", "id": call.arguments["deliverable_id"]}
                 visible_reads.pop(("read_content", _json_bytes(candidate)), None)

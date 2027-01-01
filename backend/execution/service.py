@@ -14,7 +14,7 @@ from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
 from . import (assembly, assembly_verify, controls, delivery_build, delivery_manifest, delivery_profile, git_base,
                journal, model_nodes, rework, verification_agent)
-from .frontend_design import FRONTEND_DESIGN_GUIDANCE
+from .frontend_design import FRONTEND_ARTIFACT_BYTES, frontend_design_guidance
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
                        digest, dump, run_budget_limits, validate_executor)
@@ -1164,20 +1164,31 @@ class ExecutionService:
             else:
                 guidance, checker, port_checks = None, None, None
                 node_check = configuration["check"]
+                node_context = ir_node.get("task_context") if isinstance(ir_node.get("task_context"), dict) else {}
+                ui_design = node_context.get("ui_design") if isinstance(node_context.get("ui_design"), dict) else {}
+                ui_capabilities = [item.get("id") for item in ui_design.get("capabilities", [])
+                                   if isinstance(item, dict) and item.get("id")]
+                html_guidance = frontend_design_guidance(ui_design)
+
+                def html_check():
+                    return {"kind": "html", "required_names": [], "max_bytes": FRONTEND_ARTIFACT_BYTES,
+                            "capabilities": ui_capabilities}
+
                 frontend_output = (len(ir_node["output_ports"]) == 1 and
                                    str(ir_node["output_ports"][0].get("target_path") or "").casefold() == "frontend.html")
                 if frontend_output:
-                    node_check = {"kind": "html", "required_names": []}
-                    guidance = FRONTEND_DESIGN_GUIDANCE
+                    node_check = html_check()
+                    guidance = html_guidance
                 if base_files:
                     arguments["node"] = {**ir_node, "output_ports": [
                         {**port, "description": f"{port.get('description', '')} Git path: {base_files[port['id']]['path']}."}
                         if port["id"] in base_files else port for port in ir_node["output_ports"]
                     ]}
-                    guidance = ("In workspace inputs, git-base identifies the original committed file for "
-                                "the output with the same deliverable ID. Read it using read_content. "
-                                "Write its full changed text to that output. The host verifies the original "
-                                "digest and publishes the diff. Use null as expected_sha256 for your first candidate.")
+                    guidance = ((html_guidance + " ") if frontend_output else "") + (
+                        "In workspace inputs, git-base identifies the original committed file for "
+                        "the output with the same deliverable ID. Read it using read_content. "
+                        "Write its full changed text to that output. The host verifies the original "
+                        "digest and publishes the diff. Use null as expected_sha256 for your first candidate.")
 
                     def checker(artifacts):
                         return [{"deliverable_id": item["deliverable_id"], "code": "GIT_BASE_NO_CHANGE"}
@@ -1187,8 +1198,8 @@ class ExecutionService:
                     mapped_ports = {row["from_port"]: row["to_port"] for row in ir["data_bindings"]
                                     if row["to_node"] == delivery["check_node_id"] and row.get("from_node") == node_id}
                     if "frontend.html" in (delivery["sources"][name] for name in mapped_ports.values()):
-                        node_check = {"kind": "html", "required_names": []}
-                        guidance = FRONTEND_DESIGN_GUIDANCE
+                        node_check = html_check()
+                        guidance = html_guidance
                     elif mapped_ports:
                         entry_ports = sorted(port for port, name in mapped_ports.items()
                                              if delivery["sources"][name] == "logic.py")

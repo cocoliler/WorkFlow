@@ -7,6 +7,7 @@ import re
 
 from backend.discussions.errors import ApiError
 from backend.planning.se_contracts.constants import MAX_NODE_DELIVERABLES, MAX_TASK_DELIVERABLES
+from backend.planning.ui_requirements import ui_design_context
 from .runtime import NODE_DEADLINE_SECONDS
 
 
@@ -43,7 +44,14 @@ TOKENS_PER_EXTRA_OUTPUT = 32_000
 TOKENS_PER_INPUT_ARTIFACT = 8_000
 
 
-def node_budget(output_count, input_count=0, *, allow_delegation=False):
+#: 前端页面任务需要读取上游逻辑、分块写入较长 HTML 并可能修复验收问题，额度和时长单独放宽。
+FRONTEND_MODEL_CALLS = 14
+FRONTEND_TOOL_CALLS = 48
+FRONTEND_TOKENS_PER_CALL = 18_000
+FRONTEND_DURATION_SECONDS = 180
+
+
+def node_budget(output_count, input_count=0, *, allow_delegation=False, frontend=False):
     """按节点产物数与输入数派生预算：多一个产物就要多几轮读写、修复与复验。
 
     固定预算会让「产物越多、越容易撞调用上限」的节点必然失败；预算必须跟着
@@ -55,18 +63,30 @@ def node_budget(output_count, input_count=0, *, allow_delegation=False):
     汇总类任务（如验收演示）要读完所有上游产物，每份都会进入上下文并随轮次累积；
     只按产物数给额度会让它在最后一轮前耗尽。调用次数一旦授权，token 额度必须够
     这些轮次全部执行，否则会出现「还有调用次数、却连一次完整输出都发不出」的失败。
+
+    ``frontend`` 表示该节点交付交互式前端页面：需要更多模型回合、工具调用（读取
+    上游逻辑、分块写入、静态/功能验收修复）以及更宽的上下文与输出 token 空间。
     """
     base = DELEGATION_BUDGET if allow_delegation else DEEPSEEK_BUDGET
     extra = max(0, int(output_count) - 1)
     inputs = max(0, int(input_count))
     calls = base["model_calls"] + MODEL_CALLS_PER_EXTRA_OUTPUT * extra
+    total_tokens = max(base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra,
+                       calls * TOKENS_PER_MODEL_CALL) + TOKENS_PER_INPUT_ARTIFACT * inputs
+    tool_calls = base["tool_calls"] + TOOL_CALLS_PER_EXTRA_OUTPUT * extra
+    duration = base["duration_seconds"]
+    if frontend:
+        calls = max(calls, FRONTEND_MODEL_CALLS)
+        tool_calls = max(tool_calls, FRONTEND_TOOL_CALLS)
+        total_tokens = max(total_tokens, calls * FRONTEND_TOKENS_PER_CALL)
+        duration = max(duration, FRONTEND_DURATION_SECONDS)
     return {**base,
             "model_calls": calls,
-            "tool_calls": base["tool_calls"] + TOOL_CALLS_PER_EXTRA_OUTPUT * extra,
+            "tool_calls": tool_calls,
             # 追加产物与输入带来的读写开销之外，再按已授权的调用数兜底每次调用的上下文成本；
             # 输入额度单独叠加，避免按调用数兜底后把「读更多上游产物」的增量吃掉。
-            "total_tokens": max(base["total_tokens"] + TOKENS_PER_EXTRA_OUTPUT * extra,
-                                calls * TOKENS_PER_MODEL_CALL) + TOKENS_PER_INPUT_ARTIFACT * inputs}
+            "total_tokens": total_tokens,
+            "duration_seconds": duration}
 
 
 RUN_MODEL_CALLS_FLOOR = 28
@@ -417,11 +437,20 @@ def compile_package(package, resource, *, workflow=None):
     ir["source"].update(package_hash=package.package_hash, package_schema_version=content.schema_version,
                         engineering_workflow_hash=content.engineering_workflow.content_hash)
     delegation = resource["profile_revision"] == DELEGATION_PROFILE
+
+    def is_frontend_task(task):
+        return any((item.target_path or "").casefold() == "frontend.html" for item in task.deliverables)
+
     for node in ir["nodes"]:
         if node.get("kind") in {"agent", "llm"} and "model_budget" not in node:
-            node["model_budget"] = node_budget(len(node["output_ports"]), len(node.get("input_ports", ())),
-                                               allow_delegation=delegation)
+            task = tasks.get(node.get("source_task_id"))
+            node["model_budget"] = node_budget(
+                len(node["output_ports"]), len(node.get("input_ports", ())),
+                allow_delegation=delegation, frontend=bool(task and is_frontend_task(task)))
     modules_by_task = defaultdict(list)
+    ui_design = ui_design_context(spec.content)
+    compact_ui_design = {key: ui_design.get(key) for key in ("required", "deliverable", "reason")}
+    compact_ui_design["capabilities"] = [item["id"] for item in ui_design.get("capabilities", [])]
     for module in sorted(content.modules, key=lambda row: row.id):
         for task_id in module.task_ids:
             modules_by_task[task_id].append(module)
@@ -451,6 +480,7 @@ def compile_package(package, resource, *, workflow=None):
             "modules": [{"id": row.id, "name": row.name, "kind": row.kind, "objective": row.objective,
                          "design_module_ids": row.design_module_ids, "interfaces": row.interfaces,
                          "local_constraints": row.local_constraints} for row in modules],
+            "ui_design": ui_design if is_frontend_task(task) else compact_ui_design,
             "planning_constraints": content.planning_constraints,
             "implementation_constraints": content.implementation_constraints.get(task_id, []),
             "spec_constraints": {"technical": spec.content.technical_constraints,

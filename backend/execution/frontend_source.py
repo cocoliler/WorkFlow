@@ -1,6 +1,11 @@
-"""Static checks for the self-contained HTML entrypoint of a Python Web delivery."""
+"""Static checks and capability signals for the self-contained HTML entrypoint."""
+
+from __future__ import annotations
 
 from html.parser import HTMLParser
+import re
+
+from backend.planning.ui_requirements import CAPABILITY_SPECS
 
 
 class EntryPage(HTMLParser):
@@ -12,6 +17,7 @@ class EntryPage(HTMLParser):
         self.interactive = set()
         self.has_viewport = False
         self.has_label = False
+        self.title_parts = []
         self.script_parts = []
         self.style_parts = []
         self._current = None
@@ -31,13 +37,13 @@ class EntryPage(HTMLParser):
                 or "src" in attrs or "srcset" in attrs
                 or tag == "meta" and (attrs.get("http-equiv") or "").casefold() == "refresh"):
             self.external_asset = True
-        if tag in {"script", "style"}:
+        if tag in {"script", "style", "title"}:
             self._current = tag
 
     handle_startendtag = handle_starttag
 
     def handle_endtag(self, tag):
-        if tag in {"script", "style"} and self._current == tag:
+        if tag in {"script", "style", "title"} and self._current == tag:
             self._current = None
 
     def handle_data(self, data):
@@ -45,13 +51,60 @@ class EntryPage(HTMLParser):
             self.script_parts.append(data)
         elif self._current == "style":
             self.style_parts.append(data)
+        elif self._current == "title":
+            self.title_parts.append(data)
 
 
-def inspect_html(content):
+_SIGNAL_PATTERNS = {
+    "carousel": r"carousel|轮播|slide|slides|banner|swiper|hero-track|data-slide",
+    "search_filter": r"type=[\"']?search|role=[\"']?search|(?:placeholder|name|id|aria-label)=[\"'][^\"']*"
+                     r"(?:search|filter|sort|搜索|筛选|过滤|排序)",
+    "selection_grid": r"aria-pressed|role=[\"']?grid|seat|座位|选座|slot|grid-cell",
+    "booking_flow": r"预约|购票|下单|结算|支付|提交订单|确认订单|booking|checkout|stepper|\bsteps?\b|流程",
+    "ticket_record": r"电子票|取票码|票券|票据|凭证|回执|订单详情|receipt|voucher|ticket|二维码|qrcode",
+    "admin_console": r"管理后台|后台管理|管理端|admin|crud|审核|运营|管理",
+    "analytics_dashboard": r"看板|仪表盘|图表|dashboard|chart|趋势|统计|analytics|svg|canvas",
+    "mobile_responsive": r"@media\b",
+}
+
+
+def _parse(content):
     page = EntryPage()
+    page.feed(content)
+    page.close()
+    return page
+
+
+def feature_signals(content: str, page: EntryPage | None = None) -> dict[str, bool]:
+    """识别页面实际包含的界面能力信号，供需求约束校验与验收测试使用。"""
+    page = page or _parse(content)
+    lower = content.casefold()
+    style = "".join(page.style_parts)
+    signals = {
+        "theme_styling": bool(re.search(r"--[a-z][a-z0-9-]*\s*:", style) or re.search(r":root\s*\{", style)),
+        "landing_hero": "header" in page.tags or "h1" in page.tags,
+        "carousel": bool(re.search(_SIGNAL_PATTERNS["carousel"], lower)),
+        "search_filter": bool(re.search(_SIGNAL_PATTERNS["search_filter"], lower) or (
+            "<input" in lower and re.search(r"搜索|search|筛选|filter", lower))),
+        "selection_grid": bool(re.search(_SIGNAL_PATTERNS["selection_grid"], lower)),
+        "booking_flow": bool(re.search(_SIGNAL_PATTERNS["booking_flow"], lower)),
+        "ticket_record": bool(re.search(_SIGNAL_PATTERNS["ticket_record"], lower)),
+        "admin_console": "table" in page.tags or "dialog" in page.tags or bool(
+            re.search(_SIGNAL_PATTERNS["admin_console"], lower)),
+        "analytics_dashboard": "svg" in page.tags or "canvas" in page.tags or bool(
+            re.search(_SIGNAL_PATTERNS["analytics_dashboard"], lower)),
+        "mobile_responsive": bool(re.search(_SIGNAL_PATTERNS["mobile_responsive"], content))
+        and page.has_viewport,
+    }
+    return signals
+
+
+def inspect_html(content, required_capabilities=()):
+    """校验自包含 HTML；需求识别出的能力必须能在页面中找到对应实现信号。"""
+    if content.lstrip().startswith("```") or content.rstrip().endswith("```"):
+        return {"code": "HTML_SYNTAX", "message": "Return raw HTML without Markdown code fences."}
     try:
-        page.feed(content)
-        page.close()
+        page = _parse(content)
     except (ValueError, RecursionError):
         return {"code": "HTML_SYNTAX"}
     if page.external_asset:
@@ -75,4 +128,13 @@ def inspect_html(content):
     if not "".join(page.style_parts).strip():
         return {"code": "HTML_STYLE_MISSING",
                 "message": "Provide inline CSS for a complete product interface instead of browser defaults."}
+    if not "".join(page.title_parts).strip():
+        return {"code": "HTML_TITLE_MISSING", "message": "Provide a meaningful <title> for the product page."}
+    signals = feature_signals(content, page)
+    for capability in required_capabilities or ():
+        if capability in CAPABILITY_SPECS and not signals.get(capability):
+            label = CAPABILITY_SPECS[capability][0]
+            return {"code": "HTML_CAPABILITY_MISSING", "feature": capability,
+                    "message": f"Signed requirements call for {label} ({capability}); "
+                               f"the page shows no implementation of it. {CAPABILITY_SPECS[capability][2]}"}
     return None

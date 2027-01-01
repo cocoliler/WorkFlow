@@ -61,10 +61,15 @@ _SYSTEM = (
     "不要使用 design、review、integration、documentation、delivery、release 等当前原生执行器无法承接的类别/阶段，"
     "这类工作直接作为实现任务产出具体文件。"
     "测试任务只有在全部交付物都是 Python 测试源码（文件名含 test 的 .py 文件）时才归为 testing。"
-    "若 ui_design.required=true，必须安排一个独立前端任务：它只产出一个 target_path=frontend.html 的交付物并依赖业务逻辑任务；"
-    "描述与验收条件要写明页面布局、输入控件及其标签、结果展示、加载/成功/失败/空状态、响应式与可访问性。"
+    "若 ui_design.required=true，必须安排一个独立前端任务：它只产出一个 target_path=frontend.html 的交付物，"
+    "通过 dependencies/inputs 消费业务逻辑任务产物；任务描述与验收条件必须逐条覆盖 ui_design.capabilities 中的需求能力"
+    "（例如主题视觉、首页/主视觉、横幅轮播、搜索筛选、可视化选择网格、多步流程、票据/记录详情、管理后台、数据看板、移动端适配），"
+    "并写明页面分区、导航/视图切换、业务控件及其标签、结果展示、加载/成功/失败/空状态、响应式与可访问性。"
+    "同时，业务逻辑任务的验收条件必须写明可供前端 POST /api/action 使用的操作（action/字段名/返回结构），"
+    "让前端按真实字段映射，而不是猜测或各自定义。"
     "frontend.html 必须是完整的单页应用（内联 CSS/JS、form id=app、通过 POST /api/action 提交业务请求），"
-    "把请求字段映射成用户可理解的业务控件和结果，不得只交付原始 JSON 文本域或 JSON 文本输出的开发者控制台。"
+    "把请求字段映射成用户可理解的业务控件和结果，不得只交付原始 JSON 文本域或 JSON 文本输出的开发者控制台；"
+    "富交互页面可在执行阶段分块写入，但最终交付物仍必须是完整可运行的单个 HTML 文件。"
 )
 _REPAIR = "如有 repair 字段，请依据反馈修复结构，保留输入的原需求，并返回完整 JSON 提案。"
 _GRAPH_REPAIR = (
