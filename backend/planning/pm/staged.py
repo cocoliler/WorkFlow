@@ -18,7 +18,7 @@ from .budget import BudgetError, RunBudget, aggregate_usage
 from .parser import ProposalError, parse_proposal, parse_response_object, with_blocking_questions
 from .planner import _PROVIDER_CODES, _mode_matches, _response_hash, _validate_candidate, estimate_input_tokens
 from .providers.deepseek import _contains_credential
-from .staged_contracts import Blueprint, EngineeringContract, ModulePlan, StageIssue, contract_projection, qualified_id
+from .staged_contracts import Blueprint, EngineeringContract, ModulePlan, StageIssue, contract_projection, qualified_id, scoped_contract
 from .types import ProviderFailure, ProviderResponse
 
 VERSION = "progressive-v1"
@@ -52,8 +52,8 @@ _MODULE = (
     f"stage 使用 {'、'.join(RECOMMENDED_STAGES)}；"
     "不要使用 design、review、integration、documentation、delivery、release 等当前原生执行器无法承接的类别或阶段，"
     "这类工作直接作为实现任务产出具体文件。测试任务仅在全部交付物都是 Python 测试源码时使用 testing。"
-    "engineering_contract 是已冻结的统一工程契约：任务与实施约束必须复用其数据表、字段、API、状态值、"
-    "时间格式和模块接口，不得另建表、另定状态或在本包重复实现其他模块的业务逻辑。"
+    "engineering_contract 是已冻结的统一工程契约，按当前工作包裁剪：包含本包拥有的数据表、API 和状态枚举，直接上游模块的接口摘要、全局时间格式约定以及所有模块对外导出的符号（其他模块的导出符号只作占用提示）。"
+    "任务与实施约束必须复用其数据表、字段、API、状态值、时间格式和模块接口，不得另建表、另定状态或重复实现其他模块已导出的符号与本包外业务逻辑。"
 )
 
 
@@ -287,16 +287,26 @@ class StagedPlanner:
     async def _module(self, package, packages, *, repair=None):
         slices = []
         assigned = set(package.requirement_ids)
+        requirement_sources, global_requirements = {}, {}
         for module_id in package.design_module_ids:
             detail = self.source.module_context(module_id)
             # 需求正文在当前工作包中只出现一次；模块切片保留签收范围和局部约束。
             detail["requirements"] = [item["id"] for item in detail["requirements"] if item["id"] in assigned]
+            # 项目级资料只随工作包发送一次，不在每个设计模块切片里重复序列化。
+            requirement_sources.update(detail.pop("requirement_sources", {}) or {})
+            for item in detail.pop("global_requirements", []) or []:
+                if isinstance(item, dict) and item.get("id") is not None:
+                    global_requirements.setdefault(item["id"], item)
+            detail.pop("spec_constraints", None)
+            detail.pop("source", None)
             slices.append(detail)
         data = {
+            "source": self.source.provenance,
             "work_package": package.model_dump(mode="json"),
             "requirements": [self.requirements[rid].model_dump(mode="json") for rid in package.requirement_ids],
             "global_constraints": self.spec.content.technical_constraints + self.spec.content.development_constraints,
-            "engineering_contract": self.state.get("contract"),
+            # 模块只接收与本包相关的冻结契约切片，完整契约仍由宿主校验并随计划冻结。
+            "engineering_contract": scoped_contract(self.state.get("contract"), package.id),
             "design_slices": slices,
             "upstream_outputs": [
                 {"package_id": ref.package_id, **next(
@@ -304,6 +314,10 @@ class StagedPlanner:
                 for ref in package.inputs
             ],
         }
+        if requirement_sources:
+            data["requirement_sources"] = requirement_sources
+        if global_requirements:
+            data["global_requirements"] = list(global_requirements.values())
         if repair:
             data["repair"] = {"diagnostics": repair["issues"], "previous": self.state["modules"][package.id]}
         module = await self._complete(package.id, ModulePlan, data,

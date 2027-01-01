@@ -226,6 +226,77 @@ def contract_projection(contract: EngineeringContract) -> dict:
             "content_hash": sha256_hex(definition), "definition": definition}
 
 
+_ARCHITECTURE_PREVIEW_BYTES = 800
+
+
+def _clip_utf8(value, limit):
+    if not isinstance(value, str):
+        return value
+    data = value.encode("utf-8")
+    if len(data) <= limit:
+        return value
+    return data[:limit].decode("utf-8", errors="ignore") + "…"
+
+
+def scoped_contract(projection, package_id):
+    """把冻结工程契约裁剪为某个工作包提示词可见的视图。
+
+    完整契约仍由宿主保留并在提交时做所有权/接口/时间格式校验；模型每次调用
+    只需要知道本包拥有的表与接口、直接上游模块的接口摘要、全局状态枚举和
+    全部模块的导出符号（避免重复实现其他模块的业务）。这样既减少每个节点
+    重复携带的契约体积，也保留了跨模块共享的工程知识。
+    """
+    if not isinstance(projection, dict):
+        return None
+    definition = projection.get("definition") if isinstance(projection.get("definition"), dict) else projection
+    if not isinstance(definition, dict):
+        return None
+    interfaces = [item for item in definition.get("module_interfaces") or () if isinstance(item, dict)]
+    own = next((item for item in interfaces if item.get("package_id") == package_id), None)
+    upstream = sorted(set(own.get("depends_on") or ())) if own is not None else []
+
+    data_models = []
+    for item in definition.get("data_models") or ():
+        if not isinstance(item, dict):
+            continue
+        if item.get("owner_package") == package_id:
+            data_models.append(dict(item))
+        else:
+            data_models.append({
+                "name": item.get("name"),
+                "owner_package": item.get("owner_package"),
+                "fields": [{"name": field.get("name"), "type": field.get("type")}
+                           for field in item.get("fields") or () if isinstance(field, dict)],
+            })
+
+    endpoints = [dict(item) for item in definition.get("api_endpoints") or () if isinstance(item, dict)]
+    enums = [{**item, "description": _clip_utf8(item.get("description", ""), 160)}
+             for item in definition.get("status_enums") or () if isinstance(item, dict)]
+    modules = []
+    for item in interfaces:
+        identifier = item.get("package_id")
+        if identifier == package_id or identifier in upstream:
+            modules.append(dict(item))
+        else:
+            # 其他模块只保留导出符号：节点必须避免重复定义这些符号，但无需读其职责全文。
+            modules.append({"package_id": identifier, "exports": list(item.get("exports") or ())})
+    return {
+        "schema_version": definition.get("schema_version", CONTRACT_SCHEMA_VERSION),
+        "content_hash": projection.get("content_hash"),
+        "scope": {
+            "package_id": package_id,
+            "upstream_packages": upstream,
+            "note": "本视图仅列出当前工作包相关的冻结契约项，未列出的职责与实现归对应模块所有。",
+        },
+        "architecture": _clip_utf8(definition.get("architecture", ""), _ARCHITECTURE_PREVIEW_BYTES),
+        "conventions": definition.get("conventions") or {},
+        "data_models": data_models,
+        "api_endpoints": endpoints,
+        "status_enums": enums,
+        "module_interfaces": modules,
+    }
+
+
 class PackageExport(StrictModel):
     output_id: Identifier
     task_id: Identifier

@@ -52,6 +52,7 @@ const names: Record<string, string> = {
   'agent.spawned': '创建子会话', 'agent.cancel_requested': '请求取消子会话', 'agent.canceled': '子会话已取消',
   'agent.input.queued': '已排队补充指令', 'agent.joined': '收取子会话结果', 'agent.output.adopted': '采纳子会话产物',
   'agent.context.compacted': '整理会话上下文',
+  'agent.context.trimmed': '裁剪历史工具结果',
   'model.started': '调用模型', 'model.completed': '收到模型结果',
   'tool.started': '开始工具调用', 'tool.completed': '工具调用结束',
   'verification.completed': '独立校验结束', 'artifact.registered': '登记验证产物',

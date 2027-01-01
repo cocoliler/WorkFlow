@@ -109,7 +109,7 @@ def test_unchanged_static_failure_is_rechecked_for_integrity_but_stops_repair(tm
 
 def test_compaction_preserves_complete_validation_and_frozen_messages():
     frozen = [{"role": "system", "content": "permissions"}, {"role": "user", "content": "signed constraints"}]
-    messages = [*frozen, {"role": "assistant", "content": "stale" * 1500}]
+    messages = [*frozen, {"role": "assistant", "content": "stale" * 50_000}]
     issue = {"issues": [{"deliverable_id": "script", "code": "INVALID_SOURCE", "detail": "x" * 700}]}
     tools = SimpleNamespace(list_workspace=lambda: {"candidates": [{"sha256": "verified-hash"}]})
     budget = SimpleNamespace(tokens=2700, output_tokens=512)
@@ -201,13 +201,12 @@ def test_reuse_verified_predecessor_and_reject_forged_or_tampered_input(tmp_path
 ])
 def test_tool_denial_at_local_boundary(tmp_path, bad_call):
     workspace = setup(tmp_path)
-    provider = Provider(reply(bad_call))
+    provider = Provider(reply(bad_call), reply(write(GOOD), call("submit")))
     events = []
-    with pytest.raises(ExecutionFailure, match="(TOOL_CALL_DENIED|CANDIDATE_CONFLICT)"):
-        run(workspace, provider, events=events)
-    assert not list(workspace.iterdir())
+    [artifact] = run(workspace, provider, events=events)
     assert not (workspace.parent/"outside.py").exists()
     assert any(kind == "tool.completed" and data["status"] == "FAILED" for kind, data, _ in events)
+    assert (workspace / artifact["path"]).read_bytes() == GOOD.encode()
 
 
 def test_first_write_with_an_old_attempts_sha_can_refresh_to_a_new_candidate(tmp_path):
@@ -361,7 +360,7 @@ def test_cancellation_after_tool_intent_leaves_no_file(tmp_path):
         )
     assert not list(workspace.iterdir())
 
-def test_child_context_compacts_before_refusing_an_admissible_turn(tmp_path):
+def test_small_child_context_is_not_compacted_and_keeps_frozen_messages(tmp_path):
     events = []
     provider = Provider(reply(call("list_workspace"), text="x" * 1500, total_tokens=1250), reply(write(GOOD), call("submit")))
     [artifact] = execute_real_node(
@@ -372,11 +371,10 @@ def test_child_context_compacts_before_refusing_an_admissible_turn(tmp_path):
               "acceptance_criteria": ["Declare title"], "output_ports": [{"id": "script"}]},
     )
     assert artifact["sha256"] == sha256(GOOD.encode()).hexdigest()
-    assert [name for name, _, _ in events].count("agent.context.compacted") == 1
+    assert [name for name, _, _ in events].count("agent.context.compacted") == 0
     request = provider.requests[-1][0]
     assert request[1] == provider.requests[0][0][1]
-    assert "workspace_now" in request[-1]["content"]
-    assert "x" * 200 not in request[-1]["content"]
+    assert any(("x" * 200) in (message.get("content") or "") for message in request if message["role"] == "assistant")
 
 
 def test_native_repair_reserves_inside_remaining_budget_with_full_provenance(tmp_path):
@@ -389,7 +387,7 @@ def test_native_repair_reserves_inside_remaining_budget_with_full_provenance(tmp
                   "spec_hash", "plan_hash", "engineering_workflow_hash", "workflow_revision_hash", "workflow_hash",
               )}}
     total_budget = 5350
-    first_usage = 2400
+    first_usage = 1800
 
     def repair(messages):
         assert messages[:2] == provider.requests[0][0][:2]
@@ -445,9 +443,18 @@ def test_frozen_contract_guidance_is_injected_and_duplicate_interface_is_rejecte
             emit=lambda *event: events.append(event), provider=provider, budget=BUDGET, check=CHECK,
             cancelled=lambda: False, secret="", node=node)
     system, user = provider.requests[0][0]
-    assert "frozen single source of truth" in system["content"]
+    assert "frozen contract scoped to your package" in system["content"]
     payload = json.loads(user["content"])
-    assert payload["engineering_contract"] == contract
+    scoped = payload["engineering_contract"]
+    assert scoped["content_hash"] == contract["content_hash"]
+    assert scoped["scope"]["package_id"] == "api"
+    assert scoped["conventions"] == contract["definition"]["conventions"]
+    interfaces = {item["package_id"]: item for item in scoped["module_interfaces"]}
+    assert interfaces["api"]["responsibility"] and interfaces["api"]["exports"] == ["handle"]
+    assert interfaces["core"]["responsibility"] == "订单与状态"
+    orders = next(item for item in scoped["data_models"] if item["name"] == "orders")
+    assert orders == {"name": "orders", "owner_package": "core",
+                      "fields": [{"name": "id", "type": "string"}, {"name": "status", "type": "string"}]}
     assert payload["engineering_context"]["package_id"] == "api"
     assert "engineering_contract" not in payload["engineering_context"]
     assert any(kind == "verification.completed" and data.get("issues") and

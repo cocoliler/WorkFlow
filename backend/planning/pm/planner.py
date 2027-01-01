@@ -126,9 +126,22 @@ def _message_bytes(messages: Sequence[Message]) -> int:
     return len(canonical_json(messages).encode("utf-8"))
 
 
+# DeepSeek 文档给出的粗略换算为英文字符约 0.3 token、中文字符约 0.6 token；
+# 统一按每 3 个 UTF-8 字节 1 token 估算，对中英文和代码都偏保守，误差不超过两倍。
+INPUT_BYTES_PER_TOKEN = 3
+
+
 def estimate_input_tokens(messages: Sequence[Message]) -> int:
-    """保守计算模型读取的内容字节，不重复计入 HTTP JSON 的转义。"""
-    return sum(len(message["content"].encode("utf-8")) + 8 for message in messages)
+    """按 UTF-8 字节换算保守 token 数，不重复计入 HTTP JSON 的转义。
+
+    直接拿字节数当 token 会把中文/代码提示高估约 3 倍，导致规划阶段在真实
+    上下文仍然充裕时就被判为上下文或预算超限。这里与执行侧保持同一口径。
+    """
+    total = 0
+    for message in messages:
+        size = len(message["content"].encode("utf-8"))
+        total += (size + INPUT_BYTES_PER_TOKEN - 1) // INPUT_BYTES_PER_TOKEN + 8
+    return total
 
 
 def _run_error(

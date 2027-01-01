@@ -49,7 +49,7 @@ export function acceptSnapshot<T extends { snapshot_seq: number; control_revisio
 const technicalEvents = new Set([
   'run.created', 'run.checkpoint_restored', 'run.reconciled', 'run.requeued',
   'node.ready', 'attempt.started', 'attempt.completed', 'attempt.heartbeat',
-  'agent.context.compacted', 'agent.context.reused',
+  'agent.context.compacted', 'agent.context.trimmed', 'agent.context.reused',
 ]);
 
 // 节点全部完成后仍在收尾：组装、宿主检查、独立验证、打包与冷复验。这些阶段没有

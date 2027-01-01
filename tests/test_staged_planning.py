@@ -375,8 +375,21 @@ def test_staged_plan_freezes_engineering_contract_for_all_modules(app_inputs):
         contract_call = next(material for material, _ in provider.calls if material.get("stage") == "contract")
         assert contract_call["data"]["blueprint"]["packages"][0]["id"] == "Core"
         module_calls = [material for material, _ in provider.calls if material.get("stage") == "module"]
-        assert module_calls and all(
-            material["data"]["engineering_contract"] == contract for material in module_calls)
+        assert module_calls
+        for material in module_calls:
+            data = material["data"]
+            scoped = data["engineering_contract"]
+            package_id = data["work_package"]["id"]
+            assert scoped["content_hash"] == contract["content_hash"]
+            assert scoped["scope"]["package_id"] == package_id
+            assert scoped["conventions"] == contract["definition"]["conventions"]
+            # 模块只拿到契约切片：所有模块的导出符号保留作占用提示，非本包/上游的职责被裁剪。
+            exports = {item["package_id"]: item["exports"] for item in scoped["module_interfaces"]}
+            assert exports == {item["package_id"]: item["exports"] for item in contract["definition"]["module_interfaces"]}
+            interfaces = {item["package_id"]: item for item in scoped["module_interfaces"]}
+            if package_id == "Core":
+                assert "responsibility" not in interfaces["Delivery"]
+                assert interfaces["Core"]["responsibility"] == "记录与状态实现"
         events = client.get(base + "/events?limit=100").json()["items"]
         assert any(event.get("payload", {}).get("phase") == "contract"
                    for event in events if event["event_type"] == "planning.stage")

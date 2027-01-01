@@ -166,6 +166,10 @@ class Projection:
             metrics["reused_read_results"] += int(payload.get("reference_only") is True)
         elif kind == "agent.context.compacted":
             metrics["compactions"] += 1
+        elif kind == "agent.context.trimmed":
+            metrics["context_trim_events"] += 1
+            trimmed = payload.get("trimmed_results")
+            metrics["trimmed_tool_results"] += trimmed if type(trimmed) is int and trimmed > 0 else 0
         elif kind == "agent.repair.requested":
             metrics["repairs"] += 1
         elif kind == "agent.spawned":
