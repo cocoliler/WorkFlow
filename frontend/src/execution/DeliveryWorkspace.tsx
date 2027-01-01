@@ -24,6 +24,14 @@ type Delivery = {
   assembly?: Assembly | null;
   verification?: VerificationCase[];
   verification_agent?: AgentVerification | null;
+  acceptance?: AcceptanceReport | null;
+  repair_tasks?: RepairTask[];
+};
+type AcceptanceLayer = { id: string; title?: string; status: string; failures?: { code: string; message: string }[] };
+type AcceptanceReport = { status: string; layers: AcceptanceLayer[]; failed_layer?: string | null };
+type RepairTask = {
+  task_id: string; attempt: number; layer: string; node_id: string | null; module: string | null;
+  status: string; code: string | null; reason: string;
 };
 type AssemblyFile = {
   node_id: string; deliverable_id: string; target_path: string; sha256: string; size_bytes: number; inferred?: boolean;
@@ -224,6 +232,28 @@ export function DeliveryWorkspace({ openExecution }: { openExecution: () => void
             {item.stdout_tail && <pre><code>{item.stdout_tail}</code></pre>}
           </details>}
         </li>)}</ul>}
+      </section>}
+      {record.acceptance && <section className="execution-section"><h2>五层验收</h2>
+        <p role="status" data-tone={record.acceptance.status === 'PASSED' ? 'ok' : 'bad'}>
+          {record.acceptance.status === 'PASSED' ? '五层验收通过（L1 文件语法 → L5 浏览器流程）'
+            : '验收未通过' + (record.acceptance.failed_layer ? ' · 失败层级 ' + record.acceptance.failed_layer : '')}
+        </p>
+        <ul className="execution-list">{record.acceptance.layers.map(layer => <li key={layer.id}>
+          <span><code>{layer.id}</code> {layer.title ?? ''}</span>
+          <small data-tone={layer.status === 'PASS' ? 'ok' : layer.status === 'N/A' || layer.status === 'SKIPPED' ? undefined : 'bad'}>
+            {layer.status === 'N/A' ? '不适用' : layer.status === 'SKIPPED' ? '已跳过' : layer.status}
+            {layer.failures?.length ? ' · ' + layer.failures.map(item => item.code).join('、') : ''}
+          </small>
+        </li>)}</ul>
+      </section>}
+      {!!record.repair_tasks?.length && <section className="execution-section"><h2>自动修复任务</h2>
+        <ul className="execution-list">{record.repair_tasks.map(task => <li key={task.task_id}>
+          <span><code>{task.task_id}</code> · {task.layer} · {task.module ?? task.node_id ?? '全局'}</span>
+          <small data-tone={task.status === 'RESOLVED' ? 'ok' : task.status === 'FAILED' ? 'bad' : undefined}>
+            {task.status} {task.code ? ' · ' + task.code : ''}
+          </small>
+          <small>{task.reason}</small>
+        </li>)}</ul>
       </section>}
     </div> : <div className="execution-empty">
       <h2>{record.reason === 'ARTIFACT_INTEGRITY_FAILED' ? '交付产物完整性检查失败' : '尚无交付产物'}</h2>

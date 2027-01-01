@@ -8,6 +8,7 @@ import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Thread
 from time import monotonic
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 MAX_BYTES = 64 * 1024
@@ -292,11 +293,81 @@ def run_smoke(case, state, progress):
     return 0
 
 
+def _http_request(opener, url, payload=None, timeout=2):
+    headers = {}
+    data = None
+    if payload is not None:
+        data = encode(payload)
+        headers["Content-Type"] = "application/json"
+    request = Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, response.read(MAX_BYTES + 1)
+    except HTTPError as error:
+        return error.code, error.read(MAX_BYTES + 1) if error.fp else b""
+
+
+def run_http_checks(cases, root, progress):
+    """L4：每个用例启动真实本机 HTTP 服务，通过 TCP/HTTP 完成健康检查与 /api/action 集成测试。"""
+    results = []
+    progress("suite-ready", len(cases))
+    opener = build_opener(ProxyHandler({}))
+    for i, case in enumerate(cases):
+        state = root / f"http-state-{i}.json"
+        first_failure = None
+        with server(0, state) as httpd:
+            worker = Thread(target=httpd.serve_forever, daemon=True)
+            worker.start()
+            try:
+                base = f"http://127.0.0.1:{httpd.server_port}"
+                status, body = _http_request(opener, base + "/health")
+                try:
+                    health_ok = status == 200 and json.loads(body) == {"ok": True}
+                except (ValueError, TypeError):
+                    health_ok = False
+                if not health_ok:
+                    first_failure = {"code": "HTTP_HEALTH_FAILED", "step": 0}
+                if first_failure is None:
+                    status, body = _http_request(opener, base + "/")
+                    if status != 200 or b'id="app"' not in body:
+                        first_failure = {"code": "HTTP_HOMEPAGE_FAILED", "step": 0}
+                for j, step in enumerate(case["steps"]):
+                    if first_failure is not None:
+                        break
+                    status, data = _http_request(opener, base + "/api/action", step["request"])
+                    if status != 200:
+                        first_failure = {"code": "HTTP_STATUS", "step": j + 1, "status": status,
+                                         "request_fields": sorted(step["request"])}
+                        break
+                    try:
+                        actual = json.loads(data)
+                    except (ValueError, TypeError):
+                        first_failure = {"code": "HTTP_INVALID_JSON", "step": j + 1,
+                                         "request_fields": sorted(step["request"])}
+                        break
+                    if encode(actual) != encode(step["expected"]):
+                        first_failure = {"code": "VALUE_MISMATCH", "step": j + 1,
+                                         "expected": step["expected"], "actual": actual,
+                                         "request_fields": sorted(step["request"])}
+            except (URLError, OSError, TimeoutError, ValueError, TypeError) as error:
+                first_failure = {"code": "HTTP_REQUEST_FAILED", "step": 0, "detail": type(error).__name__}
+            finally:
+                httpd.shutdown()
+                worker.join(timeout=2)
+        results.append({"case_id": case["id"], "steps": len(case["steps"]),
+                        "status": "FAIL" if first_failure else "PASS",
+                        **({"failure": first_failure} if first_failure else {})})
+        progress("case-fail" if first_failure else "case-pass", i + 1, len(cases))
+    print(encode({"checks": results, "transport": "http"}).decode("ascii"))
+    return 0 if all(row["status"] == "PASS" for row in results) else 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--serve", action="store_true")
     mode.add_argument("--check", nargs="?", const="verification-cases.json")
+    mode.add_argument("--http-check", nargs="?", const="verification-cases.json")
     mode.add_argument("--smoke", nargs="?", const="verification-cases.json")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--workflow-progress", action="store_true", help=argparse.SUPPRESS)
@@ -309,12 +380,14 @@ def main():
         import resource
         memory = 192 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
-    cases_file = Path(options.smoke or options.check).absolute()
+    cases_file = Path(options.smoke or options.http_check or options.check).absolute()
     with cases_file.open("rb") as stream, TemporaryDirectory(dir=cases_file.parent) as root:
         cases = json.loads(stream.read(MAX_BYTES + 1))
         progress = emit_progress if options.workflow_progress else lambda *_: None
         if options.smoke:
             return run_smoke(cases[0], Path(root) / "smoke-state.json", progress)
+        if options.http_check:
+            return run_http_checks(cases, Path(root), progress)
         return run_checks(cases, Path(root), progress)
 
 

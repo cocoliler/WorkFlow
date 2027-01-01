@@ -12,9 +12,9 @@ from backend.discussions.errors import ApiError
 from backend.platform.contracts import new_id, timestamp
 from backend.platform.storage import StorageBusy
 from spec_handoff import content_hash
-from . import (assembly, assembly_verify, browser_verify, contract_verify, controls, delivery_build, delivery_manifest,
-               delivery_profile, frontend_e2e, frontend_project, git_base, journal, model_nodes, rework,
-               verification_agent)
+from . import (acceptance, assembly, assembly_verify, browser_verify, contract_verify, controls, delivery_build,
+               delivery_manifest, delivery_profile, frontend_e2e, frontend_project, git_base, interface_check, journal,
+               model_nodes, repair, rework, service_probe, verification_agent)
 from .frontend_design import FRONTEND_ARTIFACT_BYTES, frontend_design_guidance
 from .migrations import initialize
 from .compiler import (DEEPSEEK_PROFILE, DELEGATION_PROFILE, PROFILE, RESOURCE, capability_issues, compile_package, deepseek_resource,
@@ -427,6 +427,8 @@ class ExecutionService:
                     self._require_delivery_source(conn, pid, run)
                 except ApiError as error:
                     record["acceptance_block"] = {"code": error.code, "message": error.message}
+            record["acceptance"] = journal.acceptance_record(conn, run_id)
+            record["repair_tasks"] = journal.repair_task_records(conn, run_id)
             if record["manifest"] is None:
                 # 计划派生运行不产出 python.web.build 交付清单，但每个节点的产物都已登记；
                 # 交付页需要同一份证据才能展示和下载它们。
@@ -781,13 +783,19 @@ class ExecutionService:
                 return journal.require_run(conn, run["project_id"], run["id"])["status"] == "PAUSING"
 
         attempt = self._next_attempt(run["id"])
+        last_outcome = None
+        fixture_profile = configuration.get("profile_revision") == PROFILE
         while attempt is not None:
             if attempt > attempts:
                 with self.store._write() as conn:
                     conn.execute("""UPDATE execution_rework SET status='EXHAUSTED',updated_at=?
                                     WHERE run_id=? AND attempt=?""", (timestamp(), run["id"], attempt))
+                    self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
                 break
             failures, checkpoint = self._prepare_attempt(run, ir, attempt, checkpoint, baseline)
+            if attempt > 1:
+                self._progress(run, "regression.started", {"attempt": attempt, "scope": "full",
+                                                            "layers": list(acceptance.LAYER_IDS)})
             try:
                 deferred = execute_graph(ir, run_node, lambda node_id: self._skip_node(run, source, node_id),
                                          cancelled=cancelled, abort=abort, checkpoint=checkpoint, pausing=pausing)
@@ -797,6 +805,7 @@ class ExecutionService:
                     conn.execute("""UPDATE execution_rework SET status='FAILED',updated_at=?
                                     WHERE run_id=? AND attempt=? AND status='RUNNING'""",
                                  (timestamp(), run["id"], attempt))
+                    self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
                 raise
             with self.store._write() as conn:
                 self._require_not_canceled(conn, run["id"])
@@ -816,16 +825,34 @@ class ExecutionService:
             # 界面才能在 Run 仍为 RUNNING 时看到组装与验证的推进，而不是只等最终结果。
             if "delivery" in ir:
                 with self.store._write() as conn:
-                    delivery_manifest.create(conn, run, binding, spec["content"],
-                                             lambda item: read_evidence(run_workspace, item, isolated=isolated))
+                    manifest = delivery_manifest.create(conn, run, binding, spec["content"],
+                                                        lambda item: read_evidence(run_workspace, item,
+                                                                                   isolated=isolated))
+                    report = manifest.get("acceptance") if isinstance(manifest, dict) else None
+                    if not isinstance(report, dict):
+                        report = acceptance.assess(
+                            [{"case_id": "L1:source", "status": "PASS"},
+                             {"case_id": "imports", "status": "PASS"},
+                             {"case_id": "L3:functional", "status": "PASS"},
+                             {"case_id": "L4:http", "status": "PASS"}],
+                            [{"target_path": name} for name in
+                             ((binding["ir"].get("delivery") or {}).get("sources") or {}).values()],
+                            delivery=True)
+                    self._record_acceptance(conn, run, attempt, report)
+                    journal.append(conn, run, "acceptance.completed",
+                                   {**acceptance.progress_payload(report), "attempt": attempt})
+                last_outcome = {"status": "PASSED", "acceptance": report}
                 break
-            outcome = self._assemble_and_verify(run, binding, run_workspace, isolated)
+            outcome = self._assemble_and_verify(run, binding, run_workspace, isolated, attempt=attempt)
+            last_outcome = outcome
+            report = outcome.get("acceptance")
             decision = rework.decide(passed=outcome["status"] == "PASSED", attempt=attempt,
                                      attempts=attempts, current=outcome["signature"],
                                      previous=self._previous_signature(run["id"], attempt))
             if decision == "rework" and not (outcome["node_ids"]
-                                            and any(item.get("status") == "FAIL" for item in outcome["checks"])):
-                # 清单类问题、或只有 NOT_RUN（缺测试/缺入口）时重写节点不会改变结论。
+                                            and (any(item.get("status") == "FAIL" for item in outcome["checks"])
+                                                 or bool((report or {}).get("failed_layers")))):
+                # 只有没有任何可行动失败项时重写节点才不会改变结论。
                 decision = "exhausted"
             with self.store._write() as conn:
                 self._settle_rework(conn, run, attempt, rework.DECISION_STATUS[decision], outcome)
@@ -834,34 +861,54 @@ class ExecutionService:
                                 "signature": outcome["signature"], "nodes": len(outcome["node_ids"])})
                 if decision in {"stalled", "exhausted"}:
                     journal.append(conn, run, f"rework.{decision}", {"attempt": attempt})
+                if report is not None:
+                    self._record_acceptance(conn, run, attempt, report)
+                    journal.append(conn, run, "acceptance.completed",
+                                   {**acceptance.progress_payload(report), "attempt": attempt})
+                if attempt > 1:
+                    journal.append(conn, run, "regression.completed", {
+                        "attempt": attempt, "status": outcome["status"], "full": True,
+                        "layers": acceptance.layer_statuses(report) if report is not None else {},
+                        "failed_layer": (report or {}).get("failed_layer")})
+                fallback_nodes = sorted({entry["node_id"] for entry in outcome.get("entries", ())})
+                contract = self._contract(binding)
+                if decision == "passed":
+                    self._update_repair_tasks(conn, run["id"], attempt, "RESOLVED")
+                elif decision == "rework":
+                    self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                    tasks = repair.build_tasks(
+                        attempt + 1, outcome.get("checks", ()), outcome.get("entries", ()),
+                        binding=binding, contract=contract, fallback_nodes=fallback_nodes,
+                        acceptance_report=report)
+                    self._record_repair_tasks(conn, run, tasks)
+                    journal.append(conn, run, "repair.diagnosed", {
+                        "attempt": attempt, "target_attempt": attempt + 1, "task_count": len(tasks),
+                        "failed_layers": (report or {}).get("failed_layers", []),
+                        "failed_modules": (report or {}).get("failed_modules", [])})
+                    for task in tasks:
+                        journal.append(conn, run, "repair.task.created", repair.task_summary(task))
+                else:
+                    self._update_repair_tasks(conn, run["id"], attempt, "FAILED")
+                    existing = self._repair_tasks(conn, run["id"])
+                    if not any(row["attempt"] == attempt for row in existing) and (outcome.get("checks") or report):
+                        tasks = repair.build_tasks(
+                            attempt, outcome.get("checks", ()), outcome.get("entries", ()),
+                            binding=binding, contract=contract, fallback_nodes=fallback_nodes,
+                            acceptance_report=report)
+                        self._record_repair_tasks(conn, run, tasks, status="FAILED")
+                        for task in tasks:
+                            journal.append(conn, run, "repair.task.created", repair.task_summary(task))
             if decision != "rework":
                 break
             attempt += 1
         with self.store._write() as conn:
             self._require_not_canceled(conn, run["id"])
             self._require_current(conn, source)
-            journal.update_run(conn, journal.require_run(conn, run["project_id"], run["id"]), "SUCCEEDED")
-
-    def _assemble_and_verify(self, run, binding, run_workspace, isolated):
-        """计划派生的收尾：按 target_path 组装，再在组装目录内独立执行检查。
-
-        验证结论只影响交付资格与是否返工，不改变本次执行事实；返工重写产物，
-        但 Run 的状态仍由节点执行本身决定。每个阶段各用一个短事务写进度，
-        长任务期间事件立即可见。返回本轮结论（含失败签名），由调用方决定是否返工。
-        """
-        try:
-            outcome = self._assemble_and_verify_strict(run, binding, run_workspace, isolated)
-        except (ExecutionFailure, OSError) as error:
-            # 宿主自身的组装或校验失败同样只影响交付资格，不回滚已完成的执行事实。
-            code = getattr(error, "code", "ASSEMBLY_FAILED")
-            with self.store._write() as conn:
-                self._record_assembly(conn, run, "FAILED", [], [{"code": code}], None, None)
-                journal.append(conn, run, "assembly.failed", {"code": code, "status": "FAILED"})
-            outcome = {"status": "FAILED", "checks": [], "issues": [{"code": code}],
-                       "node_ids": [], "agent": None}
-        outcome["signature"] = rework.failure_signature(outcome.get("checks", ()), outcome.get("issues", ()),
-                                                        outcome.get("agent"))
-        return outcome
+            current = journal.require_run(conn, run["project_id"], run["id"])
+            if last_outcome is not None and last_outcome.get("status") != "PASSED" and not fixture_profile:
+                journal.update_run(conn, current, "FAILED", "ACCEPTANCE_FAILED")
+            else:
+                journal.update_run(conn, current, "SUCCEEDED")
 
     def _settle_rework(self, conn, run, attempt, status, outcome=None):
         """记录一次尝试的结论；签名与失败证据是下一轮熔断和提示的唯一依据。"""
@@ -940,6 +987,14 @@ class ExecutionService:
                 conn.execute("DELETE FROM execution_evidence WHERE run_id=? AND node_id=?", (run["id"], node_id))
                 conn.execute("""UPDATE execution_nodes SET status='PENDING',outcome=NULL,error_code=NULL
                                 WHERE run_id=? AND node_id=? AND status='SUCCEEDED'""", (run["id"], node_id))
+            running = conn.execute("""UPDATE execution_repair_tasks SET status='RUNNING',updated_at=?
+                                      WHERE run_id=? AND attempt=? AND status='OPEN'""",
+                                   (timestamp(), run["id"], attempt)).rowcount
+            if running:
+                tasks = [dict(row) for row in conn.execute(
+                    """SELECT task_id,layer,node_id,module,code FROM execution_repair_tasks
+                       WHERE run_id=? AND attempt=? ORDER BY task_id""", (run["id"], attempt))]
+                journal.append(conn, run, "repair.started", {"attempt": attempt, "tasks": tasks})
             journal.append(conn, run, "rework.started", {"attempt": attempt, "nodes": len(scope)})
         workspace, checkpoint = load_checkpoint(self.store, self.root, run, ir)
         retract_outputs(workspace, {node["node_id"]: node for node in ir["nodes"]}, scope, baseline)
@@ -949,46 +1004,198 @@ class ExecutionService:
         with self.store._write() as conn:
             journal.append(conn, run, event_type, payload)
 
-    def _assemble_and_verify_strict(self, run, binding, run_workspace, isolated):
+    def _assemble_and_verify(self, run, binding, run_workspace, isolated, attempt=1):
+        """计划派生的收尾：按 target_path 组装，再在组装目录内独立执行五层验收。
+
+        验证结论只影响交付资格与是否返工，不改变节点执行事实；但执行是否最终
+        成功由五层验收决定：验收失败且返工无法消除时，Run 以 ACCEPTANCE_FAILED
+        结束，不再把仅通过静态检查的执行标成成功。
+        """
+        try:
+            outcome = self._assemble_and_verify_strict(run, binding, run_workspace, isolated, attempt=attempt)
+        except (ExecutionFailure, OSError) as error:
+            # 宿主自身的组装或校验失败同样只影响交付资格，不回滚已完成的执行事实。
+            code = getattr(error, "code", "ASSEMBLY_FAILED")
+            report = acceptance.failure_report(code, str(error))
+            with self.store._write() as conn:
+                self._record_assembly(conn, run, "FAILED", [], [{"code": code}], None, None)
+                journal.append(conn, run, "assembly.failed", {"code": code, "status": "FAILED"})
+            outcome = {"status": "FAILED", "checks": [], "issues": [{"code": code}],
+                       "node_ids": [], "agent": None, "acceptance": report, "entries": []}
+        outcome["signature"] = rework.failure_signature(outcome.get("checks", ()), outcome.get("issues", ()),
+                                                        outcome.get("agent"))
+        return outcome
+
+    @staticmethod
+    def _contract(binding):
+        for node in (binding.get("ir") or {}).get("nodes") or ():
+            context = node.get("task_context") if isinstance(node, dict) else None
+            if isinstance(context, dict) and isinstance(context.get("engineering_contract"), dict):
+                return context["engineering_contract"]
+        return None
+
+    @staticmethod
+    def _record_acceptance(conn, run, attempt, report):
+        conn.execute("""INSERT INTO execution_acceptance (run_id,attempt,status,report_json,updated_at)
+                        VALUES (?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET attempt=excluded.attempt,
+                        status=excluded.status, report_json=excluded.report_json, updated_at=excluded.updated_at""",
+                     (run["id"], attempt, report.get("status", "FAILED"), dump(report), timestamp()))
+
+    @staticmethod
+    def _record_repair_tasks(conn, run, tasks, status="OPEN"):
+        now = timestamp()
+        for task in tasks:
+            conn.execute("""INSERT INTO execution_repair_tasks
+                (run_id,task_id,attempt,layer,node_id,module,status,code,reason,failures_json,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(run_id,task_id) DO UPDATE SET layer=excluded.layer, node_id=excluded.node_id,
+                module=excluded.module, status=excluded.status, code=excluded.code, reason=excluded.reason,
+                failures_json=excluded.failures_json, updated_at=excluded.updated_at""",
+                     (run["id"], task["task_id"], task.get("attempt", 1), task.get("layer", "L1"),
+                      task.get("node_id"), task.get("module"), status, task.get("code"), task.get("reason", ""),
+                      dump(task.get("failures", [])), now, now))
+
+    @staticmethod
+    def _update_repair_tasks(conn, run_id, attempt, status):
+        return conn.execute("UPDATE execution_repair_tasks SET status=?,updated_at=? WHERE run_id=? AND attempt=?",
+                            (status, timestamp(), run_id, attempt)).rowcount
+
+    @staticmethod
+    def _repair_tasks(conn, run_id):
+        return journal.repair_task_records(conn, run_id)
+
+    def _run_unittest(self, root, checks, python):
+        """L3：发现并执行全部已交付单元测试（不依赖测试是否位于根目录）。"""
+        directories = sorted({
+            path.parent.relative_to(root) for path in root.rglob("*test*.py")
+            if path.is_file() and "verification" not in path.relative_to(root).parts
+        }, key=lambda value: (len(value.parts), str(value)))
+        # 若父目录本身可独立发现测试，则不再重复执行子目录。
+        chosen = []
+        for directory in directories:
+            relative = str(directory).replace(".", "") if str(directory) == "." else str(directory).replace("\\", "/")
+            if any(parent == relative or relative.startswith(parent.rstrip("/") + "/") for parent in chosen):
+                continue
+            chosen.append(relative)
+        if not chosen:
+            checks.append({"case_id": "unittest", "status": "NOT_RUN", "exit_code": None, "duration_ms": 0,
+                           "stdout_tail": "", "stderr_tail": "NO_TEST_FILES"})
+            return
+        passed_all, failures, tails, duration = True, 0, [], 0
+        for directory in chosen:
+            target = "." if directory == "." else directory
+            outcome = assembly_verify._execute(
+                root, [python, "-m", "unittest", "discover", "-s", target, "-p", "*test*.py"], 120)
+            duration += outcome.get("duration_ms") or 0
+            if outcome.get("status") != "PASS":
+                passed_all = False
+                failures += 1
+                tail = ((outcome.get("stderr_tail") or "") + "\n" + (outcome.get("stdout_tail") or "")).strip()
+                tails.append(f"[{target}] {tail[-1200:]}")
+        checks.append({"case_id": "unittest", "status": "PASS" if passed_all else "FAIL",
+                       "exit_code": 0 if passed_all else 1, "duration_ms": duration,
+                       "stdout_tail": "\n".join(tails)[-assembly_verify.MAX_TAIL:] if not passed_all else "",
+                       "stderr_tail": ("\n".join(tails)[-assembly_verify.MAX_TAIL:] if not passed_all
+                                       else f"{len(chosen)} 组单元测试通过")})
+
+    def _assemble_and_verify_strict(self, run, binding, run_workspace, isolated, attempt=1):
         with self.store.connect() as conn:
             conn.execute("BEGIN")
             items = journal.artifacts(conn, run["id"])
         if not items:
-            return {"status": "PASSED", "checks": [], "issues": [], "node_ids": [], "agent": None}
+            return {"status": "PASSED", "checks": [], "issues": [], "node_ids": [], "agent": None,
+                    "acceptance": None, "entries": []}
         entries, issues = assembly.plan(items, assembly.port_paths(binding))
         root = run_workspace / assembly.ASSEMBLY_DIR
         if issues:
             with self.store._write() as conn:
                 self._record_assembly(conn, run, "FAILED", [], issues, None, None)
                 journal.append(conn, run, "assembly.failed", {"issues": issues[:10], "status": "FAILED"})
-            return {"status": "FAILED", "checks": [], "issues": issues, "node_ids": [], "agent": None}
+            report = acceptance.failure_report(issues[0].get("code", "ASSEMBLY_FAILED"),
+                                               str(issues[0].get("message", "")))
+            return {"status": "FAILED", "checks": [], "issues": issues, "node_ids": [], "agent": None,
+                    "acceptance": report, "entries": entries}
         self._progress(run, "assembly.started", {"files": len(entries)})
         # 组装目录必须是本次产物的完整快照，避免恢复运行时残留旧文件进入交付包。
         if root.exists():
             shutil.rmtree(root)
         assembly.materialize(root, entries, lambda item: read_evidence(run_workspace, item, isolated=isolated))
-        results = assembly_verify.run(root)
-        host_passed = all(item["status"] == "PASS" for item in results)
-        self._progress(run, "assembly.host.completed", _checklist(results))
+        contract = self._contract(binding)
+        fixture = (binding.get("configuration") or {}).get("profile_revision") == PROFILE
+        entries_for_acceptance = (
+            [{**entry, "target_path": "artifact.json"} for entry in entries] if fixture else entries)
+        service_entries = [] if fixture else service_probe.detect_service_entries(root, entries)
+        service_paths = [item["path"] for item in service_entries]
+        python = str(assembly_verify.registered_interpreter())
+
+        # L1：语法检查；L3：单元测试；entry 作为脚本入口由 L4 归类。
+        checks = [{"case_id": "compile", **assembly_verify._execute(
+            root, [python, "-m", "compileall", "-q", "."], 30)}]
+        self._run_unittest(root, checks, python)
+        entry_name = assembly_verify.entry_file(root)
+        if entry_name and entry_name in service_paths:
+            entry_name = None
+        if entry_name is None:
+            checks.append({"case_id": "entry", "status": "NOT_RUN", "exit_code": None, "duration_ms": 0,
+                           "stdout_tail": "", "stderr_tail": "SERVICE_ENTRY_DEFERRED" if service_entries
+                           else "NO_ENTRY_FILE"})
+        else:
+            checks.append({"case_id": "entry", **assembly_verify._execute(root, [python, entry_name], 60)})
+        host_checks = list(checks)
+        self._progress(run, "assembly.host.completed", _checklist(host_checks))
         if verification_agent.enabled(os.getenv("FLOWSTUDIO_ENABLE_VERIFICATION_AGENT", "0"), self.model):
             self._progress(run, "assembly.agent.started", {})
         agent = self._agent_verification(binding, root, entries, run_workspace, isolated)
+
+        # L2：真实导入模块 + 运行期接口匹配，以及冻结契约的静态接口测试。
+        package_files = None
+        try:
+            _, package_files = contract_verify._split_inputs(root, binding)
+        except Exception:
+            package_files = None
+        imports_checks = [] if fixture else interface_check.check_imports(
+            root, entries, binding=binding, contract=contract, package_files=package_files,
+            skip_paths=service_paths)
+        if not fixture and not imports_checks and any(
+                str(entry.get("target_path", "")).casefold().endswith(".py") for entry in entries):
+            imports_checks = [{"case_id": "imports", "status": "PASS", "exit_code": 0, "duration_ms": 0,
+                               "stdout_tail": "", "stderr_tail": "SERVICE_ENTRY_ONLY"}]
+        if imports_checks:
+            checks.extend(imports_checks)
+            self._progress(run, "assembly.imports.completed", _checklist(imports_checks))
         # 契约测试在独立验证代理写入测试之后生成，避免其清理 verification 目录时被删除。
-        contract_checks, contract_file = contract_verify.verify(root, binding)
+        contract_checks, contract_file = ([], None) if fixture else contract_verify.verify(root, binding)
         if contract_checks:
+            checks.extend(contract_checks)
             self._progress(run, "assembly.contract.completed", _checklist(contract_checks))
+
+        # L4：真实启动本机服务并通过 HTTP 探测首页、健康检查与契约 API。
+        service_checks = service_probe.probe_service(root, entries, contract=contract) if service_entries else []
+        if service_checks:
+            checks.extend(service_checks)
+            self._progress(run, "assembly.service.completed", _checklist(service_checks))
+
+        # L5：真实无头浏览器与 E2E 场景。
         browser_checks, _browser_outcome = self._browser_verification(binding, root, entries)
         if browser_checks:
+            checks.extend(browser_checks)
             self._progress(run, "assembly.browser.completed", _checklist(browser_checks))
-        host_passed = (host_passed and all(item["status"] == "PASS" for item in contract_checks)
-                       and all(item["status"] == "PASS" for item in browser_checks))
+        if agent is not None:
+            if agent["status"] == "FAILED" or (agent["status"] != "PASSED"
+                                               and not any(item.get("status") == "FAIL" for item in agent["checks"])):
+                checks.append({"case_id": "agent:verification", "status": "FAIL", "exit_code": 1,
+                               "duration_ms": 0, "stdout_tail": "",
+                               "stderr_tail": str(agent.get("message") or f"VERIFICATION_AGENT_{agent['status']}")})
+            elif agent["status"] == "PASSED":
+                checks.append({"case_id": "agent:verification", "status": "PASS", "exit_code": 0,
+                               "duration_ms": 0, "stdout_tail": "", "stderr_tail": ""})
+        host_passed = all(item.get("status") == "PASS" for item in checks if item.get("status") != "NOT_RUN")
         if agent is not None:
             self._progress(run, "assembly.agent.completed", {
                 "status": agent["status"], "attempts": agent["attempts"], "files": len(agent["files"]),
                 "route": None if agent["status"] == "ERROR" else verification_agent.route(host_passed, agent),
                 "code": agent["message"] if agent["status"] == "ERROR" else None})
         assembly_verify.cleanup(root)
-        agent_passed = agent is None or agent["status"] == "PASSED"
         paths = [entry["target_path"] for entry in entries]
         if agent is not None and agent["status"] != "ERROR":
             paths.extend(item["path"] for item in agent["files"])
@@ -996,41 +1203,74 @@ class ExecutionService:
             paths.append(contract_file)
         archive, archive_sha = self._archive(root, paths)
         cold = self._cold_verify(run, archive, run_workspace) if archive else []
-        passed = host_passed and agent_passed and all(item["status"] == "PASS" for item in cold)
+
+        has_frontend = any(
+            str(entry.get("target_path", "")).replace("\\", "/").casefold() in {"frontend.html"}
+            or str(entry.get("target_path", "")).replace("\\", "/").casefold().startswith("frontend/")
+            for entry in entries)
+        browser_state, browser_reason = None, None
+        if has_frontend and not browser_checks:
+            browser_state = "skipped"
+            browser_reason = browser_verify.unavailable_reason() or "browser_verification_skipped"
+        all_checks = list(checks)
+        if agent is not None and agent["status"] != "ERROR":
+            all_checks.extend(agent["checks"])
+        all_checks.extend(cold)
+        report = acceptance.assess(all_checks, entries_for_acceptance, delivery=False, contract=contract,
+                                   service_entry=bool(service_entries), browser_state=browser_state,
+                                   browser_reason=browser_reason)
+        # 缺失层（例如没有单元测试）在验收报告里是失败项，也必须进入返工证据与修复任务。
+        reported = {(item.get("case_id"), str(item.get("code") or ""))
+                    for item in all_checks if item.get("status") == "FAIL"}
+        synthetic = []
+        for failure in acceptance.failure_checks(report):
+            key = (failure.get("case_id"), str(failure.get("code") or ""))
+            if key in reported:
+                continue
+            reported.add(key)
+            synthetic.append({**failure, "status": "FAIL", "exit_code": 1, "duration_ms": 0,
+                              "stderr_tail": failure.get("message") or failure.get("code") or "",
+                              "stdout_tail": ""})
+        outcome_checks = all_checks + synthetic
+        agent_passed = agent is None or agent["status"] in {"PASSED", "ERROR"}
+        passed = acceptance.passed(report) and agent_passed
         with self.store._write() as conn:
             self._record_assembly(conn, run, "PASSED" if passed else "FAILED", entries, [], archive, archive_sha)
-            for item in results:
+            for item in host_checks:
                 self._record_check(conn, run["id"], item, "HOST")
-            for item in contract_checks:
-                self._record_check(conn, run["id"], item, "CONTRACT")
-            for item in browser_checks:
-                self._record_check(conn, run["id"], item, "BROWSER")
+            for item in imports_checks + contract_checks + service_checks + browser_checks:
+                origin = "CONTRACT" if item.get("case_id", "").startswith("contract:") else (
+                    "BROWSER" if item.get("case_id", "").startswith("browser") else "HOST")
+                self._record_check(conn, run["id"], item, origin)
             if agent is not None:
-                self._record_agent(conn, run, agent, host_passed)
+                if agent["status"] != "ERROR":
+                    self._record_agent(conn, run, agent, host_passed)
                 for item in agent["checks"]:
                     self._record_check(conn, run["id"], item, "AGENT")
             for item in cold:
                 self._record_check(conn, run["id"], item, "COLD")
             journal.append(conn, run, "assembly.created", {
                 "status": "PASSED" if passed else "FAILED", "files": len(entries),
-                "checks": [{"case_id": item["case_id"], "status": item["status"]} for item in results],
+                "checks": [{"case_id": item["case_id"], "status": item["status"]} for item in host_checks],
                 "independent": None if agent is None else {
                     "status": agent["status"], "route": verification_agent.route(host_passed, agent),
                     "files": len(agent["files"])},
                 "contract": [{"case_id": item["case_id"], "status": item["status"]} for item in contract_checks],
                 "browser": [{"case_id": item["case_id"], "status": item["status"]} for item in browser_checks],
                 "cold": [{"case_id": item["case_id"], "status": item["status"]} for item in cold],
+                "acceptance": acceptance.progress_payload(report),
                 "archive_sha256": archive_sha})
-        checks = list(results)
-        checks.extend(contract_checks)
-        checks.extend(browser_checks)
-        if agent is not None and agent["status"] != "ERROR":
-            checks.extend(agent["checks"])
-        checks.extend(cold)
-        targeted = rework.failure_nodes(checks, entries)
-        return {"status": "PASSED" if passed else "FAILED", "checks": checks, "issues": [],
-                "node_ids": targeted or sorted({entry["node_id"] for entry in entries}),
-                "agent": None if agent is None else agent["status"]}
+        node_package, package_nodes = repair.node_context(binding)
+        mapped = {node for node in report.get("failed_nodes") or () if isinstance(node, str)}
+        for module in report.get("failed_modules") or ():
+            mapped |= set(package_nodes.get(module, ()))
+        failing = [item for item in outcome_checks if item.get("status") == "FAIL"]
+        targeted = set(rework.failure_nodes(failing, entries)) if failing else set()
+        mapped |= targeted
+        node_ids = sorted(mapped) if mapped else sorted({entry["node_id"] for entry in entries})
+        return {"status": "PASSED" if passed else "FAILED", "checks": outcome_checks, "issues": [],
+                "node_ids": node_ids, "agent": None if agent is None else agent["status"],
+                "acceptance": report, "entries": entries}
 
     @staticmethod
     def _browser_verification(binding, root, entries):

@@ -62,6 +62,11 @@ const names: Record<string, string> = {
   'assembly.created': '组装与验证完成', 'assembly.failed': '组装或验证未通过',
   'rework.started': '开始返工', 'rework.completed': '本轮返工结束',
   'rework.stalled': '返工熔断（失败重复）', 'rework.exhausted': '返工轮次用尽',
+  'acceptance.completed': '五层验收完成', 'assembly.imports.completed': '模块导入与接口检查完成',
+  'assembly.service.completed': '服务启动与 API 集成测试完成',
+  'repair.diagnosed': '定位失败责任模块', 'repair.task.created': '生成修复任务',
+  'repair.started': '开始执行修复任务', 'regression.started': '开始全量回归测试',
+  'regression.completed': '全量回归测试完成',
 };
 
 export const runStatus = statusLabel;

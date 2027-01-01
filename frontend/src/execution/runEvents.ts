@@ -64,6 +64,12 @@ const assemblyPhases: Record<string, string> = {
   'rework.started': '正在返工修复',
   'rework.stalled': '返工熔断，失败与上轮相同',
   'rework.exhausted': '返工轮次用尽',
+  'assembly.imports.completed': '模块导入与接口检查已完成',
+  'assembly.service.completed': '服务启动与 API 集成测试已完成',
+  'acceptance.completed': '五层验收已完成',
+  'repair.started': '正在执行自动修复任务',
+  'regression.started': '正在全量回归测试',
+  'regression.completed': '全量回归测试已完成',
 };
 
 export function assemblyPhase(events: RunEvent[]) {

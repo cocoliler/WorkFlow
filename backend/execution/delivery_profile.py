@@ -16,6 +16,7 @@ from .frontend_project import FRONTEND_SOURCE_BYTES, is_companion_path
 PROFILE_ID = "python-web/v1"
 CHECK_TOOL = "python.web.test"
 BUILD_TOOL = "python.web.build"
+HTTP_CHECK_TOOL = "python.web.http"
 REPRODUCE = ["python app.pyz --check verification-cases.json", "python app.pyz --serve --port 8765"]
 SAFE_MODULE = re.compile(r"[a-z][a-z0-9_]{0,26}\.py\Z")
 SAFE_E2E = re.compile(r"[a-z0-9_][a-z0-9_-]{0,40}(?:/[a-z0-9_][a-z0-9_-]{0,40})*\.e2e\.json\Z")

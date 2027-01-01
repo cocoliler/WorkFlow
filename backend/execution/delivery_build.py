@@ -11,9 +11,9 @@ from tokenize import detect_encoding
 from zipfile import ZipFile
 
 from backend.platform.contracts import new_id
-from . import delivery_process
+from . import acceptance, delivery_process
 from .compiler import digest
-from .delivery_profile import BUILD_TOOL, CHECK_TOOL, REPRODUCE
+from .delivery_profile import BUILD_TOOL, CHECK_TOOL, HTTP_CHECK_TOOL, REPRODUCE
 from . import browser_verify, frontend_e2e
 from .frontend_project import FRONTEND_ENTRY, is_companion_path
 from .real_runtime import _private
@@ -156,32 +156,44 @@ def _archive(entries):
     return output.getvalue()
 
 
-def _browser_issues(sources, config):
-    """对前端交付包运行真实无头浏览器验收；不可用时跳过，静态与契约门禁仍生效。"""
+def _browser_verification(sources, config):
+    """运行真实无头浏览器验收；返回 (issues, state, reason)。
+
+    state 为 passed/failed/skipped/not_applicable：skipped 表示环境确实不可用，
+    必须显式记录为未验证而不是伪装通过；not_applicable 表示没有前端页面。
+    """
     frontend_files = {}
     for name, data in sources.items():
         if name == FRONTEND_ENTRY or is_companion_path(name):
             try:
                 frontend_files[name] = data.decode("utf-8")
             except UnicodeError:
-                return [{"code": "DELIVERY_FRONTEND_INVALID", "message": f"{name} 不是 UTF-8 文本"}]
+                return [{"code": "DELIVERY_FRONTEND_INVALID", "message": f"{name} 不是 UTF-8 文本"}], "failed", None
     if FRONTEND_ENTRY not in frontend_files:
-        return []
+        return [], "not_applicable", None
     e2e_documents = {}
     for name, data in sources.items():
         if frontend_e2e.is_spec_path(name):
             try:
                 e2e_documents[name] = data.decode("utf-8")
             except UnicodeError:
-                return [{"code": "FRONTEND_E2E_SCHEMA", "message": f"{name} 不是 UTF-8 JSON"}]
+                return [{"code": "FRONTEND_E2E_SCHEMA", "message": f"{name} 不是 UTF-8 JSON"}], "failed", None
     capabilities = config.get("ui_capabilities") if isinstance(config, dict) else ()
     outcome = browser_verify.verify_project(frontend_files, contract=_contract_projection(config),
                                             capabilities=capabilities or (), e2e_documents=e2e_documents)
-    if outcome.get("status") in {"passed", "skipped"}:
-        return []
+    status = outcome.get("status")
+    if status == "passed":
+        return [], "passed", None
+    if status == "skipped":
+        return [], "skipped", outcome.get("reason") or "browser_unavailable"
     failures = outcome.get("failures") or []
-    return [{"code": item.get("code", "FRONTEND_BROWSER_VERIFICATION_FAILED"),
-             "message": item.get("message", "无头浏览器验收未通过")} for item in failures[:8]]
+    return ([{"code": item.get("code", "FRONTEND_BROWSER_VERIFICATION_FAILED"),
+              "message": item.get("message", "无头浏览器验收未通过")} for item in failures[:8]], "failed", None)
+
+
+def _browser_issues(sources, config):
+    """对前端交付包运行真实无头浏览器验收；不可用时跳过，静态与契约门禁仍生效。"""
+    return _browser_verification(sources, config)[0]
 
 
 def _contract_projection(config):
@@ -243,7 +255,9 @@ def _evidence_source(files, mapping, inputs, secret):
 
 def _run(workspace, tool, app, cases, emit, canceled, secret):
     smoke = tool == BUILD_TOOL
-    identity = {"tool": tool, "operation": "smoke" if smoke else "check"}
+    http = tool == HTTP_CHECK_TOOL
+    mode = "--smoke" if smoke else "--http-check" if http else "--check"
+    identity = {"tool": tool, "operation": mode.lstrip("-")}
     activity = new_id()
     emit("tool.started", identity, activity)
 
@@ -255,7 +269,7 @@ def _run(workspace, tool, app, cases, emit, canceled, secret):
         scratch = _Workspace(prepare_workspace(workspace / "verification", activity))
         scratch.write("app.pyz", app)
         scratch.write("verification-cases.json", _json_bytes(cases))
-        code, output, duration = delivery_process.run(scratch.root, "--smoke" if smoke else "--check",
+        code, output, duration = delivery_process.run(scratch.root, mode,
                                                       cancelled=canceled, on_progress=publish_progress)
         try:
             content = output.decode("utf-8")
@@ -324,14 +338,22 @@ def candidate_checker(workspace, delivery, mapped_ports, emit, canceled, secret)
                 return [{"code": error.code, "message": "Use only accepted pure Python functions and the specified API."}]
             raise
         if not code:
-            return []
-        issues = [row["failure"] | {"case_id": row["case_id"]} for row in result["checks"] if "failure" in row]
-        if any(issue["code"] == "ValueError" for issue in issues) and (line := _invalid_handler_return(sources)):
-            for issue in issues:
-                if issue["code"] == "ValueError":
-                    issue.update(code="PYTHON_HANDLER_OUTPUT", file="logic.py", line=line, message=HANDLER_CONTRACT)
-        return issues
+            http_result, http_code = _run(workspace, HTTP_CHECK_TOOL, _app(sources, contract=_contract_projection(delivery)),
+                                          delivery["cases"], emit, canceled, secret)
+            if not http_code:
+                return []
+            return _check_failure_issues(http_result, sources)
+        return _check_failure_issues(result, sources)
     return check
+
+
+def _check_failure_issues(result, sources):
+    issues = [row["failure"] | {"case_id": row["case_id"]} for row in result["checks"] if "failure" in row]
+    if any(issue["code"] == "ValueError" for issue in issues) and (line := _invalid_handler_return(sources)):
+        for issue in issues:
+            if issue["code"] == "ValueError":
+                issue.update(code="PYTHON_HANDLER_OUTPUT", file="logic.py", line=line, message=HANDLER_CONTRACT)
+    return issues
 
 
 def _invalid_handler_return(sources):
@@ -348,20 +370,51 @@ def _invalid_handler_return(sources):
     return None
 
 
+def _delivery_acceptance(config, sources, *, browser_state, browser_reason, http_cases):
+    """汇总交付检查节点的五层验收结果：L1 语法、L2 接口、L3 功能、L4 真实 HTTP、L5 浏览器。"""
+    items = [
+        {"case_id": "L1:source", "status": "PASS", "exit_code": 0, "duration_ms": 0,
+         "stdout_tail": "", "stderr_tail": ""},
+        {"case_id": "contract:module" if _contract_projection(config) else "imports",
+         "status": "PASS", "exit_code": 0, "duration_ms": 0, "stdout_tail": "", "stderr_tail": ""},
+        {"case_id": "L3:functional", "status": "PASS", "exit_code": 0, "duration_ms": 0,
+         "stdout_tail": "", "stderr_tail": ""},
+        {"case_id": "L4:http", "status": "PASS" if all(item.get("status") == "PASS" for item in http_cases) else "FAIL",
+         "exit_code": 0, "duration_ms": 0, "stdout_tail": json.dumps(http_cases, ensure_ascii=False)[:1000],
+         "stderr_tail": ""},
+    ]
+    if browser_state == "passed":
+        items.append({"case_id": "L5:browser", "status": "PASS", "exit_code": 0, "duration_ms": 0,
+                      "stdout_tail": "", "stderr_tail": ""})
+    entries = [{"target_path": name} for name in sources]
+    return acceptance.assess(items, entries, delivery=True, browser_state=browser_state if browser_state == "skipped" else None,
+                             browser_reason=browser_reason)
+
+
 def execute_check(workspace, node, inputs, config, emit, canceled, secret):
     files = _Workspace(workspace)
     sources, bindings = _evidence_source(files, config["sources"], inputs, secret)
     if contract := _contract_issues(workspace, sources, config):
         raise ExecutionFailure("CONTRACT_TESTS_FAILED")
-    if _browser_issues(sources, config):
+    browser_issues, browser_state, browser_reason = _browser_verification(sources, config)
+    if browser_issues:
         raise ExecutionFailure("FRONTEND_BROWSER_VERIFICATION_FAILED")
     app = _app(sources, contract=_contract_projection(config))
     results, status = _run(workspace, CHECK_TOOL, app, config["cases"], emit, canceled, secret)
     if status or not _valid_checks(results.get("checks"), config):
         raise ExecutionFailure("PYTHON_FUNCTIONAL_TEST_FAILED")
+    http_results, http_status = _run(workspace, HTTP_CHECK_TOOL, app, config["cases"], emit, canceled, secret)
+    if http_status or not _valid_checks(http_results.get("checks"), config):
+        raise ExecutionFailure("PYTHON_HTTP_TEST_FAILED")
+    http_cases = http_results.get("checks") or []
+    report = _delivery_acceptance(config, sources, browser_state=browser_state, browser_reason=browser_reason,
+                                  http_cases=http_cases)
+    if not acceptance.passed(report):
+        raise ExecutionFailure("PYTHON_ACCEPTANCE_FAILED")
     record = {"schema_version": CHECK_SCHEMA, "sources": bindings, "cases": results["checks"],
               "suite_hash": digest(config["cases"]), "tested_app_sha256": sha256(app).hexdigest(),
-              "runtime": profile_fingerprint(True)["runtime"]}
+              "runtime": profile_fingerprint(True)["runtime"],
+              "transport": "http", "http_cases": http_cases, "acceptance": report}
     return [_save(files, _file_name("builtin-report", node["node_id"]), "report", _json_bytes(record),
                   lambda: _guard(canceled))], "success"
 
@@ -398,6 +451,14 @@ def execute_build(workspace, node, inputs, config, emit, canceled, secret):
             or verification.get("suite_hash") != digest(config["cases"])
             or verification.get("tested_app_sha256") != sha256(app).hexdigest()
             or verification.get("runtime") != profile_fingerprint(True)["runtime"]):
+        raise ExecutionFailure("DELIVERY_VERIFICATION_INVALID")
+    acceptance_report = verification.get("acceptance")
+    if (not isinstance(acceptance_report, dict) or acceptance_report.get("schema_version") != acceptance.SCHEMA
+            or acceptance_report.get("status") != "PASSED" or acceptance_report.get("failed_layers")
+            or "L4" not in acceptance.layer_statuses(acceptance_report)
+            or acceptance.layer_statuses(acceptance_report).get("L4") != "PASS"):
+        raise ExecutionFailure("DELIVERY_ACCEPTANCE_INCOMPLETE")
+    if not isinstance(verification.get("http_cases"), list) or not _valid_checks(verification["cases"], config):
         raise ExecutionFailure("DELIVERY_VERIFICATION_INVALID")
 
     smoke_case = config["cases"][0]

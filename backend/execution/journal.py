@@ -327,6 +327,45 @@ def snapshot(conn, run):
          "error_code": row["error_code"], "usage": {field: row[field] for field in USAGE_FIELDS}}
         for row in sessions
     ]
+    result["acceptance"] = acceptance_record(conn, run["id"])
+    result["repair_tasks"] = repair_task_records(conn, run["id"])
+    return result
+
+
+def acceptance_record(conn, run_id):
+    try:
+        row = conn.execute("SELECT report_json,updated_at FROM execution_acceptance WHERE run_id=?",
+                           (run_id,)).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        report = json.loads(row["report_json"])
+    except (ValueError, TypeError):
+        return None
+    if isinstance(report, dict):
+        report = {**report, "updated_at": row["updated_at"]}
+    return report
+
+
+def repair_task_records(conn, run_id):
+    try:
+        rows = conn.execute("""SELECT task_id,attempt,layer,node_id,module,status,code,reason,failures_json,
+                                      created_at,updated_at FROM execution_repair_tasks
+                               WHERE run_id=? ORDER BY attempt,task_id""", (run_id,)).fetchall()
+    except Exception:
+        return []
+    result = []
+    for row in rows:
+        try:
+            failures = json.loads(row["failures_json"])
+        except (ValueError, TypeError):
+            failures = []
+        result.append({"task_id": row["task_id"], "attempt": row["attempt"], "layer": row["layer"],
+                       "node_id": row["node_id"], "module": row["module"], "status": row["status"],
+                       "code": row["code"], "reason": row["reason"], "failures": failures,
+                       "created_at": row["created_at"], "updated_at": row["updated_at"]})
     return result
 
 
