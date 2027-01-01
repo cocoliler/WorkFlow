@@ -122,7 +122,7 @@ class ModuleInterfaceContractTests(unittest.TestCase):
                     continue
                 name = export["name"]
                 self.assertNotIn(name, owners,
-                                 f"导出符号 {{name}} 同时由工作包 {{owners.get(name)}} 与 {{item['package']}} 声明")
+                                 f"工作包 {{owners.get(name)}} 与 工作包 {{item['package']}} 重复导出符号 {{name}}")
                 owners[name] = item["package"]
 
 

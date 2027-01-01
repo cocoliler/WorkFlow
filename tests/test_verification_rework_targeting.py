@@ -29,6 +29,12 @@ def test_unittest_failure_traceback_maps_to_called_module_and_falls_back_on_test
     assert failure_nodes([test_only], ENTRIES) == []
 
 
+def test_windows_backslash_traceback_still_maps_nested_deliverable():
+    nested = ENTRIES + [{"node_id": "nested", "target_path": "pkg/core.py", "deliverable_id": "core"}]
+    checks = [check(stderr_tail='File "pkg\\core.py", line 7\nAssertionError')]
+    assert "nested" in failure_nodes(checks, nested)
+
+
 def test_unmapped_or_entry_failure_falls_back_to_full_rework():
     assert failure_nodes([check(case_id="entry", stderr_tail="NO_ENTRY_FILE")], ENTRIES) == []
     assert failure_nodes([check(case_id="cold:unittest", stderr_tail="unrelated output")], ENTRIES) == []

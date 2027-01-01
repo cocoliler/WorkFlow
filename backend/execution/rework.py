@@ -86,9 +86,9 @@ def failure_nodes(checks, entries):
     mapped = set()
     for item in failed:
         found = {value for value in item.get("node_ids") or () if isinstance(value, str)}
-        text = "\n".join(str(item.get(key) or "") for key in ("stderr_tail", "stdout_tail"))
+        text = "\n".join(str(item.get(key) or "") for key in ("stderr_tail", "stdout_tail")).replace("\\", "/")
         for key, node in by_path.items():
-            if key and re.search(r"(?<![A-Za-z0-9_./\\-])" + re.escape(key) + r"(?![A-Za-z0-9_./\\-])", text):
+            if key and re.search(r"(?<![A-Za-z0-9_./-])" + re.escape(key) + r"(?![A-Za-z0-9_./-])", text):
                 found.add(node)
         if not found:
             return []
