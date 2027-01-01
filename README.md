@@ -105,3 +105,7 @@ React 工作台通过 FastAPI 访问项目数据。同一项目内，规划器�
 | 如何调试工作台 | [前端开发](frontend/README.md) · [运行观测](frontend/src/observation/README.md) · [验证命令](docs/usage.md#开发验证) |
 
 发现问题时，可在 [Issues](https://github.com/cocoliler/WorkFlow/issues) 附上复现步骤、运行模式、预期结果和实际表现。请先移除密钥、私人需求及敏感日志。
+
+## 项目来源说明
+
+本项目由团队自主研发。团队在前期完成的多智能体需求讨论、软件工程任务规划和工作流可观测性三个阶段性成果的基础上，统一了系统架构，整合了各模块，并扩展了工作流执行、验证与交付功能。各阶段的源码版本和模块迁移情况见[源码与测试基线](docs/integration/BASELINE.md)和[模块迁移矩阵](docs/integration/MIGRATION_MATRIX.md)。
